@@ -27,6 +27,11 @@ if [ ! -x "$VENV/bin/xml2rfc" ]; then
   "$VENV/bin/pip" install --quiet xml2rfc
 fi
 
-kramdown-rfc "$DRAFT" > "$base.xml"
-"$VENV/bin/xml2rfc" --text --html "$base.xml"
-echo "Rendered: $base.txt  $base.html"
+# Run in the draft's directory so kramdown-rfc's .refcache/ always lands there
+# (spec/.refcache/), not wherever the script happened to be invoked from.
+draftdir="$(dirname "$DRAFT")"
+stem="$(basename "${DRAFT%.md}")"
+cd "$draftdir"
+kramdown-rfc "$(basename "$DRAFT")" > "$stem.xml"
+"$VENV/bin/xml2rfc" --text --html "$stem.xml"
+echo "Rendered: $draftdir/$stem.txt  $draftdir/$stem.html"

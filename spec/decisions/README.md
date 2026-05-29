@@ -17,6 +17,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0009](0009-layered-capability-interfaces.md) | Layered capability interfaces | accepted |
 | [0010](0010-language-agnostic-via-mime.md) | Language-agnostic verbs via MIME types | accepted |
 | [0011](0011-alignment-google-aip-jsonapi.md) | Align with Google AIP; RFC 9457 errors; optional JSON:API | accepted |
+| [0012](0012-active-properties-accessor-verbs.md) | Active properties via accessor verbs (optional) | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

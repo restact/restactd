@@ -230,6 +230,20 @@ Host-mediated, deny-by-default:
 6. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is recursive)
    — the "verb calls a verb on a remote MCP service" / federation case.
 
+### Active properties (accessor verbs) **[ADR-0012]**
+Resource *data* MAY also be backed by code — computed/virtual properties, read-time redaction,
+write-time validation/triggers — without any new mechanism. The standard data-method names
+(`get`/`list`/`create`/`update`/`set`/`delete`, which AIP-136 already bars as custom-verb names)
+are reserved as **representation accessors**: a `get` accessor produces an object's representation
+and MAY *compose* its children's accessors (`/pet/dog:get` → `/pet/dog/tail:get` → …), inheriting
+all of composition's safety (shared budget, cycle detection, attenuation). Getters are functions
+(pure → cacheable); setters are actions; accessors resolve up the inheritance chain (so a base type
+can define defaults a subtype overrides, including a "super" call). This is GraphQL-resolver-like
+but REST-native and recursive. It is **entirely optional and pay-for-what-you-use**: plain data
+stays plain. Whether a bare `GET /obj` dispatches to a defined `:get` (vs. serving stored data) is
+an **opt-in, server-selected** behavior, default off; "wrapping vs. virtual" and computed-`ETag`
+are decided by the accessor's granted capabilities, not by new core rules.
+
 ## 9. Language-agnostic verbs **[ADR-0010]**
 
 WASM is the execution substrate, but authors aren't limited to it. The upload **`Content-Type`

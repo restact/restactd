@@ -366,6 +366,34 @@ server that permits composition MUST enforce all of the following:
 Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
 request, and the same rules apply at each server boundary.
 
+# Active Properties (Accessor Verbs) {#active-properties}
+
+Retrieving or mutating an object's representation MAY be mediated by code rather than served from
+storage, using ordinary verbs under a naming convention. This feature is entirely OPTIONAL: a
+server that does not implement it serves stored representations.
+
+The verb names `get`, `list`, `create`, `update`, `set`, and `delete` are RESERVED as
+representation accessors. These are the standard data-method names that {{AIP136}} already forbids
+as custom-method names, so they do not collide with application verbs. An accessor verb produces
+(for reads) or accepts (for writes) the representation of the object or property it is bound to,
+and MAY compose child accessors. For example, `GET /pet/dog:get` invokes the `get` accessor, which
+MAY itself invoke `/pet/dog/tail:get`, `/pet/dog/legs:get`, and so on, assembling the result. This
+is ordinary composition ({{composition}}); the shared budget, cycle detection, depth and fan-out
+bounds, and authority attenuation all apply unchanged.
+
+A `get` or `list` accessor MUST be a function (no observable side effects) and is therefore safe
+and cacheable per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are actions.
+Accessor verbs resolve up the inheritance chain ({{resolution}}), so a base type MAY define default
+accessors that a subtype overrides and MAY invoke explicitly (a "super" call). A server MAY use a
+`read_mask` ({{collections}}) to limit which child accessors a `get` composes.
+
+Whether a request to an object's data path (for example, `GET /pet/dog`) is served from storage or
+dispatched to a defined accessor verb is an OPTIONAL, server-selected behavior; the default is to
+serve the stored representation. A server that performs such dispatch SHOULD advertise it in
+discovery ({{discovery}}). Whether an accessor wraps underlying storage or computes a purely virtual
+representation is determined solely by the capabilities granted to the verb ({{capabilities}}); this
+document defines no separate mechanism for it.
+
 # Authorization and Identity {#authz}
 
 ## Authentication
