@@ -22,7 +22,10 @@ use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::Response,
     routing::{get, post},
     Json,
@@ -91,10 +94,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(healthz))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
-        // Catch-all invocation: the AIP-136 `:verb` suffix isn't a matchit
-        // param, so we capture the whole path and split on the last ':'. GET
-        // invokes functions, POST invokes actions (draft §HTTP Method Semantics).
-        .route("/v1/{*path}", get(invoke_verb).post(invoke_verb).options(verb_options))
+        // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
+        // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
+        // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
+        .route(
+            "/v1/{*path}",
+            get(handle_v1).post(handle_v1).put(handle_v1).delete(handle_v1).options(handle_v1),
+        )
         .with_state(state);
 
     let addr = "127.0.0.1:8080";
@@ -172,10 +178,10 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
     Json(serde_json::json!({
         "service": {
             "version": EXT_VERSION,
-            // The in-memory store offers no concurrency guarantee yet;
-            // `conditional` arrives with ETags (Milestone F).
-            "consistency": "eventual",
-            "features": ["composition"],
+            // Single-resource (verb-property) ops are immediately consistent and
+            // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
+            "consistency": "conditional",
+            "features": ["composition", "code-management", "conditional-requests"],
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -339,21 +345,18 @@ async fn upload_module(
     }
 }
 
-/// Invocation plane. `path` is everything after `/v1/`, e.g. `docs/1:wordCount`.
-/// GET invokes a function, POST invokes an action (draft §HTTP Method Semantics).
-async fn invoke_verb(
+/// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
+/// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
+/// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
+async fn handle_v1(
     method: Method,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let (_resource, verb) = match path.rsplit_once(':') {
-        Some((r, v)) => (r, v),
+    let (obj, rest) = match path.rsplit_once(':') {
+        Some(x) => x,
         None => {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -363,61 +366,307 @@ async fn invoke_verb(
             )
         }
     };
-    // A `/<property>` tail after the verb (e.g. `:verb/code`) is verb-property
-    // addressing — the code/policy/meta management plane (Milestone F).
-    if verb.contains('/') {
+    if obj.contains(':') {
         return problem(
             StatusCode::NOT_IMPLEMENTED,
             "unsupported-feature",
-            "verb-property addressing is not yet supported".into(),
+            "nested verb-property addressing is not yet supported".into(),
             &path,
         );
     }
-    let route = path.clone();
-    let required = match method {
-        Method::GET => VerbKind::Function,
-        _ => VerbKind::Action, // route only binds GET + POST
+    let (verb, property) = match rest.split_once('/') {
+        Some((v, p)) => (v, Some(p.to_string())),
+        None => (rest, None),
+    };
+    let route = format!("{obj}:{verb}");
+
+    if method == Method::OPTIONS {
+        return options_for(&state, &route, property.as_deref());
+    }
+
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
+    match property {
+        Some(prop) => property_op(&state, &route, &prop, &method, &principal, &headers, body),
+        None => match method {
+            Method::GET => invoke_op(&state, &route, VerbKind::Function, principal, body).await,
+            Method::POST => invoke_op(&state, &route, VerbKind::Action, principal, body).await,
+            _ => problem(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method-not-allowed",
+                "invoke with GET (function) or POST (action); manage code via :verb/code".into(),
+                &route,
+            ),
+        },
+    }
+}
+
+/// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
+/// quota inside the executor).
+async fn invoke_op(
+    state: &Arc<AppState>,
+    route: &str,
+    required: VerbKind,
+    principal: Principal,
+    body: Bytes,
+) -> Response {
     let input = body.to_vec();
     let st = state.clone();
-    let route2 = route.clone();
+    let route2 = route.to_string();
     let result = tokio::task::spawn_blocking(move || {
         st.exec.invoke(&route2, Some(required), &principal, input)
     })
     .await;
-
     match result {
         Ok(Ok(bytes)) => octet_response(StatusCode::OK, bytes),
-        Ok(Err(e)) => invoke_error_to_problem(&route, e),
+        Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "host-error",
             format!("execution task failed: {join}"),
-            &route,
+            route,
         ),
     }
 }
 
-/// `OPTIONS` on a verb path reports the verb's method (draft §Discovery: a
-/// server MUST support OPTIONS on object/verb/property paths). Other paths
-/// report only OPTIONS, since the data plane and management plane are not yet
-/// implemented.
-async fn verb_options(State(state): State<Arc<AppState>>, Path(path): Path<String>) -> Response {
-    if let Some((_resource, verb)) = path.rsplit_once(':') {
-        if !verb.contains('/') {
-            return match state.exec.resolve_kind(&path) {
-                Some(kind) => options_response(&[kind.method(), "OPTIONS"]),
+/// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
+/// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
+fn property_op(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    // The verb must exist; its policy governs property access.
+    let policy = match state.exec.verb_policy(route) {
+        Some(p) => p,
+        None => {
+            return problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no verb deployed at '{route}'"),
+                route,
+            )
+        }
+    };
+    let read_verb = format!("{route}/{prop}"); // for restact_verb context
+
+    match (prop, method) {
+        ("code", &Method::GET) => {
+            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+                return r;
+            }
+            let (bytes, sha) = match state.exec.verb_code(route) {
+                Some(x) => x,
+                None => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
+            };
+            let etag = format!("\"{sha}\"");
+            // Conditional GET (F-2): If-None-Match → 304.
+            if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
+                if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {
+                    return etag_response(StatusCode::NOT_MODIFIED, &etag, "application/wasm", Vec::new());
+                }
+            }
+            etag_response(StatusCode::OK, &etag, "application/wasm", bytes)
+        }
+        ("code", &Method::PUT) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            // Only application/wasm is accepted as a source language for now.
+            match header_str(headers, CONTENT_TYPE) {
+                Some(ct) if ct.starts_with("application/wasm") => {}
+                _ => {
+                    return problem(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "unsupported-language",
+                        "PUT :verb/code requires Content-Type: application/wasm".into(),
+                        route,
+                    )
+                }
+            }
+            // Optimistic concurrency (F-2): If-Match must match current ETag.
+            if let Some(im) = header_str(headers, IF_MATCH) {
+                let cur = state
+                    .exec
+                    .verb_code(route)
+                    .map(|(_, sha)| format!("\"{sha}\""))
+                    .unwrap_or_default();
+                if im != "*" && im.split(',').all(|t| t.trim() != cur) {
+                    return problem(
+                        StatusCode::PRECONDITION_FAILED,
+                        "conflict",
+                        "If-Match precondition failed".into(),
+                        route,
+                    );
+                }
+            }
+            match state.exec.replace_code(route, &body) {
+                Some(Ok(info)) => {
+                    let etag = format!("\"{}\"", info.sha256);
+                    etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
+                }
+                Some(Err(DeployError::InvalidComponent(e))) => problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-component",
+                    format!("not a valid WebAssembly component: {e}"),
+                    route,
+                ),
+                Some(Err(DeployError::DisallowedImport(b))) => problem(
+                    StatusCode::FORBIDDEN,
+                    "disallowed-import",
+                    format!("module imports forbidden interface '{b}'"),
+                    route,
+                ),
+                Some(Err(DeployError::Io(e))) => problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store-error",
+                    format!("could not persist module: {e}"),
+                    route,
+                ),
                 None => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
-                    format!("no verb deployed at '{path}'"),
-                    &path,
+                    "verb does not exist; create it via POST /v1/modules".into(),
+                    route,
                 ),
-            };
+            }
         }
+        ("code", &Method::DELETE) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            if state.exec.remove(route) {
+                empty_response(StatusCode::NO_CONTENT)
+            } else {
+                problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route)
+            }
+        }
+        ("policy", &Method::GET) => {
+            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+                return r;
+            }
+            json_response(StatusCode::OK, policy_json(&policy))
+        }
+        ("policy", &Method::PUT) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            let np = match parse_policy_body(&body, &policy) {
+                Ok(p) => p,
+                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+            };
+            match state.exec.set_policy(route, np) {
+                Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+                Some(Err(e)) => problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store-error",
+                    format!("could not update policy: {e}"),
+                    route,
+                ),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            }
+        }
+        ("meta", &Method::GET) => {
+            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+                return r;
+            }
+            match state.exec.verb_info(route) {
+                Some(info) => json_response(
+                    StatusCode::OK,
+                    serde_json::json!({ "route": info.route, "verb": verb_descriptor_json(state, &info) }),
+                ),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            }
+        }
+        ("code" | "policy" | "meta", _) => problem(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            format!("method not allowed on property '{prop}'"),
+            &read_verb,
+        ),
+        _ => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no such verb property '{prop}' (try code, policy, meta)"),
+            &read_verb,
+        ),
     }
-    options_response(&["OPTIONS"])
+}
+
+/// Policy gate: None to proceed, or a ready 401/403 response.
+#[allow(clippy::result_large_err)]
+fn deny(policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
+    if policy.allows(action, p) {
+        return None;
+    }
+    Some(if p.is_anonymous() {
+        problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route)
+    } else {
+        problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("'{}' may not access '{route}'", p.label()),
+            route,
+        )
+    })
+}
+
+/// OPTIONS: report the methods supported at a verb or verb-property path.
+fn options_for(state: &Arc<AppState>, route: &str, property: Option<&str>) -> Response {
+    match property {
+        Some("code") => options_response(&["GET", "PUT", "DELETE", "OPTIONS"]),
+        Some("policy") => options_response(&["GET", "PUT", "OPTIONS"]),
+        Some("meta") => options_response(&["GET", "OPTIONS"]),
+        Some(_) => problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route),
+        None => match state.exec.resolve_kind(route) {
+            Some(kind) => options_response(&[kind.method(), "OPTIONS"]),
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no verb deployed at '{route}'"),
+                route,
+            ),
+        },
+    }
+}
+
+fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Render a policy as the MOO simple profile.
+fn policy_json(p: &Policy) -> serde_json::Value {
+    serde_json::json!({
+        "owner": p.owner,
+        "read": p.read.as_str(),
+        "execute": p.execute.as_str(),
+        "write": p.write.as_str(),
+    })
+}
+
+/// Parse a MOO-profile policy body; missing fields keep the current values.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    let vis = |key: &str, default: Visibility| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(Visibility::from_str)
+            .unwrap_or(default)
+    };
+    Ok(Policy {
+        owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
+        read: vis("read", current.read),
+        execute: vis("execute", current.execute),
+        write: vis("write", current.write),
+    })
 }
 
 fn options_response(methods: &[&str]) -> Response {
@@ -517,5 +766,23 @@ fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp
+}
+
+/// A response carrying a content type + an `ETag` (for conditional requests).
+fn etag_response(status: StatusCode, etag: &str, content_type: &'static str, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        h.insert(ETAG, v);
+    }
+    resp
+}
+
+fn empty_response(status: StatusCode) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
     resp
 }

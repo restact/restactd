@@ -627,6 +627,88 @@ impl WasmtimeExecutor {
             .collect()
     }
 
+    // ---- Verb-property management plane (Milestone F-1) --------------------
+
+    /// The resolved verb's authorization policy (for an access check).
+    pub fn verb_policy(&self, route: &str) -> Option<Policy> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v).map(|dv| dv.policy.clone())
+    }
+
+    /// The resolved verb's component bytes + content hash (the `code` property).
+    pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        let bytes = self.store.get_blob(&dv.sha256).ok().flatten()?;
+        Some((bytes, dv.sha256.clone()))
+    }
+
+    /// The resolved verb's descriptor (the `meta` property).
+    pub fn verb_info(&self, route: &str) -> Option<VerbInfo> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.info(op, v)
+    }
+
+    /// Replace an existing verb's code, preserving its kind/limits/call-graph/
+    /// policy/grant. Returns None if the verb does not exist.
+    pub fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        Some(self.deploy(
+            route,
+            wasm,
+            dv.kind,
+            dv.limits,
+            dv.allowed_calls.clone(),
+            "application/wasm",
+            dv.policy.clone(),
+            dv.granted_compose,
+        ))
+    }
+
+    /// Replace a verb's policy, preserving its code/kind/limits/grant. Returns
+    /// None if the verb does not exist.
+    pub fn set_policy(
+        &self,
+        route: &str,
+        policy: Policy,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        let bytes = match self.store.get_blob(&dv.sha256) {
+            Ok(Some(b)) => b,
+            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
+        };
+        Some(
+            self.deploy(
+                route,
+                &bytes,
+                dv.kind,
+                dv.limits,
+                dv.allowed_calls.clone(),
+                "application/wasm",
+                policy,
+                dv.granted_compose,
+            )
+            .map(|_| ()),
+        )
+    }
+
+    /// Remove a verb (its `code` property → the verb on that object). Returns
+    /// true if it existed.
+    pub fn remove(&self, route: &str) -> bool {
+        let (op, v) = split_route(route);
+        let removed = self.ctx.registry.remove_exact(op, v);
+        if removed {
+            let _ = self.store.delete_deployment(route);
+        }
+        removed
+    }
+
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
     /// allow-list, persist (content-addressed blob + record), and index it.

@@ -99,8 +99,18 @@ check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/
 # Unbound verb at the service root (/:verb).
 check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
-# Verb-property addressing (:verb/code) is the management plane, deferred to F.
-check_code "verb-property -> 501"    501    -X GET  "$B/v1/text:wc2/code"
+
+say "Verb-property management plane (code/policy/meta; anonymous owner)"
+check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function"
+check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"
+check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Match: *' "$B/v1/mgmt:op/code"
+check_body "GET :verb/meta kind=function" "function" -X GET "$B/v1/mgmt:op/meta"
+check_body "GET :verb/policy execute=public" "\"execute\":\"public\"" -X GET "$B/v1/mgmt:op/policy"
+check_header "OPTIONS :verb/code Allow PUT" "PUT" -X OPTIONS "$B/v1/mgmt:op/code"
+check_code "PUT code wrong type -> 415"  415 -X PUT -H 'Content-Type: text/plain' --data-binary 'x' "$B/v1/mgmt:op/code"
+check_code "PUT code (anon owner) -> 204" 204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/mgmt:op/code"
+check_code "DELETE code -> 204"          204 -X DELETE "$B/v1/mgmt:op/code"
+check_code "GET deleted verb code -> 404" 404 -X GET "$B/v1/mgmt:op/code"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"

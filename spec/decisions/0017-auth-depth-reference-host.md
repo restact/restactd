@@ -51,7 +51,8 @@ Denials return 401 when the principal is anonymous, 403 when authenticated.
 - New `host/src/auth.rs` (Principal + HS256 verification) and `host/src/policy.rs` (MOO Policy).
   `DeployedVerb` and the persisted `DeploymentRecord` carry owner + policy (survive restart).
 - 401/403 emitted with `restact_code` `unauthorized` / `forbidden`.
+- The verb-property management plane (Milestone F-1) enforces these actions: `GET :verb/code|policy|
+  meta` requires `read`, `PUT`/`DELETE :verb/code` and `PUT :verb/policy` require `write` — so
+  write-on-overwrite is owner-gated by the same policy.
 - **Deferred:** RS256/JWKS/OIDC discovery (production IdP); full canonical matchers
-  (`role:`/`group:`/`scope:`/`claim:`); **write-on-overwrite** enforcement and read/write-code
-  actions (the management plane, Milestone F-1); **per-tenant quotas** (now unblocked by the
-  principal — a separate slice, [ADR-0016]).
+  (`role:`/`group:`/`scope:`/`claim:`). **Per-tenant quotas** were delivered in C-3 (ADR-0016).

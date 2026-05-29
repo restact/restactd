@@ -121,6 +121,42 @@ impl Registry {
         None
     }
 
+    /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
+    /// Returns true if an entry was removed. The object-path is matched
+    /// literally (a concrete path becomes a literal pattern).
+    pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write().unwrap();
+        let before = w.len();
+        w.retain(|e| !(e.verb == verb && e.path == path));
+        w.len() != before
+    }
+
+    /// Build a descriptor for a single resolved verb (for the `meta` property).
+    pub fn info(&self, object_path: &str, verb: &str) -> Option<VerbInfo> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read().unwrap();
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            for e in r.iter() {
+                if e.verb == verb && pattern_matches(&e.path, anc) {
+                    let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+                    calls.sort();
+                    return Some(VerbInfo {
+                        route: render_route(&e.path, &e.verb),
+                        name: e.verb.clone(),
+                        kind: e.dv.kind,
+                        binding: binding_of(&e.path),
+                        imports: e.dv.imports.clone(),
+                        allowed_calls: calls,
+                        limits: e.dv.limits,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Verb descriptors for the discovery document, sorted by route.
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         let mut v: Vec<VerbInfo> = self

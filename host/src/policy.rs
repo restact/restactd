@@ -33,10 +33,8 @@ impl Visibility {
 /// gate the verb-property management plane (read-code/write-code, Milestone F-1).
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
-    #[allow(dead_code)]
     Read,
     Execute,
-    #[allow(dead_code)]
     Write,
 }
 

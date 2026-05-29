@@ -73,6 +73,12 @@ code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO
 code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+say "Management plane: read public, write owner-gated (F-1)"
+code "anonymous GET code (read public) -> 200" 200 -X GET "$B/v1/secret:op/code"
+code "anonymous PUT code -> 401"    401 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
+code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
+code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 stop_host
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"

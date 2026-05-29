@@ -86,6 +86,9 @@ pub trait Store: Send + Sync {
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
     /// All deployment records (to rebuild the in-memory index on startup).
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>>;
+    /// Remove a deployment record by route (the content-addressed blob is left
+    /// in place — it may be shared by other verbs).
+    fn delete_deployment(&self, route: &str) -> io::Result<()>;
     /// Human label for logs.
     fn label(&self) -> &'static str;
 }
@@ -117,6 +120,10 @@ impl Store for MemStore {
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         Ok(self.deployments.lock().unwrap().values().cloned().collect())
+    }
+    fn delete_deployment(&self, route: &str) -> io::Result<()> {
+        self.deployments.lock().unwrap().remove(route);
+        Ok(())
     }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
@@ -183,6 +190,13 @@ impl Store for FsStore {
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         Ok(self.manifest.lock().unwrap().values().cloned().collect())
+    }
+    fn delete_deployment(&self, route: &str) -> io::Result<()> {
+        let mut map = self.manifest.lock().unwrap();
+        if map.remove(route).is_some() {
+            self.write_manifest(&map)?;
+        }
+        Ok(())
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
