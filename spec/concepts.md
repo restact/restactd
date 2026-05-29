@@ -162,6 +162,29 @@ A verb that doesn't import an interface provably cannot reach it. Reference runt
 reused per invocation. See [`spike-findings.md`](spike-findings.md) for verified behavior and
 recommended default limits.
 
+### Consistency and transactions **[ADR-0013]**
+A verb invocation is the **unit of consistency**: its data mutations are atomic (all on normal
+return, none on trap/limit-failure), and a same-server composition tree runs as **one transaction**
+(mirroring the single shared budget). Default isolation is serializable, implemented optimistically
+(conflict → abort/retry → `409`); `ETag`/`If-Match` is the client-facing single-object case. Verbs
+are **stateless** — all persistence is in object data. The storage/mechanism is host-defined;
+cross-server calls are separate transactions. Atomicity covers the objects an invocation actually
+mutates; cross-object references are just links and any integrity rules are application-defined
+(not core).
+
+### Events, triggers, and scheduling **[ADR-0014]** (optional)
+Beyond client-initiated calls, a host MAY invoke verbs **server-initiated** — in response to events
+or schedules. An event is a named payload on a *topic* (an object path); *publishing* is the only
+new primitive (a host capability), and everything that *handles* an event is an ordinary verb.
+Three handlers, all reusing existing constructs: **lifecycle hooks** = reserved `on…` verbs invoked
+on the affected object and resolved up the inheritance chain (exactly like accessor verbs);
+**subscriptions** and **schedules** = ordinary registered resources binding a topic/time to a target
+verb. A server-initiated invocation runs with the **attenuated authority of the principal who
+registered** it (cost charged to them), each firing a distinct atomic invocation under the usual
+limits and composition rules. Client push is a transport concern (SHOULD: Server-Sent Events on the
+topic path). This makes "your code runs when others interact with you," NPC heartbeats, lifecycle
+triggers, and webhooks expressible with no new core machinery.
+
 ## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 
 **Authentication** uses standard OAuth 2.0 / OIDC bearer tokens (RFC 6749/6750) carrying a

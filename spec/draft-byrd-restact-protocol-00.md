@@ -458,6 +458,35 @@ Servers SHOULD support optimistic concurrency using HTTP conditional requests {{
 representation carries an `ETag`, and a mutating request (`PUT`, `PATCH`, `DELETE`, or an action)
 MAY carry `If-Match` / `If-None-Match`. A precondition failure MUST result in `412`.
 
+# Consistency and Transactions {#consistency-txn}
+
+A verb invocation is the unit of consistency.
+
+By default, all data a verb invocation mutates — its bound object and any objects it modifies
+through host capabilities — is **atomic**: the changes all take effect if the invocation returns
+normally, and none take effect if it traps, exceeds a limit, or otherwise fails. A composed call
+tree on a single server ({{composition}}) executes within a **single** transaction, mirroring the
+single shared budget: a sub-verb's mutations commit or roll back with the root invocation.
+
+By default an invocation is **isolated** as if executed serially with respect to other invocations
+that touch the same data (serializable). Servers SHOULD implement this optimistically: a conflict
+between concurrent invocations causes one to abort and, at the server's discretion, retry; an
+invocation that cannot be committed fails with `409`. The client-facing, single-object case of this
+mechanism is conditional requests ({{concurrency}}). A server MAY offer a weaker isolation level
+when a verb declares that it tolerates one.
+
+Verbs are **stateless**: no state survives between invocations. All persistent state lives in object
+data; a verb that must remember something writes it to an object it is permitted to modify. The
+storage engine, durability, and any distributed-consistency mechanism are implementation-defined;
+this document specifies only the observable contract above.
+
+Atomicity covers the set of objects an invocation actually mutates, identified by path. REST/ACT
+does not define a separate referential-integrity mechanism: cross-object references are expressed as
+links ({{representations}}) and any integrity rules (cascades, and so on) are application-defined.
+Atomicity does not span servers — a cross-server invocation is a separate transaction on the remote
+server, and clients needing end-to-end retry safety across that boundary SHOULD use idempotency keys
+({{taxonomy}}).
+
 # Collections: Listing, Pagination, Filtering, Field Masks {#collections}
 
 For a `GET` on a collection, servers SHOULD follow the Google API Design Guide query conventions:
@@ -473,6 +502,39 @@ server responds `202 Accepted` with a `Location` header naming an operation reso
 `/operations/`. The operation resource, following {{AIP151}}, reports at least `done` (boolean),
 and on completion either `result` or `error`, plus OPTIONAL `metadata`. A client polls the
 operation with `GET`; `DELETE` requests cancellation.
+
+# Events, Triggers, and Scheduling {#events}
+
+Beyond client-initiated invocation, a server MAY support **server-initiated** invocation, running a
+verb in response to an event or a schedule. This entire section is OPTIONAL; a server that does not
+support it remains conformant.
+
+An **event** is a message with a name and payload, associated with a **topic**, where a topic is an
+object path: events concerning `/rooms/tavern` are published on that path. A verb MAY publish an
+event through a host capability ({{capabilities}}); publishing is the only new primitive —
+everything that *handles* an event is an ordinary verb. There are three handling mechanisms, each
+reusing existing constructs:
+
+* **Lifecycle hooks** are reserved verb names beginning with `on` (for example `onCreate`,
+  `onDelete`, `onChange`, `onEnter`). When a server performs the corresponding operation on an
+  object, it invokes that object's hook verb if one is defined, resolved up the inheritance chain
+  ({{resolution}}) — exactly as accessor verbs ({{active-properties}}) mediate data access.
+* **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
+  and removed with the standard methods; a server that supports eventing invokes the target verb
+  when a matching event is published.
+* **Schedules** bind a time or recurrence to a target verb in the same way, providing timer and
+  heartbeat behavior.
+
+A server-initiated invocation has no request caller; it executes with the **authority of the
+principal that registered** the trigger or schedule, captured at registration time and attenuated
+to what the handler requires ({{authz}}), with cost attributed to that principal. Each firing is a
+distinct, atomic invocation ({{consistency-txn}}) bounded by the usual limits ({{limits}}) and, for
+fan-out, by the composition rules ({{composition}}).
+
+Delivery of events to *clients* (rather than to verbs) is a transport concern left to the server; a
+server SHOULD support Server-Sent Events, delivering a topic's events to a client that requests the
+topic's path with `Accept: text/event-stream`. Servers advertise eventing support in discovery
+({{discovery}}).
 
 # Errors {#errors}
 
@@ -519,6 +581,10 @@ part of the trusted computing base and adopt defense in depth.
   back ends. Servers MUST enforce per-invocation limits ({{limits}}) and a single shared budget
   across composition trees ({{composition}}), and SHOULD enforce per-tenant quotas with
   fail-closed circuit breakers and spending caps applied before dispatch to any metered back end.
+* **Autonomous execution.** Triggered, subscribed, and scheduled verbs ({{events}}) run without a
+  connected client and are a denial-of-wallet and amplification vector (event storms, runaway
+  schedules). A server MUST bound them by the registering principal's quota and the per-invocation
+  limits, and SHOULD rate-limit event fan-out and scheduled firings.
 * **Metering evasion.** Instruction-level compute accounting correlates imperfectly with wall-clock
   cost; servers SHOULD enforce an independent wall-clock limit as a backstop.
 * **Confused deputy.** Granting a verb authority broader than its task risks misuse. The
