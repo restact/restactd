@@ -23,6 +23,13 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
+> **Phase 3 freeze note (review finding):** the current `plugin` world imports `compose`
+> unconditionally, which contradicts the "composition is optional and gated" design (ADR-0009,
+> ADR/§composition). At freeze, split into `plugin` (minimal: `host` only) and `plugin-compose`
+> (adds `import compose`) — targeting `plugin-compose` *is* the composition declaration, and a host
+> refuses to link `compose` to a verb built against bare `plugin`. The spike uses the combined world
+> for simplicity.
+
 The world is **not yet frozen**. It freezes at `0.1.0` in Phase 3 alongside the OpenAPI
 extension, and is published to an OCI registry via `wkg`. Imports are designed so the WASI 0.3
 async upgrade (`stream<T>` / `future<T>`) is a refactor, not a rewrite.

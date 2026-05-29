@@ -44,9 +44,11 @@ protocol assumes **untrusted, possibly malicious or buggy** modules from day one
 
 ## Status
 
-Early scaffold. See `plans/` (in your Claude config dir) for the full roadmap and
-[`spec/concepts.md`](spec/concepts.md) for the conceptual model. Locked foundational decisions
-live in [`spec/decisions/`](spec/decisions/).
+Phase 1 (a security-aware reference spike) and Phase 2 (the Internet-Draft,
+[`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)) are complete;
+the OpenAPI extension, hardened implementation, conformance suite, and website are upcoming. See
+[`spec/concepts.md`](spec/concepts.md) for the conceptual model and
+[`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0015).
 
 ## Getting started
 

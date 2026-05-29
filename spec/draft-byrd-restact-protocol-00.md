@@ -200,6 +200,13 @@ refuse to deploy or invoke it and SHOULD respond `501` for an unsupported featur
 thus run unchanged on any server meeting its declared requirements, while a minimal server stays
 minimal.
 
+A verb's declarations — its kind (function/action), required capabilities, declared call graph, and
+minimum consistency level — are carried by the component's imported interfaces (for capabilities)
+and by its verb metadata ({{verb-properties}}); the concrete schema is fixed by the companion
+OpenAPI extension. A minimal or function-as-a-service server MAY omit the object data plane and code
+management entirely and accept only verbs deployed out of band: verb existence (a mapping from path
+to defined verbs) is independent of whether the server stores object data.
+
 # Addressing {#addressing}
 
 ## Grammar
@@ -209,16 +216,18 @@ segment MAY carry a verb, introduced by a colon. Using the ABNF of {{RFC5234}}:
 
 ~~~ abnf
 act-path   = "/" segment *( "/" segment )
-segment    = [ name ] [ ":" verb ]
+segment    = name [ ":" verb ] / ":" verb   ; never empty
 name       = pchar-nc *pchar-nc           ; object/property id
 verb       = lalpha *( ALPHA / DIGIT )    ; camelCase method name
 pchar-nc   = unreserved / pct-encoded / sub-delims / "@"
 lalpha     = %x61-7A                      ; a-z
 ~~~
 
-A `segment` is a name, a `:verb`, or `name:verb`. The colon binds the verb to the object
-identified by the path up to and including that segment's `name` (or to the preceding object when
-the name is empty, i.e. an unbound verb on the current object).
+A `segment` is a name, a `:verb`, or `name:verb`, but never empty. The colon binds the verb to the
+object identified by the path up to and including that segment's `name` (or to the preceding object
+when the name is empty, i.e. an unbound verb on the current object). `pchar-nc` is the `pchar`
+production of {{RFC3986}} §3.3 with the colon (`:`) excluded; `@` is permitted in names but reserved
+for future annotation use.
 
 The grammar is **recursive**: because a verb is an object, a `:verb` segment MAY be followed by
 further `/name` and `/name:verb` segments addressing the verb's properties and the verbs of those
@@ -293,9 +302,12 @@ different purpose. A client MUST discover supported properties and methods via `
 
 When a verb is invoked on an object, the server MUST resolve the verb definition by walking up the
 path hierarchy: it searches the target object, then each ancestor in turn up to the root, and uses
-the first object on which the verb is defined. The verb executes **bound to the target object**
-(the object named before the colon in the request), which is available to the verb as `this`,
-regardless of which ancestor defined it. If no definition is found, the server MUST return `404`.
+the first object on which the verb is defined. The verb executes **with `this` set to the target
+object** (the object named before the colon in the request), regardless of which ancestor defined
+it. A verb observes `this` only if it imports the object-access capability ({{capabilities}}); a
+pure-compute verb that imports nothing does not observe `this`. If no definition is found, the
+server MUST return `404`. An **unbound** verb (`/:verb`) is resolved only at the service root, with
+no ancestor walk, and executes with `this` set to the root.
 
 Writing a verb property targets the **specific object** in the request path: `PUT /a/b/c:verb/code`
 defines (or overrides) the verb on `c`, shadowing any inherited definition. `GET /a/b/c:verb/code`
@@ -311,8 +323,9 @@ and expected to be specified by a future profile.
 ## Native representation
 
 The native representation of object data is a JSON object {{RFC8259}} whose members are the
-object's user-defined data. Server-managed system fields are distinguished by a `$` prefix; user
-data MUST NOT use `$`-prefixed member names. Defined system fields include:
+object's user-defined data; its media type is `application/restact+json`. Server-managed system
+fields are distinguished by a `$` prefix; user data MUST NOT use `$`-prefixed member names. Defined
+system fields include:
 
 | Field | Meaning |
 |-------|---------|
@@ -320,10 +333,10 @@ data MUST NOT use `$`-prefixed member names. Defined system fields include:
 | `$uid` | a stable, server-assigned identifier (survives renames) |
 | `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
-| `$verbs` | a map of the object's verb names to their metadata links |
+| `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
 
 Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency
-metadata is carried in HTTP headers rather than the body (see {{concurrency}}).
+metadata (e.g. `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 
 ## Optional JSON:API representation
 
@@ -391,8 +404,10 @@ server that permits composition MUST enforce all of the following:
    amplification and denial-of-wallet via deep or wide call trees.
 4. **Bounds.** A server MUST bound call-tree depth and per-invocation fan-out, and MUST detect
    cycles. Exceeding depth or detecting a cycle results in `508`.
-5. **Side effects.** Functions MAY be composed freely; an action MUST NOT be invoked from within
-   another verb's execution unless explicitly declared and authorized.
+5. **Side effects.** Every invoked verb MUST appear in the caller's declared call graph (rule 1); a
+   call to an action MUST additionally be declared as an action call (distinguishable from a
+   function call). A function MUST NOT invoke an action. Subject to these rules, an action MAY
+   compose actions — for example, a `set` accessor composing child `set` accessors.
 
 Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
 request, and the same rules apply at each server boundary.
@@ -412,8 +427,11 @@ MAY itself invoke `/pet/dog/tail:get`, `/pet/dog/legs:get`, and so on, assemblin
 is ordinary composition ({{composition}}); the shared budget, cycle detection, depth and fan-out
 bounds, and authority attenuation all apply unchanged.
 
-A `get` or `list` accessor MUST be a function (no observable side effects) and is therefore safe
-and cacheable per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are actions.
+A `get` or `list` accessor is a function (no observable side effects), so it is safe and cacheable
+per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions).
+When a server dispatches a data-method request to an accessor, a read method (`GET`) dispatches to a
+function accessor and a mutating method (`PUT`/`PATCH`/`POST`/`DELETE`) to an action accessor; the
+accessor's result and errors propagate to the outer response.
 Accessor verbs resolve up the inheritance chain ({{resolution}}), so a base type MAY define default
 accessors that a subtype overrides and MAY invoke explicitly (a "super" call). A server MAY use a
 `read_mask` ({{collections}}) to limit which child accessors a `get` composes.
@@ -436,9 +454,9 @@ authenticated requests lacking permission MUST receive `403`.
 
 ## Authorization policy
 
-Authorization is governed by a **policy** attached to an object or verb: an ordered list of
-allow/deny rules. Each rule has an effect (`allow` or `deny`), a set of subject matchers, and a set
-of actions. Subject matchers bind directly to the authenticated token:
+Authorization is governed by a **policy** attached to an object or verb: a set of allow/deny rules.
+Each rule has an effect (`allow` or `deny`), a set of subject matchers, and a set of actions.
+Subject matchers bind directly to the authenticated token:
 
 | Matcher | Matches |
 |---------|---------|
@@ -450,8 +468,9 @@ of actions. Subject matchers bind directly to the authenticated token:
 | `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` |
 
 Actions include `read` (with `read-data` / `read-code` refinements), `write`, `execute`, and
-`manage` (changing policy/ownership). Evaluation is deny-overrides unless a profile specifies
-otherwise; the precise algorithm is fixed by this document's companion registry entries.
+`manage` (changing policy/ownership). Evaluation is **deny-overrides with default-deny**: access is
+granted only if at least one `allow` rule matches and no `deny` rule matches; with no matching rule,
+access is denied.
 
 ## The simple (MOO-style) profile
 
@@ -477,17 +496,16 @@ declared ({{capabilities}}), and the target objects' policies. Consequently a ve
 the caller could not do directly, and nothing it did not declare. The compute cost of an
 invocation is attributed to the caller.
 
-Running a verb with the *owner's* authority ("set-uid") is out of scope for this version owing to
-its confused-deputy hazards; a future version MAY define it as an explicitly gated mechanism.
-Where a platform runs a verb in response to a third party's interaction (for example, a profile
-owner's verb triggered by a visitor), the platform SHOULD invoke it as a constrained principal
-that does not carry the third party's full credentials.
+A **server-initiated** invocation (a trigger or schedule; {{events}}) has no request caller and
+instead runs with the attenuated authority of the principal who **registered** it. The social-media
+case — a profile owner's verb running when a visitor interacts — is exactly this: it is a trigger
+registered by the owner, so it runs with the *owner's* attenuated authority (never the visitor's),
+observes only what the policy exposes about the visitor through the event payload, and is charged to
+the owner.
 
-# Concurrency {#concurrency}
-
-Servers SHOULD support optimistic concurrency using HTTP conditional requests {{RFC7232}}: a
-representation carries an `ETag`, and a mutating request (`PUT`, `PATCH`, `DELETE`, or an action)
-MAY carry `If-Match` / `If-None-Match`. A precondition failure MUST result in `412`.
+Running a client-initiated invocation with a *different* principal's authority ("set-uid") is out
+of scope for this version owing to its confused-deputy hazards; a future version MAY define it as an
+explicitly gated mechanism.
 
 # Consistency {#consistency-txn}
 
@@ -501,7 +519,9 @@ claim a level it does not provide. From weakest to strongest:
 * **eventual** — operations are subject only to the guarantees of the backing store; a read may not
   immediately reflect a prior write.
 * **conditional** — single-resource operations are immediately consistent and support optimistic
-  concurrency via conditional requests ({{concurrency}}: `ETag` / `If-Match`).
+  concurrency: a representation carries an `ETag` {{RFC7232}}, a mutating request (`PUT`, `PATCH`,
+  `DELETE`, or an action) MAY carry `If-Match` / `If-None-Match`, and a precondition failure results
+  in `412`.
 * **atomic-invocation** — additionally, all data a single verb invocation mutates is atomic: it
   commits on normal return and is discarded on trap or limit failure.
 * **transactional** — additionally, a same-server composition tree ({{composition}}) executes as one
@@ -568,16 +588,35 @@ bounded by the usual limits ({{limits}}) and, for fan-out, by the composition ru
 Delivery of events to *clients* (rather than to verbs) is a transport concern left to the server; a
 server SHOULD support Server-Sent Events, delivering a topic's events to a client that requests the
 topic's path with `Accept: text/event-stream`. Servers advertise eventing support in discovery
-({{discovery}}).
+({{discovery}}). The wire representations of subscription and schedule resources, and the
+event-publish capability interface, are reserved for a future profile; a server that advertises
+eventing MUST document its schemas.
 
 # Errors {#errors}
 
 Error responses MUST use Problem Details {{RFC9457}} with media type `application/problem+json`.
-REST/ACT defines the extension members `restact_code` (a stable machine-readable code) and
-`restact_verb` (the verb route in question). For multi-field validation failures, a response MAY
+REST/ACT defines two extension members: `restact_code`, a stable lower-kebab-case token naming the
+error condition, and `restact_verb`, the verb route in question (the path from the colon onward,
+e.g. `:summarize`). The defined `restact_code` values and their HTTP status codes are:
+
+| `restact_code` | Status | Meaning |
+|---|---|---|
+| `timeout` | 408 | wall-clock deadline exceeded |
+| `cpu-budget` | 429 | compute/fuel budget exhausted |
+| `quota` | 429 | per-tenant quota or rate exceeded |
+| `memory-limit` | 507 | memory limit exceeded |
+| `composition-cycle` | 508 | composition cycle or depth limit |
+| `disallowed-import` | 403 | module imports a forbidden capability |
+| `not-declared` | 403 | undeclared composition target |
+| `unsupported-feature` | 501 | optional feature/level not supported |
+| `conflict` | 409 | unresolved write conflict (transactional level) |
+| `invalid-input` | 400/422 | malformed or rejected input |
+
+Additional values MAY be registered ({{iana}}). For multi-field validation failures, a response MAY
 include an `errors` array whose entries carry a `source` object with `pointer` and/or `parameter`
-members (the convention of {{JSONAPI}}). A server that interoperates with gRPC-style status codes
-MAY include a `restact_grpc_code` member.
+members (the convention of {{JSONAPI}}). For gRPC interoperability a server MAY include a
+`restact_grpc_code` member carrying the `google.rpc.Code` name as a string (e.g.
+`RESOURCE_EXHAUSTED`).
 
 # Discovery {#discovery}
 
@@ -587,6 +626,13 @@ properties it supports there. A server SHOULD publish a discovery document at
 level** ({{conformance}}, {{consistency-txn}}), and the available verbs — their kind
 (function/action), binding, declared capabilities and call graph, applicable limits, and accepted
 source languages.
+
+These channels have defined roles: **`OPTIONS`** is authoritative for the capabilities of a
+specific path (mandatory, evaluated live); the **`/.well-known/restact`** document is the
+service-level manifest (and MAY be cached); the **`$verbs`** representation field
+({{representations}}) is a convenience link map into each verb's **`meta`** ({{verb-properties}}),
+which is the per-verb authoritative record. The concrete schema of the discovery document and of
+verb declarations is defined by the companion OpenAPI extension and is not fixed in this version.
 
 # Relationship to Google AIP and JSON:API
 

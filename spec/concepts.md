@@ -140,7 +140,7 @@ REST/ACT endpoint.** See §13.
   source languages), plus a `/.well-known/restact` manifest of verbs, kinds, limits, declared
   capabilities, and the declared call graph.
 - **Status codes:** reuse standard HTTP — `200/202` success · `400` bad input · `401/403`
-  authn/authz · `402/429` quota / rate / budget · `404` no such verb/property · `408` timeout ·
+  authn/authz · `429` quota / rate / budget · `404` no such verb/property · `408` timeout ·
   `409` idempotency conflict · `412` precondition (etag) failed · `413` oversized module/input ·
   `415` unsupported source language · `508` composition cycle / depth.
 
@@ -233,11 +233,14 @@ invariant:
 Cost is charged to the caller. `runs-as-owner` (set-uid, LambdaMOO-style) is **deferred** — it
 is the confused-deputy footgun and will be a future, explicitly-gated feature.
 
-**The social-media case** ("your code runs when others interact with you") is protected, under
-runs-as-caller, by three things rather than an owner-authority ceiling: (a) the platform invokes
-an interaction-triggered verb as a **constrained interaction-principal**, not the visitor's full
-token; (b) capability attenuation (the verb only gets what it declared); (c) the caller-permission
-ceiling. The visitor's data and identity are never handed to the profile owner's code.
+**The social-media case** ("your code runs when others interact with you") is a server-initiated
+**trigger** (see Events, §6): the profile owner *registered* the verb, so it runs with the
+**owner's attenuated authority** (never the visitor's), is charged to the owner, and observes only
+what the policy exposes about the visitor through the event payload. The visitor is protected
+precisely because the code runs as the *owner* and therefore cannot act as the visitor; capability
+attenuation and the owner's quota bound it further. (Client-initiated calls remain runs-as-caller;
+server-initiated triggers run as their registrant — there is no third, undefined "interaction
+principal.")
 
 ## 8. Composition — one verb calling another **[ADR (composition, see concepts §8 in plan)]**
 

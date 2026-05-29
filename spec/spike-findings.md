@@ -72,8 +72,8 @@ The spike's security spine is real; these are the explicitly-deferred refinement
 4. **Budget accounting** — the shared pool bounds the *sum of sub-call* fuel and rejects new
    sub-calls once drained; a verb's own compute is bounded by its store fuel. Phase 4: tighten
    to a single continuously-debited budget across the whole tree.
-5. **Routing** — exact-route matching only. Phase 4: bound-verb patterns (`docs/{id}:verb`) and
-   `GET` for pure functions (cacheable), per AIP-136.
+5. **Routing** — exact-route matching only. (`GET` for pure functions is now normative in the
+   Internet-Draft; the remaining Phase 4 item is bound-verb pattern matching, e.g. `docs/{id}:verb`.)
 6. **Isolation** — single in-process sandbox. Phase 4: per-tenant OS-process / microVM isolation
    as defense-in-depth (Spectre, compiler-bug blast radius).
 7. **Persistence / quotas / signing** — none yet. Phase 4: content-addressed `.cwasm` store,

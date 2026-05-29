@@ -30,10 +30,12 @@ gated feature with its own security review, NOT v1.
 
 ## Consequences
 
-- The flagship social-media case ("owner code runs on visitor interaction") is protected *not* by
-  an owner-authority ceiling but by: (a) the platform invoking interaction-triggered verbs as a
-  **constrained interaction-principal** (never the visitor's full token), (b) capability
-  attenuation, (c) the caller-permission ceiling. `concepts.md` §7 reflects this.
+- The flagship social-media case ("owner code runs on visitor interaction") is a **server-initiated
+  trigger** ([ADR-0014]): the owner registered it, so it runs with the **owner's attenuated
+  authority** (never the visitor's), charged to the owner, observing only what policy exposes about
+  the visitor. There are exactly two regimes — client-initiated = runs-as-caller; server-initiated
+  = runs-as-registrant — with no third "interaction principal." (Earlier drafts referenced a vague
+  "constrained interaction-principal"; that is replaced by the trigger/registrant model.)
 - Composition attenuation ([ADR/§8]) is consistent: a callee runs with a subset of the caller's
   authority.
 - Revisit `runs-as-owner` post-v1 with explicit gating and audit.
