@@ -10,15 +10,15 @@
 //! A std-based guest imports `wasi:*` even when unused; we satisfy those with an
 //! EMPTY `WasiCtx` (no preopens, no env, no network) — linked but no authority.
 //!
-//! Remaining spike simplifications (Phase 4 Milestone E): the linker is rebuilt
-//! per invocation rather than cached via `InstancePre`, and capability
-//! attenuation is structural (every verb gets the same minimal capability set)
-//! rather than a per-call intersection. Sub-verb failures still surface as
-//! catchable structured errors rather than hard-aborting the tree via trap, but
-//! their restact_code + HTTP status are now faithful to the frozen §Errors
-//! table (Milestone 0).
+//! The linker is built once and an `InstancePre` is cached per component
+//! (Milestone E-1), so the hot path only instantiates. Remaining Milestone E
+//! simplification: capability attenuation is structural (every verb gets the
+//! same minimal capability set) rather than a per-call intersection. Sub-verb
+//! failures still surface as catchable structured errors rather than
+//! hard-aborting the tree via trap, but their restact_code + HTTP status are
+//! faithful to the frozen §Errors table (Milestone 0).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +42,41 @@ wasmtime::component::bindgen!({
 // `InvocationError` is brought into module scope by `bindgen!` (the world
 // `use`s it); only `LogLevel` needs importing.
 use rest_act::plugin::types::LogLevel;
+
+/// A pre-instantiated verb component, ready to instantiate into a fresh store.
+type VerbPre = Arc<PluginComposePre<HostState>>;
+
+/// Shared execution context: the engine, the linker (built once), the cache of
+/// per-component `InstancePre`s (keyed by content hash), and the registry. Cheap
+/// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
+/// composed sub-invocations reuse the same cache.
+#[derive(Clone)]
+struct ExecCtx {
+    engine: Engine,
+    linker: Arc<Linker<HostState>>,
+    pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    registry: Arc<Registry>,
+    tick_ms: u64,
+}
+
+impl ExecCtx {
+    /// The cached pre-instantiation for a deployed verb, building and caching it
+    /// on first use (keyed by the component's content hash, so identical
+    /// components share one `InstancePre`).
+    fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
+        let mut cache = self.pre_cache.lock().unwrap();
+        if let Some(p) = cache.get(&dv.sha256) {
+            return Ok(p.clone());
+        }
+        let ip = self
+            .linker
+            .instantiate_pre(&dv.component)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let pre = Arc::new(PluginComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
+        cache.insert(dv.sha256.clone(), pre.clone());
+        Ok(pre)
+    }
+}
 
 /// Composition guard rails.
 const MAX_DEPTH: usize = 8;
@@ -148,9 +183,8 @@ struct HostState {
     table: ResourceTable,
     max_memory: usize,
     oom: bool,
-    // Composition context (shared across the whole request via Arc).
-    engine: Engine,
-    registry: Arc<Registry>,
+    // Shared execution context (engine, linker, pre-cache, registry).
+    ctx: ExecCtx,
     /// Shared fuel pool for the entire call tree.
     pool: Arc<AtomicU64>,
     /// Verb ids currently on the call stack (for cycle/depth checks).
@@ -161,7 +195,6 @@ struct HostState {
     verb: String,
     /// Sub-invocations this instance has started.
     fan_out: u32,
-    tick_ms: u64,
 }
 
 impl WasiView for HostState {
@@ -225,15 +258,7 @@ impl rest_act::plugin::compose::Host for HostState {
         }
         self.fan_out += 1;
 
-        match invoke_core(
-            &self.engine,
-            &self.registry,
-            &verb,
-            input,
-            &self.pool,
-            &self.call_stack,
-            self.tick_ms,
-        ) {
+        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack) {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -285,21 +310,18 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
 /// Used for both the request root and every composed sub-invocation.
-#[allow(clippy::too_many_arguments)]
 fn invoke_core(
-    engine: &Engine,
-    registry: &Arc<Registry>,
+    ctx: &ExecCtx,
     route: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
-    tick_ms: u64,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
-    let dv: Arc<DeployedVerb> = registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+    let dv: Arc<DeployedVerb> = ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
 
     // Cycle + depth checks against the shared call stack.
     {
@@ -323,38 +345,34 @@ fn invoke_core(
     }
     let sub_fuel = remaining.min(dv.limits.fuel);
 
+    // Cached pre-instantiation (linker built once at startup; InstancePre per
+    // component). Built on first use for this component's content hash.
+    let pre = ctx.verb_pre(&dv)?;
+
     let state = HostState {
         wasi: WasiCtxBuilder::new().build(),
         table: ResourceTable::new(),
         max_memory: dv.limits.memory_bytes,
         oom: false,
-        engine: engine.clone(),
-        registry: registry.clone(),
+        ctx: ctx.clone(),
         pool: pool.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
         fan_out: 0,
-        tick_ms,
     };
-    let mut store = Store::new(engine, state);
+    let mut store = Store::new(&ctx.engine, state);
     store.limiter(|s| s);
-    let deadline = (dv.limits.wall_clock_ms / tick_ms).max(1);
+    let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(sub_fuel) {
         return Err(InvokeError::Trap(e.to_string()));
     }
 
-    let linker = match build_linker(engine) {
-        Ok(l) => l,
-        Err(e) => return Err(InvokeError::Trap(e.to_string())),
-    };
-
     call_stack.lock().unwrap().push(route.to_string());
 
     let run = (|| {
-        let plugin = PluginCompose::instantiate(&mut store, &dv.component, &linker)
-            .map_err(|e| classify_trap(&store, e))?;
+        let plugin = pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &input) {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
@@ -372,11 +390,10 @@ fn invoke_core(
     run
 }
 
-/// The in-process Wasmtime executor: owns the engine and the verb registry.
+/// The in-process Wasmtime executor: owns the shared execution context (engine,
+/// linker, InstancePre cache, registry).
 pub struct WasmtimeExecutor {
-    engine: Engine,
-    registry: Arc<Registry>,
-    tick_ms: u64,
+    ctx: ExecCtx,
 }
 
 impl WasmtimeExecutor {
@@ -396,19 +413,29 @@ impl WasmtimeExecutor {
             });
         }
 
-        Ok(Self { engine, registry: Arc::new(Registry::new()), tick_ms })
+        // Build the linker ONCE (wasi + host + compose); reused for every
+        // per-component InstancePre.
+        let linker = Arc::new(build_linker(&engine)?);
+        let ctx = ExecCtx {
+            engine,
+            linker,
+            pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::new(Registry::new()),
+            tick_ms,
+        };
+        Ok(Self { ctx })
     }
 
     /// Compile (and validate) component bytes — the AOT step run once at upload.
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
-        Ok(Component::from_binary(&self.engine, bytes)?)
+        Ok(Component::from_binary(&self.ctx.engine, bytes)?)
     }
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).
     pub fn import_names(&self, component: &Component) -> Vec<String> {
         component
             .component_type()
-            .imports(&self.engine)
+            .imports(&self.ctx.engine)
             .map(|(name, _item)| name.to_string())
             .collect()
     }
@@ -426,7 +453,7 @@ impl WasmtimeExecutor {
     ) {
         let imports = self.import_names(&component);
         let (object_path, verb) = split_route(route);
-        self.registry.insert(
+        self.ctx.registry.insert(
             object_path,
             verb,
             DeployedVerb { component, sha256, kind, limits, imports, allowed_calls },
@@ -435,13 +462,13 @@ impl WasmtimeExecutor {
 
     /// Verb descriptors for the discovery document.
     pub fn descriptors(&self) -> Vec<VerbInfo> {
-        self.registry.descriptors()
+        self.ctx.registry.descriptors()
     }
 
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
-        self.registry.resolve(object_path, verb).map(|dv| dv.kind)
+        self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
     /// Invoke a deployed verb as a request root. Resolves the verb (ancestor
@@ -455,7 +482,7 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let (object_path, verb) = split_route(route);
-        let dv = self.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+        let dv = self.ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
         if let Some(req) = required {
             if dv.kind != req {
                 return Err(InvokeError::MethodMismatch(dv.kind));
@@ -463,6 +490,6 @@ impl WasmtimeExecutor {
         }
         let pool = Arc::new(AtomicU64::new(dv.limits.fuel));
         let call_stack = Arc::new(Mutex::new(Vec::new()));
-        invoke_core(&self.engine, &self.registry, route, input, &pool, &call_stack, self.tick_ms)
+        invoke_core(&self.ctx, route, input, &pool, &call_stack)
     }
 }

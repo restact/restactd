@@ -26,8 +26,8 @@ pub enum Seg {
 /// A deployed verb.
 pub struct DeployedVerb {
     pub component: Component,
-    /// Content hash; consumed by the content-addressed store (Milestone C).
-    #[allow(dead_code)]
+    /// Content hash: the InstancePre cache key (and the future content-addressed
+    /// store key, Milestone C). Identical components share one InstancePre.
     pub sha256: String,
     /// Invocation taxonomy: a function (GET) or an action (POST).
     pub kind: VerbKind,
