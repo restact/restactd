@@ -8,7 +8,9 @@
 //! function/action method taxonomy, and run it under its limits, including
 //! composition (`compose.invoke`) with a shared budget.
 
+mod auth;
 mod executors;
+mod policy;
 mod registry;
 mod store;
 mod wasm_exec;
@@ -19,13 +21,15 @@ use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{header::CONTENT_TYPE, HeaderValue, Method, StatusCode},
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
     response::Response,
     routing::{get, post},
     Json,
 };
 use serde::Deserialize;
 
+use auth::{AuthError, Principal};
+use policy::{Policy, Visibility};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{DeployError, InvokeError, Limits, VerbKind, WasmtimeExecutor};
@@ -37,6 +41,8 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 struct AppState {
     exec: WasmtimeExecutor,
+    /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
+    jwt_secret: Option<Vec<u8>>,
 }
 
 #[tokio::main]
@@ -60,7 +66,15 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let exec = WasmtimeExecutor::new(store)?;
-    let state = Arc::new(AppState { exec });
+
+    // Auth: a configured HS256 secret enables bearer-JWT validation; otherwise
+    // the host is anonymous-only (open), preserving the spike's behavior.
+    let jwt_secret = std::env::var("RESTACT_JWT_SECRET").ok().filter(|s| !s.is_empty()).map(String::into_bytes);
+    println!(
+        "auth: {}",
+        if jwt_secret.is_some() { "HS256 bearer tokens" } else { "anonymous-only (set RESTACT_JWT_SECRET)" }
+    );
+    let state = Arc::new(AppState { exec, jwt_secret });
 
     // Bootstrap: deploy the demo component under two routes so composition has
     // a caller (`demo:run`, allowed to call `demo:other`) and a leaf
@@ -92,7 +106,8 @@ async fn main() -> anyhow::Result<()> {
 fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
     // Deploy is idempotent (content-addressed + write-through), so re-running
-    // bootstrap over a durable store just refreshes the same records.
+    // bootstrap over a durable store just refreshes the same records. The demo
+    // verbs are anonymous-owned with the default public-execute policy.
     state.exec.deploy(
         "demo:run",
         &bytes,
@@ -100,6 +115,7 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
         Limits::default(),
         HashSet::from(["demo:other".to_string()]),
         "application/wasm",
+        Policy::default_for("anonymous"),
     )?;
     state.exec.deploy(
         "demo:other",
@@ -108,9 +124,29 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
         Limits::default(),
         HashSet::new(),
         "application/wasm",
+        Policy::default_for("anonymous"),
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
+}
+
+/// Authenticate a request from its `Authorization: Bearer` header, returning the
+/// caller principal or a 401 response.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+    match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
+        Ok(p) => Ok(p),
+        Err(AuthError::InvalidToken(m)) => Err(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            format!("invalid bearer token: {m}"),
+            "",
+        )),
+    }
 }
 
 async fn healthz() -> &'static str {
@@ -194,6 +230,8 @@ struct UploadParams {
     verb: String,
     /// Invocation taxonomy: `function` (GET) or `action` (POST, default).
     kind: Option<String>,
+    /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
+    exec: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph).
     calls: Option<String>,
     fuel: Option<u64>,
@@ -213,8 +251,14 @@ fn parse_kind(s: Option<&str>) -> VerbKind {
 async fn upload_module(
     State(state): State<Arc<AppState>>,
     Query(p): Query<UploadParams>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // The uploader becomes the verb's owner (anonymous if unauthenticated).
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -240,10 +284,15 @@ async fn upload_module(
         .map(String::from)
         .collect();
     let kind = parse_kind(p.kind.as_deref());
+    // Owner = uploader; execute visibility from the `exec` param (default public).
+    let mut policy = Policy::default_for(principal.label());
+    if p.exec.as_deref() == Some("owner") {
+        policy.execute = Visibility::Owner;
+    }
 
     // The executor runs the whole deploy pipeline: validate → import allow-list
     // → persist (content-addressed) → index.
-    match state.exec.deploy(&p.verb, &bytes, kind, limits, allowed_calls, "application/wasm") {
+    match state.exec.deploy(&p.verb, &bytes, kind, limits, allowed_calls, "application/wasm", policy) {
         Ok(info) => json_response(
             StatusCode::CREATED,
             serde_json::json!({
@@ -280,8 +329,13 @@ async fn invoke_verb(
     method: Method,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let (_resource, verb) = match path.rsplit_once(':') {
         Some((r, v)) => (r, v),
         None => {
@@ -312,8 +366,10 @@ async fn invoke_verb(
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.clone();
-    let result =
-        tokio::task::spawn_blocking(move || st.exec.invoke(&route2, Some(required), input)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        st.exec.invoke(&route2, Some(required), &principal, input)
+    })
+    .await;
 
     match result {
         Ok(Ok(bytes)) => octet_response(StatusCode::OK, bytes),
@@ -381,6 +437,8 @@ fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
             "method-not-allowed",
             format!("verb is a {k:?}; invoke it with {}", k.method()),
         ),
+        Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into()),
+        Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}")),
     };
     problem(status, code, detail, verb)
@@ -394,7 +452,8 @@ fn restact_status(code: &str) -> StatusCode {
         "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
         "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
         "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
-        "disallowed-import" | "not-declared" => StatusCode::FORBIDDEN, // 403
+        "disallowed-import" | "not-declared" | "forbidden" => StatusCode::FORBIDDEN, // 403
+        "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         "conflict" => StatusCode::CONFLICT,                            // 409
         "not-found" => StatusCode::NOT_FOUND,                          // 404

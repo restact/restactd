@@ -26,5 +26,10 @@ anyhow = "1"
 # own component-type introspection, so no separate parser dependency.)
 sha2 = "0.10"
 
+# Authentication: HS256 bearer-JWT verification (pure-Rust; RS256/JWKS is a
+# later extension behind the same seam — ADR-0017).
+hmac = "0.12"
+base64 = "0.22"
+
 [dev-dependencies]
 # Phase 1 adversarial exit-criteria tests land here.

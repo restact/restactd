@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use wasmtime::component::Component;
 
+use crate::policy::Policy;
 use crate::wasm_exec::{Limits, VerbKind};
 
 /// One segment of a verb's definition path.
@@ -36,6 +37,8 @@ pub struct DeployedVerb {
     pub imports: Vec<String>,
     /// Verb ids this verb is permitted to invoke via `compose.invoke`.
     pub allowed_calls: HashSet<String>,
+    /// Authorization policy (MOO subset; ADR-0017).
+    pub policy: Policy,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition

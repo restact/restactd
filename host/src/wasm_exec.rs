@@ -27,6 +27,8 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::auth::Principal;
+use crate::policy::{Action, Policy, Visibility};
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, Store as VerbStore};
 
@@ -218,6 +220,10 @@ pub enum InvokeError {
     Guest { code: String, message: String },
     /// The HTTP method does not match the resolved verb's kind (function/action).
     MethodMismatch(VerbKind),
+    /// The (anonymous) caller lacks credentials for a protected verb → 401.
+    Unauthorized,
+    /// The authenticated caller lacks permission for the verb → 403.
+    Forbidden(String),
     /// The guest trapped, or instantiation failed.
     Trap(String),
 }
@@ -239,6 +245,8 @@ struct HostState {
     allowed_calls: HashSet<String>,
     /// This verb's own id.
     verb: String,
+    /// The request's caller principal (runs-as-caller; threaded down the tree).
+    principal: Principal,
     /// Sub-invocations this instance has started.
     fan_out: u32,
 }
@@ -304,7 +312,8 @@ impl rest_act::plugin::compose::Host for HostState {
         }
         self.fan_out += 1;
 
-        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack) {
+        // Runs-as-caller: the composed verb is checked against the SAME caller.
+        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack, &self.principal) {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -329,6 +338,8 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
+        InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
+        InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::Trap(m) => ie("trap", m),
     }
 }
@@ -362,12 +373,23 @@ fn invoke_core(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
+    principal: &Principal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
     let dv: Arc<DeployedVerb> = ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+
+    // Authorization: execute is checked against the request's caller at EVERY
+    // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
+    if !dv.policy.allows(Action::Execute, principal) {
+        return Err(if principal.is_anonymous() {
+            InvokeError::Unauthorized
+        } else {
+            InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+        });
+    }
 
     // Cycle + depth checks against the shared call stack.
     {
@@ -405,6 +427,7 @@ fn invoke_core(
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
+        principal: principal.clone(),
         fan_out: 0,
     };
     let mut store = Store::new(&ctx.engine, state);
@@ -513,6 +536,12 @@ impl WasmtimeExecutor {
             wall_clock_ms: rec.wall_clock_ms,
         };
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
+        let policy = Policy {
+            owner: rec.owner.clone(),
+            read: Visibility::from_str(&rec.read),
+            execute: Visibility::from_str(&rec.execute),
+            write: Visibility::from_str(&rec.write),
+        };
         let (object_path, verb) = split_route(&rec.route);
         self.ctx.registry.insert(
             object_path,
@@ -524,6 +553,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports,
                 allowed_calls,
+                policy,
             },
         );
         Ok(())
@@ -555,6 +585,7 @@ impl WasmtimeExecutor {
         limits: Limits,
         allowed_calls: HashSet<String>,
         source_media_type: &str,
+        policy: Policy,
     ) -> std::result::Result<DeployInfo, DeployError> {
         // Validate + introspect.
         let component =
@@ -579,6 +610,10 @@ impl WasmtimeExecutor {
             allowed_calls: calls,
             source_media_type: source_media_type.to_string(),
             created_at_unix: now_unix(),
+            owner: policy.owner.clone(),
+            read: policy.read.as_str().to_string(),
+            execute: policy.execute.as_str().to_string(),
+            write: policy.write.as_str().to_string(),
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -595,6 +630,7 @@ impl WasmtimeExecutor {
                 limits,
                 imports: imports.clone(),
                 allowed_calls,
+                policy,
             },
         );
         Ok(DeployInfo { sha256, imports })
@@ -619,6 +655,7 @@ impl WasmtimeExecutor {
         &self,
         route: &str,
         required: Option<VerbKind>,
+        principal: &Principal,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let (object_path, verb) = split_route(route);
@@ -628,8 +665,10 @@ impl WasmtimeExecutor {
                 return Err(InvokeError::MethodMismatch(dv.kind));
             }
         }
+        // Authorization (execute) is enforced uniformly in invoke_core, so it
+        // also covers every composed sub-invocation against this caller.
         let pool = Arc::new(AtomicU64::new(dv.limits.fuel));
         let call_stack = Arc::new(Mutex::new(Vec::new()));
-        invoke_core(&self.ctx, route, input, &pool, &call_stack)
+        invoke_core(&self.ctx, route, input, &pool, &call_stack, principal)
     }
 }

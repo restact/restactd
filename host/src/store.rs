@@ -45,10 +45,28 @@ pub struct DeploymentRecord {
     pub source_media_type: String,
     #[serde(default)]
     pub created_at_unix: u64,
+    // Authorization (MOO subset; values "public" | "owner"). ADR-0017.
+    #[serde(default = "anon_owner")]
+    pub owner: String,
+    #[serde(default = "vis_public")]
+    pub read: String,
+    #[serde(default = "vis_public")]
+    pub execute: String,
+    #[serde(default = "vis_owner")]
+    pub write: String,
 }
 
 fn default_media_type() -> String {
     "application/wasm".to_string()
+}
+fn anon_owner() -> String {
+    "anonymous".to_string()
+}
+fn vis_public() -> String {
+    "public".to_string()
+}
+fn vis_owner() -> String {
+    "owner".to_string()
 }
 
 /// Durable storage for verb components (content-addressed) and their deployment
