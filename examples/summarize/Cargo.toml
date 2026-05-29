@@ -1,0 +1,25 @@
+[package]
+name = "summarize"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+# A side-effecting ACTION (POST) that COMPOSES the word-count function (the
+# "composition pair"): it targets `plugin-compose` and must declare `wordCount`
+# in its call graph at deploy time.
+[package.metadata.component]
+package = "rest-act:summarize"
+
+[package.metadata.component.target]
+path = "../../wit"
+world = "plugin-compose"
+
+[workspace]

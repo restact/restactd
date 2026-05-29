@@ -1,12 +1,60 @@
 # Guest SDKs
 
-Libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2` component targeting the
-[`rest-act:plugin`](../wit/world.wit) world; the SDK wraps the generated `wit-bindgen` bindings
-in an ergonomic API.
+Guidance and (eventually) libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
+component targeting the frozen [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
+minimal `plugin` world (host/log only) or `plugin-compose` (adds the gated `compose`).
 
-- `sdk/rust/` — **tier 1** (Phase 1). Built with `cargo-component`; wraps `invoke`, `host.log`,
-  and the gated `compose.invoke`. Ships a `cargo component new` template.
-- Tier-2 paths to document: TinyGo, C/C++ (WASI-SDK), and a size-capped JS/Javy option.
+## Authoring a verb in Rust (the current reference path)
 
-> Excluded from the root Cargo workspace (different target + build tool). Build with
-> `cargo component build --release`.
+Build with [`cargo-component`](https://github.com/bytecodealliance/cargo-component), which generates
+the `wit-bindgen` bindings for you. The two annotated examples are the canonical reference:
+
+- [`examples/word-count`](../examples/word-count) — a pure **function** on the minimal `plugin`
+  world. `GET /…:wordCount`; cacheable; its only capability is `host.log`.
+- [`examples/summarize`](../examples/summarize) — a side-effecting **action** on `plugin-compose`
+  that **composes** `word-count` via `compose.invoke` (the composition pair). `POST /…:summarize`.
+
+A verb crate is a `cdylib` that picks its world in `Cargo.toml`:
+
+```toml
+[dependencies]
+wit-bindgen-rt = { version = "0.44", features = ["bitflags"] }
+[lib]
+crate-type = ["cdylib"]
+[package.metadata.component.target]
+path = "../../wit"
+world = "plugin"          # or "plugin-compose" to compose other verbs
+```
+
+and implements the generated `Guest` trait:
+
+```rust
+mod bindings;
+use bindings::rest_act::plugin::host::{log, LogLevel};
+use bindings::{Guest, InvocationError, Payload};
+
+struct Component;
+impl Guest for Component {
+    fn invoke(input: Payload) -> Result<Payload, InvocationError> {
+        let text = String::from_utf8(input)
+            .map_err(|_| InvocationError { code: "invalid-input".into(), message: "not UTF-8".into() })?;
+        log(LogLevel::Debug, "counting");
+        Ok(text.split_whitespace().count().to_string().into_bytes())
+    }
+}
+bindings::export!(Component with_types_in bindings);
+```
+
+Build: `cargo component build --release`, then upload via the management plane
+(`PUT /v1/<obj>:<verb>/code`, `Content-Type: application/wasm`).
+
+## Status
+
+- **Tier 1 (Rust):** the authoring pattern above is verified end-to-end by the examples and the
+  conformance smoke suite. A reusable **`restact-sdk` wrapper crate** (a `Verb` trait + `log`/
+  `compose` helpers + an `export_verb!` macro, so verb crates avoid the raw `bindings` module) is
+  planned; it needs the `wit-bindgen` reusable cross-crate export setup (`pub_export_macro`), which
+  is a focused follow-up.
+- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and a size-capped JS/Javy option. Any source
+  language is accepted that the host can compile to a `rest-act:plugin@0.1.0` component
+  ([source-languages registry](../spec/registries/source-languages.md)).

@@ -16,6 +16,8 @@ if [ -d "$TC" ]; then export PATH="$TC:$HOME/.cargo/bin:$PATH"; fi
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
+WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
+SUM=examples/summarize/target/wasm32-wasip1/release/summarize.wasm
 PASS=0
 FAIL=0
 
@@ -56,6 +58,8 @@ say "Building host + guests"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
+( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
 
 say "Starting host"
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
@@ -111,6 +115,12 @@ check_code "PUT code wrong type -> 415"  415 -X PUT -H 'Content-Type: text/plain
 check_code "PUT code (anon owner) -> 204" 204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/mgmt:op/code"
 check_code "DELETE code -> 204"          204 -X DELETE "$B/v1/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/v1/mgmt:op/code"
+
+say "Clean examples: word-count (function) + summarize (action composes it)"
+check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function"
+check_body "wordCount counts 5"      "5"    -X GET --data-binary 'the quick brown fox jumps' "$B/v1/docs:wordCount"
+check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount"
+check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-binary 'the quick brown fox jumps' "$B/v1/docs:summarize"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"

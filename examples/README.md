@@ -1,16 +1,28 @@
 # Example verbs
 
-Sample ACT verb components built with the guest SDK. Excluded from the root Cargo workspace
-(built with `cargo component build`).
+Sample ACT verb components. Built with `cargo component build --release` (excluded from the root
+Cargo workspace — different target + build tool). See [`sdk/`](../sdk/) for the authoring guide.
 
-Planned:
+## Clean per-verb examples
 
-- **`word-count/`** — a pure **function** (`GET /v1/docs/{id}:wordCount`). No side effects,
-  cacheable. The simplest end-to-end example.
-- **`summarize/`** — a side-effecting **action** (`POST /v1/docs/{id}:summarize`).
-- **composition pair** — two verbs where one calls the other via `compose.invoke`, used by the
-  Phase 1 spike to exercise the declared call graph, shared budget, depth/cycle limits, and
-  capability attenuation.
-- **`profile-interaction/`** — the flagship social-media demo: a verb the *owner* uploads that
-  runs when a *visitor* interacts, demonstrating the three-party authority model
-  (`spec/concepts.md` §7).
+- **[`word-count/`](word-count)** — a pure **function** (`GET /…:wordCount`) on the minimal
+  `plugin` world. No side effects, cacheable; the simplest end-to-end example.
+- **[`summarize/`](summarize)** — a side-effecting **action** (`POST /…:summarize`) on
+  `plugin-compose` that **composes** `word-count` (the composition pair): it exercises the declared
+  call graph, shared budget, and capability attenuation. `scripts/spike-smoke.sh` deploys both
+  (`docs:wordCount`, `docs:summarize`) and asserts the composed result.
+
+## Spike test verbs (security spine)
+
+- **`demo/`** — a multi-mode verb the spike deploys under several routes to exercise the whole
+  security spine (count/echo/log/loop/grow/call): limits, composition, cycle detection, attenuation.
+- **`netizen/`** — a verb that attempts `wasi:sockets`; uploaded only to prove the import
+  allow-list rejects it (`403 disallowed-import`).
+
+## Planned
+
+- **`profile-interaction/`** — the flagship social-media demo: a verb the *owner* uploads that runs
+  when a *visitor* interacts (three-party authority, `spec/concepts.md` §7). The authority
+  *mechanics* are already exercised by `scripts/auth-test.sh` (owner-only execute, anonymous→401,
+  non-owner→403); the full demo awaits the events/triggers feature (server-initiated invocation,
+  ADR-0014), which is deferred.
