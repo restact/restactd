@@ -12,7 +12,10 @@ Cargo.lock          # workspace is a set of bins/libs under active dev; revisit 
 /spec/*.xml
 /spec/*.txt
 /spec/*.html
+/spec/*.err
 !/spec/concepts.md
+# Note: spec/.refcache/ (fetched RFC bibxml) IS intentionally tracked so the
+# Internet-Draft renders reproducibly without network access.
 
 # Node / site
 node_modules/

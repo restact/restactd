@@ -1,0 +1,546 @@
+---
+title: "REST/ACT: Invoking Sandboxed Functionality over REST"
+abbrev: "REST/ACT"
+docname: draft-byrd-restact-protocol-00
+category: exp
+submissiontype: independent
+ipr: trust200902
+area: "Applications"
+keyword:
+  - REST
+  - WebAssembly
+  - custom methods
+  - capability security
+stand_alone: yes
+pi: [toc, sortrefs, symrefs, comments]
+author:
+  -
+    ins: N. Byrd
+    name: Nathan Byrd
+    email: techy1@gmail.com
+normative:
+  RFC9110:
+  RFC9111:
+  RFC9457:
+  RFC7232:
+  RFC8288:
+  RFC6749:
+  RFC6750:
+  RFC8259:
+  RFC5234:
+  RFC3986:
+  RFC8615:
+informative:
+  RFC8126:
+  RFC7519:
+  OIDC:
+    title: "OpenID Connect Core 1.0"
+    target: https://openid.net/specs/openid-connect-core-1_0.html
+  AIP136:
+    title: "AIP-136: Custom Methods (Google API Improvement Proposals)"
+    target: https://google.aip.dev/136
+  AIP122:
+    title: "AIP-122: Resource Names"
+    target: https://google.aip.dev/122
+  AIP158:
+    title: "AIP-158: Pagination"
+    target: https://google.aip.dev/158
+  AIP160:
+    title: "AIP-160: Filtering"
+    target: https://google.aip.dev/160
+  AIP161:
+    title: "AIP-161: Field Masks"
+    target: https://google.aip.dev/161
+  AIP151:
+    title: "AIP-151: Long-Running Operations"
+    target: https://google.aip.dev/151
+  JSONAPI:
+    title: "JSON:API v1.1"
+    target: https://jsonapi.org/format/
+  ODATA:
+    title: "OData Version 4.01 Part 1: Protocol"
+    target: https://docs.oasis-open.org/odata/odata/v4.01/odata-v4.01-part1-protocol.html
+  WASI:
+    title: "WASI 0.2 and the WebAssembly Component Model"
+    target: https://component-model.bytecodealliance.org/
+  IDEMPOTENCY:
+    title: "The Idempotency-Key HTTP Header Field (draft-ietf-httpapi-idempotency-key-header)"
+    target: https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header
+
+--- abstract
+
+REST/ACT extends the Representational State Transfer (REST) style so that clients can invoke
+sandboxed *functionality* ("verbs") on a server, not only operate on data ("nouns"). A verb is an
+uploaded, capability-confined program (canonically a WebAssembly component) that the server runs
+under enforced resource limits. REST/ACT models a server as a tree of objects: each object has a
+data representation and a set of verbs; the path hierarchy provides single inheritance; and a verb
+is itself an addressable object with properties. The protocol reuses HTTP methods, status codes,
+and headers, and is defined as a compatible extension of the custom-method conventions of the
+Google API Design Guide. This document specifies the addressing grammar, method semantics, verb
+resolution, the capability and authorization models, composition of verbs, error reporting, and
+the security considerations of executing untrusted code on behalf of clients.
+
+--- middle
+
+# Introduction
+
+Most "REST" APIs let a client manipulate the *state* of resources. A growing class of
+applications also needs clients to supply *behavior* that runs on the server: a user uploading a
+function to transform rows in a database; a bot contributing a tool to a remote service; a social
+platform running a profile owner's code when others interact with it; or a user-built interactive
+environment in which participants author both content and programming. The widespread availability
+of code-generating AI assistants makes authoring such behavior accessible to non-experts, which
+sharply increases both the demand for, and the untrustworthiness of, uploaded code.
+
+REST/ACT addresses this by adding **verbs** — units of server-side functionality — to the REST
+**nouns**. A verb is an uploaded program, sandboxed and resource-limited, invoked over ordinary
+HTTP. REST/ACT keeps the HTTP uniform interface (methods, status codes, headers, content
+negotiation, caching) and adds a small grammar and a set of conventions for addressing,
+inheriting, invoking, authorizing, and composing verbs.
+
+## Design goals
+
+1. **A small normative core, with layered conventions.** The mandatory grammar is tiny; richer
+   behavior (a world API, an authorization vocabulary, additional source languages) is layered and
+   OPTIONAL. A trivial API uses a thin slice; a complex environment uses the whole stack; both are
+   the same protocol.
+2. **Untrusted by default.** Uploaded code is assumed hostile. Execution is capability-confined
+   (deny-by-default), resource-limited, and bounded by the invoking principal's own authority.
+3. **Compatible extension of existing practice.** REST/ACT extends the custom-method conventions
+   of the Google API Design Guide {{AIP136}} and reuses HTTP semantics {{RFC9110}}; any
+   AIP-136-compliant custom method is a valid REST/ACT verb invocation.
+
+## Relationship to REST
+
+REST/ACT operates at "Level 2" of the Richardson Maturity Model — resources with distinct URIs,
+correct use of HTTP methods and status codes — and deliberately *extends* the uniform interface
+with action and inheritance semantics, following the precedent of OData Actions and Functions
+{{ODATA}} and AIP-136 custom methods {{AIP136}}. This is an intentional design choice, not an
+attempt to be maximally "RESTful."
+
+# Conventions and Terminology
+
+{::boilerplate bcp14-tagged}
+
+The following terms are used throughout:
+
+Object:
+: A resource addressed by a path. An object has a **data** representation and a set of **verbs**.
+
+Verb:
+: A unit of server-side functionality addressed off an object via the colon separator (`:`). A
+  verb is itself an object with properties.
+
+Function / Action:
+: A verb with no observable side effects (a *function*, invoked with `GET`) versus one that may
+  have side effects (an *action*, invoked with `POST`). See {{taxonomy}}.
+
+Bound / Unbound verb:
+: A verb attached to a specific object or collection (*bound*) versus one attached to the service
+  root (*unbound*).
+
+Property (of a verb):
+: A sub-resource of a verb, addressed as `…:verb/<property>`. `code`, `policy`, and `meta` are
+  RECOMMENDED conventional property names (see {{verb-properties}}).
+
+Principal:
+: An authenticated identity, established by an OAuth 2.0 / OIDC bearer token (see {{authz}}).
+
+Caller:
+: The principal that invoked a verb. In this version a verb executes with the caller's authority
+  (see {{exec-identity}}).
+
+Capability:
+: A host interface a verb is permitted to import. Verbs have no ambient authority; a capability
+  not declared is unreachable.
+
+Host / Implementation:
+: A server implementing this protocol.
+
+# Protocol Overview
+
+A REST/ACT server is a tree of objects addressed by path. Each object has:
+
+* **Data** — its representation, accessed with the standard HTTP methods on the object's path.
+* **Verbs** — uploaded programs, addressed with the colon separator and invoked over HTTP.
+
+The path hierarchy is a **single-inheritance** chain: invoking a verb on `/a/b/c` resolves the
+verb by searching `c`, then `b`, then `a`, then the root, and runs the first definition found,
+bound to `c` ({{resolution}}). A verb is itself an object and therefore has its own properties,
+addressed recursively ({{addressing}}).
+
+# Addressing {#addressing}
+
+## Grammar
+
+REST/ACT paths follow the generic URI path syntax of {{RFC3986}} with one added element: a path
+segment MAY carry a verb, introduced by a colon. Using the ABNF of {{RFC5234}}:
+
+~~~ abnf
+act-path   = "/" segment *( "/" segment )
+segment    = [ name ] [ ":" verb ]
+name       = pchar-nc *pchar-nc           ; object/property id
+verb       = lalpha *( ALPHA / DIGIT )    ; camelCase method name
+pchar-nc   = unreserved / pct-encoded / sub-delims / "@"
+lalpha     = %x61-7A                      ; a-z
+~~~
+
+A `segment` is a name, a `:verb`, or `name:verb`. The colon binds the verb to the object
+identified by the path up to and including that segment's `name` (or to the preceding object when
+the name is empty, i.e. an unbound verb on the current object).
+
+The grammar is **recursive**: because a verb is an object, a `:verb` segment MAY be followed by
+further `/name` and `/name:verb` segments addressing the verb's properties and the verbs of those
+properties. Examples:
+
+~~~
+/animals/dogs/fido                 the object 'fido'
+/animals/dogs/fido:noise           the verb 'noise' (bare form = invoke)
+/animals/dogs/fido:noise/code      the 'code' property of the verb
+/animals/dogs/fido:noise/code:compile   invoke 'compile' on the code
+/:bulkImport                       an unbound verb on the service root
+~~~
+
+Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a noun, MUST use
+`camelCase` if word separation is required, MUST NOT be one of the standard data-method verbs
+(get, list, create, update, delete), and MUST NOT contain prepositions.
+
+## The three addressing forms
+
+| Form | Identifies | Operated on with |
+|------|------------|------------------|
+| `/obj` | an object's data | GET, PUT, POST, PATCH, DELETE |
+| `/obj:verb` | a verb (bare form) | invocation: POST (action) or GET (function) |
+| `/obj:verb/<prop>` | a property of a verb | GET, PUT, DELETE, OPTIONS (per convention) |
+
+# HTTP Method Semantics
+
+## Object data (the noun)
+
+The standard HTTP methods on an object path have their usual {{RFC9110}} meanings and follow the
+standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
+lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
+{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes.
+
+## Verb invocation (the bare verb) {#taxonomy}
+
+Invoking a verb uses the bare `:verb` form. The method MUST follow the function/action taxonomy:
+
+* A verb declared as a **function** (no observable side effects) is invoked with `GET` and its
+  response MAY be cacheable per {{RFC9111}}. A server MUST NOT permit a `GET` invocation to mutate
+  observable state.
+* A verb declared as an **action** (possible side effects) is invoked with `POST`. The request
+  body is the verb's input. Actions are not cacheable.
+
+For retry-safe actions, clients SHOULD send an `Idempotency-Key` header {{IDEMPOTENCY}}; a server
+that honors it MUST return the original result for a repeated key within its retention window.
+
+## Verb properties (the program itself) {#verb-properties}
+
+Because a verb is an object, its facets are addressed as properties and operated on with ordinary
+HTTP methods. This is how a client reads, uploads, or removes a verb's program and metadata:
+
+~~~
+GET    /obj:verb/code     read code (Accept picks the form)
+PUT    /obj:verb/code     create/replace code (Content-Type=language)
+DELETE /obj:verb/code     remove the verb on this object
+GET    /obj:verb/policy   read the authorization policy
+PUT    /obj:verb/policy   replace the authorization policy
+GET    /obj:verb/meta     read metadata (owner, limits, caps, graph)
+~~~
+
+`code`, `policy`, and `meta` are RECOMMENDED, registered conventional property names; they are NOT
+mandatory. An implementation MAY expose none, some, all, or additional verb properties, and MAY
+restrict the methods available on a property (for example, accepting `PUT …/code` while never
+serving `GET …/code`). Reserved property names are managed by the registry in {{iana}};
+implementation-defined verb properties are permitted but MUST NOT use a registered name for a
+different purpose. A client MUST discover supported properties and methods via `OPTIONS`
+({{discovery}}) rather than assuming them. Access to each property is governed by the verb's policy
+({{authz}}) using property-specific actions (e.g. `read-code`, `write-code`).
+
+# Verb Resolution and Inheritance {#resolution}
+
+When a verb is invoked on an object, the server MUST resolve the verb definition by walking up the
+path hierarchy: it searches the target object, then each ancestor in turn up to the root, and uses
+the first object on which the verb is defined. The verb executes **bound to the target object**
+(the object named before the colon in the request), which is available to the verb as `this`,
+regardless of which ancestor defined it. If no definition is found, the server MUST return `404`.
+
+Writing a verb property targets the **specific object** in the request path: `PUT /a/b/c:verb/code`
+defines (or overrides) the verb on `c`, shadowing any inherited definition. `GET /a/b/c:verb/code`
+returns the *effective* definition (resolving up) and, when the definition is inherited, SHOULD
+include a header identifying the defining object.
+
+By convention, an object's *data properties* MAY also be inherited from ancestors; the precise
+semantics of data-property inheritance and overriding are implementation-defined in this version
+and expected to be specified by a future profile.
+
+# Representations {#representations}
+
+## Native representation
+
+The native representation of object data is a JSON object {{RFC8259}} whose members are the
+object's user-defined data. Server-managed system fields are distinguished by a `$` prefix; user
+data MUST NOT use `$`-prefixed member names. Defined system fields include:
+
+| Field | Meaning |
+|-------|---------|
+| `$name` | the object's full resource name (path) |
+| `$uid` | a stable, server-assigned identifier (survives renames) |
+| `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
+| `$links` | a HATEOAS link object (at minimum a `self` link) |
+| `$verbs` | a map of the object's verb names to their metadata links |
+
+Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency
+metadata is carried in HTTP headers rather than the body (see {{concurrency}}).
+
+## Optional JSON:API representation
+
+A server MAY offer the JSON:API media type {{JSONAPI}} (`application/vnd.api+json`) as a
+content-negotiated alternative representation, in which child and verb paths are expressed as
+`relationships` links. When serving JSON:API, a server MUST NOT use JSON:API's colon-prefixed
+extension-member mechanism, as `:` is reserved by this protocol as the verb separator.
+
+## Verb code: source and executable {#languages}
+
+A verb has a **source representation** (in some programming language) and an **executable
+representation** (a WebAssembly component {{WASI}}). On `PUT …:verb/code`, the `Content-Type`
+declares the source language:
+
+* `application/wasm` — a WebAssembly component, executed directly.
+* `text/javascript` and other source media types — the server, if it supports the language,
+  compiles or transpiles the source to a WebAssembly component at upload time and stores both
+  representations.
+
+If the server does not support the supplied language it MUST return `415`. On `GET …:verb/code`,
+the server selects the representation by `Accept`. A server MUST be able to produce and execute the
+WebAssembly representation; support for any non-`application/wasm` source language is OPTIONAL and
+advertised via discovery ({{discovery}}).
+
+# Capability Model {#capabilities}
+
+A verb executes as a WebAssembly component {{WASI}} whose interface declares exactly the host
+interfaces it imports. A verb has **no ambient authority**: any host interface it does not import
+is unreachable. Host capabilities are organized as **layered interfaces** that an implementation
+grants per policy:
+
+* a minimal interface (e.g. structured logging) suitable for most verbs;
+* a "world" interface providing object-graph access (reading and writing the bound object's data,
+  traversing ancestors, listing children, and invoking other verbs) for environment-grade use;
+* domain-specific interfaces (e.g. scoped key-value storage, allow-listed outbound HTTP).
+
+On upload, a server MUST reject a component that imports an interface the server does not permit
+(for example, raw network or filesystem access), returning `403`. The set of permitted interfaces
+and the policy for granting them are implementation-defined; this document defines only the
+declaration-and-granting mechanism and reserves a registry for standard capability interfaces
+({{iana}}).
+
+# Resource Limits {#limits}
+
+A server MUST enforce, per invocation, at minimum: a wall-clock time limit, a CPU/compute limit,
+and a memory limit; and MUST terminate a verb that exceeds any of them. Servers SHOULD enforce
+independent wall-clock and compute limits, because a compute (instruction) limit does not bound a
+verb that stalls without consuming compute, and a wall-clock limit alone is non-deterministic. A
+verb terminated for exceeding a time limit results in `408`; for memory, `507`; for compute
+budget, `429`. Servers SHOULD advertise applicable limits in verb metadata and MAY apply per-tenant
+quotas; see {{security}} for denial-of-wallet considerations.
+
+# Composition {#composition}
+
+A verb MAY invoke another verb (by path, resolved per {{resolution}}) through a host interface. A
+server that permits composition MUST enforce all of the following:
+
+1. **Declared call graph.** A verb MUST declare the set of verbs it may call; an attempt to call an
+   undeclared verb MUST be refused before execution. The declared graph MUST be inspectable
+   statically (via verb metadata).
+2. **Attenuation.** A called verb MUST execute with authority no greater than the caller's
+   (consistent with {{exec-identity}}); composition MUST NOT escalate authority.
+3. **Shared budget.** All invocations in a single request tree MUST draw from one shared resource
+   budget; a sub-invocation MUST NOT receive a fresh budget. This is the primary defense against
+   amplification and denial-of-wallet via deep or wide call trees.
+4. **Bounds.** A server MUST bound call-tree depth and per-invocation fan-out, and MUST detect
+   cycles. Exceeding depth or detecting a cycle results in `508`.
+5. **Side effects.** Functions MAY be composed freely; an action MUST NOT be invoked from within
+   another verb's execution unless explicitly declared and authorized.
+
+Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
+request, and the same rules apply at each server boundary.
+
+# Authorization and Identity {#authz}
+
+## Authentication
+
+A client authenticates with an OAuth 2.0 {{RFC6749}} bearer token {{RFC6750}}, typically an OIDC
+{{OIDC}} ID token or access token carrying a subject and OPTIONAL scopes and claims (a JWT
+{{RFC7519}}). Requests without acceptable credentials for a protected operation MUST receive `401`;
+authenticated requests lacking permission MUST receive `403`.
+
+## Authorization policy
+
+Authorization is governed by a **policy** attached to an object or verb: an ordered list of
+allow/deny rules. Each rule has an effect (`allow` or `deny`), a set of subject matchers, and a set
+of actions. Subject matchers bind directly to the authenticated token:
+
+| Matcher | Matches |
+|---------|---------|
+| `owner` | the resource owner |
+| `public` | any principal, including anonymous |
+| `sub:<id>` | a specific subject |
+| `role:<r>`, `group:<g>` | a role/group claim |
+| `scope:<s>` | a token bearing OAuth scope `<s>` |
+| `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` |
+
+Actions include `read` (with `read-data` / `read-code` refinements), `write`, `execute`, and
+`manage` (changing policy/ownership). Evaluation is deny-overrides unless a profile specifies
+otherwise; the precise algorithm is fixed by this document's companion registry entries.
+
+## The simple (MOO-style) profile
+
+A compact profile expresses the common case — an owner plus per-action public flags:
+
+~~~ yaml
+owner: alice
+read: public
+execute: public
+write: owner
+~~~
+
+This profile is a **bidirectional projection** of the canonical policy: it expands to canonical
+rules by a defined mapping, and a canonical policy that matches the profile's shape MAY be rendered
+back as the profile. An implementation MAY accept and present only the simple profile and store
+canonical rules internally.
+
+## Execution identity {#exec-identity}
+
+In this version, a verb executes with the **caller's** principal. A verb's effective authority is
+the intersection of the caller's permissions on the targets it touches, the capabilities the verb
+declared ({{capabilities}}), and the target objects' policies. Consequently a verb can do nothing
+the caller could not do directly, and nothing it did not declare. The compute cost of an
+invocation is attributed to the caller.
+
+Running a verb with the *owner's* authority ("set-uid") is out of scope for this version owing to
+its confused-deputy hazards; a future version MAY define it as an explicitly gated mechanism.
+Where a platform runs a verb in response to a third party's interaction (for example, a profile
+owner's verb triggered by a visitor), the platform SHOULD invoke it as a constrained principal
+that does not carry the third party's full credentials.
+
+# Concurrency {#concurrency}
+
+Servers SHOULD support optimistic concurrency using HTTP conditional requests {{RFC7232}}: a
+representation carries an `ETag`, and a mutating request (`PUT`, `PATCH`, `DELETE`, or an action)
+MAY carry `If-Match` / `If-None-Match`. A precondition failure MUST result in `412`.
+
+# Collections: Listing, Pagination, Filtering, Field Masks {#collections}
+
+For a `GET` on a collection, servers SHOULD follow the Google API Design Guide query conventions:
+`page_size` and an opaque `page_token`, returning `next_page_token` {{AIP158}}; a `filter`
+expression {{AIP160}}; and an `order_by` parameter. For partial reads and writes, servers SHOULD
+support field masks {{AIP161}}: a `read_mask` query parameter selecting fields on `GET`, and an
+`update_mask` on `PATCH` (with `*` meaning full replacement).
+
+# Asynchronous Operations {#operations}
+
+A verb whose execution may exceed an interactive time bound MAY be invoked asynchronously: the
+server responds `202 Accepted` with a `Location` header naming an operation resource under
+`/operations/`. The operation resource, following {{AIP151}}, reports at least `done` (boolean),
+and on completion either `result` or `error`, plus OPTIONAL `metadata`. A client polls the
+operation with `GET`; `DELETE` requests cancellation.
+
+# Errors {#errors}
+
+Error responses MUST use Problem Details {{RFC9457}} with media type `application/problem+json`.
+REST/ACT defines the extension members `restact_code` (a stable machine-readable code) and
+`restact_verb` (the verb route in question). For multi-field validation failures, a response MAY
+include an `errors` array whose entries carry a `source` object with `pointer` and/or `parameter`
+members (the convention of {{JSONAPI}}). A server that interoperates with gRPC-style status codes
+MAY include a `restact_grpc_code` member.
+
+# Discovery {#discovery}
+
+A server MUST support `OPTIONS` on object, verb, and verb-property paths, reporting the methods and
+properties it supports there. A server SHOULD publish a discovery document at
+`/.well-known/restact` describing available verbs, their kind (function/action), binding, declared
+capabilities and call graph, applicable limits, and accepted source languages.
+
+# Relationship to Google AIP and JSON:API
+
+This section is informative. REST/ACT is a compatible extension of the Google API Design Guide:
+its object/collection model follows {{AIP122}}; its data-method semantics follow the standard
+methods; its verb invocation adopts {{AIP136}} custom methods, extending them by treating the
+colon-verb as a traversable object rather than a terminal token (AIP-136 is silent on what follows
+a custom method, so this is a non-conflicting superset). Pagination {{AIP158}}, filtering
+{{AIP160}}, field masks {{AIP161}}, and operations {{AIP151}} are adopted as described above. From
+JSON:API {{JSONAPI}}, REST/ACT borrows the optional relationship/HATEOAS representation and the
+`source.pointer` error convention. REST/ACT does not adopt JSON:API as its native representation,
+nor gRPC-style status objects.
+
+# Security Considerations {#security}
+
+REST/ACT servers execute untrusted, possibly malicious code on behalf of clients. The following
+risks are inherent and several have no complete solution; implementers MUST treat the runtime as
+part of the trusted computing base and adopt defense in depth.
+
+* **Sandbox escape.** Bugs in the WebAssembly compiler/runtime can yield host memory access.
+  Implementers MUST track and rapidly patch runtime advisories and SHOULD add operating-system
+  process or microVM isolation between tenants as defense in depth.
+* **Spectre and microarchitectural side channels.** In-process isolation does not fully mitigate
+  speculative-execution attacks. High-sensitivity deployments SHOULD isolate tenants at the
+  process or virtual-machine level and SHOULD reduce timer precision exposed to verbs.
+* **Resource exhaustion and denial-of-wallet.** Unbounded compute, memory, fan-out, or
+  outbound requests can exhaust the host or run up costs, an effect amplified by autoscaling
+  back ends. Servers MUST enforce per-invocation limits ({{limits}}) and a single shared budget
+  across composition trees ({{composition}}), and SHOULD enforce per-tenant quotas with
+  fail-closed circuit breakers and spending caps applied before dispatch to any metered back end.
+* **Metering evasion.** Instruction-level compute accounting correlates imperfectly with wall-clock
+  cost; servers SHOULD enforce an independent wall-clock limit as a backstop.
+* **Confused deputy.** Granting a verb authority broader than its task risks misuse. The
+  runs-as-caller rule ({{exec-identity}}) and capability attenuation ({{composition}}) bound a
+  verb to the caller's own authority and its declared capabilities.
+* **Cross-principal interaction.** When a verb runs in response to another principal's action, the
+  platform MUST NOT expose that principal's credentials or private data to the verb beyond what its
+  policy and the verb's declared capabilities permit.
+* **Memory-unsafe source languages.** Compiling C/C++ to WebAssembly does not confer memory safety
+  within the verb's own linear memory; servers handling security-sensitive verbs SHOULD prefer
+  memory-safe languages or additional analysis.
+* **Supply chain and AI-generated code.** Uploaded modules — including AI-generated ones — may be
+  subtly malicious and are not reliably detectable by static analysis at scale. Servers SHOULD
+  content-address and sign stored modules, record provenance tied to the uploader's identity, and
+  complement static checks with runtime behavioral monitoring.
+* **Precompiled artifacts.** A server that caches a precompiled native artifact MUST treat it as
+  trusted only if the server itself produced it and its integrity is verified (e.g. by content
+  hash) before use; precompiled artifacts received from clients MUST NOT be executed as native
+  code.
+
+Authentication and authorization are as described in {{authz}}; transport MUST be protected with
+TLS.
+
+# IANA Considerations {#iana}
+
+This document requests the following registrations (details to be completed in a later revision).
+
+* **Media type** `application/restact+json` for REST/ACT native representations.
+* A well-known URI {{RFC8615}} `restact` for the discovery document ({{discovery}}).
+* A **"REST/ACT Verb Property Names"** registry (initial entries `code`, `policy`, `meta`),
+  registration policy Specification Required {{RFC8126}}.
+* A **"REST/ACT Capability Interfaces"** registry for standard host interfaces ({{capabilities}}),
+  registration policy Specification Required.
+* A **"REST/ACT Source Languages"** registry mapping source media types to handling requirements
+  ({{languages}}), registration policy Specification Required.
+
+If no registrations are ultimately required, this section will state that this document has no IANA
+actions.
+
+--- back
+
+# Implementation Status and Experience
+
+A reference implementation (a Rust host on the Wasmtime engine) and a security-focused tracer-bullet
+have demonstrated the core execution and safety model: capability-denied execution, enforced
+wall-clock / compute / memory limits, an upload pipeline with import allow-listing and content
+addressing, and host-mediated composition with a declared call graph, cycle detection, and a shared
+budget. Observed behavior informed the default limits referenced in {{limits}}.
+
+# Acknowledgments
+
+The protocol draws on OData Actions/Functions {{ODATA}}, the Google API Design Guide {{AIP136}},
+JSON:API {{JSONAPI}}, and the WebAssembly Component Model and WASI {{WASI}}.
