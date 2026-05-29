@@ -44,14 +44,19 @@ protocol assumes **untrusted, possibly malicious or buggy** modules from day one
 
 ## Status
 
-Phase 1 (a security-aware reference spike), Phase 2 (the Internet-Draft,
-[`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)), and Phase 3
-are complete. Phase 3 froze the WIT contract at `rest-act:plugin@0.1.0` (splitting the minimal
-[`plugin`](wit/) and composition-enabled `plugin-compose` worlds), shipped the
-[`x-restact` OpenAPI 3.1 extension](openapi/) (JSON Schema + validated examples), and seeded the
-IANA-style [registries](spec/registries/). The hardened implementation (Phase 4), conformance suite
-(Phase 5), and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for the
-conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0018).
+Phases 1–4 are complete. Phase 1 was a security-aware reference spike; Phase 2 the Internet-Draft
+([`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)); Phase 3 froze
+the WIT contract at `rest-act:plugin@0.1.0` (the minimal [`plugin`](wit/) and composition-enabled
+`plugin-compose` worlds), shipped the [`x-restact` OpenAPI 3.1 extension](openapi/), and seeded the
+IANA-style [registries](spec/registries/). **Phase 4** hardened the [`host`](host/) into a
+feature-complete reference server: addressing/resolution with the function/action method taxonomy,
+RFC 9457 error fidelity, discovery + `OPTIONS`, durable content-addressed storage, OAuth2/OIDC
+bearer auth with a MOO policy and runs-as-caller, per-call capability attenuation, per-tenant
+quotas, cached-`InstancePre` execution under a pooling allocator, the `:verb/{code,policy,meta}`
+management plane, conditional requests, idempotency, asynchronous operations, and a pluggable
+`Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). The conformance
+suite (Phase 5) and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for
+the conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0018).
 
 ## Getting started
 
