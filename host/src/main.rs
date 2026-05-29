@@ -34,6 +34,7 @@ use axum::{
 use serde::Deserialize;
 
 use auth::{AuthError, Principal};
+use executors::Executor;
 use policy::{Policy, Visibility};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
@@ -45,7 +46,8 @@ const EXT_VERSION: &str = "0.1.0";
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 struct AppState {
-    exec: WasmtimeExecutor,
+    /// The execution backend, behind the `Executor` seam (G-1).
+    exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     jwt_secret: Option<Vec<u8>>,
     /// Idempotency-Key cache: "principal\0key" → cached successful result (F-3).
@@ -84,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(MemStore::new())
         }
     };
-    let exec = WasmtimeExecutor::new(store)?;
+    let exec: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store)?);
 
     // Auth: a configured HS256 secret enables bearer-JWT validation; otherwise
     // the host is anonymous-only (open), preserving the spike's behavior.

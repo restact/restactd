@@ -28,6 +28,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
+use crate::executors::Executor;
 use crate::policy::{Action, Policy, Visibility};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
@@ -844,5 +845,69 @@ impl WasmtimeExecutor {
         let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
         self.quotas.debit(&tenant, consumed);
         result
+    }
+}
+
+/// Adopt the `Executor` seam: the protocol layer holds `Arc<dyn Executor>`, so a
+/// process/microVM-isolated (ADR-0018) or cloud backend can replace the
+/// in-process implementation without touching the HTTP layer. Each method
+/// delegates to the inherent implementation above.
+impl Executor for WasmtimeExecutor {
+    #[allow(clippy::too_many_arguments)]
+    fn deploy(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        kind: VerbKind,
+        limits: Limits,
+        allowed_calls: HashSet<String>,
+        source_media_type: &str,
+        policy: Policy,
+        grant_compose: bool,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::deploy(
+            self, route, wasm, kind, limits, allowed_calls, source_media_type, policy, grant_compose,
+        )
+    }
+    fn invoke(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, InvokeError> {
+        WasmtimeExecutor::invoke(self, route, required, principal, input)
+    }
+    fn descriptors(&self) -> Vec<VerbInfo> {
+        WasmtimeExecutor::descriptors(self)
+    }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
+        WasmtimeExecutor::resolve_kind(self, route)
+    }
+    fn verb_policy(&self, route: &str) -> Option<Policy> {
+        WasmtimeExecutor::verb_policy(self, route)
+    }
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        WasmtimeExecutor::verb_code(self, route)
+    }
+    fn verb_info(&self, route: &str) -> Option<VerbInfo> {
+        WasmtimeExecutor::verb_info(self, route)
+    }
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        WasmtimeExecutor::replace_code(self, route, wasm)
+    }
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: Policy,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_policy(self, route, policy)
+    }
+    fn remove(&self, route: &str) -> bool {
+        WasmtimeExecutor::remove(self, route)
     }
 }
