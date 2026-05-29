@@ -1,0 +1,173 @@
+//! Persistence: a content-addressed blob store + a verb-deployment manifest.
+//!
+//! Two backends behind the `Store` trait (ADR-0016): `MemStore` (in-memory,
+//! ephemeral — the default, for tests and the spike) and `FsStore` (a
+//! content-addressed directory + a JSON manifest, durable across restarts).
+//! Component bytes are addressed by SHA-256, so identical modules are stored
+//! once.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Lowercase hex SHA-256 of `bytes` — the content-address key.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before it).
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A persisted verb deployment: provenance plus everything needed to rebuild
+/// the in-memory resolution index on restart. The component bytes live in the
+/// blob store, referenced by `sha256`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeploymentRecord {
+    pub route: String,
+    pub kind: String, // "function" | "action"
+    pub sha256: String,
+    pub fuel: u64,
+    pub memory_bytes: usize,
+    pub wall_clock_ms: u64,
+    #[serde(default)]
+    pub allowed_calls: Vec<String>,
+    #[serde(default = "default_media_type")]
+    pub source_media_type: String,
+    #[serde(default)]
+    pub created_at_unix: u64,
+}
+
+fn default_media_type() -> String {
+    "application/wasm".to_string()
+}
+
+/// Durable storage for verb components (content-addressed) and their deployment
+/// records. Implementations must be thread-safe.
+pub trait Store: Send + Sync {
+    /// Store component bytes under their content hash (write-once; idempotent).
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Fetch component bytes by content hash.
+    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>>;
+    /// Record (or replace) a verb deployment, keyed by route.
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
+    /// All deployment records (to rebuild the in-memory index on startup).
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>>;
+    /// Human label for logs.
+    fn label(&self) -> &'static str;
+}
+
+/// In-memory, ephemeral store (default). Nothing survives a restart.
+#[derive(Default)]
+pub struct MemStore {
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    deployments: Mutex<HashMap<String, DeploymentRecord>>,
+}
+
+impl MemStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Store for MemStore {
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        self.blobs.lock().unwrap().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.blobs.lock().unwrap().get(sha256).cloned())
+    }
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
+        self.deployments.lock().unwrap().insert(rec.route.clone(), rec.clone());
+        Ok(())
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        Ok(self.deployments.lock().unwrap().values().cloned().collect())
+    }
+    fn label(&self) -> &'static str {
+        "in-memory (ephemeral)"
+    }
+}
+
+/// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
+/// `deployments.json` manifest. Durable across restarts (ADR-0016).
+pub struct FsStore {
+    blobs_dir: PathBuf,
+    manifest_path: PathBuf,
+    manifest: Mutex<HashMap<String, DeploymentRecord>>,
+}
+
+impl FsStore {
+    /// Open (creating if needed) a store rooted at `root`, loading any existing
+    /// manifest.
+    pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let root = root.into();
+        let blobs_dir = root.join("blobs");
+        let manifest_path = root.join("deployments.json");
+        fs::create_dir_all(&blobs_dir)?;
+        let manifest = if manifest_path.exists() {
+            let data = fs::read(&manifest_path)?;
+            let recs: Vec<DeploymentRecord> = serde_json::from_slice(&data).unwrap_or_default();
+            recs.into_iter().map(|r| (r.route.clone(), r)).collect()
+        } else {
+            HashMap::new()
+        };
+        Ok(Self { blobs_dir, manifest_path, manifest: Mutex::new(manifest) })
+    }
+
+    fn blob_path(&self, sha256: &str) -> PathBuf {
+        self.blobs_dir.join(format!("{sha256}.wasm"))
+    }
+
+    fn write_manifest(&self, map: &HashMap<String, DeploymentRecord>) -> io::Result<()> {
+        let mut recs: Vec<&DeploymentRecord> = map.values().collect();
+        recs.sort_by(|a, b| a.route.cmp(&b.route));
+        let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
+        write_atomic(&self.manifest_path, &data)
+    }
+}
+
+impl Store for FsStore {
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.blob_path(sha256);
+        if path.exists() {
+            return Ok(()); // content-addressed: identical bytes, write once
+        }
+        write_atomic(&path, bytes)
+    }
+    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.blob_path(sha256)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
+        let mut map = self.manifest.lock().unwrap();
+        map.insert(rec.route.clone(), rec.clone());
+        self.write_manifest(&map)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        Ok(self.manifest.lock().unwrap().values().cloned().collect())
+    }
+    fn label(&self) -> &'static str {
+        "filesystem (durable)"
+    }
+}
+
+/// Write `bytes` to `path` atomically (temp file + rename).
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}

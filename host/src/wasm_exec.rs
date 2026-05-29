@@ -28,6 +28,7 @@ use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::store::{now_unix, sha256_hex, DeploymentRecord, Store as VerbStore};
 
 // Host-side bindings for the `plugin-compose` world (host/.. -> ../wit). The
 // reference host supports composition, so it binds the superset world (host +
@@ -99,6 +100,51 @@ impl VerbKind {
             VerbKind::Action => "POST",
         }
     }
+
+    /// The lower-case token used on the wire and in persisted records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerbKind::Function => "function",
+            VerbKind::Action => "action",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s == "function" {
+            VerbKind::Function
+        } else {
+            VerbKind::Action
+        }
+    }
+}
+
+/// Why a deploy was rejected. Mapped to HTTP by the management plane.
+#[derive(Debug)]
+pub enum DeployError {
+    /// The bytes are not a valid WebAssembly component.
+    InvalidComponent(String),
+    /// The component imports an interface outside the allow-list.
+    DisallowedImport(String),
+    /// The durable store could not persist the module or record.
+    Io(String),
+}
+
+impl std::fmt::Display for DeployError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
+            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
+            DeployError::Io(m) => write!(f, "store error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DeployError {}
+
+/// Result of a successful deploy.
+pub struct DeployInfo {
+    pub sha256: String,
+    pub imports: Vec<String>,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
@@ -391,13 +437,16 @@ fn invoke_core(
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
-/// linker, InstancePre cache, registry).
+/// linker, InstancePre cache, registry) and the durable store.
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
+    store: Arc<dyn VerbStore>,
 }
 
 impl WasmtimeExecutor {
-    pub fn new() -> Result<Self> {
+    /// Build the executor over `store`, rebuilding the in-memory verb index
+    /// from the store's persisted deployments (durable restart).
+    pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.epoch_interruption(true);
@@ -423,7 +472,61 @@ impl WasmtimeExecutor {
             registry: Arc::new(Registry::new()),
             tick_ms,
         };
-        Ok(Self { ctx })
+        let exec = Self { ctx, store };
+        exec.load_from_store();
+        Ok(exec)
+    }
+
+    /// Rebuild the in-memory resolution index from the durable store.
+    fn load_from_store(&self) {
+        let recs = match self.store.deployments() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("warning: could not read deployments from store: {e}");
+                return;
+            }
+        };
+        let mut loaded = 0;
+        for rec in &recs {
+            match self.store.get_blob(&rec.sha256) {
+                Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
+                    Ok(()) => loaded += 1,
+                    Err(e) => eprintln!("warning: skip '{}': {e:?}", rec.route),
+                },
+                Ok(None) => eprintln!("warning: blob {} missing for '{}'", rec.sha256, rec.route),
+                Err(e) => eprintln!("warning: blob read failed for '{}': {e}", rec.route),
+            }
+        }
+        if loaded > 0 {
+            println!("restored {loaded} verb(s) from {}", self.store.label());
+        }
+    }
+
+    /// Compile stored bytes and insert into the in-memory index (no store write).
+    fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
+        let component =
+            self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+        let imports = self.import_names(&component);
+        let limits = Limits {
+            fuel: rec.fuel,
+            memory_bytes: rec.memory_bytes,
+            wall_clock_ms: rec.wall_clock_ms,
+        };
+        let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
+        let (object_path, verb) = split_route(&rec.route);
+        self.ctx.registry.insert(
+            object_path,
+            verb,
+            DeployedVerb {
+                component,
+                sha256: rec.sha256.clone(),
+                kind: VerbKind::from_str(&rec.kind),
+                limits,
+                imports,
+                allowed_calls,
+            },
+        );
+        Ok(())
     }
 
     /// Compile (and validate) component bytes — the AOT step run once at upload.
@@ -440,24 +543,61 @@ impl WasmtimeExecutor {
             .collect()
     }
 
-    /// Register a deployed verb under its route id (e.g. `docs/{id}:wordCount`).
+    /// Deploy a verb from its component `wasm` bytes under route id `route`
+    /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
+    /// allow-list, persist (content-addressed blob + record), and index it.
     #[allow(clippy::too_many_arguments)]
     pub fn deploy(
         &self,
         route: &str,
-        component: Component,
-        sha256: String,
+        wasm: &[u8],
         kind: VerbKind,
         limits: Limits,
         allowed_calls: HashSet<String>,
-    ) {
+        source_media_type: &str,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        // Validate + introspect.
+        let component =
+            self.compile(wasm).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
         let imports = self.import_names(&component);
+        // Deny-by-default import allow-list.
+        if let Err(bad) = check_imports(&imports) {
+            return Err(DeployError::DisallowedImport(bad));
+        }
+        let sha256 = sha256_hex(wasm);
+
+        // Persist: content-addressed blob + deployment record.
+        let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
+        calls.sort();
+        let rec = DeploymentRecord {
+            route: route.to_string(),
+            kind: kind.as_str().to_string(),
+            sha256: sha256.clone(),
+            fuel: limits.fuel,
+            memory_bytes: limits.memory_bytes,
+            wall_clock_ms: limits.wall_clock_ms,
+            allowed_calls: calls,
+            source_media_type: source_media_type.to_string(),
+            created_at_unix: now_unix(),
+        };
+        self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+
+        // Index in memory.
         let (object_path, verb) = split_route(route);
         self.ctx.registry.insert(
             object_path,
             verb,
-            DeployedVerb { component, sha256, kind, limits, imports, allowed_calls },
+            DeployedVerb {
+                component,
+                sha256: sha256.clone(),
+                kind,
+                limits,
+                imports: imports.clone(),
+                allowed_calls,
+            },
         );
+        Ok(DeployInfo { sha256, imports })
     }
 
     /// Verb descriptors for the discovery document.

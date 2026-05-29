@@ -1,7 +1,8 @@
-//! REST/ACT reference host — Phase 1 spike (milestone C).
+//! REST/ACT reference host.
 //!
 //! Management plane:  `POST /v1/modules?verb=<id>&calls=<a,b>` — validate,
-//! import-allow-list, content-address, and register an uploaded component.
+//! import-allow-list, content-address, persist, and register an uploaded
+//! component (the durable store is selected by `RESTACT_DATA_DIR`; ADR-0016).
 //! Invocation plane:  `GET /v1/<path>:<function>` or `POST /v1/<path>:<action>`
 //! — resolve the verb up the path hierarchy (with `{id}` patterns), enforce the
 //! function/action method taxonomy, and run it under its limits, including
@@ -9,6 +10,7 @@
 
 mod executors;
 mod registry;
+mod store;
 mod wasm_exec;
 
 use std::collections::HashSet;
@@ -23,10 +25,10 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use registry::VerbInfo;
-use wasm_exec::{check_imports, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+use store::{FsStore, MemStore, Store};
+use wasm_exec::{DeployError, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 
 /// Version of the x-restact extension this host targets.
 const EXT_VERSION: &str = "0.1.0";
@@ -39,7 +41,25 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let exec = WasmtimeExecutor::new()?;
+    // Store backend: RESTACT_DATA_DIR set → durable filesystem store; else
+    // in-memory (ephemeral). See ADR-0016.
+    let store: Arc<dyn Store> = match std::env::var("RESTACT_DATA_DIR") {
+        Ok(dir) if !dir.is_empty() => match FsStore::open(&dir) {
+            Ok(s) => {
+                println!("store: filesystem (durable) at {dir}");
+                Arc::new(s)
+            }
+            Err(e) => {
+                eprintln!("warning: cannot open RESTACT_DATA_DIR={dir}: {e}; using in-memory");
+                Arc::new(MemStore::new())
+            }
+        },
+        _ => {
+            println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
+            Arc::new(MemStore::new())
+        }
+    };
+    let exec = WasmtimeExecutor::new(store)?;
     let state = Arc::new(AppState { exec });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -69,32 +89,26 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
-    let component = state.exec.compile(&bytes)?;
-    let sha = sha256_hex(&bytes);
+    // Deploy is idempotent (content-addressed + write-through), so re-running
+    // bootstrap over a durable store just refreshes the same records.
     state.exec.deploy(
         "demo:run",
-        component.clone(),
-        sha.clone(),
+        &bytes,
         VerbKind::Action,
         Limits::default(),
         HashSet::from(["demo:other".to_string()]),
-    );
+        "application/wasm",
+    )?;
     state.exec.deploy(
         "demo:other",
-        component,
-        sha,
+        &bytes,
         VerbKind::Action,
         Limits::default(),
         HashSet::new(),
-    );
+        "application/wasm",
+    )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
 }
@@ -129,13 +143,6 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
     }))
 }
 
-fn kind_str(k: VerbKind) -> &'static str {
-    match k {
-        VerbKind::Function => "function",
-        VerbKind::Action => "action",
-    }
-}
-
 /// Render a verb's capability/resource envelope as an x-restact `capabilities`.
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
     serde_json::json!({
@@ -167,13 +174,13 @@ fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = state.exec.resolve_kind(c).map(kind_str).unwrap_or("action");
+            let kind = state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action");
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
     serde_json::json!({
         "name": vi.name,
-        "kind": kind_str(vi.kind),
+        "kind": vi.kind.as_str(),
         "binding": vi.binding.as_str(),
         "capabilities": capabilities_json(world, &interfaces, &vi.limits),
         "callGraph": call_graph,
@@ -218,30 +225,6 @@ async fn upload_module(
     }
     let bytes = body.to_vec();
 
-    let component = match state.exec.compile(&bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-component",
-                format!("not a valid WebAssembly component: {e}"),
-                &p.verb,
-            )
-        }
-    };
-
-    // Deny-by-default import allow-list.
-    let imports = state.exec.import_names(&component);
-    if let Err(bad) = check_imports(&imports) {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "disallowed-import",
-            format!("module imports forbidden interface '{bad}'"),
-            &p.verb,
-        );
-    }
-
-    let sha = sha256_hex(&bytes);
     let d = Limits::default();
     let limits = Limits {
         fuel: p.fuel.unwrap_or(d.fuel),
@@ -256,14 +239,39 @@ async fn upload_module(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-
     let kind = parse_kind(p.kind.as_deref());
-    state.exec.deploy(&p.verb, component, sha.clone(), kind, limits, allowed_calls);
 
-    json_response(
-        StatusCode::CREATED,
-        serde_json::json!({ "verb": p.verb, "kind": format!("{kind:?}"), "sha256": sha, "imports": imports }),
-    )
+    // The executor runs the whole deploy pipeline: validate → import allow-list
+    // → persist (content-addressed) → index.
+    match state.exec.deploy(&p.verb, &bytes, kind, limits, allowed_calls, "application/wasm") {
+        Ok(info) => json_response(
+            StatusCode::CREATED,
+            serde_json::json!({
+                "verb": p.verb,
+                "kind": kind.as_str(),
+                "sha256": info.sha256,
+                "imports": info.imports,
+            }),
+        ),
+        Err(DeployError::InvalidComponent(e)) => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-component",
+            format!("not a valid WebAssembly component: {e}"),
+            &p.verb,
+        ),
+        Err(DeployError::DisallowedImport(bad)) => problem(
+            StatusCode::FORBIDDEN,
+            "disallowed-import",
+            format!("module imports forbidden interface '{bad}'"),
+            &p.verb,
+        ),
+        Err(DeployError::Io(e)) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store-error",
+            format!("could not persist module: {e}"),
+            &p.verb,
+        ),
+    }
 }
 
 /// Invocation plane. `path` is everything after `/v1/`, e.g. `docs/1:wordCount`.

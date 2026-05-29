@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Phase 4 Milestone C — durable-store persistence test (ADR-0016).
+#
+# Verifies an uploaded verb and its content-addressed module survive a host
+# RESTART when RESTACT_DATA_DIR points at a filesystem store: upload to a first
+# host, stop it, start a second host over the same data dir, and confirm the
+# verb is invocable WITHOUT being re-uploaded.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-persist.XXXXXX")"
+LOG="${TMPDIR:-/tmp}/restact-persist.log"
+PASS=0
+FAIL=0
+HOST=
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+trap cleanup EXIT
+
+start_host() {
+  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  return 1
+}
+stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
+
+B=localhost:8080
+
+say "Building host + demo"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+
+say "First host — upload persist:echo (data dir = $DATA)"
+start_host || { echo "host did not start; see $LOG"; exit 2; }
+code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=persist:echo")
+[ "$code" = "201" ] && ok "uploaded persist:echo (201)" || bad "upload failed (HTTP $code)"
+got=$(curl -gs -X POST --data-binary 'echo durable' "$B/v1/persist:echo")
+[ "$got" = "durable" ] && ok "invoke before restart -> '$got'" || bad "invoke before restart -> '$got'"
+stop_host
+
+say "On-disk content-addressed store"
+ls "$DATA"/blobs/*.wasm >/dev/null 2>&1 && ok "blob written under $DATA/blobs" || bad "no blob on disk"
+grep -q 'persist:echo' "$DATA/deployments.json" 2>/dev/null && ok "manifest records persist:echo" || bad "manifest missing persist:echo"
+
+say "Second host (restart, same data dir) — verb restored WITHOUT re-upload"
+start_host || { echo "host did not restart; see $LOG"; exit 2; }
+got=$(curl -gs -X POST --data-binary 'echo survived' "$B/v1/persist:echo")
+[ "$got" = "survived" ] && ok "invoke after restart -> '$got' (restored from store)" || bad "invoke after restart -> '$got'"
+curl -gs "$B/.well-known/restact" | grep -q 'persist:echo' && ok "discovery lists restored verb" || bad "discovery missing restored verb"
+stop_host
+
+echo
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
