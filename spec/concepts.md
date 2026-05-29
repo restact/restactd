@@ -2,178 +2,309 @@
 
 This document is the canonical, implementation-facing description of the REST/ACT protocol's
 ideas. The normative wire format lives in the Internet-Draft (`spec/draft-*.md`); this file
-explains *why* the protocol is shaped the way it is. Decisions marked **[locked]** have an ADR
-in [`spec/decisions/`](decisions/).
+explains *why* the protocol is shaped the way it is. Decisions marked **[ADR-NNNN]** have a
+record in [`spec/decisions/`](decisions/).
+
+> **Design north star.** A *small normative grammar* + *layered conventions*. The core protocol
+> is tiny and stable; everything rich (a world API, an authorization vocabulary, extra languages,
+> cloud executors) is a layered convention an implementation MAY adopt. A boring business API
+> uses a thin slice; a LambdaMOO/Second-Life-grade user-built world uses the whole thing — and
+> they are the *same protocol*. Designing for the grand case is what makes the simple cases fall
+> out for free.
 
 ---
 
-## 1. The core idea: verbs for nouns
+## 1. The core idea: objects, with data and verbs
 
-REST models a system as **resources** (nouns) manipulated through a uniform interface.
-REST/ACT adds **verbs** — units of *functionality* that run on the server — without abandoning
-that uniform interface. A verb is uploaded as a sandboxed WebAssembly component and invoked
-over ordinary HTTP.
+REST models a system as **resources** (nouns) manipulated through a uniform interface. REST/ACT
+treats each resource as an **object** that has both **data** (its representation) and **verbs**
+(units of functionality that run on the server), and lets clients upload and invoke those verbs
+over ordinary HTTP. A verb is to a noun what a method is to an object.
 
-REST/ACT is deliberately honest about where it sits: it operates at **Richardson Maturity
-Level 2** (resources + correct HTTP verbs + status codes) and *extends* the uniform interface
-with action semantics. This is an intentional, principled departure from "pure" REST, modeled
-on prior art that solved the same problem (OData Actions/Functions, Google AIP-136 custom
-methods).
+This is deliberately the LambdaMOO object model expressed in REST terms **[ADR-0005]**:
 
-## 2. Two planes over one HTTP surface
+| LambdaMOO | REST/ACT |
+|---|---|
+| object | a resource at a path — `/animals/dogs/fido` |
+| properties (data) | the resource's representation (`GET /animals/dogs/fido`) |
+| verbs (code) | verbs addressed off the object — `/animals/dogs/fido:noise` |
+| parent / inheritance | the path hierarchy: `fido`'s parents are `dogs`, `animals`, `/` |
+| `obj:verb` call searching up the parent chain | invocation resolves up the path |
+| owner + r/w/x flags | owner + an authorization policy per object/verb |
 
-1. **Invocation plane** — *call a verb.*
-2. **Management plane** — *register / upload / version / inspect / delete* the verb components
-   and their declared capabilities and limits.
+REST/ACT operates at **Richardson Maturity Level 2** and *extends* the uniform interface with
+action and inheritance semantics — an intentional, principled departure from "pure" REST,
+modeled on OData Actions/Functions and Google AIP-136.
 
-Both planes are ordinary HTTP against the same origin.
+## 2. Everything is an object — including verbs
 
-## 3. The verb taxonomy (from OData)
+The system has one organizing structure — a tree of objects — addressed by path:
+
+- An **object** (`/animals/dogs/fido`) has **data** (its representation) and **verbs**.
+- The **path hierarchy is the inheritance chain.** `fido` inherits verbs (and, by convention,
+  properties) from `dogs`, then `animals`, then the root.
+- **A verb is itself an object** with its own properties. `/fido:noise` is the verb; its
+  properties live at `/fido:noise/<property>`. This is the same relationship data has to a
+  noun, applied to verbs **[ADR-0006]**.
+
+So there are exactly three addressing forms, and the grammar the spec defines normatively is
+tiny:
+
+```
+/obj                  the object's data (the noun)
+/obj:verb             the verb (bare form = invoke)
+/obj:verb/<property>  a property of the verb
+```
+
+## 3. Verb taxonomy (from OData)
 
 | | Pure (no side effects) | Side-effecting |
 |---|---|---|
 | **Name** | **Function** | **Action** |
-| **HTTP method** | `GET` | `POST` |
-| **Cacheable** | Yes (and CDN/edge-cacheable) | No |
-| **Params** | path / query | request body |
-| **Composable** | freely | only when explicitly declared + authorized |
+| **Invoked with** | `GET /obj:verb` (safe, cacheable) | `POST /obj:verb` |
+| **Composable / chainable** | freely | only when explicitly declared + authorized |
 
-- **Bound** verbs attach to a resource or collection: `POST /v1/docs/123:summarize`,
-  `GET /v1/docs:search?q=…`.
-- **Unbound** verbs are service-level: `POST /v1:bulkImport`.
+- **Bound** verbs attach to an object/collection: `POST /docs/123:summarize`.
+- **Unbound** verbs are service-level: `POST /:bulkImport`.
 
-## 4. URL convention — AIP-136 colon separator **[locked]**
+## 4. Addressing **[ADR-0001, ADR-0006]**
 
-The verb is encoded after a `:` separator on the final path segment:
-
+### Object data (the noun)
 ```
-POST /v1/orders/42:cancel          # bound action
-GET  /v1/docs/123:wordCount        # bound function (safe, cacheable)
-POST /v1:bulkImport                # unbound action
+GET|PUT|POST|PATCH|DELETE /animals/dogs/fido     → CRUD the object's data
 ```
 
-The `:` cleanly separates the REST *noun* (resource path) from the ACT *verb*, avoids the
-"is `archive` a sub-resource or an action?" ambiguity of `/actions/archive`, and lets the HTTP
-method carry safe/idempotent semantics. See [ADR-0001](decisions/0001-url-verb-convention.md).
+### Invocation (the bare verb)
+`:verb` keeps the AIP-136 colon convention; the HTTP method follows the taxonomy:
+```
+POST /animals/dogs/fido:noise     → run an action (side effects)
+GET  /animals/dogs/fido:noise     → run a pure function (cacheable)
+```
+Invocation **resolves up the inheritance chain**: `:noise` on `fido` searches `fido`, then
+`dogs`, then `animals`, then `/`, and runs the first match — **bound to `fido`** (`this` = fido).
 
-Verb names are `camelCase`, must not be standard CRUD words, and must not contain prepositions
-(AIP-136 conventions).
+### Verb properties (the program itself, and more)
+A verb is an object, so its facets are addressed as properties and operated on with ordinary
+HTTP methods:
+```
+GET    /animals/dogs/fido:noise/code     → read the code (Accept negotiates representation)
+PUT    /animals/dogs/fido:noise/code     → upload/replace the code (Content-Type = language)
+DELETE /animals/dogs/fido:noise/code     → remove it
+GET|PUT /animals/dogs/fido:noise/policy  → the authorization policy
+GET    /animals/dogs/fido:noise/meta     → owner, limits, signature, declared caps + call-graph
+```
+
+**`code` / `policy` / `meta` are RECOMMENDED conventional property names, not requirements.** An
+implementation MAY expose none, some, all, or additional verb properties, and MAY restrict the
+methods per property (e.g. accept `PUT …/code` but never serve `GET …/code`). Reserved
+well-known names are registered (a *Specification Required* registry); user-defined verb
+properties are allowed but MUST NOT shadow reserved names. Clients learn what a host supports
+via `OPTIONS /obj:verb` (and `OPTIONS /obj:verb/<prop>`) and the discovery manifest — they never
+guess. Each property is governed by the verb's policy (`read-code`, `write-code`, … actions).
+
+Writing follows the prototype/inheritance model: `PUT /fido:noise/code` defines `noise` *on
+fido* (an override); `GET /fido:noise/code` returns the *effective* code (resolving up) with a
+header naming where it is defined.
+
+### The grammar is recursive
+`:verb` and `/<property>` **compose** with no new syntax — a verb is an object, its properties
+are objects, and so on. One parse rule (`segment = name? (":" verb)?`, applied left-to-right)
+generates the whole space:
+
+```
+/fido:bark/code:compile     invoke `compile` on bark's code
+/fido:bark/code:validate    validate the code before activating it
+/fido:bark/policy:build     author the policy via a `build` verb
+/fido:bark/meta:seal        mark the verb final / non-overridable
+```
+
+These deeper forms are **optional conventions** a host MAY support and advertise; the core only
+defines the recursive grammar. Simple cases never go past `/obj:verb`.
+
+### Relationship to Google AIP-136
+The `:verb` convention is adopted **verbatim from Google AIP-136** (custom methods): the colon,
+camelCase verb names, the ban on standard-CRUD verb names and prepositions, and GET-for-pure /
+POST-for-side-effecting. REST/ACT **extends** it: AIP-136 only ever places a colon-verb at the
+*end* of a path and is silent on what follows, whereas REST/ACT treats the verb as a traversable
+object. This is a non-conflicting superset — **any AIP-136-compliant endpoint is already a valid
+REST/ACT endpoint.** See §13.
 
 ## 5. Cross-cutting protocol semantics
 
-- **Errors:** RFC 9457 *Problem Details* (`application/problem+json`) with `restact`-namespaced
-  extension members (`restact_code`, `restact_verb`).
-- **Idempotency:** the `Idempotency-Key` header (per the IETF HTTPAPI draft) makes `POST`
-  actions safe to retry; the server caches the result for a bounded window.
-- **Async:** long-running invocations return `202 Accepted` + `Location: /v1/operations/{id}`;
-  clients poll the operation resource; `DELETE` cancels.
-- **Discovery:** an OpenAPI 3.1 document using the `x-restact-*` extension, plus a
-  `/.well-known/restact` manifest listing each verb's kind, limits, declared capabilities,
-  **and the other verbs it may call**.
-- **Status codes (reuse standard HTTP):** `200/202` success · `400` bad input · `402/429`
-  quota / rate · `403` capability denied · `408` (or a defined code) timeout (fuel/epoch
-  exhaustion) · `409` idempotency conflict · `413` oversized module/input · `508` (or a defined
-  code) composition cycle / depth-limit.
+- **Errors:** RFC 9457 *Problem Details* (`application/problem+json`) with `restact_code` /
+  `restact_verb` extension members.
+- **Idempotency:** the `Idempotency-Key` header for retry-safe `POST` actions.
+- **Async:** long-running invocations return `202 Accepted` + `Location: /operations/{id}`;
+  clients poll; `DELETE` cancels.
+- **Discovery:** `OPTIONS` for per-resource capabilities (methods, verb properties, accepted
+  source languages), plus a `/.well-known/restact` manifest of verbs, kinds, limits, declared
+  capabilities, and the declared call graph.
+- **Status codes:** reuse standard HTTP — `200/202` success · `400` bad input · `401/403`
+  authn/authz · `402/429` quota / rate / budget · `404` no such verb/property · `408` timeout ·
+  `409` idempotency conflict · `412` precondition (etag) failed · `413` oversized module/input ·
+  `415` unsupported source language · `508` composition cycle / depth.
 
-## 6. Execution & capability model **[locked: Rust + Wasmtime]**
+## 6. Execution & capability model **[ADR-0002]**
 
-Every verb is a **WASI 0.2 Component Model** component (`wasm32-wasip2`). Its **WIT world**
-([`wit/world.wit`](../wit/world.wit)) declares precisely which host functions and WASI
-interfaces it may import. *Anything not imported is unreachable* — deny-by-default, no ambient
-authority. There is no `wasi:filesystem` and no `wasi:sockets` by default.
+Every verb executes as a **WASI 0.2 Component Model** component (`wasm32-wasip2`). Its **WIT
+world** declares exactly which host interfaces it imports — *deny-by-default, no ambient
+authority*. Capabilities are **layered interfaces** an implementation grants per policy
+**[ADR-0009]**:
 
-Reference runtime: **Wasmtime** (Cranelift, not Winch). Resource control:
+- **minimal** — `log` only (most business verbs).
+- **world** — the object-graph API for environment-grade use: read/write `this`'s data, read up
+  the parent chain, list children, and `invoke` sibling/child/parent verbs.
+- **domain-specific** — additional host interfaces (key-value, allow-listed egress, …).
 
-- **Time:** epoch interruption (`Config::epoch_interruption`) as the primary wall-clock budget,
-  driven by a background ticker; optional fuel (`consume_fuel`) as a *second*, deterministic
-  CPU budget — never the sole limiter (metering-evasion risk).
-- **Memory:** `ResourceLimiter` / `StoreLimitsBuilder` per-`Store` cap; bounded stack;
-  `async_stack_zeroing`; **default** `memory_guard_size` / `memory_reservation` (non-default
-  values caused the pooling-allocator data-leak CVEs).
-- **Cold start:** AOT `precompile_module()` at upload → content-addressed `.cwasm`; on invoke,
-  `Module::deserialize()` + cached `InstancePre::instantiate()` + pooling allocator + COW.
-- **Safety:** `Module::deserialize` is `unsafe`; only the server ever produces `.cwasm`, keyed
-  and verified by SHA-256. Client bytes are never deserialized as precompiled code.
+A verb that doesn't import an interface provably cannot reach it. Reference runtime: **Wasmtime**
+(Cranelift). Resource control: **epoch interruption** (wall-clock) + optional **fuel**
+(deterministic CPU) + **`ResourceLimiter`** (memory); AOT-compile at upload, content-addressed,
+reused per invocation. See [`spike-findings.md`](spike-findings.md) for verified behavior and
+recommended default limits.
 
-See [ADR-0002](decisions/0002-rust-wasmtime-reference-impl.md).
+## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 
-## 7. Trust & authority **[locked: untrusted uploads from day one]**
+**Authentication** uses standard OAuth 2.0 / OIDC bearer tokens (RFC 6749/6750) carrying a
+principal and (optionally) scopes/claims.
 
-Uploaded code is assumed hostile. See [ADR-0003](decisions/0003-untrusted-upload-trust-model.md).
-The **three-party authority model** governs the flagship "your code runs when others interact
-with you" case:
+**Authorization** is a single canonical **policy model**, expressive enough for any case, that
+binds directly to the JWT:
 
-- **Platform authority** — the server's own credentials. *Never* handed to a verb.
-- **Owner authority (A)** — attenuated, revocable handles to *A's own* data, fixed as a ceiling
-  when A uploads/configures the verb. You cannot delegate authority you do not have.
-- **Visitor context (B)** — an *immutable, stripped, read-only* event object
-  (`{ opaque_visitor_token, interaction_type, timestamp }`). Never B's session, credentials, or
-  private data; never the ability to act as B.
+```yaml
+# canonical: an ordered rule list
+policy:
+  - { effect: allow, subjects: [owner],                      actions: [read, write, execute, manage] }
+  - { effect: allow, subjects: [public],                     actions: [read, execute] }
+  - { effect: allow, subjects: ["scope:act.write"],          actions: [write] }
+  - { effect: allow, subjects: ["claim:org=acme", "role:editor"], actions: [write] }
+  - { effect: deny,  subjects: ["sub:mallory"],              actions: [execute] }
+```
+Subject matchers: `owner`, `public`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<oauth-scope>`,
+`claim:<k>=<v>`. Actions map from operations: `read`(-data/-code), `write`, `execute`, `manage`.
 
-The per-invocation capability set = intersection(A's authorized set, minimum-for-this-event,
-B's privacy settings), computed by the host. **Cost is always charged to A's quota.**
+A compact **MOO-style profile** is a *bidirectional projection* of the canonical model:
+```yaml
+owner: alice
+read: public
+execute: public
+write: owner          # expands to canonical rules with a defined, exact mapping
+```
+- *simple → canonical*: always (pure expansion). A host MAY accept the profile on the wire and
+  store canonical.
+- *canonical → simple*: offered only when the policy matches the recognized simple shape;
+  otherwise the host shows "advanced policy."
 
-Defense in depth (full version in Phase 4): upload validation + import allow-listing + static
-scan + Sigstore signing + content addressing; per-tenant OS-process isolation; per-tenant
-quotas with fail-closed circuit breakers and billing caps; egress proxy (SSRF defense). The
-spec's Security Considerations names the honestly-unsolved problems (in-process Spectre, JIT/AOT
-compiler bugs in the TCB, metering calibration, undetectable malicious AI-generated code,
-memory-unsafe guest languages, cross-user authority confusion).
+So the spec is full-ACL underneath, but a host that wants LambdaMOO simplicity can present (and
+even restrict itself to) the simple knobs and translate. The v1 reference implementation MAY
+support only the simple subset; the spec still defines the full model.
 
-## 8. Composition — one verb calling another
+**Execution identity: runs-as-caller (v1).** A verb runs with the **caller's principal**. The
+invariant:
 
-Verbs become a programmable substrate when they can call each other. REST/ACT v1 uses
-**dynamic, host-mediated composition** (each verb keeps its own isolated `Store`); static
-build-time linking via `wac` is reserved for *trusted, same-author* verbs because it erases the
-isolation boundary.
+> A verb's effective authority = **caller's permissions ∩ the verb's declared capabilities ∩ the
+> target's policy.** A verb can never do anything the caller couldn't do directly, nor anything
+> it didn't declare.
 
-Rules (host-enforced):
+Cost is charged to the caller. `runs-as-owner` (set-uid, LambdaMOO-style) is **deferred** — it
+is the confused-deputy footgun and will be a future, explicitly-gated feature.
 
-1. **Declared, deny-by-default call graph.** A verb must declare every other verb it may call
-   (via the gated `rest-act:compose/invoke` import). Calling an undeclared verb is refused
-   *before execution*. The edge set is statically auditable.
-2. **Authority attenuates, never escalates.** Callee B is instantiated with the *intersection*
-   of A's granted capabilities and B's declared imports. B never gets more than A holds.
-3. **One shared budget for the whole call tree.** A request carries a single fuel + wall-clock
-   + egress budget; every sub-invocation debits the *same pool* (it does **not** get a fresh
-   budget per hop). A child receives `min(parent_remaining × fraction, verb_declared_max)`.
-   This is the primary denial-of-wallet defense for chains.
-4. **Limits:** max depth (~8), max fan-out per invocation (~16), host-side cycle detection.
-5. **Side-effect rule (OData):** functions compose/chain freely (results may be memoized);
-   actions cannot be chained from within another verb without an explicit grant.
-6. **Data passing:** by value via the Canonical ABI; large payloads (> ~64 KB) via a
-   host-provided blob handle (no shared memory). WASI 0.3 `stream<T>`/`future<T>` later.
-7. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is
-   recursive) — the "verb calls a verb on a remote MCP service" / federation case. The same
-   authority + budget rules apply at each server boundary.
+**The social-media case** ("your code runs when others interact with you") is protected, under
+runs-as-caller, by three things rather than an owner-authority ceiling: (a) the platform invokes
+an interaction-triggered verb as a **constrained interaction-principal**, not the visitor's full
+token; (b) capability attenuation (the verb only gets what it declared); (c) the caller-permission
+ceiling. The visitor's data and identity are never handed to the profile owner's code.
 
-## 9. Executor abstraction & cloud portability
+## 8. Composition — one verb calling another **[ADR (composition, see concepts §8 in plan)]**
 
-The host does not hard-wire in-process Wasmtime. An **`Executor`** seam
-([`host/src/executors.rs`](../host/src/executors.rs)) lets the *same* component run in-process
-or be delegated to a cloud sandbox. **The spec stays executor-agnostic**; a verb's declared
-limits are normative regardless of backend, and the runtime maps them onto each backend's
-native knobs *at deploy time*, not per request.
+A verb may call another via the `world` interface's `invoke` (by path, resolving up the tree).
+Host-mediated, deny-by-default:
 
-| Tier | Executor | Isolation |
+1. **Declared call graph** — a verb declares every verb it may call; undeclared edges are refused
+   before execution; the graph is statically auditable.
+2. **Authority attenuates, never escalates** — the callee runs with a subset of the caller's
+   authority (consistent with runs-as-caller).
+3. **One shared budget for the whole call tree** — sub-invocations debit a single pool (the
+   primary denial-of-wallet defense for chains).
+4. **Limits** — max depth, max fan-out, host-side cycle detection.
+5. **Side-effect rule (OData)** — functions chain freely; actions chain only when declared.
+6. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is recursive)
+   — the "verb calls a verb on a remote MCP service" / federation case.
+
+## 9. Language-agnostic verbs **[ADR-0010]**
+
+WASM is the execution substrate, but authors aren't limited to it. The upload **`Content-Type`
+declares the source language**; the host decides how to store and run it:
+
+- `application/wasm` → run directly.
+- `text/javascript` → compile to WASM via Javy/QuickJS (or a JS-in-WASM sandbox) at upload.
+- `text/x-python`, `text/x-moocode`, … → transpile, if the host has a toolchain.
+
+The host stores **both** the original source *and* the compiled WASM (content-addressed);
+`GET …:verb/code` honors `Accept` to return either. The executable WASM always passes the import
+allow-list + limits. Discovery advertises which source languages a host accepts (`415` otherwise).
+This is what makes JavaScript upload — and an eventual **LambdaMOO-core transpiler** — possible
+without touching the core protocol.
+
+## 10. Executor abstraction & cloud portability
+
+The host does not hard-wire in-process Wasmtime. An **`Executor`** seam lets the *same* component
+run in-process or be delegated to a cloud sandbox (Cloudflare Workers for Platforms, AWS Lambda
+tenant-isolation, GCP Cloud Run, Azure Hyperlight-Wasm). The spec stays executor-agnostic: a
+verb's declared limits are normative regardless of backend, mapped onto each backend's knobs at
+deploy time. Pure functions (`GET`) are cacheable/edge-deployable. **Write a verb once; run it on
+any compliant REST/ACT server, on any cloud.**
+
+## 11. The layered spec (how it stays simple)
+
+| Layer | Normative strength | Examples |
 |---|---|---|
-| v1 | In-process Wasmtime (reference) | software sandbox (+ microVM-wrap the host for OS isolation) |
-| v1 | Cloudflare Workers for Platforms / Dynamic Workers | V8 isolate + MPK/Spectre hardening (transpile via `jco` until native components) |
-| v1.x | AWS Lambda (custom Wasmtime runtime + tenant-isolation mode) | Firecracker microVM + per-tenant envs |
-| v1.x | GCP Cloud Run (containerized Wasmtime) | gVisor / microVM, scale-to-zero |
-| future | Azure Hyperlight-Wasm | hypervisor microVM, native WASI 0.2, ~1–2 ms start |
+| **Core grammar** | MUST | `/obj`, `/obj:verb`, `/obj:verb/<prop>`; invocation + inheritance resolution; runs-as-caller; capability deny-by-default; limits exist; Problem Details errors |
+| **Conventions** | SHOULD / registry | well-known verb properties (`code`/`policy`/`meta`); the MOO permission profile; the verb taxonomy |
+| **Capability interfaces** | MAY (layered WIT) | `log` → `world` (object graph) → domain-specific |
+| **Auth profile** | MAY / SHOULD | canonical policy + OAuth/OIDC binding; runs-as-owner (future) |
+| **Languages & executors** | MAY | JS/other source via MIME; cloud executor backends |
 
-Denial-of-wallet is *sharper* on autoscaling serverless, so quotas + circuit breakers are
-enforced **before** dispatch to any metered backend, and the backend's hard concurrency cap is
-always set. Because pure functions are `GET` and cacheable, they can be edge-deployed +
-CDN-cached.
+## 12. Sequencing **[ADR-0004]**
 
-**The portability pitch:** write a verb once as a `wasm32-wasip2` component + WIT world; run it
-on any compliant REST/ACT server, on any cloud.
+Spike → spec → implementation. The Phase 1 spike is complete (see `spike-findings.md`); the
+Internet-Draft (Phase 2) is written against it.
 
-## 10. Sequencing **[locked: spike → spec → implementation]**
+## 13. Alignment with Google AIP & JSON:API **[ADR-0011]**
 
-The reference order is a security-aware tracer-bullet **spike** first (to de-risk the spec
-against hostile input), then the Internet-Draft written against what the spike proved, then the
-OpenAPI extension, then the hardened implementation, conformance suite, and site. See
-[ADR-0004](decisions/0004-spike-first-sequencing.md).
+REST/ACT is positioned as a **compatible extension of the Google API Design Guide (AIP)** — it
+inherits a large, battle-tested body of convention rather than reinventing it.
+
+**Inherited from AIP (the object-data plane):**
+- Resource naming + collection/resource alternation (AIP-122); standard methods Get/List/Create/
+  Update/Delete → HTTP GET/POST/PATCH/DELETE (AIP-131–135).
+- Custom-method colon syntax + verb naming + GET/POST rules (AIP-136) — see §4.
+- **Partial update/read** via field masks: `update_mask` on PATCH (`*` = full replace), `read_mask`
+  on GET (AIP-161).
+- **Pagination**: `page_size` / `page_token` / `next_page_token` (AIP-158).
+- **Filtering / ordering**: `filter` (AIP-160 grammar) and `order_by` (AIP-132).
+- **Operations**: the async `202 → /operations/{id}` resource carries AIP-151 fields (`done`,
+  `result`, `error`, `metadata`).
+
+**Adapted to be HTTP-native** (AIP puts these in the body because gRPC lacks headers; REST/ACT
+uses real HTTP):
+- **Concurrency**: `ETag` + `If-Match` / `If-None-Match` (RFC 7232), `412` on mismatch — not an
+  in-body etag field.
+- **HATEOAS**: `Link` headers (RFC 8288) and/or a `$links` object; full relationships in the
+  optional JSON:API representation.
+
+**Errors**: RFC 9457 Problem Details remains the format; for multi-field validation we add an
+`errors` array extension whose entries carry JSON:API-style `source.pointer` / `source.parameter`.
+AIP-193's gRPC `Status` is *not* adopted (a `restact_grpc_code` extension documents the mapping).
+
+**Representations**: native = plain JSON keyed by the path (identity is the URL). **JSON:API**
+(`application/vnd.api+json`) is an *optional, content-negotiated* representation for clients
+wanting `relationships` + `included` HATEOAS. HAL is not adopted. When serving JSON:API, avoid
+its `:`-prefixed extension-member mechanism — `:` is REST/ACT's verb separator.
+
+**Reserved/system fields** in the native representation are prefixed **`$`** (`$name`, `$uid`,
+`$create_time`, `$update_time`, `$links`, `$verbs`), clearly distinct from user data. `$` is
+chosen over a leading `_` because JSON:API forbids leading underscore (so `$` preserves JSON:API
+compatibility; HAL's `_links` is the outlier). **User data MUST NOT use `$`-prefixed keys.**
+
+Net effect: this closes REST/ACT's prior gaps — optimistic concurrency, pagination, partial
+responses, and HATEOAS links — all in scope for the Phase 2 Internet-Draft.

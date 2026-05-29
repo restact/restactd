@@ -10,5 +10,15 @@ Short records of significant, hard-to-reverse decisions, in
 | [0002](0002-rust-wasmtime-reference-impl.md) | Rust + Wasmtime for the reference implementation | accepted |
 | [0003](0003-untrusted-upload-trust-model.md) | Assume untrusted end-user uploads from day one | accepted |
 | [0004](0004-spike-first-sequencing.md) | Sequence spike → spec → implementation | accepted |
+| [0005](0005-objects-verbs-inheritance.md) | Objects, verbs, and the path tree (inheritance) | accepted |
+| [0006](0006-verbs-are-objects-with-properties.md) | Verbs are addressable objects with properties | accepted |
+| [0007](0007-authorization-policy-with-moo-profile.md) | Authorization: canonical policy with a MOO-style profile | accepted |
+| [0008](0008-execution-identity-runs-as-caller.md) | Execution identity: runs-as-caller (v1) | accepted |
+| [0009](0009-layered-capability-interfaces.md) | Layered capability interfaces | accepted |
+| [0010](0010-language-agnostic-via-mime.md) | Language-agnostic verbs via MIME types | accepted |
+| [0011](0011-alignment-google-aip-jsonapi.md) | Align with Google AIP; RFC 9457 errors; optional JSON:API | accepted |
 
-These four were decided with the project owner at planning time (2026-05-28).
+0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
+"user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are
+additive (0001's GET-invokes-a-function still stands — 0006 extends addressing rather than
+reversing it). The system-field prefix is `$` (ADR-0011, confirmed).
