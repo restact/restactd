@@ -27,9 +27,13 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::registry::{DeployedVerb, Registry};
 
-// Host-side bindings for the `plugin` world (host/.. -> ../wit).
+// Host-side bindings for the `plugin-compose` world (host/.. -> ../wit). The
+// reference host supports composition, so it binds the superset world (host +
+// compose). It can still instantiate bare-`plugin` verbs: Wasmtime only wires
+// the imports a component actually declares, so a verb that does not import
+// `compose` simply never has it linked — deny-by-default falls out for free.
 wasmtime::component::bindgen!({
-    world: "plugin",
+    world: "plugin-compose",
     path: "../wit",
 });
 
@@ -239,7 +243,7 @@ fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-    Plugin::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
+    PluginCompose::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
     Ok(linker)
 }
 
@@ -309,7 +313,7 @@ fn invoke_core(
     call_stack.lock().unwrap().push(verb.to_string());
 
     let run = (|| {
-        let plugin = Plugin::instantiate(&mut store, &dv.component, &linker)
+        let plugin = PluginCompose::instantiate(&mut store, &dv.component, &linker)
             .map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &input) {
             Ok(Ok(bytes)) => Ok(bytes),

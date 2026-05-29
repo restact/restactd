@@ -1,0 +1,31 @@
+# REST/ACT Verb Property Names registry
+
+A *verb property* is a facet of a verb addressed as `/{object}:{verb}/{property}` and operated on
+with ordinary HTTP methods (draft §Verb properties, [ADR-0006](../decisions/0006-verbs-are-objects-with-properties.md)).
+Because a verb is itself an object, these are the named, HTTP-addressable parts of its program and
+metadata. This registry reserves the well-known property names.
+
+- Registration policy: **Specification Required** (see [`README.md`](README.md)).
+- Conventions: names are `lower-kebab-case`. Support is **OPTIONAL and per-property**: a server MAY
+  expose none, some, all, or additional properties, and MAY restrict the methods on a property (for
+  example, accept `PUT …/code` but never serve `GET …/code`). A client discovers what is supported
+  via `OPTIONS` and the discovery document, never by assumption.
+- User-defined verb properties are permitted but MUST NOT reuse a registered name for a different
+  purpose.
+
+## Registered names
+
+| Name | Typical methods | Governing action(s) | Description | Status | Reference |
+|---|---|---|---|---|---|
+| `code` | `GET`, `PUT`, `DELETE` | `read-code`, `write-code` | The verb's program. `PUT` sets it (the `Content-Type` declares the source language); `GET` returns a representation selected by `Accept` (source or the `application/wasm` executable). `DELETE` removes the verb on that object. | provisional | draft §Verb code |
+| `policy` | `GET`, `PUT` | `read`, `manage` | The authorization policy governing the verb (canonical rules or the simple MOO-style profile). | provisional | draft §Authorization |
+| `meta` | `GET` | `read` | The per-verb authoritative declaration record: kind (function/action), binding, declared capabilities and call graph, applicable limits, accepted source languages, and consistency requirement. Field-for-field the `x-restact-verb` descriptor. | provisional | draft §Discovery; [`../../openapi/`](../../openapi/) |
+
+## Notes
+
+- `meta` is the per-verb counterpart of the service-level `/.well-known/restact` document and the
+  `$verbs` representation field links into it.
+- Verb **names** (the `:verb` token itself) are governed separately: application verb names follow
+  AIP-136, the data-method names `get`/`list`/`create`/`update`/`set`/`delete` are reserved as
+  accessors (draft §Active Properties), and names beginning with `on` are reserved as lifecycle
+  hooks (draft §Events). Those are not verb-*property* names and are not registered here.

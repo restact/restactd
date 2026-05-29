@@ -1,0 +1,295 @@
+# Annotated REST/ACT OpenAPI 3.1 example — a small document service.
+#
+# Demonstrates all three x-restact placements:
+#   * info.x-restact            — service-wide config + advertised features
+#   * operation x-restact-verb  — per-verb declarations (inline and by $ref)
+#   * components.x-restact-verbs — reusable verb definitions
+#
+# Validate the x-restact-* fragments with:
+#   python3 openapi/scripts/validate.py
+openapi: 3.1.0
+info:
+  title: Docs Service (REST/ACT)
+  version: 1.0.0
+  summary: A document store whose objects expose uploaded ACT verbs.
+  # Service-wide REST/ACT configuration. This is also the machine-readable
+  # source for the /.well-known/restact discovery document.
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    asyncStatusPath: /operations
+    consistency: conditional
+    features:
+      - data-plane
+      - code-management
+      - composition
+      - async-operations
+      - conditional-requests
+      - collections
+    # Defaults applied to any verb that does not override its capabilities.
+    defaultCapabilities:
+      world: plugin
+      interfaces:
+        - rest-act:plugin/host
+      networkAccess: none
+      maxDurationSeconds: 2
+      maxComputeUnits: 200000000
+      maxMemoryBytes: 33554432
+      maxInputBytes: 1048576
+      maxOutputBytes: 1048576
+
+servers:
+  - url: https://docs.example.com
+
+paths:
+  # ---- A pure FUNCTION: no side effects, invoked with GET, cacheable. --------
+  /v1/docs/{id}:wordCount:
+    parameters:
+      - $ref: "#/components/parameters/DocId"
+    get:
+      operationId: wordCount
+      summary: Count the words in a document.
+      x-restact-verb:
+        name: wordCount
+        kind: function          # → GET, MUST NOT mutate observable state
+        binding: entity
+        capabilities:
+          world: plugin         # minimal world: log only, no composition
+          interfaces:
+            - rest-act:plugin/host
+          networkAccess: none
+          sideEffects: []        # required-empty for a function
+          maxDurationSeconds: 1
+        properties: [code, policy, meta]
+        sourceMediaType: application/wasm
+        description: Deterministic count of whitespace-delimited tokens.
+      responses:
+        "200":
+          description: The computed count.
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/restact+json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  # ---- A side-effecting ACTION: invoked with POST, optionally async. ---------
+  /v1/docs/{id}:summarize:
+    parameters:
+      - $ref: "#/components/parameters/DocId"
+    post:
+      operationId: summarize
+      summary: Summarize a document (may call an LLM; can run asynchronously).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+        - name: Prefer
+          in: header
+          description: Send `respond-async` to request a 202 + operation resource.
+          required: false
+          schema: { type: string, enum: ["respond-async"] }
+      x-restact-verb:
+        name: summarize
+        kind: action            # → POST
+        binding: entity
+        idempotent: true         # server honors Idempotency-Key
+        async: optional          # client MAY request async execution
+        capabilities:
+          world: plugin-compose  # composition-enabled world
+          interfaces:
+            - rest-act:plugin/host
+            - rest-act:plugin/compose
+          networkAccess: outbound   # allow-listed egress to the model endpoint
+          sideEffects: [llm-call]
+          maxDurationSeconds: 30
+          maxComputeUnits: 2000000000
+        callGraph:
+          - { verb: "docs:wordCount", kind: function }   # declared composition edge
+        consistency: conditional
+        requiresFeatures: [composition, async-operations]
+        properties: [code, policy, meta]
+        sourceMediaType: text/javascript
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                maxSentences: { type: integer, minimum: 1, default: 3 }
+      responses:
+        "200":
+          description: Synchronous summary.
+          content:
+            application/restact+json:
+              schema:
+                type: object
+                properties:
+                  summary: { type: string }
+        "202":
+          description: Accepted for asynchronous execution.
+          headers:
+            Location:
+              description: URL of the operation resource (mirrors statusUrl).
+              schema: { type: string, format: uri-reference }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestactAsyncAccepted" }
+        "408": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  # ---- A verb referenced from the reusable components.x-restact-verbs map. ----
+  /v1/docs/{id}:archive:
+    parameters:
+      - $ref: "#/components/parameters/DocId"
+    post:
+      operationId: archive
+      summary: Archive a document.
+      x-restact-verb:
+        $ref: "#/components/x-restact-verbs/archive"
+      responses:
+        "200":
+          description: Archived.
+          content:
+            application/restact+json:
+              schema: { type: object }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  # ---- An UNBOUND verb at the service root: /:bulkImport. ---------------------
+  # Resolved only at the service root, with no ancestor walk (draft §Resolution).
+  /:bulkImport:
+    post:
+      operationId: bulkImport
+      summary: Bulk-import many documents in one call.
+      x-restact-verb:
+        name: bulkImport
+        kind: action
+        binding: unbound        # resolved only at the service root
+        async: required          # always asynchronous
+        capabilities:
+          world: plugin
+          interfaces: [rest-act:plugin/host]
+          networkAccess: none
+          sideEffects: [bulk-write]
+          maxDurationSeconds: 300
+        consistency: atomic-invocation
+        requiresFeatures: [async-operations]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { type: object }
+      responses:
+        "202":
+          description: Accepted.
+          headers:
+            Location: { schema: { type: string, format: uri-reference } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestactAsyncAccepted" }
+
+  # ---- The asynchronous operation resource (AIP-151). ------------------------
+  /operations/{operationId}:
+    parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getOperation
+      summary: Poll an asynchronous operation.
+      responses:
+        "200":
+          description: Operation status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestactOperation" }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: cancelOperation
+      summary: Request cancellation of an asynchronous operation.
+      responses:
+        "200":
+          description: Cancellation requested.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestactOperation" }
+
+components:
+  parameters:
+    DocId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    Problem:
+      description: An RFC 9457 Problem Details error with REST/ACT members.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  # Reusable verb definitions. Each value is an x-restact-verb object and is
+  # referenced from an operation via { $ref: '#/components/x-restact-verbs/<name>' }.
+  x-restact-verbs:
+    archive:
+      name: archive
+      kind: action
+      binding: entity
+      idempotent: true
+      capabilities:
+        world: plugin
+        interfaces: [rest-act:plugin/host]
+        networkAccess: none
+        sideEffects: [storage-tier-change]
+        maxDurationSeconds: 5
+      consistency: conditional
+      properties: [code, policy, meta]
+      sourceMediaType: application/wasm
+      description: Move the document to cold storage.
+
+  # The schemas below mirror $defs in ../x-restact-extension.schema.json
+  # (canonical: https://restact.dev/schema/openapi/x-restact/0.1.0.json).
+  schemas:
+    RestactAsyncAccepted:
+      type: object
+      required: [callId, statusUrl]
+      properties:
+        callId: { type: string }
+        statusUrl: { type: string, format: uri-reference }
+        estimatedDurationSeconds: { type: number, minimum: 0 }
+    RestactOperation:
+      type: object
+      required: [name, done]
+      properties:
+        name: { type: string }
+        done: { type: boolean }
+        result: true
+        error: { $ref: "#/components/schemas/Problem" }
+        metadata: { type: object, additionalProperties: true }
+      not: { required: [result, error] }
+    Problem:
+      type: object
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        restact_code:
+          type: string
+          description: >-
+            timeout | cpu-budget | quota | memory-limit | composition-cycle |
+            disallowed-import | not-declared | unsupported-feature | conflict |
+            invalid-input | (registered extensions)
+        restact_verb: { type: string }
+        restact_grpc_code: { type: string }

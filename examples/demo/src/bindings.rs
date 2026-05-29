@@ -75,7 +75,7 @@ pub trait Guest {
     fn invoke(input: Payload) -> Result<Payload, InvocationError>;
 }
 #[doc(hidden)]
-macro_rules! __export_world_plugin_cabi {
+macro_rules! __export_world_plugin_compose_cabi {
     ($ty:ident with_types_in $($path_to_types:tt)*) => {
         const _ : () = { #[unsafe (export_name = "invoke")] unsafe extern "C" fn
         export_invoke(arg0 : * mut u8, arg1 : usize,) -> * mut u8 { unsafe {
@@ -86,7 +86,7 @@ macro_rules! __export_world_plugin_cabi {
     };
 }
 #[doc(hidden)]
-pub(crate) use __export_world_plugin_cabi;
+pub(crate) use __export_world_plugin_compose_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea([::core::mem::MaybeUninit<u8>; 5 * ::core::mem::size_of::<*const u8>()]);
@@ -177,41 +177,14 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// Minimal ambient host capability granted to every verb: structured logging.
-        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
-        pub mod host {
-            #[used]
-            #[doc(hidden)]
-            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
-            pub type LogLevel = super::super::super::rest_act::plugin::types::LogLevel;
-            #[allow(unused_unsafe, clippy::all)]
-            /// Emit a log record to the host. Subject to per-tenant rate limits.
-            pub fn log(level: LogLevel, message: &str) -> () {
-                unsafe {
-                    let vec0 = message;
-                    let ptr0 = vec0.as_ptr().cast::<u8>();
-                    let len0 = vec0.len();
-                    #[cfg(target_arch = "wasm32")]
-                    #[link(wasm_import_module = "rest-act:plugin/host@0.1.0")]
-                    unsafe extern "C" {
-                        #[link_name = "log"]
-                        fn wit_import1(_: i32, _: *mut u8, _: usize);
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    unsafe extern "C" fn wit_import1(_: i32, _: *mut u8, _: usize) {
-                        unreachable!()
-                    }
-                    unsafe { wit_import1(level.clone() as i32, ptr0.cast_mut(), len0) };
-                }
-            }
-        }
         /// Composition capability: lets a verb invoke ANOTHER verb.
         ///
-        /// GATED. The host links this import only for verbs that declare their call
-        /// edges in their deployment manifest. At runtime the host enforces the
-        /// declared call graph, depth/fan-out/cycle limits, a single shared per-request
-        /// resource budget, and capability attenuation (the callee receives a SUBSET of
-        /// the caller's authority — never more). See spec/concepts.md §8.
+        /// GATED. The host links this import only for verbs that target the
+        /// `plugin-compose` world AND declare their call edges in their deployment
+        /// manifest. At runtime the host enforces the declared call graph,
+        /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
+        /// capability attenuation (the callee receives a SUBSET of the caller's
+        /// authority — never more). See spec/concepts.md §8 and the draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
@@ -323,6 +296,34 @@ pub mod rest_act {
                 }
             }
         }
+        /// Minimal ambient host capability granted to every verb: structured logging.
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod host {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            pub type LogLevel = super::super::super::rest_act::plugin::types::LogLevel;
+            #[allow(unused_unsafe, clippy::all)]
+            /// Emit a log record to the host. Subject to per-tenant rate limits.
+            pub fn log(level: LogLevel, message: &str) -> () {
+                unsafe {
+                    let vec0 = message;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/host@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "log"]
+                        fn wit_import1(_: i32, _: *mut u8, _: usize);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: i32, _: *mut u8, _: usize) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(level.clone() as i32, ptr0.cast_mut(), len0) };
+                }
+            }
+        }
     }
 }
 #[rustfmt::skip]
@@ -376,38 +377,38 @@ mod _rt {
 /// ```
 #[allow(unused_macros)]
 #[doc(hidden)]
-macro_rules! __export_plugin_impl {
+macro_rules! __export_plugin_compose_impl {
     ($ty:ident) => {
         self::export!($ty with_types_in self);
     };
     ($ty:ident with_types_in $($path_to_types_root:tt)*) => {
-        $($path_to_types_root)*:: __export_world_plugin_cabi!($ty with_types_in
+        $($path_to_types_root)*:: __export_world_plugin_compose_cabi!($ty with_types_in
         $($path_to_types_root)*);
     };
 }
 #[doc(inline)]
-pub(crate) use __export_plugin_impl as export;
+pub(crate) use __export_plugin_compose_impl as export;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(
-    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin:encoded world"
+    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-compose:encoded world"
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 612] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe7\x03\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 628] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xef\x03\x01A\x02\x01\
 A\x0e\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x07payload\x03\0\x07payload\x03\0\x01\x02\x03\0\0\x10invocation-error\x03\0\
-\x10invocation-error\x03\0\x03\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\
-\x05\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03\
-log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x06\x01B\x07\x02\x03\x02\x01\
-\x01\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x03\x04\0\x10invocation-error\x03\0\
-\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\
-\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x07\x01j\x01\x02\x01\x04\x01@\x01\
-\x05input\x02\0\x08\x04\0\x06invoke\x01\x09\x04\0\x1crest-act:plugin/plugin@0.1.\
-0\x04\0\x0b\x0c\x01\0\x06plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0d\
-wit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+\0\0\x07payload\x02\x03\0\0\x10invocation-error\x01B\x07\x02\x03\x02\x01\x01\x04\
+\0\x07payload\x03\0\0\x02\x03\x02\x01\x02\x04\0\x10invocation-error\x03\0\x02\x01\
+j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\
+\0\x1drest-act:plugin/compose@0.1.0\x05\x03\x03\0\x07payload\x03\0\x01\x03\0\x10\
+invocation-error\x03\0\x02\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x06\
+\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\
+\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\x04\x01\x05\x01@\x01\
+\x05input\x04\0\x08\x04\0\x06invoke\x01\x09\x04\0$rest-act:plugin/plugin-compose\
+@0.1.0\x04\0\x0b\x14\x01\0\x0eplugin-compose\x03\0\0\0G\x09producers\x01\x0cproc\
+essed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

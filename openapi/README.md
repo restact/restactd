@@ -1,16 +1,54 @@
 # OpenAPI `x-restact` extension
 
-The `x-restact-*` OpenAPI 3.1 extension for describing ACT verbs (Phase 3). Planned artifacts:
+The `x-restact-*` OpenAPI 3.1 extension for describing REST/ACT ACT verbs. It lets an ordinary
+OpenAPI document carry the machine-readable verb declarations REST/ACT needs — kind
+(function/action), binding, capability + resource envelope, declared call graph, consistency
+requirement, and async support — aligned field-for-field with the frozen `rest-act:plugin@0.1.0`
+WIT contract and with [`draft-byrd-restact-protocol-00`](../spec/draft-byrd-restact-protocol-00.md).
 
-- A published **JSON Schema** for the extension, served at a stable URL.
-- **Operation-level** `x-restact-verb`:
-  `{ name, kind: action|function, binding: entity|collection|unbound, idempotent,
-  async: required|optional|unsupported, capabilities: { maxDurationSeconds, maxInputBytes,
-  maxOutputBytes, networkAccess: none|outbound|full, sideEffects[] } }`.
-- **`components.x-restact-verbs`** — reusable verb definitions.
-- **`info.x-restact`** — service-wide config (`asyncStatusPath`, `defaultCapabilities`,
-  discovery URI).
-- An async response schema (`callId`, `statusUrl`, `estimatedDurationSeconds`).
-- Annotated example OpenAPI documents.
+## Artifacts
 
-Designed to align field-for-field with the WIT contract and the Internet-Draft.
+| File | What |
+|---|---|
+| [`x-restact-extension.schema.json`](x-restact-extension.schema.json) | The JSON Schema (Draft 2020-12, OpenAPI 3.1's dialect) for the extension. Canonical URL: `https://restact.dev/schema/openapi/x-restact/0.1.0.json` (domain provisional). |
+| [`examples/docs.openapi.yaml`](examples/docs.openapi.yaml) | Annotated docs service: `:wordCount` (function), `:summarize` (action, async + composition), `:archive` (by `$ref`), unbound `:bulkImport`, and the operation resource. |
+| [`examples/netizen.openapi.yaml`](examples/netizen.openapi.yaml) | The profile-interaction demo: a `get` **accessor**, an `onEnter`/`onPoke` **lifecycle hook**, `plugin-compose` composition, and the three-party authority model. |
+| [`scripts/validate.py`](scripts/validate.py) | Validates the schema against the 2020-12 meta-schema and checks every example against it. |
+
+```sh
+python3 openapi/scripts/validate.py        # requires pyyaml + jsonschema
+```
+
+## The three placements
+
+- **`info.x-restact`** — service-wide config and the advertised optional-feature set / consistency
+  level. This is the machine-readable source for the `/.well-known/restact` discovery document
+  (draft §Discovery): `version`, `discovery`, `asyncStatusPath`, `consistency`, `features`,
+  `defaultCapabilities`.
+- **Operation `x-restact-verb`** — one verb's declaration on the operation that invokes it. May be
+  inline or `{ "$ref": "#/components/x-restact-verbs/<name>" }`. Fields: `name`, `role`
+  (`application` | `accessor` | `lifecycle-hook`), `kind` (`function` | `action`), `binding`
+  (`entity` | `collection` | `unbound`), `idempotent`, `async`
+  (`unsupported` | `optional` | `required`), `capabilities`, `callGraph`, `consistency`,
+  `requiresFeatures`, `properties`, `sourceMediaType`.
+- **`components.x-restact-verbs`** — a map of reusable verb definitions referenced from operations.
+
+The extension also defines reusable response schemas: `asyncAccepted` (the `202` body —
+`callId`, `statusUrl`, `estimatedDurationSeconds`), `asyncOperation` (the AIP-151 pollable resource),
+and `problem` (RFC 9457 + `restact_code` / `restact_verb`).
+
+## Constraints the schema enforces
+
+Beyond shape, the schema encodes spec rules as cross-field constraints (exercised by the negative
+teeth-tests run during development):
+
+- a **function** declares no `sideEffects` and its `callGraph` edges are all functions (a function
+  must not invoke an action — draft §Composition rule 5);
+- composition requires the **`plugin-compose`** world: a verb on the minimal `plugin` world has an
+  empty `callGraph`;
+- an **application** verb name is AIP-136 camelCase and never a reserved data-method name; an
+  **accessor** name is one of `get`/`list`/`create`/`update`/`set`/`delete` (and `get`/`list` must
+  be functions — draft §Active Properties); a **lifecycle-hook** name begins with `on`.
+
+Names in `capabilities.interfaces`, `properties`, and `sourceMediaType` draw on the IANA-style
+registries in [`spec/registries/`](../spec/registries/).

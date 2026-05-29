@@ -1,0 +1,222 @@
+# Annotated REST/ACT OpenAPI 3.1 example — the flagship "netizen" demo.
+#
+# A social profile whose owner uploads code that runs when a visitor interacts.
+# Demonstrates the features the docs example does not:
+#   * role: accessor       — active properties (a `get` accessor composing children)
+#   * role: lifecycle-hook — owner code triggered by a visitor (three-party authority)
+#   * world: plugin-compose with a non-trivial callGraph
+#   * features: active-properties, events, bare-path-accessor-dispatch
+#
+# Three-party authority (draft §Execution identity, concepts.md §7): the
+# lifecycle hook is registered by the profile owner, so it runs with the
+# OWNER's attenuated authority — never the visitor's — and is charged to the
+# owner. The visitor is observable only through the event payload the policy
+# exposes.
+openapi: 3.1.0
+info:
+  title: Netizen (REST/ACT profile demo)
+  version: 1.0.0
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    asyncStatusPath: /operations
+    consistency: transactional
+    features:
+      - data-plane
+      - code-management
+      - composition
+      - active-properties
+      - events
+      - conditional-requests
+      - bare-path-accessor-dispatch
+    defaultCapabilities:
+      world: plugin
+      interfaces: [rest-act:plugin/host]
+      networkAccess: none
+      maxDurationSeconds: 2
+      maxMemoryBytes: 33554432
+
+servers:
+  - url: https://netizen.example.com
+
+paths:
+  # ---- Bare-path read dispatched to a `get` accessor verb (active property). --
+  # The host MAY serve GET /v1/netizens/{handle} from a defined `get` accessor
+  # rather than from storage. The accessor is a function (cacheable) and
+  # composes child accessors to assemble the representation.
+  /v1/netizens/{handle}:get:
+    parameters:
+      - $ref: "#/components/parameters/Handle"
+    get:
+      operationId: profileGet
+      summary: Assemble a profile representation via the get accessor.
+      x-restact-verb:
+        name: get
+        role: accessor          # reserved data-method name, allowed for accessors
+        kind: function          # get/list accessors MUST be functions
+        binding: entity
+        capabilities:
+          world: plugin-compose
+          interfaces:
+            - rest-act:plugin/host
+            - rest-act:plugin/compose
+          networkAccess: none
+          sideEffects: []
+          maxDurationSeconds: 2
+        callGraph:
+          - { verb: "netizens/{handle}/avatar:get", kind: function }
+          - { verb: "netizens/{handle}/status:get", kind: function }
+        consistency: conditional
+        description: Composes child accessors; honors read_mask to prune children.
+      parameters:
+        - name: read_mask
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: The assembled profile.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/restact+json:
+              schema: { type: object }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  # ---- A visitor-invokable ACTION that fans out via composition. -------------
+  /v1/netizens/{handle}:poke:
+    parameters:
+      - $ref: "#/components/parameters/Handle"
+    post:
+      operationId: poke
+      summary: Poke a profile; the owner's reaction verb runs in response.
+      x-restact-verb:
+        name: poke
+        kind: action
+        binding: entity
+        idempotent: false
+        capabilities:
+          world: plugin-compose
+          interfaces:
+            - rest-act:plugin/host
+            - rest-act:plugin/compose
+          networkAccess: none
+          sideEffects: [publish-event, notify]
+          maxDurationSeconds: 5
+        callGraph:
+          - { verb: "netizens/{handle}:onPoke", kind: action }
+        consistency: atomic-invocation
+        requiresFeatures: [composition, events]
+      responses:
+        "200":
+          description: Poke delivered.
+          content:
+            application/restact+json:
+              schema: { type: object }
+        "403": { $ref: "#/components/responses/Problem" }
+        "508": { $ref: "#/components/responses/Problem" }
+
+  # ---- The owner's lifecycle-hook verb, addressed as an object with -----------
+  # ---- properties (code/policy). It is server-invoked (on visit), so it -------
+  # ---- has no client invocation operation — only its properties are managed. --
+  /v1/netizens/{handle}:onEnter/code:
+    parameters:
+      - $ref: "#/components/parameters/Handle"
+    get:
+      operationId: getOnEnterCode
+      summary: Read the effective onEnter hook code.
+      responses:
+        "200":
+          description: The verb source or executable (selected by Accept).
+          content:
+            application/wasm: {}
+            text/javascript: {}
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      operationId: putOnEnterCode
+      summary: Upload/replace the onEnter hook (owner only).
+      requestBody:
+        required: true
+        content:
+          application/wasm: {}
+          text/javascript: {}
+      responses:
+        "204": { description: Stored. }
+        "403": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+
+  /v1/netizens/{handle}:onEnter/policy:
+    parameters:
+      - $ref: "#/components/parameters/Handle"
+    put:
+      operationId: putOnEnterPolicy
+      summary: Set the hook's authorization policy (MOO-style profile).
+      requestBody:
+        required: true
+        content:
+          application/yaml:
+            # The simple (MOO-style) profile from draft §Authorization.
+            example:
+              owner: alice
+              read: public
+              execute: public
+              write: owner
+      responses:
+        "204": { description: Stored. }
+        "403": { $ref: "#/components/responses/Problem" }
+
+components:
+  parameters:
+    Handle:
+      name: handle
+      in: path
+      required: true
+      schema: { type: string }
+
+  responses:
+    Problem:
+      description: An RFC 9457 Problem Details error with REST/ACT members.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  # The owner's reaction hooks, declared as reusable lifecycle-hook verbs.
+  x-restact-verbs:
+    onEnter:
+      name: onEnter
+      role: lifecycle-hook       # reserved `on*` name; server-invoked
+      kind: action
+      binding: entity
+      capabilities:
+        world: plugin
+        interfaces: [rest-act:plugin/host]
+        networkAccess: none
+        sideEffects: [analytics-write]
+        maxDurationSeconds: 1
+      consistency: eventual
+      properties: [code, policy, meta]
+      description: Runs (as the owner) when a visitor enters the profile.
+    onPoke:
+      name: onPoke
+      role: lifecycle-hook
+      kind: action
+      binding: entity
+      capabilities:
+        world: plugin
+        interfaces: [rest-act:plugin/host]
+        networkAccess: none
+        sideEffects: [notify]
+        maxDurationSeconds: 1
+      consistency: atomic-invocation
+      description: The owner's reaction to a poke.
+
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        restact_code: { type: string }
+        restact_verb: { type: string }

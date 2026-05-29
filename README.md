@@ -44,11 +44,14 @@ protocol assumes **untrusted, possibly malicious or buggy** modules from day one
 
 ## Status
 
-Phase 1 (a security-aware reference spike) and Phase 2 (the Internet-Draft,
-[`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)) are complete;
-the OpenAPI extension, hardened implementation, conformance suite, and website are upcoming. See
-[`spec/concepts.md`](spec/concepts.md) for the conceptual model and
-[`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0015).
+Phase 1 (a security-aware reference spike), Phase 2 (the Internet-Draft,
+[`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)), and Phase 3
+are complete. Phase 3 froze the WIT contract at `rest-act:plugin@0.1.0` (splitting the minimal
+[`plugin`](wit/) and composition-enabled `plugin-compose` worlds), shipped the
+[`x-restact` OpenAPI 3.1 extension](openapi/) (JSON Schema + validated examples), and seeded the
+IANA-style [registries](spec/registries/). The hardened implementation (Phase 4), conformance suite
+(Phase 5), and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for the
+conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0015).
 
 ## Getting started
 

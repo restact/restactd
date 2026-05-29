@@ -12,13 +12,15 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 [lib]
 crate-type = ["cdylib"]
 
-# Build this verb against the shared REST/ACT contract (../../wit), world `plugin`.
+# This verb composes (compose.invoke), so it targets `plugin-compose` — the
+# world that adds the gated `compose` import to the minimal `plugin`. Targeting
+# it IS the composition declaration (see ../../wit/world.wit).
 [package.metadata.component]
 package = "rest-act:demo"
 
 [package.metadata.component.target]
 path = "../../wit"
-world = "plugin"
+world = "plugin-compose"
 
 # Standalone workspace: keep this guest (wasm32-wasip2 component) out of the
 # native host workspace at the repo root.

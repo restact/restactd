@@ -1,11 +1,21 @@
-// REST/ACT plugin contract.
+// REST/ACT plugin contract — FROZEN at 0.1.0 (Phase 3).
 //
-// Every ACT verb is a WebAssembly component that targets the `plugin` world.
+// Every ACT verb is a WebAssembly component that targets one of two worlds:
+//
+//   * `plugin`         — the minimal world: structured logging only.
+//   * `plugin-compose` — adds the (gated) `compose` capability.
+//
+// Targeting `plugin-compose` IS the composition declaration: a host links the
+// `compose` import only for components built against it, and MUST refuse to link
+// `compose` to a verb built against bare `plugin`. This makes a verb's world an
+// exact, auditable capability manifest (deny-by-default; see ADR-0009).
+//
 // Deny-by-default: a verb can only reach capabilities its world IMPORTS. There
-// is intentionally NO wasi:filesystem and NO wasi:sockets here.
+// is intentionally NO wasi:filesystem and NO wasi:sockets in either world.
 //
-// NOTE: validate with `wasm-tools component wit wit/` once tooling is installed
-// (see scripts/bootstrap.sh). This file is the v0.1 draft of the contract.
+// Validate / inspect with:  wasm-tools component wit wit/
+// (see scripts/bootstrap.sh for tooling). Imports are shaped so the WASI 0.3
+// async upgrade (stream<T> / future<T>) is a refactor, not a rewrite.
 package rest-act:plugin@0.1.0;
 
 /// Types shared across the host/guest boundary.
@@ -43,11 +53,12 @@ interface host {
 
 /// Composition capability: lets a verb invoke ANOTHER verb.
 ///
-/// GATED. The host links this import only for verbs that declare their call
-/// edges in their deployment manifest. At runtime the host enforces the
-/// declared call graph, depth/fan-out/cycle limits, a single shared per-request
-/// resource budget, and capability attenuation (the callee receives a SUBSET of
-/// the caller's authority — never more). See spec/concepts.md §8.
+/// GATED. The host links this import only for verbs that target the
+/// `plugin-compose` world AND declare their call edges in their deployment
+/// manifest. At runtime the host enforces the declared call graph,
+/// depth/fan-out/cycle limits, a single shared per-request resource budget, and
+/// capability attenuation (the callee receives a SUBSET of the caller's
+/// authority — never more). See spec/concepts.md §8 and the draft §Composition.
 interface compose {
     use types.{payload, invocation-error};
 
@@ -57,17 +68,34 @@ interface compose {
     invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;
 }
 
-/// The contract every ACT verb implements.
+/// The minimal contract every ACT verb implements. Only structured logging is
+/// reachable; there is no composition and no ambient authority. This is the
+/// whole host surface for a deny-by-default verb in v1.
+///
+/// Read-only host context (request headers, the visitor event object, scoped
+/// key-value, allow-listed egress) will be added in later versions as separate,
+/// individually-gated worlds/interfaces so a verb's world stays an exact,
+/// auditable capability manifest.
 world plugin {
     use types.{payload, invocation-error};
 
-    // Host-provided capabilities (deny-by-default; this is the whole surface
-    // for v1). Read-only host context (request headers, the visitor event,
-    // scoped key-value) will be added as separate gated interfaces.
+    // Host-provided capability (deny-by-default).
     import host;
-    import compose;
 
     // Guest entry point. The host supplies an opaque input payload and maps the
     // result to an HTTP response (200/202 + body, or status + Problem Details).
     export invoke: func(input: payload) -> result<payload, invocation-error>;
+}
+
+/// The composition-enabled contract: `plugin` plus the gated `compose` import.
+/// A verb built against this world is, by construction, declaring that it
+/// composes other verbs; a host that does not support composition MUST refuse
+/// to deploy it (501 unsupported-feature). A host that does support composition
+/// still enforces the declared call graph, shared budget, bounds, and
+/// attenuation at runtime (draft §Composition).
+world plugin-compose {
+    include plugin;
+
+    // Gated composition capability.
+    import compose;
 }
