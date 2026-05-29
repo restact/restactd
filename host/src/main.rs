@@ -25,7 +25,11 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use registry::VerbInfo;
 use wasm_exec::{check_imports, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+
+/// Version of the x-restact extension this host targets.
+const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -55,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
         // Catch-all invocation: the AIP-136 `:verb` suffix isn't a matchit
         // param, so we capture the whole path and split on the last ':'. GET
         // invokes functions, POST invokes actions (draft §HTTP Method Semantics).
-        .route("/v1/{*path}", get(invoke_verb).post(invoke_verb))
+        .route("/v1/{*path}", get(invoke_verb).post(invoke_verb).options(verb_options))
         .with_state(state);
 
     let addr = "127.0.0.1:8080";
@@ -99,14 +103,82 @@ async fn healthz() -> &'static str {
     "ok\n"
 }
 
+/// The discovery document (draft §Discovery), served at /.well-known/restact.
+/// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
+/// — directly composing the two definitions in the companion OpenAPI extension.
 async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let verbs: Vec<_> = state
+    let d = Limits::default();
+    // Each entry pairs the verb's route (which identifies it across objects)
+    // with its x-restact-verb descriptor.
+    let verbs: Vec<serde_json::Value> = state
         .exec
-        .list()
-        .into_iter()
-        .map(|(verb, sha)| serde_json::json!({ "verb": verb, "sha256": sha }))
+        .descriptors()
+        .iter()
+        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_json(&state, vi) }))
         .collect();
-    Json(serde_json::json!({ "restact": "0.1-draft", "status": "spike", "verbs": verbs }))
+    Json(serde_json::json!({
+        "service": {
+            "version": EXT_VERSION,
+            // The in-memory store offers no concurrency guarantee yet;
+            // `conditional` arrives with ETags (Milestone F).
+            "consistency": "eventual",
+            "features": ["composition"],
+            "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+        },
+        "verbs": verbs,
+    }))
+}
+
+fn kind_str(k: VerbKind) -> &'static str {
+    match k {
+        VerbKind::Function => "function",
+        VerbKind::Action => "action",
+    }
+}
+
+/// Render a verb's capability/resource envelope as an x-restact `capabilities`.
+fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
+    serde_json::json!({
+        "world": world,
+        "interfaces": interfaces,
+        "networkAccess": "none",
+        "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
+        "maxComputeUnits": limits.fuel,
+        "maxMemoryBytes": limits.memory_bytes,
+    })
+}
+
+/// Render a deployed verb as an x-restact-verb descriptor.
+fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
+    // Capability manifest from the component's own imports.
+    let interfaces: Vec<String> = vi
+        .imports
+        .iter()
+        .filter(|i| i.starts_with("rest-act:plugin/"))
+        .map(|i| i.split('@').next().unwrap_or(i).to_string())
+        .collect();
+    let world = if interfaces.iter().any(|i| i == "rest-act:plugin/compose") {
+        "plugin-compose"
+    } else {
+        "plugin"
+    };
+    // Declared call graph; resolve each callee's current kind (default action).
+    let call_graph: Vec<serde_json::Value> = vi
+        .allowed_calls
+        .iter()
+        .map(|c| {
+            let kind = state.exec.resolve_kind(c).map(kind_str).unwrap_or("action");
+            serde_json::json!({ "verb": c, "kind": kind })
+        })
+        .collect();
+    serde_json::json!({
+        "name": vi.name,
+        "kind": kind_str(vi.kind),
+        "binding": vi.binding.as_str(),
+        "capabilities": capabilities_json(world, &interfaces, &vi.limits),
+        "callGraph": call_graph,
+        "sourceMediaType": "application/wasm",
+    })
 }
 
 #[derive(Deserialize)]
@@ -245,6 +317,37 @@ async fn invoke_verb(
             &route,
         ),
     }
+}
+
+/// `OPTIONS` on a verb path reports the verb's method (draft §Discovery: a
+/// server MUST support OPTIONS on object/verb/property paths). Other paths
+/// report only OPTIONS, since the data plane and management plane are not yet
+/// implemented.
+async fn verb_options(State(state): State<Arc<AppState>>, Path(path): Path<String>) -> Response {
+    if let Some((_resource, verb)) = path.rsplit_once(':') {
+        if !verb.contains('/') {
+            return match state.exec.resolve_kind(&path) {
+                Some(kind) => options_response(&[kind.method(), "OPTIONS"]),
+                None => problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no verb deployed at '{path}'"),
+                    &path,
+                ),
+            };
+        }
+    }
+    options_response(&["OPTIONS"])
+}
+
+fn options_response(methods: &[&str]) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp.headers_mut().insert(
+        axum::http::header::ALLOW,
+        HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")),
+    );
+    resp
 }
 
 fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {

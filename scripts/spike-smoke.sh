@@ -41,6 +41,17 @@ check_code() {
   if [ "$code" = "$want" ]; then ok "$desc (HTTP $code)"; else bad "$desc — wanted HTTP $want, got $code"; fi
 }
 
+# check_header <desc> <substring> <curl-args...> — asserts a response header
+# (dumped with -D -) contains <substring>.
+check_header() {
+  local desc="$1" want="$2"; shift 2
+  local hdrs; hdrs="$(curl -gs -o /dev/null -D - "$@")"
+  case "$hdrs" in
+    *"$want"*) ok "$desc" ;;
+    *)         bad "$desc — headers lacked '$want'" ;;
+  esac
+}
+
 say "Building host + guests"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -109,6 +120,26 @@ check_body "cycle code"             "composition-cycle"    -X POST --data-binary
 check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
 check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
+
+say "Discovery & OPTIONS"
+check_body "discovery advertises composition" "composition" "$B/.well-known/restact"
+# The discovery document must validate against the companion x-restact schema
+# (serviceConfig + per-verb descriptors).
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import jsonschema, referencing' >/dev/null 2>&1; then
+  if curl -gs "$B/.well-known/restact" | python3 openapi/scripts/check_discovery.py; then
+    ok "discovery validates against x-restact schema"
+  else
+    bad "discovery failed x-restact schema validation"
+  fi
+else
+  echo "  (skip) discovery schema check — python3 + jsonschema/referencing unavailable"
+fi
+# OPTIONS reports each verb's method (function=GET, action=POST).
+check_code   "OPTIONS function -> 204"   204    -X OPTIONS "$B/v1/text:wc2"
+check_header "OPTIONS function Allow GET" "GET"  -X OPTIONS "$B/v1/text:wc2"
+check_code   "OPTIONS action -> 204"     204    -X OPTIONS "$B/v1/demo:run"
+check_header "OPTIONS action Allow POST" "POST" -X OPTIONS "$B/v1/demo:run"
+check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/v1/no:such"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

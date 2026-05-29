@@ -26,12 +26,47 @@ pub enum Seg {
 /// A deployed verb.
 pub struct DeployedVerb {
     pub component: Component,
+    /// Content hash; consumed by the content-addressed store (Milestone C).
+    #[allow(dead_code)]
     pub sha256: String,
     /// Invocation taxonomy: a function (GET) or an action (POST).
     pub kind: VerbKind,
     pub limits: Limits,
+    /// Interface ids the component imports (the capability manifest).
+    pub imports: Vec<String>,
     /// Verb ids this verb is permitted to invoke via `compose.invoke`.
     pub allowed_calls: HashSet<String>,
+}
+
+/// What a verb binds to (draft addressing forms), derived from its definition
+/// path: a single `entity` (path ends in a `{id}` wildcard), a `collection`
+/// (a literal object-path), or `unbound` (the service root).
+#[derive(Clone, Copy, Debug)]
+pub enum Binding {
+    Entity,
+    Collection,
+    Unbound,
+}
+
+impl Binding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Binding::Entity => "entity",
+            Binding::Collection => "collection",
+            Binding::Unbound => "unbound",
+        }
+    }
+}
+
+/// A read-only view of a deployed verb, for the discovery document.
+pub struct VerbInfo {
+    pub route: String,
+    pub name: String,
+    pub kind: VerbKind,
+    pub binding: Binding,
+    pub imports: Vec<String>,
+    pub allowed_calls: Vec<String>,
+    pub limits: Limits,
 }
 
 struct Entry {
@@ -81,17 +116,37 @@ impl Registry {
         None
     }
 
-    /// `(route, sha256)` pairs for the discovery manifest.
-    pub fn list(&self) -> Vec<(String, String)> {
-        let mut v: Vec<_> = self
+    /// Verb descriptors for the discovery document, sorted by route.
+    pub fn descriptors(&self) -> Vec<VerbInfo> {
+        let mut v: Vec<VerbInfo> = self
             .inner
             .read()
             .unwrap()
             .iter()
-            .map(|e| (render_route(&e.path, &e.verb), e.dv.sha256.clone()))
+            .map(|e| {
+                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+                calls.sort();
+                VerbInfo {
+                    route: render_route(&e.path, &e.verb),
+                    name: e.verb.clone(),
+                    kind: e.dv.kind,
+                    binding: binding_of(&e.path),
+                    imports: e.dv.imports.clone(),
+                    allowed_calls: calls,
+                    limits: e.dv.limits,
+                }
+            })
             .collect();
-        v.sort();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
         v
+    }
+}
+
+fn binding_of(path: &[Seg]) -> Binding {
+    match path.last() {
+        None => Binding::Unbound,
+        Some(Seg::Wild) => Binding::Entity,
+        Some(Seg::Lit(_)) => Binding::Collection,
     }
 }
 

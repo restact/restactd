@@ -27,7 +27,7 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::registry::{DeployedVerb, Registry};
+use crate::registry::{DeployedVerb, Registry, VerbInfo};
 
 // Host-side bindings for the `plugin-compose` world (host/.. -> ../wit). The
 // reference host supports composition, so it binds the superset world (host +
@@ -424,17 +424,24 @@ impl WasmtimeExecutor {
         limits: Limits,
         allowed_calls: HashSet<String>,
     ) {
+        let imports = self.import_names(&component);
         let (object_path, verb) = split_route(route);
         self.registry.insert(
             object_path,
             verb,
-            DeployedVerb { component, sha256, kind, limits, allowed_calls },
+            DeployedVerb { component, sha256, kind, limits, imports, allowed_calls },
         );
     }
 
-    /// `(verb, sha256)` pairs for the discovery manifest.
-    pub fn list(&self) -> Vec<(String, String)> {
-        self.registry.list()
+    /// Verb descriptors for the discovery document.
+    pub fn descriptors(&self) -> Vec<VerbInfo> {
+        self.registry.descriptors()
+    }
+
+    /// Resolve a route to its verb kind (function/action), for OPTIONS.
+    pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
+        let (object_path, verb) = split_route(route);
+        self.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
     /// Invoke a deployed verb as a request root. Resolves the verb (ancestor
