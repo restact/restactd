@@ -10,11 +10,13 @@
 //! A std-based guest imports `wasi:*` even when unused; we satisfy those with an
 //! EMPTY `WasiCtx` (no preopens, no env, no network) — linked but no authority.
 //!
-//! Spike simplifications (tightened in Phase 4): the linker is rebuilt per
-//! invocation rather than cached via `InstancePre`; capability attenuation is
-//! structural (every verb gets the same minimal capability set) rather than a
-//! per-call intersection; sub-verb failures surface to the caller as structured
-//! errors rather than aborting the whole tree with a precise HTTP status.
+//! Remaining spike simplifications (Phase 4 Milestone E): the linker is rebuilt
+//! per invocation rather than cached via `InstancePre`, and capability
+//! attenuation is structural (every verb gets the same minimal capability set)
+//! rather than a per-call intersection. Sub-verb failures still surface as
+//! catchable structured errors rather than hard-aborting the tree via trap, but
+//! their restact_code + HTTP status are now faithful to the frozen §Errors
+//! table (Milestone 0).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +46,35 @@ use rest_act::plugin::types::LogLevel;
 /// Composition guard rails.
 const MAX_DEPTH: usize = 8;
 const MAX_FANOUT: u32 = 16;
+
+/// A verb's invocation taxonomy (draft §HTTP Method Semantics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerbKind {
+    /// No observable side effects — invoked with `GET`, cacheable.
+    Function,
+    /// Possible side effects — invoked with `POST`.
+    Action,
+}
+
+impl VerbKind {
+    /// The HTTP method a verb of this kind is invoked with.
+    pub fn method(self) -> &'static str {
+        match self {
+            VerbKind::Function => "GET",
+            VerbKind::Action => "POST",
+        }
+    }
+}
+
+/// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
+/// `("demo", "run")`; `docs/1:wordCount` → `("docs/1", "wordCount")`;
+/// `:bulkImport` → `("", "bulkImport")` (unbound, service root).
+pub fn split_route(route: &str) -> (&str, &str) {
+    match route.rsplit_once(':') {
+        Some((path, verb)) => (path, verb),
+        None => ("", route),
+    }
+}
 
 /// Interface-id prefixes a verb may import: our own interfaces, plus the WASI
 /// interfaces Rust std pulls in (linked but populated empty -> no authority).
@@ -104,6 +135,8 @@ pub enum InvokeError {
     NotFound,
     /// The guest returned a structured error.
     Guest { code: String, message: String },
+    /// The HTTP method does not match the resolved verb's kind (function/action).
+    MethodMismatch(VerbKind),
     /// The guest trapped, or instantiation failed.
     Trap(String),
 }
@@ -222,6 +255,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::Composition(m) => ie("composition-cycle", m),
         InvokeError::NotFound => ie("not-found", "sub-verb not deployed".into()),
         InvokeError::Guest { code, message } => ie(&code, message),
+        // Composition edges carry their own kind (call graph), not an HTTP
+        // method, so a method mismatch cannot arise on a sub-invocation.
+        InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
         InvokeError::Trap(m) => ie("trap", m),
     }
 }
@@ -253,20 +289,24 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 fn invoke_core(
     engine: &Engine,
     registry: &Arc<Registry>,
-    verb: &str,
+    route: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     tick_ms: u64,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let dv: Arc<DeployedVerb> = registry.get(verb).ok_or(InvokeError::NotFound)?;
+    // Resolve the verb by walking up the object-path hierarchy (draft
+    // §Resolution). The concrete `route` is the call-stack identity, so two
+    // distinct target objects sharing one `{id}` definition are not a cycle.
+    let (object_path, verb) = split_route(route);
+    let dv: Arc<DeployedVerb> = registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
 
     // Cycle + depth checks against the shared call stack.
     {
         let stack = call_stack.lock().unwrap();
-        if stack.iter().any(|v| v == verb) {
+        if stack.iter().any(|v| v == route) {
             return Err(InvokeError::Composition(format!(
-                "cycle detected: '{verb}' is already on the call stack"
+                "cycle detected: '{route}' is already on the call stack"
             )));
         }
         if stack.len() >= MAX_DEPTH {
@@ -293,7 +333,7 @@ fn invoke_core(
         pool: pool.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
-        verb: verb.to_string(),
+        verb: route.to_string(),
         fan_out: 0,
         tick_ms,
     };
@@ -310,7 +350,7 @@ fn invoke_core(
         Err(e) => return Err(InvokeError::Trap(e.to_string())),
     };
 
-    call_stack.lock().unwrap().push(verb.to_string());
+    call_stack.lock().unwrap().push(route.to_string());
 
     let run = (|| {
         let plugin = PluginCompose::instantiate(&mut store, &dv.component, &linker)
@@ -373,17 +413,23 @@ impl WasmtimeExecutor {
             .collect()
     }
 
-    /// Register a deployed verb.
+    /// Register a deployed verb under its route id (e.g. `docs/{id}:wordCount`).
+    #[allow(clippy::too_many_arguments)]
     pub fn deploy(
         &self,
-        verb: impl Into<String>,
+        route: &str,
         component: Component,
         sha256: String,
+        kind: VerbKind,
         limits: Limits,
         allowed_calls: HashSet<String>,
     ) {
-        self.registry
-            .insert(verb, DeployedVerb { component, sha256, limits, allowed_calls });
+        let (object_path, verb) = split_route(route);
+        self.registry.insert(
+            object_path,
+            verb,
+            DeployedVerb { component, sha256, kind, limits, allowed_calls },
+        );
     }
 
     /// `(verb, sha256)` pairs for the discovery manifest.
@@ -391,16 +437,25 @@ impl WasmtimeExecutor {
         self.registry.list()
     }
 
-    /// Invoke a deployed verb as a request root. Establishes the shared budget
-    /// (from the verb's fuel limit) and an empty call stack, then runs it.
+    /// Invoke a deployed verb as a request root. Resolves the verb (ancestor
+    /// walk), enforces the function/action taxonomy against the request method
+    /// (`required`), establishes the shared budget (from the verb's fuel limit)
+    /// and an empty call stack, then runs it.
     pub fn invoke(
         &self,
-        verb: &str,
+        route: &str,
+        required: Option<VerbKind>,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
-        let dv = self.registry.get(verb).ok_or(InvokeError::NotFound)?;
+        let (object_path, verb) = split_route(route);
+        let dv = self.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+        if let Some(req) = required {
+            if dv.kind != req {
+                return Err(InvokeError::MethodMismatch(dv.kind));
+            }
+        }
         let pool = Arc::new(AtomicU64::new(dv.limits.fuel));
         let call_stack = Arc::new(Mutex::new(Vec::new()));
-        invoke_core(&self.engine, &self.registry, verb, input, &pool, &call_stack, self.tick_ms)
+        invoke_core(&self.engine, &self.registry, route, input, &pool, &call_stack, self.tick_ms)
     }
 }

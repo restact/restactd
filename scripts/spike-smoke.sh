@@ -26,7 +26,8 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # check_body <desc> <expected-substring> <curl-args...>
 check_body() {
   local desc="$1" want="$2"; shift 2
-  local got; got="$(curl -s "$@")"
+  # -g (globoff): keep curl from glob-expanding the `{id}` in bound-verb routes.
+  local got; got="$(curl -gs "$@")"
   case "$got" in
     *"$want"*) ok "$desc (got: $got)" ;;
     *)         bad "$desc — wanted '*$want*', got '$got'" ;;
@@ -36,7 +37,7 @@ check_body() {
 # check_code <desc> <expected-code> <curl-args...>
 check_code() {
   local desc="$1" want="$2"; shift 2
-  local code; code="$(curl -s -o /dev/null -w '%{http_code}' "$@")"
+  local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
   if [ "$code" = "$want" ]; then ok "$desc (HTTP $code)"; else bad "$desc — wanted HTTP $want, got $code"; fi
 }
 
@@ -72,6 +73,23 @@ say "Upload pipeline (untrusted code)"
 check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc"
 check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
+
+say "Routing & method taxonomy (function=GET, action=POST)"
+check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function"
+check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/v1/text:wc2"
+check_code "POST a function -> 405"  405    -X POST --data-binary 'count a b c' "$B/v1/text:wc2"
+check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' "$B/v1/text:wc"
+# Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
+check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function"
+check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/v1/docs/42:wc"
+# Ancestor resolution: ping defined on `docs`, invoked on `docs/42`.
+check_code "upload docs:ping (fn)"   201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs:ping&kind=function"
+check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/v1/docs/42:ping"
+# Unbound verb at the service root (/:verb).
+check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing"
+check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
+# Verb-property addressing (:verb/code) is the management plane, deferred to F.
+check_code "verb-property -> 501"    501    -X GET  "$B/v1/text:wc2/code"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"

@@ -2,8 +2,10 @@
 //!
 //! Management plane:  `POST /v1/modules?verb=<id>&calls=<a,b>` — validate,
 //! import-allow-list, content-address, and register an uploaded component.
-//! Invocation plane:  `POST /v1/<resource>:<verb>` — run the verb under its
-//! limits, including composition (`compose.invoke`) with a shared budget.
+//! Invocation plane:  `GET /v1/<path>:<function>` or `POST /v1/<path>:<action>`
+//! — resolve the verb up the path hierarchy (with `{id}` patterns), enforce the
+//! function/action method taxonomy, and run it under its limits, including
+//! composition (`compose.invoke`) with a shared budget.
 
 mod executors;
 mod registry;
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{header::CONTENT_TYPE, HeaderValue, StatusCode},
+    http::{header::CONTENT_TYPE, HeaderValue, Method, StatusCode},
     response::Response,
     routing::{get, post},
     Json,
@@ -23,7 +25,7 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use wasm_exec::{check_imports, InvokeError, Limits, WasmtimeExecutor};
+use wasm_exec::{check_imports, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -51,8 +53,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
         // Catch-all invocation: the AIP-136 `:verb` suffix isn't a matchit
-        // param, so we capture the whole path and split on the last ':'.
-        .route("/v1/{*path}", post(invoke_verb))
+        // param, so we capture the whole path and split on the last ':'. GET
+        // invokes functions, POST invokes actions (draft §HTTP Method Semantics).
+        .route("/v1/{*path}", get(invoke_verb).post(invoke_verb))
         .with_state(state);
 
     let addr = "127.0.0.1:8080";
@@ -76,10 +79,18 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
         "demo:run",
         component.clone(),
         sha.clone(),
+        VerbKind::Action,
         Limits::default(),
         HashSet::from(["demo:other".to_string()]),
     );
-    state.exec.deploy("demo:other", component, sha, Limits::default(), HashSet::new());
+    state.exec.deploy(
+        "demo:other",
+        component,
+        sha,
+        VerbKind::Action,
+        Limits::default(),
+        HashSet::new(),
+    );
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
 }
@@ -100,13 +111,23 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
 
 #[derive(Deserialize)]
 struct UploadParams {
-    /// Route id to deploy under, e.g. `docs:summarize`.
+    /// Route id to deploy under, e.g. `docs:summarize` or `docs/{id}:wordCount`.
     verb: String,
+    /// Invocation taxonomy: `function` (GET) or `action` (POST, default).
+    kind: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph).
     calls: Option<String>,
     fuel: Option<u64>,
     mem_mb: Option<usize>,
     wall_ms: Option<u64>,
+}
+
+/// Parse the `kind` upload param; defaults to `action`.
+fn parse_kind(s: Option<&str>) -> VerbKind {
+    match s {
+        Some("function") => VerbKind::Function,
+        _ => VerbKind::Action,
+    }
 }
 
 /// Management plane: upload + register a verb component.
@@ -164,22 +185,25 @@ async fn upload_module(
         .map(String::from)
         .collect();
 
-    state.exec.deploy(p.verb.clone(), component, sha.clone(), limits, allowed_calls);
+    let kind = parse_kind(p.kind.as_deref());
+    state.exec.deploy(&p.verb, component, sha.clone(), kind, limits, allowed_calls);
 
     json_response(
         StatusCode::CREATED,
-        serde_json::json!({ "verb": p.verb, "sha256": sha, "imports": imports }),
+        serde_json::json!({ "verb": p.verb, "kind": format!("{kind:?}"), "sha256": sha, "imports": imports }),
     )
 }
 
 /// Invocation plane. `path` is everything after `/v1/`, e.g. `docs/1:wordCount`.
+/// GET invokes a function, POST invokes an action (draft §HTTP Method Semantics).
 async fn invoke_verb(
+    method: Method,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (resource, verb) = match path.rsplit_once(':') {
-        Some((r, v)) => (r.to_string(), v.to_string()),
+    let (_resource, verb) = match path.rsplit_once(':') {
+        Some((r, v)) => (r, v),
         None => {
             return problem(
                 StatusCode::BAD_REQUEST,
@@ -189,13 +213,27 @@ async fn invoke_verb(
             )
         }
     };
-    let route = format!("{resource}:{verb}");
+    // A `/<property>` tail after the verb (e.g. `:verb/code`) is verb-property
+    // addressing — the code/policy/meta management plane (Milestone F).
+    if verb.contains('/') {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            "verb-property addressing is not yet supported".into(),
+            &path,
+        );
+    }
+    let route = path.clone();
+    let required = match method {
+        Method::GET => VerbKind::Function,
+        _ => VerbKind::Action, // route only binds GET + POST
+    };
 
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.clone();
     let result =
-        tokio::task::spawn_blocking(move || st.exec.invoke(&route2, input)).await;
+        tokio::task::spawn_blocking(move || st.exec.invoke(&route2, Some(required), input)).await;
 
     match result {
         Ok(Ok(bytes)) => octet_response(StatusCode::OK, bytes),
@@ -227,6 +265,11 @@ fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         // instead of collapsing everything to 422. Application codes fall back
         // to 422 (invalid-input).
         Guest { code, message } => return problem(restact_status(&code), &code, message, verb),
+        MethodMismatch(k) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            format!("verb is a {k:?}; invoke it with {}", k.method()),
+        ),
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}")),
     };
     problem(status, code, detail, verb)
