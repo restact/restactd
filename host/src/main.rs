@@ -16,14 +16,15 @@ mod registry;
 mod store;
 mod wasm_exec;
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{
-        header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
+        header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::Response,
@@ -47,6 +48,20 @@ struct AppState {
     exec: WasmtimeExecutor,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     jwt_secret: Option<Vec<u8>>,
+    /// Idempotency-Key cache: "principal\0key" → cached successful result (F-3).
+    idempotency: Mutex<HashMap<String, Vec<u8>>>,
+    /// Asynchronous operation resources, by id (F-4, AIP-151).
+    operations: Mutex<HashMap<String, Operation>>,
+    op_counter: AtomicU64,
+}
+
+/// An asynchronous operation resource (AIP-151).
+#[derive(Default)]
+struct Operation {
+    done: bool,
+    result: Option<Vec<u8>>,
+    error: Option<serde_json::Value>,
+    cancelled: bool,
 }
 
 #[tokio::main]
@@ -78,7 +93,13 @@ async fn main() -> anyhow::Result<()> {
         "auth: {}",
         if jwt_secret.is_some() { "HS256 bearer tokens" } else { "anonymous-only (set RESTACT_JWT_SECRET)" }
     );
-    let state = Arc::new(AppState { exec, jwt_secret });
+    let state = Arc::new(AppState {
+        exec,
+        jwt_secret,
+        idempotency: Mutex::new(HashMap::new()),
+        operations: Mutex::new(HashMap::new()),
+        op_counter: AtomicU64::new(0),
+    });
 
     // Bootstrap: deploy the demo component under two routes so composition has
     // a caller (`demo:run`, allowed to call `demo:other`) and a leaf
@@ -101,6 +122,8 @@ async fn main() -> anyhow::Result<()> {
             "/v1/{*path}",
             get(handle_v1).post(handle_v1).put(handle_v1).delete(handle_v1).options(handle_v1),
         )
+        // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
+        .route("/operations/{id}", get(get_operation).delete(cancel_operation))
         .with_state(state);
 
     let addr = "127.0.0.1:8080";
@@ -181,7 +204,7 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
-            "features": ["composition", "code-management", "conditional-requests"],
+            "features": ["composition", "code-management", "conditional-requests", "async-operations"],
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -393,7 +416,23 @@ async fn handle_v1(
         Some(prop) => property_op(&state, &route, &prop, &method, &principal, &headers, body),
         None => match method {
             Method::GET => invoke_op(&state, &route, VerbKind::Function, principal, body).await,
-            Method::POST => invoke_op(&state, &route, VerbKind::Action, principal, body).await,
+            Method::POST => {
+                // F-4: `Prefer: respond-async` → 202 + operation resource.
+                let want_async = headers
+                    .get("prefer")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.contains("respond-async"))
+                    .unwrap_or(false);
+                if want_async {
+                    return start_async(&state, &route, principal, body);
+                }
+                // F-3: Idempotency-Key replays a prior successful result.
+                let idem = headers
+                    .get("idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                invoke_action(&state, &route, principal, idem, body).await
+            }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method-not-allowed",
@@ -429,6 +468,136 @@ async fn invoke_op(
             format!("execution task failed: {join}"),
             route,
         ),
+    }
+}
+
+/// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
+/// the original successful result instead of re-executing the side effect.
+async fn invoke_action(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: Principal,
+    idem: Option<String>,
+    body: Bytes,
+) -> Response {
+    let Some(key) = idem else {
+        return invoke_op(state, route, VerbKind::Action, principal, body).await;
+    };
+    let ck = format!("{}\u{0}{}", principal.label(), key);
+    if let Some(bytes) = state.idempotency.lock().unwrap().get(&ck).cloned() {
+        return octet_response(StatusCode::OK, bytes); // replay
+    }
+    let input = body.to_vec();
+    let st = state.clone();
+    let route2 = route.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        st.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) => {
+            state.idempotency.lock().unwrap().insert(ck, bytes.clone());
+            octet_response(StatusCode::OK, bytes)
+        }
+        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Err(join) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("execution task failed: {join}"),
+            route,
+        ),
+    }
+}
+
+/// Start an asynchronous action (F-4, AIP-151): register an operation, run the
+/// verb in the background, and respond 202 + Location + the accepted body.
+fn start_async(state: &Arc<AppState>, route: &str, principal: Principal, body: Bytes) -> Response {
+    let id = format!("op-{}", state.op_counter.fetch_add(1, Ordering::Relaxed));
+    state.operations.lock().unwrap().insert(id.clone(), Operation::default());
+
+    let st = state.clone();
+    let route_s = route.to_string();
+    let id2 = id.clone();
+    let input = body.to_vec();
+    tokio::spawn(async move {
+        let st_inner = st.clone();
+        let r = route_s.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input)
+        })
+        .await;
+        let mut ops = st.operations.lock().unwrap();
+        if let Some(op) = ops.get_mut(&id2) {
+            if op.cancelled {
+                return; // cancelled while running — discard the result
+            }
+            op.done = true;
+            match result {
+                Ok(Ok(bytes)) => op.result = Some(bytes),
+                Ok(Err(e)) => {
+                    let (s, c, d) = invoke_error_parts(e);
+                    op.error = Some(problem_value(s, &c, d, &route_s));
+                }
+                Err(join) => {
+                    op.error = Some(problem_value(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "host-error",
+                        format!("execution task failed: {join}"),
+                        &route_s,
+                    ));
+                }
+            }
+        }
+    });
+
+    let status_url = format!("/operations/{id}");
+    let mut resp = json_response(
+        StatusCode::ACCEPTED,
+        serde_json::json!({ "callId": id, "statusUrl": status_url }),
+    );
+    if let Ok(v) = HeaderValue::from_str(&status_url) {
+        resp.headers_mut().insert(LOCATION, v);
+    }
+    resp
+}
+
+fn operation_json(id: &str, op: &Operation) -> serde_json::Value {
+    let mut v = serde_json::json!({ "name": format!("operations/{id}"), "done": op.done });
+    if let Some(bytes) = &op.result {
+        v["result"] = serde_json::json!(String::from_utf8_lossy(bytes));
+    }
+    if let Some(err) = &op.error {
+        v["error"] = err.clone();
+    }
+    v
+}
+
+/// Poll an asynchronous operation (AIP-151).
+async fn get_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.operations.lock().unwrap().get(&id) {
+        Some(op) => json_response(StatusCode::OK, operation_json(&id, op)),
+        None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
+    }
+}
+
+/// Request cancellation of an asynchronous operation (best-effort).
+async fn cancel_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let mut ops = state.operations.lock().unwrap();
+    match ops.get_mut(&id) {
+        Some(op) => {
+            if !op.done {
+                op.cancelled = true;
+                op.done = true;
+                op.error = Some(problem_value(
+                    StatusCode::OK,
+                    "cancelled",
+                    "operation cancellation requested".into(),
+                    &id,
+                ));
+            }
+            json_response(StatusCode::OK, operation_json(&id, op))
+        }
+        None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }
 }
 
@@ -680,34 +849,37 @@ fn options_response(methods: &[&str]) -> Response {
 }
 
 fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
+    let (status, code, detail) = invoke_error_parts(e);
+    problem(status, &code, detail, verb)
+}
+
+/// Map an invocation failure to (HTTP status, restact_code, detail). Shared by
+/// the synchronous responder and the async operation's error field.
+fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
     use InvokeError::*;
-    let (status, code, detail): (StatusCode, &str, String) = match e {
-        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout", "wall-clock deadline exceeded".into()),
-        OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit", "memory limit exceeded".into()),
-        OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "CPU budget exhausted".into()),
-        // Shared-pool exhaustion is a compute-budget condition; it shares the
-        // `cpu-budget` (429) code rather than a separate token (frozen §Errors).
-        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "shared request compute budget exhausted".into()),
+    match e {
+        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
+        OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
+        OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
+        // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
+        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
         // Cycle, depth, and fan-out are all composition-bound violations → 508.
-        Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle", m),
-        NotFound => (StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{verb}'")),
-        // A guest-returned error. When the guest faithfully propagates a
-        // sub-invocation's host failure, its code is a reserved one — honor the
-        // matching status (e.g. not-declared→403, cpu-budget→429, cycle→508)
-        // instead of collapsing everything to 422. Application codes fall back
-        // to 422 (invalid-input).
-        Guest { code, message } => return problem(restact_status(&code), &code, message, verb),
+        Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
+        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "no verb deployed".into()),
+        // A guest-returned error: when the guest faithfully propagates a
+        // sub-invocation's host failure, its code is reserved — honor the
+        // matching status; application codes fall back to 422.
+        Guest { code, message } => (restact_status(&code), code, message),
         MethodMismatch(k) => (
             StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed",
+            "method-not-allowed".into(),
             format!("verb is a {k:?}; invoke it with {}", k.method()),
         ),
-        Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into()),
-        Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
-        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota", "per-tenant quota exhausted".into()),
-        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}")),
-    };
-    problem(status, code, detail, verb)
+        Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
+        Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
+        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
+        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+    }
 }
 
 /// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
@@ -736,16 +908,21 @@ fn colon_verb(route: &str) -> String {
     }
 }
 
-/// RFC 9457 Problem Details response with a `restact_code`.
-fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = serde_json::json!({
+/// An RFC 9457 Problem Details JSON value (also used as an operation's `error`).
+fn problem_value(status: StatusCode, code: &str, detail: String, verb: &str) -> serde_json::Value {
+    serde_json::json!({
         "type": "about:blank",
         "title": status.canonical_reason().unwrap_or("Error"),
         "status": status.as_u16(),
         "detail": detail,
         "restact_code": code,
         "restact_verb": colon_verb(verb),
-    });
+    })
+}
+
+/// RFC 9457 Problem Details response with a `restact_code`.
+fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
+    let body = problem_value(status, code, detail, verb);
     let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
     *resp.status_mut() = status;
     resp.headers_mut()

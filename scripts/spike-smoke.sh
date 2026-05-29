@@ -136,6 +136,27 @@ check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO"
 check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 
+say "Idempotency-Key (F-3: same key replays the original result)"
+check_body "first key -> alpha"      "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo alpha' "$B/v1/demo:run"
+check_body "same key replays alpha"  "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo beta' "$B/v1/demo:run"
+check_body "new key -> gamma"        "gamma" -X POST -H 'Idempotency-Key: K2' --data-binary 'echo gamma' "$B/v1/demo:run"
+
+say "Asynchronous operations (F-4: Prefer: respond-async; AIP-151)"
+check_code "async invoke -> 202"     202    -X POST -H 'Prefer: respond-async' --data-binary 'echo x' "$B/v1/demo:run"
+LOC="$(curl -gs -o /dev/null -D - -X POST -H 'Prefer: respond-async' --data-binary 'echo polled' "$B/v1/demo:run" | tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2}')"
+[ -n "$LOC" ] && ok "202 carries Location: $LOC" || bad "no Location header"
+done_body=""
+for _ in $(seq 1 50); do
+  done_body="$(curl -gs "$B$LOC")"
+  case "$done_body" in *'"done":true'*) break ;; esac
+  sleep 0.1
+done
+case "$done_body" in *'polled'*) ok "operation completed with result (got: $done_body)" ;; *) bad "operation did not complete: $done_body" ;; esac
+check_code "GET unknown operation -> 404" 404 "$B/operations/op-nope"
+CLOC="$(curl -gs -o /dev/null -D - -X POST -H 'Prefer: respond-async' --data-binary 'loop' "$B/v1/demo:run" | tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2}')"
+cancel_body="$(curl -gs -X DELETE "$B$CLOC")"
+case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $cancel_body)" ;; *) bad "cancel failed: $cancel_body" ;; esac
+
 say "Discovery & OPTIONS"
 check_body "discovery advertises composition" "composition" "$B/.well-known/restact"
 # The discovery document must validate against the companion x-restact schema
