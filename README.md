@@ -55,8 +55,11 @@ bearer auth with a MOO policy and runs-as-caller, per-call capability attenuatio
 quotas, cached-`InstancePre` execution under a pooling allocator, the `:verb/{code,policy,meta}`
 management plane, conditional requests, idempotency, asynchronous operations, and a pluggable
 `Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). The conformance
-suite (Phase 5) and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for
-the conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0019).
+suite (Phase 5) and website (Phase 6) are upcoming. Cross-tenant process isolation
+([ADR-0019](spec/decisions/0019-process-isolation-backend.md), `RESTACT_ISOLATION=process`) was
+pulled forward; remaining deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md). See
+[`spec/concepts.md`](spec/concepts.md) for the conceptual model and [`spec/decisions/`](spec/decisions/)
+for the design decisions (ADRs 0001–0019).
 
 ## Getting started
 
