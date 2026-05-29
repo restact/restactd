@@ -18,8 +18,9 @@ Short records of significant, hard-to-reverse decisions, in
 | [0010](0010-language-agnostic-via-mime.md) | Language-agnostic verbs via MIME types | accepted |
 | [0011](0011-alignment-google-aip-jsonapi.md) | Align with Google AIP; RFC 9457 errors; optional JSON:API | accepted |
 | [0012](0012-active-properties-accessor-verbs.md) | Active properties via accessor verbs (optional) | accepted |
-| [0013](0013-consistency-and-transactions.md) | Verb invocation is the unit of consistency (atomic + isolated) | accepted |
+| [0013](0013-consistency-and-transactions.md) | Consistency is an advertised level, not a mandate | accepted (revised) |
 | [0014](0014-events-triggers-scheduling.md) | Events, triggers, and scheduling (server-initiated, optional) | accepted |
+| [0015](0015-conformance-minimal-core.md) | Conformance: a minimal core + advertised optional features | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

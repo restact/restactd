@@ -162,15 +162,17 @@ A verb that doesn't import an interface provably cannot reach it. Reference runt
 reused per invocation. See [`spike-findings.md`](spike-findings.md) for verified behavior and
 recommended default limits.
 
-### Consistency and transactions **[ADR-0013]**
-A verb invocation is the **unit of consistency**: its data mutations are atomic (all on normal
-return, none on trap/limit-failure), and a same-server composition tree runs as **one transaction**
-(mirroring the single shared budget). Default isolation is serializable, implemented optimistically
-(conflict → abort/retry → `409`); `ETag`/`If-Match` is the client-facing single-object case. Verbs
-are **stateless** — all persistence is in object data. The storage/mechanism is host-defined;
-cross-server calls are separate transactions. Atomicity covers the objects an invocation actually
-mutates; cross-object references are just links and any integrity rules are application-defined
-(not core).
+### Consistency **[ADR-0013]**
+REST/ACT does **not** mandate one consistency model — it must span stateless FaaS (eventually-
+consistent external storage) to a monolithic transactional store. A server **advertises** its
+**consistency level** (and MUST NOT over-claim), from a defined vocabulary: **eventual** →
+**conditional** (single-resource immediate + `ETag`/`If-Match`) → **atomic-invocation** (a verb's
+mutations are all-or-nothing) → **transactional** (a same-server composition tree is one
+serializable transaction, mirroring the shared budget; conflict → `409`). A verb MAY declare a
+minimum level it needs. These are *observable guarantees only* — storage, durability, and
+replication are implementation-defined. Verbs are **stateless** (all persistence is object data);
+cross-server calls are independent; cross-object references are links with application-defined
+integrity (not core).
 
 ### Events, triggers, and scheduling **[ADR-0014]** (optional)
 Beyond client-initiated calls, a host MAY invoke verbs **server-initiated** — in response to events
@@ -300,6 +302,16 @@ any compliant REST/ACT server, on any cloud.**
 | **Capability interfaces** | MAY (layered WIT) | `log` → `world` (object graph) → domain-specific |
 | **Auth profile** | MAY / SHOULD | canonical policy + OAuth/OIDC binding; runs-as-owner (future) |
 | **Languages & executors** | MAY | JS/other source via MIME; cloud executor backends |
+
+**Conformance [ADR-0015]:** this is made concrete by a small mandatory core (addressing +
+invocation + capability-confinement + limits + runs-as-caller + Problem Details + a discovery
+document) plus **optional features a server advertises** — the data plane, code upload, composition,
+accessors, events/triggers/scheduling, async operations, conditional requests + consistency level,
+collection conventions, and the JSON:API representation are all optional and independently
+advertised. A client never assumes an unadvertised feature; a verb MAY declare what it requires
+(features + minimum consistency level) and a server refuses verbs it cannot satisfy (`501`). This is
+what lets one implementation be a thin stateless FaaS gateway and another a full transactional
+real-time world server — both conformant, running the same verbs where requirements match.
 
 ## 12. Sequencing **[ADR-0004]**
 

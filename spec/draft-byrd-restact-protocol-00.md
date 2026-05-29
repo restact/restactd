@@ -169,6 +169,37 @@ verb by searching `c`, then `b`, then `a`, then the root, and runs the first def
 bound to `c` ({{resolution}}). A verb is itself an object and therefore has its own properties,
 addressed recursively ({{addressing}}).
 
+# Conformance and Feature Discovery {#conformance}
+
+REST/ACT is designed to be implementable across a wide range of deployments — from a stateless
+function-as-a-service gateway to a monolithic, transactional, real-time server. To make this
+possible the **mandatory core is small**, and nearly everything else is an **optional feature** that
+a server implements independently and **advertises** in its discovery document ({{discovery}}).
+
+A conformant server MUST implement:
+
+* the addressing grammar ({{addressing}}) and verb **invocation** with the function/action method
+  semantics ({{taxonomy}});
+* **capability confinement** (deny-by-default; {{capabilities}}) and enforced per-invocation
+  resource **limits** ({{limits}}) for any verb it executes;
+* the **runs-as-caller** authority rule ({{exec-identity}});
+* **Problem Details** error responses ({{errors}}); and
+* a **discovery** document ({{discovery}}) advertising which optional features it supports and at
+  what level.
+
+Everything else is OPTIONAL and independently advertised, including: the object **data** plane
+(stored representations and their CRUD); verb **code management** and which non-`application/wasm`
+source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
+triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
+**consistency level** ({{consistency-txn}}); collection **pagination/filtering/field masks**; and
+the **JSON:API** representation.
+
+A client MUST NOT assume an unadvertised feature is present. A verb MAY declare the features and the
+minimum consistency level it requires; a server that cannot satisfy a verb's requirements MUST
+refuse to deploy or invoke it and SHOULD respond `501` for an unsupported feature. The same verb can
+thus run unchanged on any server meeting its declared requirements, while a minimal server stays
+minimal.
+
 # Addressing {#addressing}
 
 ## Grammar
@@ -458,34 +489,36 @@ Servers SHOULD support optimistic concurrency using HTTP conditional requests {{
 representation carries an `ETag`, and a mutating request (`PUT`, `PATCH`, `DELETE`, or an action)
 MAY carry `If-Match` / `If-None-Match`. A precondition failure MUST result in `412`.
 
-# Consistency and Transactions {#consistency-txn}
+# Consistency {#consistency-txn}
 
-A verb invocation is the unit of consistency.
+REST/ACT does **not** mandate a single consistency or storage model. An implementation may range
+from eventually-consistent external storage (typical of a function-as-a-service deployment) to a
+serializable transactional store (typical of a monolithic server), and anything between. Instead of
+prescribing a mechanism, this document defines a vocabulary of **consistency levels** and requires
+a server to **advertise** the level it provides in discovery ({{discovery}}); a server MUST NOT
+claim a level it does not provide. From weakest to strongest:
 
-By default, all data a verb invocation mutates — its bound object and any objects it modifies
-through host capabilities — is **atomic**: the changes all take effect if the invocation returns
-normally, and none take effect if it traps, exceeds a limit, or otherwise fails. A composed call
-tree on a single server ({{composition}}) executes within a **single** transaction, mirroring the
-single shared budget: a sub-verb's mutations commit or roll back with the root invocation.
+* **eventual** — operations are subject only to the guarantees of the backing store; a read may not
+  immediately reflect a prior write.
+* **conditional** — single-resource operations are immediately consistent and support optimistic
+  concurrency via conditional requests ({{concurrency}}: `ETag` / `If-Match`).
+* **atomic-invocation** — additionally, all data a single verb invocation mutates is atomic: it
+  commits on normal return and is discarded on trap or limit failure.
+* **transactional** — additionally, a same-server composition tree ({{composition}}) executes as one
+  atomic, serializable transaction (mirroring the single shared budget); a conflict between
+  concurrent invocations is resolved by aborting and optionally retrying one, and an unresolved
+  conflict fails with `409`.
 
-By default an invocation is **isolated** as if executed serially with respect to other invocations
-that touch the same data (serializable). Servers SHOULD implement this optimistically: a conflict
-between concurrent invocations causes one to abort and, at the server's discretion, retry; an
-invocation that cannot be committed fails with `409`. The client-facing, single-object case of this
-mechanism is conditional requests ({{concurrency}}). A server MAY offer a weaker isolation level
-when a verb declares that it tolerates one.
-
-Verbs are **stateless**: no state survives between invocations. All persistent state lives in object
-data; a verb that must remember something writes it to an object it is permitted to modify. The
-storage engine, durability, and any distributed-consistency mechanism are implementation-defined;
-this document specifies only the observable contract above.
-
-Atomicity covers the set of objects an invocation actually mutates, identified by path. REST/ACT
-does not define a separate referential-integrity mechanism: cross-object references are expressed as
-links ({{representations}}) and any integrity rules (cascades, and so on) are application-defined.
-Atomicity does not span servers — a cross-server invocation is a separate transaction on the remote
-server, and clients needing end-to-end retry safety across that boundary SHOULD use idempotency keys
+A server advertises the highest level it guarantees; a verb MAY declare a minimum level it requires
+({{conformance}}), and a server that cannot meet it MUST refuse the verb. These levels describe
+*observable guarantees only* — the storage engine, durability, and any replication or
+distributed-consistency mechanism are entirely implementation-defined. Cross-server invocations are
+always independent of each other; end-to-end retry safety across servers uses idempotency keys
 ({{taxonomy}}).
+
+Verbs are **stateless**: no state survives between invocations, and all persistent state lives in
+object data. Cross-object references are expressed as links ({{representations}}); referential
+integrity (cascades and so on) is application-defined, not part of this protocol.
 
 # Collections: Listing, Pagination, Filtering, Field Masks {#collections}
 
@@ -528,8 +561,9 @@ reusing existing constructs:
 A server-initiated invocation has no request caller; it executes with the **authority of the
 principal that registered** the trigger or schedule, captured at registration time and attenuated
 to what the handler requires ({{authz}}), with cost attributed to that principal. Each firing is a
-distinct, atomic invocation ({{consistency-txn}}) bounded by the usual limits ({{limits}}) and, for
-fan-out, by the composition rules ({{composition}}).
+distinct invocation, atomic where the server's consistency level provides it ({{consistency-txn}}),
+bounded by the usual limits ({{limits}}) and, for fan-out, by the composition rules
+({{composition}}).
 
 Delivery of events to *clients* (rather than to verbs) is a transport concern left to the server; a
 server SHOULD support Server-Sent Events, delivering a topic's events to a client that requests the
@@ -549,8 +583,10 @@ MAY include a `restact_grpc_code` member.
 
 A server MUST support `OPTIONS` on object, verb, and verb-property paths, reporting the methods and
 properties it supports there. A server SHOULD publish a discovery document at
-`/.well-known/restact` describing available verbs, their kind (function/action), binding, declared
-capabilities and call graph, applicable limits, and accepted source languages.
+`/.well-known/restact` describing the **optional features it supports** and its **consistency
+level** ({{conformance}}, {{consistency-txn}}), and the available verbs — their kind
+(function/action), binding, declared capabilities and call graph, applicable limits, and accepted
+source languages.
 
 # Relationship to Google AIP and JSON:API
 
