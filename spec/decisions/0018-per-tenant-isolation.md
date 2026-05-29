@@ -56,5 +56,6 @@ first, microVM (Hyperlight-Wasm) as a further option. It is **deferred beyond Ph
 - **This is not a Spectre mitigation:** in-process isolation does not fully defend against
   microarchitectural side channels. High-sensitivity deployments MUST use the process/microVM
   Executor backend; the host documents this honestly.
-- Process and microVM backends are tracked against the `Executor` seam (Milestone G adopts the
-  trait); microVM remains a post-Phase-4 option.
+- The **OS-process backend is now implemented** ([ADR-0019](0019-process-isolation-backend.md)) on
+  the `Executor` seam (Milestone G), giving a separate address space per request. The microVM
+  backend (Hyperlight-Wasm) remains a further option for the strongest posture.

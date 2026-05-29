@@ -24,9 +24,10 @@ Short records of significant, hard-to-reverse decisions, in
 | [0016](0016-persistence-content-addressed-store.md) | Persistence via a content-addressed store behind a `Store` trait | accepted |
 | [0017](0017-auth-depth-reference-host.md) | Authentication & authorization depth for the reference host | accepted |
 | [0018](0018-per-tenant-isolation.md) | Per-tenant isolation strategy | accepted |
+| [0019](0019-process-isolation-backend.md) | Process-isolation Executor backend | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are
 additive (0001's GET-invokes-a-function still stands — 0006 extends addressing rather than
-reversing it). The system-field prefix is `$` (ADR-0011, confirmed). 0016–0018 record Phase 4
-reference-host decisions (persistence, auth depth, isolation).
+reversing it). The system-field prefix is `$` (ADR-0011, confirmed). 0016–0019 record Phase 4
+reference-host decisions (persistence, auth depth, isolation, the process-isolation backend).

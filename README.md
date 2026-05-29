@@ -56,7 +56,7 @@ quotas, cached-`InstancePre` execution under a pooling allocator, the `:verb/{co
 management plane, conditional requests, idempotency, asynchronous operations, and a pluggable
 `Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). The conformance
 suite (Phase 5) and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for
-the conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0018).
+the conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0019).
 
 ## Getting started
 

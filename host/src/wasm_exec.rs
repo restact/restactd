@@ -255,6 +255,9 @@ pub enum InvokeError {
     Forbidden(String),
     /// The caller's per-tenant quota is exhausted → 429.
     Quota,
+    /// A pre-mapped failure from an isolated worker process (carries the HTTP
+    /// status + restact_code + detail the worker already computed).
+    Remote { status: u16, code: String, detail: String },
     /// The guest trapped, or instantiation failed.
     Trap(String),
 }
@@ -385,6 +388,10 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
         InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
+        // A worker only runs a single request tree in its own process; a remote
+        // error never appears on an in-process sub-invocation, but the match
+        // must be exhaustive.
+        InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::Trap(m) => ie("trap", m),
     }
 }
@@ -595,7 +602,8 @@ impl WasmtimeExecutor {
             }
         }
         if loaded > 0 {
-            println!("restored {loaded} verb(s) from {}", self.store.label());
+            // stderr, not stdout: a `--worker` process writes only its response to stdout.
+            eprintln!("restored {loaded} verb(s) from {}", self.store.label());
         }
     }
 
@@ -808,6 +816,17 @@ impl WasmtimeExecutor {
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
+    }
+
+    /// Per-tenant quota check (for a backend that enforces quota out-of-band,
+    /// e.g. the process-isolation backend that runs the verb in a worker).
+    pub fn quota_exceeded(&self, principal: &str) -> bool {
+        self.quotas.is_exceeded(principal)
+    }
+
+    /// Debit a tenant's quota by `fuel` compute units (and one invocation).
+    pub fn quota_debit(&self, principal: &str, fuel: u64) {
+        self.quotas.debit(principal, fuel);
     }
 
     /// Invoke a deployed verb as a request root. Resolves the verb (ancestor

@@ -11,6 +11,7 @@
 mod auth;
 mod executors;
 mod policy;
+mod process_exec;
 mod quota;
 mod registry;
 mod store;
@@ -68,10 +69,17 @@ struct Operation {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Store backend: RESTACT_DATA_DIR set → durable filesystem store; else
-    // in-memory (ephemeral). See ADR-0016.
-    let store: Arc<dyn Store> = match std::env::var("RESTACT_DATA_DIR") {
-        Ok(dir) if !dir.is_empty() => match FsStore::open(&dir) {
+    // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation
+    // in isolation and exits, writing only its response to stdout.
+    if std::env::var("RESTACT_WORKER").is_ok() {
+        return run_worker();
+    }
+
+    let data_dir = std::env::var("RESTACT_DATA_DIR").ok().filter(|s| !s.is_empty());
+    // Store backend: a data dir → durable filesystem store; else in-memory
+    // (ephemeral). See ADR-0016.
+    let store: Arc<dyn Store> = match &data_dir {
+        Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
                 Arc::new(s)
@@ -81,12 +89,27 @@ async fn main() -> anyhow::Result<()> {
                 Arc::new(MemStore::new())
             }
         },
-        _ => {
+        None => {
             println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
             Arc::new(MemStore::new())
         }
     };
-    let exec: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store)?);
+    let wexec = WasmtimeExecutor::new(store)?;
+
+    // Isolation backend (ADR-0019): RESTACT_ISOLATION=process runs each
+    // invocation in a worker subprocess (needs a durable data dir).
+    let isolate = std::env::var("RESTACT_ISOLATION").map(|v| v == "process").unwrap_or(false);
+    let exec: Arc<dyn Executor> = match (isolate, &data_dir) {
+        (true, Some(dir)) => {
+            println!("isolation: per-request worker process (ADR-0019)");
+            Arc::new(process_exec::ProcessExecutor::new(wexec, dir.clone())?)
+        }
+        (true, None) => {
+            eprintln!("warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR; using in-process");
+            Arc::new(wexec)
+        }
+        _ => Arc::new(wexec),
+    };
 
     // Auth: a configured HS256 secret enables bearer-JWT validation; otherwise
     // the host is anonymous-only (open), preserving the spike's behavior.
@@ -132,6 +155,57 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("REST/ACT host (spike) on http://{addr}");
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Worker process (ADR-0019): read one request from stdin, run it in this
+/// process against the shared durable store, write the response to stdout
+/// (stdout carries ONLY the response — all diagnostics go to stderr).
+fn run_worker() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf)?;
+    let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
+
+    // Run all Wasmtime work on a plain OS thread, NOT this `#[tokio::main]`
+    // thread: wasmtime-wasi's sync shims `block_on` internally (e.g. a guest
+    // panic writing to WASI stderr), which panics inside a tokio runtime.
+    let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
+        let dir = std::env::var("RESTACT_DATA_DIR")
+            .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR"))?;
+        let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+        let exec = WasmtimeExecutor::new(store)?;
+        let principal = Principal { subject: req.principal, scopes: Vec::new(), roles: Vec::new() };
+        let required = req.required.as_deref().map(VerbKind::from_str);
+        let input = process_exec::unb64(&req.input_b64);
+        Ok(match exec.invoke(&req.root, required, &principal, input) {
+            Ok(out) => process_exec::WireResponse {
+                ok: true,
+                output_b64: Some(process_exec::b64(&out)),
+                status: None,
+                code: None,
+                detail: None,
+            },
+            Err(e) => {
+                let (status, code, detail) = invoke_error_parts(e);
+                process_exec::WireResponse {
+                    ok: false,
+                    output_b64: None,
+                    status: Some(status.as_u16()),
+                    code: Some(code),
+                    detail: Some(detail),
+                }
+            }
+        })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
+
+    let json = serde_json::to_vec(&resp)?;
+    let mut out = std::io::stdout();
+    out.write_all(&json)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -880,6 +954,10 @@ fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
         Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
         Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
+        // A worker process already mapped the failure; honor it verbatim.
+        Remote { status, code, detail } => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
+        }
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
     }
 }
