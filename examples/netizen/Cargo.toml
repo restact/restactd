@@ -1,0 +1,25 @@
+[package]
+name = "netizen"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+# A verb that tries to open a TCP socket — used to prove the upload pipeline's
+# import allow-list rejects `wasi:sockets`. Built for wasm32-wasip2 directly so
+# the socket import is actually present in the component.
+[package.metadata.component]
+package = "rest-act:netizen"
+
+[package.metadata.component.target]
+path = "../../wit"
+world = "plugin"
+
+[workspace]

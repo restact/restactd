@@ -1,0 +1,26 @@
+# Rust
+/target
+**/target
+Cargo.lock          # workspace is a set of bins/libs under active dev; revisit before 0.1 release
+.cargo-home/        # project-local CARGO_HOME used for sandboxed builds
+
+# WASM build artifacts
+*.cwasm             # AOT-precompiled modules are host-version-specific; never commit
+/host/.module-store/
+
+# RFC tooling output
+/spec/*.xml
+/spec/*.txt
+/spec/*.html
+!/spec/concepts.md
+
+# Node / site
+node_modules/
+/site/dist/
+/site/.cache/
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

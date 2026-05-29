@@ -1,0 +1,25 @@
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+# Build this verb against the shared REST/ACT contract (../../wit), world `plugin`.
+[package.metadata.component]
+package = "rest-act:demo"
+
+[package.metadata.component.target]
+path = "../../wit"
+world = "plugin"
+
+# Standalone workspace: keep this guest (wasm32-wasip2 component) out of the
+# native host workspace at the repo root.
+[workspace]

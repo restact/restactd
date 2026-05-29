@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# REST/ACT Phase 1 spike — adversarial exit-criteria smoke test.
+#
+# Builds the host + example guests, starts the host, and asserts the security
+# spine contains hostile input. Exits non-zero if any check fails.
+#
+# Run from the repo root:  ./scripts/spike-smoke.sh
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+# Toolchain (works around the broken ~/.cargo/bin/rustup shim on this host).
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+if [ -d "$TC" ]; then export PATH="$TC:$HOME/.cargo/bin:$PATH"; fi
+
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
+PASS=0
+FAIL=0
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+
+# check_body <desc> <expected-substring> <curl-args...>
+check_body() {
+  local desc="$1" want="$2"; shift 2
+  local got; got="$(curl -s "$@")"
+  case "$got" in
+    *"$want"*) ok "$desc (got: $got)" ;;
+    *)         bad "$desc — wanted '*$want*', got '$got'" ;;
+  esac
+}
+
+# check_code <desc> <expected-code> <curl-args...>
+check_code() {
+  local desc="$1" want="$2"; shift 2
+  local code; code="$(curl -s -o /dev/null -w '%{http_code}' "$@")"
+  if [ "$code" = "$want" ]; then ok "$desc (HTTP $code)"; else bad "$desc — wanted HTTP $want, got $code"; fi
+}
+
+say "Building host + guests"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+
+say "Starting host"
+LOG="${TMPDIR:-/tmp}/restact-spike.log"
+./target/debug/restact-host >"$LOG" 2>&1 &
+HOST=$!
+trap 'kill $HOST 2>/dev/null' EXIT
+for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+
+B=localhost:8080
+say "Core invocation"
+check_body "health"                 "ok"   "$B/healthz"
+# NOTE: the spike matches exact routes (no `{id}` patterns yet), so we use a
+# registered route. Bound-verb pattern matching + GET-functions are Phase 4.
+check_body "word count == 4"        "4"    -X POST --data-binary 'count w x y z' "$B/v1/demo:run"
+check_body "echo round-trip"        "ok"   -X POST --data-binary 'echo ok' "$B/v1/demo:run"
+
+say "Sandbox + resource limits"
+check_code "memory bomb denied"     507    -X POST --data-binary 'grow 100'  "$B/v1/demo:run"
+check_code "infinite loop (fuel)"   429    -X POST --data-binary 'loop'      "$B/v1/demo:run"
+
+say "URL grammar / routing"
+check_code "missing :verb"          400    -X POST --data-binary x "$B/v1/nocolon"
+check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
+
+say "Upload pipeline (untrusted code)"
+check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc"
+check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
+
+say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
+check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"
+check_code "epoch deadline kills loop" 408 -X POST --data-binary 'loop'    "$B/v1/slow:op"
+
+say "Composition"
+check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/v1/demo:run"
+check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wrap:a&calls=demo:run"
+check_body "2-level compose"        "via demo:run: via demo:other: deep" -X POST --data-binary 'call demo:run call demo:other echo deep' "$B/v1/wrap:a"
+check_body "undeclared call denied" "not-declared"         -X POST --data-binary 'call demo:run x' "$B/v1/demo:other"
+check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a"
+check_body "cycle detected"         "cycle detected"       -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
+check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
+
+echo
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

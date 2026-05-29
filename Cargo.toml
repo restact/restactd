@@ -1,0 +1,20 @@
+# REST/ACT reference implementation — Cargo workspace.
+#
+# The workspace contains only the native host crate(s). Guest-side crates
+# (`sdk/`, `examples/`) target `wasm32-wasip2` and are built with
+# `cargo-component`, so they are intentionally EXCLUDED from this workspace
+# (different target, different build tool).
+[workspace]
+resolver = "2"
+members = ["host"]
+exclude = ["sdk", "examples"]
+
+[workspace.package]
+edition = "2021"
+# Provisional license — conventional Rust dual-license. Confirm before any
+# public release / RFC submission (see /spec/decisions).
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"

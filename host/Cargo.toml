@@ -1,0 +1,30 @@
+[package]
+name = "restact-host"
+version = "0.0.0"
+description = "REST/ACT reference host: management + invocation planes over a pluggable executor"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# HTTP surface.
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# WebAssembly execution + capability-scoped host + resource limits.
+wasmtime = "45"
+wasmtime-wasi = "45"
+anyhow = "1"
+
+# Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
+# own component-type introspection, so no separate parser dependency.)
+sha2 = "0.10"
+
+[dev-dependencies]
+# Phase 1 adversarial exit-criteria tests land here.

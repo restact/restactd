@@ -1,0 +1,257 @@
+//! REST/ACT reference host — Phase 1 spike (milestone C).
+//!
+//! Management plane:  `POST /v1/modules?verb=<id>&calls=<a,b>` — validate,
+//! import-allow-list, content-address, and register an uploaded component.
+//! Invocation plane:  `POST /v1/<resource>:<verb>` — run the verb under its
+//! limits, including composition (`compose.invoke`) with a shared budget.
+
+mod executors;
+mod registry;
+mod wasm_exec;
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
+    http::{header::CONTENT_TYPE, HeaderValue, StatusCode},
+    response::Response,
+    routing::{get, post},
+    Json,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use wasm_exec::{check_imports, InvokeError, Limits, WasmtimeExecutor};
+
+const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
+
+struct AppState {
+    exec: WasmtimeExecutor,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let exec = WasmtimeExecutor::new()?;
+    let state = Arc::new(AppState { exec });
+
+    // Bootstrap: deploy the demo component under two routes so composition has
+    // a caller (`demo:run`, allowed to call `demo:other`) and a leaf
+    // (`demo:other`).
+    let demo_path = std::env::var("RESTACT_DEMO_WASM").unwrap_or_else(|_| {
+        "examples/demo/target/wasm32-wasip1/release/demo.wasm".to_string()
+    });
+    if let Err(e) = bootstrap_demo(&state, &demo_path) {
+        eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
+    }
+
+    let app = axum::Router::new()
+        .route("/healthz", get(healthz))
+        .route("/.well-known/restact", get(discovery))
+        .route("/v1/modules", post(upload_module))
+        // Catch-all invocation: the AIP-136 `:verb` suffix isn't a matchit
+        // param, so we capture the whole path and split on the last ':'.
+        .route("/v1/{*path}", post(invoke_verb))
+        .with_state(state);
+
+    let addr = "127.0.0.1:8080";
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("REST/ACT host (spike) on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
+    let bytes = std::fs::read(path)?;
+    let component = state.exec.compile(&bytes)?;
+    let sha = sha256_hex(&bytes);
+    state.exec.deploy(
+        "demo:run",
+        component.clone(),
+        sha.clone(),
+        Limits::default(),
+        HashSet::from(["demo:other".to_string()]),
+    );
+    state.exec.deploy("demo:other", component, sha, Limits::default(), HashSet::new());
+    println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
+    Ok(())
+}
+
+async fn healthz() -> &'static str {
+    "ok\n"
+}
+
+async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let verbs: Vec<_> = state
+        .exec
+        .list()
+        .into_iter()
+        .map(|(verb, sha)| serde_json::json!({ "verb": verb, "sha256": sha }))
+        .collect();
+    Json(serde_json::json!({ "restact": "0.1-draft", "status": "spike", "verbs": verbs }))
+}
+
+#[derive(Deserialize)]
+struct UploadParams {
+    /// Route id to deploy under, e.g. `docs:summarize`.
+    verb: String,
+    /// Comma-separated verb ids this module may call (declared call graph).
+    calls: Option<String>,
+    fuel: Option<u64>,
+    mem_mb: Option<usize>,
+    wall_ms: Option<u64>,
+}
+
+/// Management plane: upload + register a verb component.
+async fn upload_module(
+    State(state): State<Arc<AppState>>,
+    Query(p): Query<UploadParams>,
+    body: Bytes,
+) -> Response {
+    if body.len() > MAX_MODULE_BYTES {
+        return problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "module-too-large",
+            format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
+            &p.verb,
+        );
+    }
+    let bytes = body.to_vec();
+
+    let component = match state.exec.compile(&bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-component",
+                format!("not a valid WebAssembly component: {e}"),
+                &p.verb,
+            )
+        }
+    };
+
+    // Deny-by-default import allow-list.
+    let imports = state.exec.import_names(&component);
+    if let Err(bad) = check_imports(&imports) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "disallowed-import",
+            format!("module imports forbidden interface '{bad}'"),
+            &p.verb,
+        );
+    }
+
+    let sha = sha256_hex(&bytes);
+    let d = Limits::default();
+    let limits = Limits {
+        fuel: p.fuel.unwrap_or(d.fuel),
+        memory_bytes: p.mem_mb.map(|m| m * 1024 * 1024).unwrap_or(d.memory_bytes),
+        wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
+    };
+    let allowed_calls: HashSet<String> = p
+        .calls
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+
+    state.exec.deploy(p.verb.clone(), component, sha.clone(), limits, allowed_calls);
+
+    json_response(
+        StatusCode::CREATED,
+        serde_json::json!({ "verb": p.verb, "sha256": sha, "imports": imports }),
+    )
+}
+
+/// Invocation plane. `path` is everything after `/v1/`, e.g. `docs/1:wordCount`.
+async fn invoke_verb(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    body: Bytes,
+) -> Response {
+    let (resource, verb) = match path.rsplit_once(':') {
+        Some((r, v)) => (r.to_string(), v.to_string()),
+        None => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "missing-verb",
+                format!("no ':verb' in path '/v1/{path}'"),
+                &path,
+            )
+        }
+    };
+    let route = format!("{resource}:{verb}");
+
+    let input = body.to_vec();
+    let st = state.clone();
+    let route2 = route.clone();
+    let result =
+        tokio::task::spawn_blocking(move || st.exec.invoke(&route2, input)).await;
+
+    match result {
+        Ok(Ok(bytes)) => octet_response(StatusCode::OK, bytes),
+        Ok(Err(e)) => invoke_error_to_problem(&route, e),
+        Err(join) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("execution task failed: {join}"),
+            &route,
+        ),
+    }
+}
+
+fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
+    use InvokeError::*;
+    match e {
+        Timeout => problem(StatusCode::REQUEST_TIMEOUT, "timeout", "wall-clock deadline exceeded".into(), verb),
+        OutOfMemory => problem(StatusCode::INSUFFICIENT_STORAGE, "memory-limit", "memory limit exceeded".into(), verb),
+        OutOfFuel => problem(StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "CPU budget exhausted".into(), verb),
+        BudgetExhausted => problem(StatusCode::TOO_MANY_REQUESTS, "budget-exhausted", "shared request budget exhausted".into(), verb),
+        Composition(m) => problem(StatusCode::LOOP_DETECTED, "composition", m, verb),
+        NotFound => problem(StatusCode::NOT_FOUND, "verb-not-found", format!("no verb deployed at '{verb}'"), verb),
+        Guest { code, message } => problem(StatusCode::UNPROCESSABLE_ENTITY, &code, message, verb),
+        Trap(m) => problem(StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}"), verb),
+    }
+}
+
+/// RFC 9457 Problem Details response with a `restact_code`.
+fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "detail": detail,
+        "restact_code": code,
+        "restact_verb": verb,
+    });
+    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    resp
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp
+}

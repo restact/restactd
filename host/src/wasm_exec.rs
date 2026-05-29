@@ -1,0 +1,402 @@
+//! In-process Wasmtime executor — Phase 1 spike (milestones A–C).
+//!
+//! Responsibilities:
+//!   * compile + introspect uploaded components (the upload pipeline calls these)
+//!   * invoke a verb under wall-clock (epoch), CPU (fuel), and memory limits
+//!   * **composition**: a running verb may call another via `compose.invoke`,
+//!     subject to a declared call graph, depth/fan-out/cycle limits, capability
+//!     attenuation, and a SINGLE fuel budget shared across the whole call tree.
+//!
+//! A std-based guest imports `wasi:*` even when unused; we satisfy those with an
+//! EMPTY `WasiCtx` (no preopens, no env, no network) — linked but no authority.
+//!
+//! Spike simplifications (tightened in Phase 4): the linker is rebuilt per
+//! invocation rather than cached via `InstancePre`; capability attenuation is
+//! structural (every verb gets the same minimal capability set) rather than a
+//! per-call intersection; sub-verb failures surface to the caller as structured
+//! errors rather than aborting the whole tree with a precise HTTP status.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use wasmtime::component::{Component, Linker};
+use wasmtime::{Config, Engine, Store};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use crate::registry::{DeployedVerb, Registry};
+
+// Host-side bindings for the `plugin` world (host/.. -> ../wit).
+wasmtime::component::bindgen!({
+    world: "plugin",
+    path: "../wit",
+});
+
+// `InvocationError` is brought into module scope by `bindgen!` (the world
+// `use`s it); only `LogLevel` needs importing.
+use rest_act::plugin::types::LogLevel;
+
+/// Composition guard rails.
+const MAX_DEPTH: usize = 8;
+const MAX_FANOUT: u32 = 16;
+
+/// Interface-id prefixes a verb may import: our own interfaces, plus the WASI
+/// interfaces Rust std pulls in (linked but populated empty -> no authority).
+/// Authority-granting interfaces (`wasi:sockets`, `wasi:http`, ...) are absent,
+/// so a module importing them is rejected at upload.
+pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
+    "rest-act:plugin/",
+    "wasi:cli/",
+    "wasi:io/",
+    "wasi:clocks/",
+    "wasi:filesystem/",
+    "wasi:random/",
+];
+
+/// Reject a module that imports any interface outside the allow-list. Returns
+/// the offending interface id on rejection.
+pub fn check_imports(names: &[String]) -> std::result::Result<(), String> {
+    for name in names {
+        let iface = name.split('@').next().unwrap_or(name); // strip @version
+        if !ALLOWED_IMPORT_PREFIXES.iter().any(|p| iface.starts_with(p)) {
+            return Err(name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Resource limits for a single invocation (executor-native units).
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// CPU budget in Wasmtime fuel units.
+    pub fuel: u64,
+    /// Max linear memory in bytes.
+    pub memory_bytes: usize,
+    /// Wall-clock budget in milliseconds (enforced via epoch interruption).
+    pub wall_clock_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+    }
+}
+
+/// Why an invocation ended without a normal value.
+#[derive(Debug)]
+pub enum InvokeError {
+    /// Wall-clock (epoch) deadline exceeded.
+    Timeout,
+    /// Linear-memory cap exceeded (the limiter denied growth).
+    OutOfMemory,
+    /// This invocation's fuel was exhausted.
+    OutOfFuel,
+    /// The shared request budget (across the composition tree) was exhausted.
+    BudgetExhausted,
+    /// A composition rule was violated (undeclared edge, cycle, depth/fan-out).
+    Composition(String),
+    /// The requested verb is not deployed.
+    NotFound,
+    /// The guest returned a structured error.
+    Guest { code: String, message: String },
+    /// The guest trapped, or instantiation failed.
+    Trap(String),
+}
+
+/// Per-`Store` host state.
+struct HostState {
+    // WASI (capability-denied) + memory limiter bookkeeping.
+    wasi: WasiCtx,
+    table: ResourceTable,
+    max_memory: usize,
+    oom: bool,
+    // Composition context (shared across the whole request via Arc).
+    engine: Engine,
+    registry: Arc<Registry>,
+    /// Shared fuel pool for the entire call tree.
+    pool: Arc<AtomicU64>,
+    /// Verb ids currently on the call stack (for cycle/depth checks).
+    call_stack: Arc<Mutex<Vec<String>>>,
+    /// What THIS verb is permitted to call.
+    allowed_calls: HashSet<String>,
+    /// This verb's own id.
+    verb: String,
+    /// Sub-invocations this instance has started.
+    fan_out: u32,
+    tick_ms: u64,
+}
+
+impl WasiView for HostState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+impl wasmtime::ResourceLimiter for HostState {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.max_memory {
+            self.oom = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+// The `types` interface declares no functions but bindgen still emits an empty
+// Host trait.
+impl rest_act::plugin::types::Host for HostState {}
+
+// host.log — the only ambient capability in v1.
+impl rest_act::plugin::host::Host for HostState {
+    fn log(&mut self, level: LogLevel, message: String) {
+        eprintln!("[guest {} log {level:?}] {message}", self.verb);
+    }
+}
+
+// compose.invoke — gated, budgeted, deny-by-default composition.
+impl rest_act::plugin::compose::Host for HostState {
+    fn invoke(
+        &mut self,
+        verb: String,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, InvocationError> {
+        // Declared call graph (deny-by-default).
+        if !self.allowed_calls.contains(&verb) {
+            return Err(ie(
+                "not-declared",
+                format!("verb '{}' is not declared to call '{verb}'", self.verb),
+            ));
+        }
+        // Fan-out cap for this instance.
+        if self.fan_out >= MAX_FANOUT {
+            return Err(ie("fan-out-exceeded", format!("max fan-out {MAX_FANOUT} exceeded")));
+        }
+        self.fan_out += 1;
+
+        match invoke_core(
+            &self.engine,
+            &self.registry,
+            &verb,
+            input,
+            &self.pool,
+            &self.call_stack,
+            self.tick_ms,
+        ) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(invoke_error_to_ie(e)),
+        }
+    }
+}
+
+fn ie(code: &str, message: String) -> InvocationError {
+    InvocationError { code: code.to_string(), message }
+}
+
+fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
+    match e {
+        InvokeError::Timeout => ie("timeout", "sub-verb wall-clock deadline exceeded".into()),
+        InvokeError::OutOfMemory => ie("memory-limit", "sub-verb memory limit exceeded".into()),
+        InvokeError::OutOfFuel => ie("cpu-budget", "sub-verb CPU budget exhausted".into()),
+        InvokeError::BudgetExhausted => {
+            ie("budget-exhausted", "shared request budget exhausted".into())
+        }
+        InvokeError::Composition(m) => ie("composition", m),
+        InvokeError::NotFound => ie("verb-not-found", "sub-verb not deployed".into()),
+        InvokeError::Guest { code, message } => ie(&code, message),
+        InvokeError::Trap(m) => ie("trap", m),
+    }
+}
+
+fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
+    if store.data().oom {
+        return InvokeError::OutOfMemory;
+    }
+    if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
+        return match trap {
+            wasmtime::Trap::Interrupt => InvokeError::Timeout,
+            wasmtime::Trap::OutOfFuel => InvokeError::OutOfFuel,
+            _ => InvokeError::Trap(format!("{trap:?}")),
+        };
+    }
+    InvokeError::Trap(err.to_string())
+}
+
+fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
+    let mut linker = Linker::<HostState>::new(engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+    Plugin::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
+    Ok(linker)
+}
+
+/// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
+/// Used for both the request root and every composed sub-invocation.
+#[allow(clippy::too_many_arguments)]
+fn invoke_core(
+    engine: &Engine,
+    registry: &Arc<Registry>,
+    verb: &str,
+    input: Vec<u8>,
+    pool: &Arc<AtomicU64>,
+    call_stack: &Arc<Mutex<Vec<String>>>,
+    tick_ms: u64,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    let dv: Arc<DeployedVerb> = registry.get(verb).ok_or(InvokeError::NotFound)?;
+
+    // Cycle + depth checks against the shared call stack.
+    {
+        let stack = call_stack.lock().unwrap();
+        if stack.iter().any(|v| v == verb) {
+            return Err(InvokeError::Composition(format!(
+                "cycle detected: '{verb}' is already on the call stack"
+            )));
+        }
+        if stack.len() >= MAX_DEPTH {
+            return Err(InvokeError::Composition(format!(
+                "max composition depth {MAX_DEPTH} exceeded"
+            )));
+        }
+    }
+
+    // Shared budget: this invocation may use at most what remains in the pool.
+    let remaining = pool.load(Ordering::Relaxed);
+    if remaining == 0 {
+        return Err(InvokeError::BudgetExhausted);
+    }
+    let sub_fuel = remaining.min(dv.limits.fuel);
+
+    let state = HostState {
+        wasi: WasiCtxBuilder::new().build(),
+        table: ResourceTable::new(),
+        max_memory: dv.limits.memory_bytes,
+        oom: false,
+        engine: engine.clone(),
+        registry: registry.clone(),
+        pool: pool.clone(),
+        call_stack: call_stack.clone(),
+        allowed_calls: dv.allowed_calls.clone(),
+        verb: verb.to_string(),
+        fan_out: 0,
+        tick_ms,
+    };
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| s);
+    let deadline = (dv.limits.wall_clock_ms / tick_ms).max(1);
+    store.set_epoch_deadline(deadline);
+    if let Err(e) = store.set_fuel(sub_fuel) {
+        return Err(InvokeError::Trap(e.to_string()));
+    }
+
+    let linker = match build_linker(engine) {
+        Ok(l) => l,
+        Err(e) => return Err(InvokeError::Trap(e.to_string())),
+    };
+
+    call_stack.lock().unwrap().push(verb.to_string());
+
+    let run = (|| {
+        let plugin = Plugin::instantiate(&mut store, &dv.component, &linker)
+            .map_err(|e| classify_trap(&store, e))?;
+        match plugin.call_invoke(&mut store, &input) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
+            Err(e) => Err(classify_trap(&store, e)),
+        }
+    })();
+
+    // Debit the shared pool by what this invocation actually consumed.
+    let after = store.get_fuel().unwrap_or(0);
+    let consumed = sub_fuel.saturating_sub(after);
+    let cur = pool.load(Ordering::Relaxed);
+    pool.store(cur.saturating_sub(consumed), Ordering::Relaxed);
+
+    call_stack.lock().unwrap().pop();
+    run
+}
+
+/// The in-process Wasmtime executor: owns the engine and the verb registry.
+pub struct WasmtimeExecutor {
+    engine: Engine,
+    registry: Arc<Registry>,
+    tick_ms: u64,
+}
+
+impl WasmtimeExecutor {
+    pub fn new() -> Result<Self> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        config.consume_fuel(true);
+        let engine = Engine::new(&config)?;
+
+        let tick_ms = 10;
+        {
+            let engine = engine.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                engine.increment_epoch();
+            });
+        }
+
+        Ok(Self { engine, registry: Arc::new(Registry::new()), tick_ms })
+    }
+
+    /// Compile (and validate) component bytes — the AOT step run once at upload.
+    pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
+        Ok(Component::from_binary(&self.engine, bytes)?)
+    }
+
+    /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).
+    pub fn import_names(&self, component: &Component) -> Vec<String> {
+        component
+            .component_type()
+            .imports(&self.engine)
+            .map(|(name, _item)| name.to_string())
+            .collect()
+    }
+
+    /// Register a deployed verb.
+    pub fn deploy(
+        &self,
+        verb: impl Into<String>,
+        component: Component,
+        sha256: String,
+        limits: Limits,
+        allowed_calls: HashSet<String>,
+    ) {
+        self.registry
+            .insert(verb, DeployedVerb { component, sha256, limits, allowed_calls });
+    }
+
+    /// `(verb, sha256)` pairs for the discovery manifest.
+    pub fn list(&self) -> Vec<(String, String)> {
+        self.registry.list()
+    }
+
+    /// Invoke a deployed verb as a request root. Establishes the shared budget
+    /// (from the verb's fuel limit) and an empty call stack, then runs it.
+    pub fn invoke(
+        &self,
+        verb: &str,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, InvokeError> {
+        let dv = self.registry.get(verb).ok_or(InvokeError::NotFound)?;
+        let pool = Arc::new(AtomicU64::new(dv.limits.fuel));
+        let call_stack = Arc::new(Mutex::new(Vec::new()));
+        invoke_core(&self.engine, &self.registry, verb, input, &pool, &call_stack, self.tick_ms)
+    }
+}

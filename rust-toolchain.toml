@@ -1,0 +1,8 @@
+# Pinned toolchain for the REST/ACT reference implementation.
+# Note: this machine has a broken `~/.cargo/bin/rustup` shim, so the bare
+# `cargo`/`rustc` commands may not resolve. Use `rustup run stable <cmd>` or
+# put `$(rustup which cargo | xargs dirname)` on PATH. See scripts/bootstrap.sh.
+[toolchain]
+channel = "stable"
+targets = ["wasm32-wasip2"]
+components = ["rustfmt", "clippy"]
