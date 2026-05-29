@@ -211,15 +211,49 @@ async fn invoke_verb(
 
 fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     use InvokeError::*;
-    match e {
-        Timeout => problem(StatusCode::REQUEST_TIMEOUT, "timeout", "wall-clock deadline exceeded".into(), verb),
-        OutOfMemory => problem(StatusCode::INSUFFICIENT_STORAGE, "memory-limit", "memory limit exceeded".into(), verb),
-        OutOfFuel => problem(StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "CPU budget exhausted".into(), verb),
-        BudgetExhausted => problem(StatusCode::TOO_MANY_REQUESTS, "budget-exhausted", "shared request budget exhausted".into(), verb),
-        Composition(m) => problem(StatusCode::LOOP_DETECTED, "composition", m, verb),
-        NotFound => problem(StatusCode::NOT_FOUND, "verb-not-found", format!("no verb deployed at '{verb}'"), verb),
-        Guest { code, message } => problem(StatusCode::UNPROCESSABLE_ENTITY, &code, message, verb),
-        Trap(m) => problem(StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}"), verb),
+    let (status, code, detail): (StatusCode, &str, String) = match e {
+        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout", "wall-clock deadline exceeded".into()),
+        OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit", "memory limit exceeded".into()),
+        OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "CPU budget exhausted".into()),
+        // Shared-pool exhaustion is a compute-budget condition; it shares the
+        // `cpu-budget` (429) code rather than a separate token (frozen §Errors).
+        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget", "shared request compute budget exhausted".into()),
+        // Cycle, depth, and fan-out are all composition-bound violations → 508.
+        Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle", m),
+        NotFound => (StatusCode::NOT_FOUND, "not-found", format!("no verb deployed at '{verb}'")),
+        // A guest-returned error. When the guest faithfully propagates a
+        // sub-invocation's host failure, its code is a reserved one — honor the
+        // matching status (e.g. not-declared→403, cpu-budget→429, cycle→508)
+        // instead of collapsing everything to 422. Application codes fall back
+        // to 422 (invalid-input).
+        Guest { code, message } => return problem(restact_status(&code), &code, message, verb),
+        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}")),
+    };
+    problem(status, code, detail, verb)
+}
+
+/// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
+/// codes (guest application errors) fall back to 422 (invalid-input).
+fn restact_status(code: &str) -> StatusCode {
+    match code {
+        "timeout" => StatusCode::REQUEST_TIMEOUT,                       // 408
+        "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
+        "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
+        "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
+        "disallowed-import" | "not-declared" => StatusCode::FORBIDDEN, // 403
+        "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
+        "conflict" => StatusCode::CONFLICT,                            // 409
+        "not-found" => StatusCode::NOT_FOUND,                          // 404
+        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input
+    }
+}
+
+/// The `restact_verb` field is "the path from the colon onward" (draft §Errors),
+/// e.g. the route `docs/1:summarize` reports `:summarize`.
+fn colon_verb(route: &str) -> String {
+    match route.rsplit_once(':') {
+        Some((_, v)) => format!(":{v}"),
+        None => route.to_string(),
     }
 }
 
@@ -231,7 +265,7 @@ fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Respon
         "status": status.as_u16(),
         "detail": detail,
         "restact_code": code,
-        "restact_verb": verb,
+        "restact_verb": colon_verb(verb),
     });
     let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
     *resp.status_mut() = status;

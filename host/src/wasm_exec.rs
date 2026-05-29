@@ -186,9 +186,9 @@ impl rest_act::plugin::compose::Host for HostState {
                 format!("verb '{}' is not declared to call '{verb}'", self.verb),
             ));
         }
-        // Fan-out cap for this instance.
+        // Fan-out cap for this instance (a composition bound → composition-cycle/508).
         if self.fan_out >= MAX_FANOUT {
-            return Err(ie("fan-out-exceeded", format!("max fan-out {MAX_FANOUT} exceeded")));
+            return Err(ie("composition-cycle", format!("max fan-out {MAX_FANOUT} exceeded")));
         }
         self.fan_out += 1;
 
@@ -217,10 +217,10 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::OutOfMemory => ie("memory-limit", "sub-verb memory limit exceeded".into()),
         InvokeError::OutOfFuel => ie("cpu-budget", "sub-verb CPU budget exhausted".into()),
         InvokeError::BudgetExhausted => {
-            ie("budget-exhausted", "shared request budget exhausted".into())
+            ie("cpu-budget", "shared request compute budget exhausted".into())
         }
-        InvokeError::Composition(m) => ie("composition", m),
-        InvokeError::NotFound => ie("verb-not-found", "sub-verb not deployed".into()),
+        InvokeError::Composition(m) => ie("composition-cycle", m),
+        InvokeError::NotFound => ie("not-found", "sub-verb not deployed".into()),
         InvokeError::Guest { code, message } => ie(&code, message),
         InvokeError::Trap(m) => ie("trap", m),
     }

@@ -81,10 +81,16 @@ say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/v1/demo:run"
 check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wrap:a&calls=demo:run"
 check_body "2-level compose"        "via demo:run: via demo:other: deep" -X POST --data-binary 'call demo:run call demo:other echo deep' "$B/v1/wrap:a"
+# Composition errors must surface with the FROZEN restact_code + HTTP status
+# (draft §Errors), even though they originate in a sub-invocation that
+# round-trips through the guest: not-declared->403, cycle->508, sub-cpu->429.
 check_body "undeclared call denied" "not-declared"         -X POST --data-binary 'call demo:run x' "$B/v1/demo:other"
+check_code "undeclared -> 403"      403    -X POST --data-binary 'call demo:run x' "$B/v1/demo:other"
 check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a"
-check_body "cycle detected"         "cycle detected"       -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
+check_body "cycle code"             "composition-cycle"    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
+check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
+check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
 
 echo
 say "Results: $PASS passed, $FAIL failed"
