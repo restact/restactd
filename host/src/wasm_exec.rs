@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
@@ -526,7 +526,28 @@ impl WasmtimeExecutor {
         config.wasm_component_model(true);
         config.epoch_interruption(true);
         config.consume_fuel(true);
-        let engine = Engine::new(&config)?;
+        // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
+        // address-space isolation (OS process / microVM) is a deferred Executor
+        // backend; this bounds blast radius and resource exhaustion in-process.
+        config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
+        // Pooling allocator: pre-reserved, bounded instance/memory pools with
+        // guard regions — DoS resistance + deterministic memory. Generous,
+        // tunable limits; falls back to on-demand if the pool can't initialize.
+        let mut pool = PoolingAllocationConfig::default();
+        pool.total_component_instances(1000);
+        pool.total_core_instances(1000);
+        pool.total_memories(256);
+        pool.total_tables(256);
+        pool.max_memory_size(128 * 1024 * 1024); // 128 MiB reservation per memory slot
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        let engine = match Engine::new(&config) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("warning: pooling allocator unavailable ({e}); using on-demand");
+                config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+                Engine::new(&config)?
+            }
+        };
 
         let tick_ms = 10;
         {

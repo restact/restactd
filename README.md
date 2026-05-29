@@ -51,7 +51,7 @@ are complete. Phase 3 froze the WIT contract at `rest-act:plugin@0.1.0` (splitti
 [`x-restact` OpenAPI 3.1 extension](openapi/) (JSON Schema + validated examples), and seeded the
 IANA-style [registries](spec/registries/). The hardened implementation (Phase 4), conformance suite
 (Phase 5), and website (Phase 6) are upcoming. See [`spec/concepts.md`](spec/concepts.md) for the
-conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0015).
+conceptual model and [`spec/decisions/`](spec/decisions/) for the design decisions (ADRs 0001–0018).
 
 ## Getting started
 

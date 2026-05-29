@@ -21,8 +21,12 @@ Short records of significant, hard-to-reverse decisions, in
 | [0013](0013-consistency-and-transactions.md) | Consistency is an advertised level, not a mandate | accepted (revised) |
 | [0014](0014-events-triggers-scheduling.md) | Events, triggers, and scheduling (server-initiated, optional) | accepted |
 | [0015](0015-conformance-minimal-core.md) | Conformance: a minimal core + advertised optional features | accepted |
+| [0016](0016-persistence-content-addressed-store.md) | Persistence via a content-addressed store behind a `Store` trait | accepted |
+| [0017](0017-auth-depth-reference-host.md) | Authentication & authorization depth for the reference host | accepted |
+| [0018](0018-per-tenant-isolation.md) | Per-tenant isolation strategy | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are
 additive (0001's GET-invokes-a-function still stands — 0006 extends addressing rather than
-reversing it). The system-field prefix is `$` (ADR-0011, confirmed).
+reversing it). The system-field prefix is `$` (ADR-0011, confirmed). 0016–0018 record Phase 4
+reference-host decisions (persistence, auth depth, isolation).

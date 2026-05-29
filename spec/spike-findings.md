@@ -74,8 +74,9 @@ The spike's security spine is real; these are the explicitly-deferred refinement
    to a single continuously-debited budget across the whole tree.
 5. **Routing** — exact-route matching only. (`GET` for pure functions is now normative in the
    Internet-Draft; the remaining Phase 4 item is bound-verb pattern matching, e.g. `docs/{id}:verb`.)
-6. **Isolation** — single in-process sandbox. Phase 4: per-tenant OS-process / microVM isolation
-   as defense-in-depth (Spectre, compiler-bug blast radius).
+6. **Isolation** — single in-process sandbox. Phase 4 hardened it in-process (pooling allocator +
+   bounded stack + fresh store + empty WASI; ADR-0018); strong cross-tenant OS-process / microVM
+   isolation (Spectre, compiler-bug blast radius) is deferred to an `Executor` backend.
 7. **Persistence / quotas / signing** — none yet. Phase 4: content-addressed `.cwasm` store,
    per-tenant quotas + denial-of-wallet circuit breakers, Sigstore provenance.
 
