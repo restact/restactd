@@ -120,6 +120,11 @@ check_body "cycle code"             "composition-cycle"    -X POST --data-binary
 check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
 check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
+# E-3 attenuation: a verb whose code imports compose but is GRANTED no compose
+# (compose=deny) cannot compose, even though the call edge is declared.
+check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=noco:run&calls=demo:other&compose=deny"
+check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
+check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 
 say "Discovery & OPTIONS"
 check_body "discovery advertises composition" "composition" "$B/.well-known/restact"

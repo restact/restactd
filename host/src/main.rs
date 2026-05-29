@@ -11,6 +11,7 @@
 mod auth;
 mod executors;
 mod policy;
+mod quota;
 mod registry;
 mod store;
 mod wasm_exec;
@@ -116,6 +117,7 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
         HashSet::from(["demo:other".to_string()]),
         "application/wasm",
         Policy::default_for("anonymous"),
+        true,
     )?;
     state.exec.deploy(
         "demo:other",
@@ -125,6 +127,7 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
         HashSet::new(),
         "application/wasm",
         Policy::default_for("anonymous"),
+        true,
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
@@ -232,6 +235,9 @@ struct UploadParams {
     kind: Option<String>,
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
+    /// Capability grant: `deny` withholds the compose capability even if the
+    /// component imports it (E-3 attenuation). Default: grant what's declared.
+    compose: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph).
     calls: Option<String>,
     fuel: Option<u64>,
@@ -289,10 +295,20 @@ async fn upload_module(
     if p.exec.as_deref() == Some("owner") {
         policy.execute = Visibility::Owner;
     }
+    let grant_compose = p.compose.as_deref() != Some("deny");
 
     // The executor runs the whole deploy pipeline: validate → import allow-list
     // → persist (content-addressed) → index.
-    match state.exec.deploy(&p.verb, &bytes, kind, limits, allowed_calls, "application/wasm", policy) {
+    match state.exec.deploy(
+        &p.verb,
+        &bytes,
+        kind,
+        limits,
+        allowed_calls,
+        "application/wasm",
+        policy,
+        grant_compose,
+    ) {
         Ok(info) => json_response(
             StatusCode::CREATED,
             serde_json::json!({
@@ -439,6 +455,7 @@ fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         ),
         Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into()),
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
+        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota", "per-tenant quota exhausted".into()),
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap", format!("guest trapped: {m}")),
     };
     problem(status, code, detail, verb)

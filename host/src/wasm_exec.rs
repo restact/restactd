@@ -29,8 +29,36 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::policy::{Action, Policy, Visibility};
+use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, Store as VerbStore};
+
+/// The attenuable capability set for an invocation (Milestone E-3). `host`
+/// (logging) is always present; `compose` is the gated capability. The
+/// effective set flows DOWN a composition tree as the intersection of each
+/// node's GRANTED capabilities, so a descendant never exceeds an ancestor.
+/// (With only `compose` today the intersection reduces to the per-node grant;
+/// it generalizes to future capabilities — egress/kv — where a parent's lack
+/// genuinely narrows a child.)
+#[derive(Clone, Copy, Debug)]
+pub struct CapSet {
+    pub compose: bool,
+}
+
+impl CapSet {
+    /// The full host grant (the ceiling for a request root).
+    pub fn all() -> Self {
+        Self { compose: true }
+    }
+    pub fn intersect(self, other: CapSet) -> Self {
+        Self { compose: self.compose && other.compose }
+    }
+}
+
+/// Does this import set declare the (gated) compose capability?
+fn declares_compose(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/compose"))
+}
 
 // Host-side bindings for the `plugin-compose` world (host/.. -> ../wit). The
 // reference host supports composition, so it binds the superset world (host +
@@ -224,6 +252,8 @@ pub enum InvokeError {
     Unauthorized,
     /// The authenticated caller lacks permission for the verb → 403.
     Forbidden(String),
+    /// The caller's per-tenant quota is exhausted → 429.
+    Quota,
     /// The guest trapped, or instantiation failed.
     Trap(String),
 }
@@ -247,6 +277,8 @@ struct HostState {
     verb: String,
     /// The request's caller principal (runs-as-caller; threaded down the tree).
     principal: Principal,
+    /// This invocation's effective (attenuated) capability set (E-3).
+    effective: CapSet,
     /// Sub-invocations this instance has started.
     fan_out: u32,
 }
@@ -299,6 +331,15 @@ impl rest_act::plugin::compose::Host for HostState {
         verb: String,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvocationError> {
+        // Capability attenuation (E-3): this verb may compose only if `compose`
+        // is in its EFFECTIVE (attenuated) capability set — even if its code
+        // imports compose and the edge is declared.
+        if !self.effective.compose {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the compose capability", self.verb),
+            ));
+        }
         // Declared call graph (deny-by-default).
         if !self.allowed_calls.contains(&verb) {
             return Err(ie(
@@ -312,8 +353,10 @@ impl rest_act::plugin::compose::Host for HostState {
         }
         self.fan_out += 1;
 
-        // Runs-as-caller: the composed verb is checked against the SAME caller.
-        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack, &self.principal) {
+        // Runs-as-caller: the composed verb is checked against the SAME caller,
+        // and its authority is attenuated by THIS verb's effective set.
+        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack, &self.principal, self.effective)
+        {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -340,6 +383,7 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
         InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
         InvokeError::Forbidden(m) => ie("forbidden", m),
+        InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
         InvokeError::Trap(m) => ie("trap", m),
     }
 }
@@ -374,12 +418,18 @@ fn invoke_core(
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
+    caller_caps: CapSet,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
     let dv: Arc<DeployedVerb> = ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+
+    // Effective authority = caller's effective set ∩ this verb's GRANTED
+    // capabilities (E-3). Flows down the tree; a descendant never exceeds an
+    // ancestor.
+    let effective = caller_caps.intersect(CapSet { compose: dv.granted_compose });
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
@@ -428,6 +478,7 @@ fn invoke_core(
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
         principal: principal.clone(),
+        effective,
         fan_out: 0,
     };
     let mut store = Store::new(&ctx.engine, state);
@@ -464,6 +515,7 @@ fn invoke_core(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
+    quotas: Quotas,
 }
 
 impl WasmtimeExecutor {
@@ -495,7 +547,7 @@ impl WasmtimeExecutor {
             registry: Arc::new(Registry::new()),
             tick_ms,
         };
-        let exec = Self { ctx, store };
+        let exec = Self { ctx, store, quotas: Quotas::from_env() };
         exec.load_from_store();
         Ok(exec)
     }
@@ -542,6 +594,7 @@ impl WasmtimeExecutor {
             execute: Visibility::from_str(&rec.execute),
             write: Visibility::from_str(&rec.write),
         };
+        let granted_compose = rec.granted_compose && declares_compose(&imports);
         let (object_path, verb) = split_route(&rec.route);
         self.ctx.registry.insert(
             object_path,
@@ -554,6 +607,7 @@ impl WasmtimeExecutor {
                 imports,
                 allowed_calls,
                 policy,
+                granted_compose,
             },
         );
         Ok(())
@@ -586,6 +640,7 @@ impl WasmtimeExecutor {
         allowed_calls: HashSet<String>,
         source_media_type: &str,
         policy: Policy,
+        grant_compose: bool,
     ) -> std::result::Result<DeployInfo, DeployError> {
         // Validate + introspect.
         let component =
@@ -596,6 +651,8 @@ impl WasmtimeExecutor {
             return Err(DeployError::DisallowedImport(bad));
         }
         let sha256 = sha256_hex(wasm);
+        // A grant can only WITHHOLD a declared capability, never add one.
+        let granted_compose = declares_compose(&imports) && grant_compose;
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -614,6 +671,7 @@ impl WasmtimeExecutor {
             read: policy.read.as_str().to_string(),
             execute: policy.execute.as_str().to_string(),
             write: policy.write.as_str().to_string(),
+            granted_compose,
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -631,6 +689,7 @@ impl WasmtimeExecutor {
                 imports: imports.clone(),
                 allowed_calls,
                 policy,
+                granted_compose,
             },
         );
         Ok(DeployInfo { sha256, imports })
@@ -665,10 +724,22 @@ impl WasmtimeExecutor {
                 return Err(InvokeError::MethodMismatch(dv.kind));
             }
         }
+        // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
+        let tenant = principal.label().to_string();
+        if self.quotas.is_exceeded(&tenant) {
+            return Err(InvokeError::Quota);
+        }
         // Authorization (execute) is enforced uniformly in invoke_core, so it
-        // also covers every composed sub-invocation against this caller.
-        let pool = Arc::new(AtomicU64::new(dv.limits.fuel));
+        // also covers every composed sub-invocation against this caller. The
+        // root starts with the full capability grant; attenuation narrows it
+        // down the tree (E-3).
+        let budget = dv.limits.fuel;
+        let pool = Arc::new(AtomicU64::new(budget));
         let call_stack = Arc::new(Mutex::new(Vec::new()));
-        invoke_core(&self.ctx, route, input, &pool, &call_stack, principal)
+        let result = invoke_core(&self.ctx, route, input, &pool, &call_stack, principal, CapSet::all());
+        // Debit the whole tree's compute against the caller's tenant.
+        let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
+        self.quotas.debit(&tenant, consumed);
+        result
     }
 }

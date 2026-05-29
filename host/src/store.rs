@@ -54,6 +54,9 @@ pub struct DeploymentRecord {
     pub execute: String,
     #[serde(default = "vis_owner")]
     pub write: String,
+    // Capability grant (E-3): whether the host grants compose (⊆ declared).
+    #[serde(default = "grant_true")]
+    pub granted_compose: bool,
 }
 
 fn default_media_type() -> String {
@@ -67,6 +70,9 @@ fn vis_public() -> String {
 }
 fn vis_owner() -> String {
     "owner".to_string()
+}
+fn grant_true() -> bool {
+    true
 }
 
 /// Durable storage for verb components (content-addressed) and their deployment

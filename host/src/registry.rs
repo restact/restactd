@@ -39,6 +39,8 @@ pub struct DeployedVerb {
     pub allowed_calls: HashSet<String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
+    /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
+    pub granted_compose: bool,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition

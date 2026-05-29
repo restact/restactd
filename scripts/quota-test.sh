@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Phase 4 Milestone C-3 — per-tenant quota test (ADR-0016 / draft §Security).
+#
+# Starts the host with a small per-principal invocation cap and confirms the
+# fail-closed circuit breaker: the anonymous tenant gets N calls, then 429 with
+# restact_code=quota. (RESTACT_QUOTA_FUEL caps cumulative compute the same way.)
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+LOG="${TMPDIR:-/tmp}/restact-quota.log"
+PASS=0; FAIL=0; HOST=
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; }
+trap cleanup EXIT
+
+code() { # code <desc> <want> <curl-args...>
+  local desc="$1" want="$2"; shift 2
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
+  [ "$c" = "$want" ] && ok "$desc (HTTP $c)" || bad "$desc — wanted $want, got $c"
+}
+
+B=localhost:8080
+
+say "Build + start host (RESTACT_QUOTA_CALLS=3)"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
+HOST=$!
+for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+
+say "Anonymous tenant: 3 calls allowed, then fail-closed"
+code "call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/v1/demo:run"
+code "call 2 -> 200" 200 -X POST --data-binary 'echo b' "$B/v1/demo:run"
+code "call 3 -> 200" 200 -X POST --data-binary 'echo c' "$B/v1/demo:run"
+code "call 4 -> 429 (quota)" 429 -X POST --data-binary 'echo d' "$B/v1/demo:run"
+body4="$(curl -gs -X POST --data-binary 'echo e' "$B/v1/demo:run")"
+case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact_code=quota" ;; *) bad "expected quota code, got: $body4" ;; esac
+
+echo
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
