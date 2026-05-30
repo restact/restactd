@@ -8,8 +8,6 @@ composition and runs-as-caller). It also serves the static [site](../site/) same
 ## Run
 
 ```sh
-# (work around the broken rustup shim)
-export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 cargo run -p restact-host          # serves http://127.0.0.1:8080
 curl localhost:8080/healthz
 ```

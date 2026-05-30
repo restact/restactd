@@ -1,13 +1,17 @@
 # Rust
 /target
 **/target
-Cargo.lock          # workspace is a set of bins/libs under active dev; revisit before 0.1 release
-.cargo-home/        # project-local CARGO_HOME used for sandboxed builds
+# workspace is a set of bins/libs under active dev; revisit before 0.1 release
+Cargo.lock
+# project-local CARGO_HOME used for sandboxed builds
+.cargo-home/
 
 # WASM build artifacts
-*.cwasm             # AOT-precompiled modules are host-version-specific; never commit
+# AOT-precompiled modules are host-version-specific; never commit
+*.cwasm
 /host/.module-store/
-/examples/as-build/ # AssemblyScript examples compiled by scripts/build-as-examples.sh
+# AssemblyScript examples compiled by scripts/build-as-examples.sh
+/examples/as-build/
 
 # RFC tooling output
 /spec/*.xml

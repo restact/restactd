@@ -73,12 +73,9 @@ for the design decisions (ADRs 0001–0020).
 
 ```sh
 ./scripts/bootstrap.sh          # install toolchain + WASM/RFC tooling
-rustup run stable cargo run -p restact-host    # start the reference host on :8080
+cargo run -p restact-host       # start the reference host on :8080
 curl localhost:8080/healthz
 ```
-
-> Note: this machine has a broken `~/.cargo/bin/rustup` shim; use `rustup run stable cargo …`
-> or add the real toolchain bin dir to `PATH` (see `scripts/bootstrap.sh`).
 
 ## Key design choices
 

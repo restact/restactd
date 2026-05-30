@@ -4,10 +4,6 @@ Developer, build, and black-box test scripts. Run them from the **repository roo
 (e.g. `./scripts/spike-smoke.sh`). Most start their own copy of the host on `:8080`, so stop any
 running instance first (`pkill -f target/debug/restact-host`).
 
-> **Toolchain note:** this machine has a broken `~/.cargo/bin/rustup` shim. The scripts work around it
-> by putting the real toolchain bin on `PATH`; if you run `cargo` by hand, prefix with
-> `PATH="$(dirname "$(rustup which cargo)"):$PATH"` or use `rustup run stable cargo …`.
-
 ## Setup & build
 
 | Script | What it does |

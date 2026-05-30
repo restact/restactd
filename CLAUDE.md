@@ -13,9 +13,7 @@ malicious uploads** from day one.
 
 ## Toolchain gotchas (read first)
 
-- **`rustup` shim is broken on this machine.** `cargo`/`rustc` may not resolve. Prefix builds with
-  `export PATH="$(dirname "$(rustup which cargo)"):$PATH"`, or use `rustup run stable cargo …`. The
-  pinned toolchain is in `rust-toolchain.toml` (stable + `wasm32-wasip2`).
+- **The pinned toolchain is in `rust-toolchain.toml`** (stable + `wasm32-wasip2`).
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; `pkill -f target/debug/restact-host`
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
@@ -31,7 +29,6 @@ malicious uploads** from day one.
 ## Build / run / test
 
 ```sh
-export PATH="$(dirname "$(rustup which cargo)"):$PATH"   # work around the shim
 cargo build -p restact-host
 cargo run   -p restact-host                              # serves :8080 (site + API)
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs

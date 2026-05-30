@@ -18,13 +18,6 @@ fi
 rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
 rustup target add wasm32-wasip2
 
-# This machine has a known-broken `~/.cargo/bin/rustup` symlink that breaks the
-# bare `cargo`/`rustc` shims. Resolve the real toolchain bin dir and expose it.
-TOOLCHAIN_BIN="$(dirname "$(rustup which cargo)")"
-say "Toolchain bin: $TOOLCHAIN_BIN"
-echo "    Add to your shell:  export PATH=\"$TOOLCHAIN_BIN:\$PATH\""
-export PATH="$TOOLCHAIN_BIN:$PATH"
-
 cargo --version
 rustc --version
 
