@@ -22,6 +22,10 @@ node_modules/
 /site/dist/
 /site/.cache/
 
+# Playwright / screenshot artifacts (design verification)
+.playwright-mcp/
+/*.png
+
 # Editor / OS
 .DS_Store
 *.swp

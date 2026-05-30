@@ -41,11 +41,16 @@ function esc(s) {
   return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 }
 
+function setDot(live) {
+  const d = $("conn-dot");
+  if (d) d.className = "dot " + (live ? "live" : "dead");
+}
+
 async function refresh() {
   $("conn").textContent = "";
   try {
     const r = await api("GET", "/.well-known/restact");
-    if (r.status !== 200) { $("conn").innerHTML = `<span style="color:#c0392b">discovery ${r.status}</span>`; return; }
+    if (r.status !== 200) { setDot(false); $("conn").innerHTML = `<span class="bad">discovery ${r.status}</span>`; return; }
     const doc = JSON.parse(r.text);
     const s = doc.service || {};
     $("service").innerHTML =
@@ -57,10 +62,12 @@ async function refresh() {
         `<td><span class="chip ${esc(d.kind)}">${esc(d.kind || "")}</span></td>` +
         `<td>${esc(d.binding || "")}</td></tr>`;
     }).join("");
-    $("verbs").innerHTML = rows || `<tr><td colspan="3" class="hint">no verbs deployed yet</td></tr>`;
-    $("conn").innerHTML = `<span style="color:#137a52">connected</span>`;
+    $("verbs").innerHTML = rows || `<tr><td colspan="3" class="dim">no verbs deployed yet</td></tr>`;
+    setDot(true);
+    $("conn").innerHTML = `<span class="ok">connected</span>`;
   } catch (e) {
-    $("conn").innerHTML = `<span style="color:#c0392b">unreachable — is the host running?</span>`;
+    setDot(false);
+    $("conn").innerHTML = `<span class="bad">unreachable — is the host running?</span>`;
   }
 }
 

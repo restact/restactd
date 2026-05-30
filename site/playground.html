@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>REST/ACT — playground</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,19 +15,21 @@
     <div class="wrap">
       <a class="brand" href="index.html">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
-      <a href="index.html">Home</a>
-      <a href="../spec/draft-byrd-restact-protocol-00.html">Spec</a>
+      <a href="index.html">home</a>
+      <a href="../spec/draft-byrd-restact-protocol-00.html">spec</a>
     </div>
   </nav>
 
   <main class="wrap pg">
-    <h1 style="font-size:32px;letter-spacing:-0.02em;margin:24px 0 6px;">Playground</h1>
-    <p class="hint" style="font-size:16px;">Upload a verb, invoke it, and watch the sandbox enforce
-      its limits — live, against the running host. Served same-origin, so it talks to the API with no
-      CORS setup.</p>
+    <div class="pg-head reveal">
+      <div class="eyebrow">live console</div>
+      <h1>Playground</h1>
+      <p class="lede">Upload a verb, invoke it, and watch the sandbox enforce its limits — live,
+        against the running host. Served same-origin, so it talks to the API with no CORS.</p>
+    </div>
 
-    <div class="panel">
-      <h2>Server</h2>
+    <div class="panel reveal d1" data-n="01 · server">
+      <h2><span id="conn-dot" class="dot dead"></span>Server</h2>
       <p class="hint">Leave blank to use this origin. <span id="conn"></span></p>
       <div class="row">
         <input type="text" id="base" placeholder="(this origin)" aria-label="base URL">
@@ -31,19 +37,18 @@
       </div>
     </div>
 
-    <div class="panel">
+    <div class="panel reveal d2" data-n="02 · discovery">
       <h2>Discovery</h2>
-      <p class="hint"><code class="inline">GET /.well-known/restact</code> — the advertised features
-        and the deployed verbs.</p>
+      <p class="hint"><code>GET /.well-known/restact</code> — advertised features and deployed verbs.</p>
       <div id="service" class="hint"></div>
       <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th></tr></thead>
         <tbody id="verbs"></tbody></table>
     </div>
 
-    <div class="panel">
+    <div class="panel reveal d3" data-n="03 · deploy">
       <h2>Deploy a verb</h2>
-      <p class="hint">Upload a <code class="inline">wasm32-wasip2</code> component (e.g.
-        <code class="inline">examples/word-count/target/.../word_count.wasm</code>).</p>
+      <p class="hint">Upload a <code>wasm32-wasip2</code> component (e.g.
+        <code>examples/word-count/…/word_count.wasm</code>).</p>
       <div class="row">
         <div><label>route</label><input type="text" id="d-route" value="docs:wordCount"></div>
         <div class="narrow"><label>kind</label>
@@ -53,17 +58,14 @@
       </div>
       <label>component (.wasm)</label>
       <input type="file" id="d-file" accept=".wasm,application/wasm">
-      <div class="row" style="margin-top:12px;">
-        <button class="btn primary narrow" onclick="deploy()">Deploy</button>
-      </div>
+      <div class="row" style="margin-top:14px;"><button class="btn primary narrow" onclick="deploy()">Deploy</button></div>
       <div id="d-out" class="out"></div>
     </div>
 
-    <div class="panel">
+    <div class="panel reveal d4" data-n="04 · invoke">
       <h2>Invoke</h2>
-      <p class="hint">A <code class="inline">GET</code> invokes a function (browsers can't send a GET
-        body, so the input is empty); a <code class="inline">POST</code> invokes an action with the
-        body below.</p>
+      <p class="hint">A <code>GET</code> invokes a function (browsers can't send a GET body, so input
+        is empty); a <code>POST</code> invokes an action with the body below.</p>
       <div class="row">
         <div class="narrow"><label>method</label>
           <select id="i-method"><option>POST</option><option>GET</option></select>
@@ -72,16 +74,14 @@
       </div>
       <label>body (action input)</label>
       <textarea id="i-body">echo hello from a verb</textarea>
-      <div class="row" style="margin-top:12px;">
-        <button class="btn primary narrow" onclick="invoke()">Invoke</button>
-      </div>
+      <div class="row" style="margin-top:14px;"><button class="btn primary narrow" onclick="invoke()">Invoke</button></div>
       <div id="i-out" class="out"></div>
     </div>
 
-    <div class="panel">
+    <div class="panel reveal d5" data-n="05 · limits">
       <h2>Watch the limits</h2>
-      <p class="hint">These invoke the bootstrapped <code class="inline">demo:run</code> action and
-        show the sandbox refusing each one.</p>
+      <p class="hint">These invoke the bootstrapped <code>demo:run</code> action and show the sandbox
+        refusing each one — in real time.</p>
       <div class="quick">
         <button class="btn ghost" onclick="quick('grow 100')">grow 100 MiB → 507</button>
         <button class="btn ghost" onclick="quick('loop')">infinite loop → 429</button>
@@ -92,7 +92,7 @@
     </div>
   </main>
 
-  <footer><div class="wrap">REST/ACT reference playground · talks to <code class="inline">restact-host</code> over plain HTTP.</div></footer>
+  <footer><div class="wrap">REST/ACT reference playground · speaks plain HTTP to <code style="color:var(--fn)">restact-host</code></div></footer>
   <script src="play.js"></script>
 </body>
 </html>
