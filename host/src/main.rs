@@ -518,7 +518,7 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
-            "features": ["composition", "code-management", "conditional-requests", "async-operations", "data-properties"],
+            "features": ["composition", "code-management", "conditional-requests", "async-operations", "data-properties", "query-input"],
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -708,6 +708,7 @@ async fn handle_v1(
     method: Method,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -748,7 +749,22 @@ async fn handle_v1(
     match property {
         Some(prop) => property_op(&state, &route, &prop, &method, &principal, &headers, body),
         None => match method {
-            Method::GET => invoke_op(&state, &route, VerbKind::Function, principal, body).await,
+            Method::GET => {
+                // A function reads its input from the request body, but a browser
+                // cannot attach a body to a GET (the Fetch standard forbids it).
+                // The query `?input=…` carries it instead — and, being part of the
+                // URL, it participates in the cache key, which is exactly right for
+                // a safe/cacheable function (ADR-0021). A body still wins when one
+                // is present (e.g. a non-browser GET-with-body).
+                let input = if !body.is_empty() {
+                    body
+                } else if let Some(v) = params.get("input") {
+                    Bytes::copy_from_slice(v.as_bytes())
+                } else {
+                    body
+                };
+                invoke_op(&state, &route, VerbKind::Function, principal, input).await
+            }
             Method::POST => {
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers

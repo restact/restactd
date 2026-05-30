@@ -220,9 +220,17 @@ async function loadExample(name) {
 async function invoke() {
   const out = $("i-out");
   const method = $("i-method").dataset.value;
-  const route = $("i-route").value.trim().replace(/^\//, "");
+  let route = $("i-route").value.trim().replace(/^\//, "");
+  const input = $("i-body").value;
   const opts = {};
-  if (method === "POST") { opts.body = $("i-body").value; }
+  if (method === "POST") {
+    // Actions carry their input in the request body.
+    opts.body = input;
+  } else if (input) {
+    // A browser can't attach a body to a GET, so a function reads its input
+    // from the query string (?input=…) — which is also part of the cache key.
+    route += (route.includes("?") ? "&" : "?") + "input=" + encodeURIComponent(input);
+  }
   out.textContent = "invoking…";
   const r = await api(method, "/v1/" + route, opts);
   out.innerHTML = fmtResponse(r);

@@ -312,6 +312,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 200).and_then(|_| contains(&r.body, "function"))
     });
 
+    r.run("OPT/QINPUT-01", "§taxonomy", Optional("query-input"), |c| {
+        // A function with an empty body reads its input from `?input=` — the
+        // browser-reachable channel for GET function input (ADR-0021).
+        let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta%20gamma", &[], None)?;
+        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
+    r.run("OPT/QINPUT-02", "§taxonomy", Optional("query-input"), |c| {
+        // A present body wins over `?input=` (the query is a fallback, not an override).
+        let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
+
     r.run("OPT/COND-01", "§Consistency", Optional("conditional-requests"), |c| {
         let g = c.send("GET", "/v1/conf:wc/code", &[], None)?;
         let etag = g.etag.ok_or("no ETag to test If-None-Match")?;

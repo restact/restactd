@@ -55,7 +55,8 @@
         "collections",
         "jsonapi",
         "bare-path-accessor-dispatch",
-        "data-properties"
+        "data-properties",
+        "query-input"
       ]
     },
     "world": {

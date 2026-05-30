@@ -10,10 +10,6 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Toolchain (works around the broken ~/.cargo/bin/rustup shim on this host).
-TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
-if [ -d "$TC" ]; then export PATH="$TC:$HOME/.cargo/bin:$PATH"; fi
-
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
@@ -94,6 +90,10 @@ check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "POST a function -> 405"  405    -X POST --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' "$B/v1/text:wc"
+# Query-string function input (ADR-0021): browsers can't put a body on a GET, so
+# `?input=` carries it; a present body still wins (a non-browser GET-with-body).
+check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
+check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
 # Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
 check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function"
 check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/v1/docs/42:wc"

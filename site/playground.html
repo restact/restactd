@@ -90,8 +90,9 @@
 
     <div class="panel reveal d4" data-n="04 · invoke">
       <h2>Invoke</h2>
-      <p class="hint">A <code>GET</code> invokes a function (browsers can't send a GET body, so input
-        is empty); a <code>POST</code> invokes an action with the body below.</p>
+      <p class="hint">A <code>GET</code> invokes a function — a browser can't put a body on a GET, so the
+        input below rides the query string as <code>?input=…</code> (part of the cache key); a
+        <code>POST</code> invokes an action, carrying the input in the request body.</p>
       <div class="row">
         <div class="narrow"><label>method</label>
           <div class="select" id="i-method" data-value="GET">
@@ -107,7 +108,7 @@
         </div>
         <div><label>route</label><input type="text" id="i-route" value="hello:greet"></div>
       </div>
-      <label>body (action input)</label>
+      <label>input (query for GET, body for POST)</label>
       <textarea id="i-body">Ada</textarea>
       <div class="row" style="margin-top:14px;"><button class="btn primary narrow" onclick="invoke()">Invoke</button></div>
       <div id="i-out" class="out"></div>

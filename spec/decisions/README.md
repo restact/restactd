@@ -26,6 +26,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0018](0018-per-tenant-isolation.md) | Per-tenant isolation strategy | accepted |
 | [0019](0019-process-isolation-backend.md) | Process-isolation Executor backend | accepted |
 | [0020](0020-declared-data-properties.md) | Declared data properties (shared / final / ACL) | accepted |
+| [0021](0021-query-string-function-input.md) | Query-string function input (`?input=`) | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are
