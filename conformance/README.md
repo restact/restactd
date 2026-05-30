@@ -27,8 +27,9 @@ on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composi
 - **`SHOULD`:** Idempotency-Key replays the original result.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
-- **Optional (feature-gated):** composition (declared-edge, undeclared `403`, cycle `508`, depth
-  `508`, shared budget); capability denial (`403 disallowed-import`); the code/policy/meta management
+- **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
+  cycle / depth / fan-out → `508`, shared budget); capability denial (`403 disallowed-import`); the
+  code/policy/meta management
   plane (read/replace code, read/replace policy), per-property `OPTIONS` Allow sets, `415`,
   oversized-upload `413`, and the code DELETE round-trip; conditional requests (`If-None-Match` →
   `304`, `If-Match` → `412`); async operations (`202`/poll/cancel).
@@ -49,11 +50,14 @@ and pass `RESTACT_CONFORMANCE_NO_SETUP=1`.
 
 ## Status / next
 
-43 checks across the core, the `SHOULD`s, authorization, and every advertised optional feature —
-green on both the in-process and process-isolation backends. Remaining toward "every normative
-requirement → a test ID": schema-validating the discovery document inside the runner (today
-`openapi/scripts/check_discovery.py` does it separately), composition **fan-out** bounds (needs a
-fan-out fixture verb), the higher consistency levels (`atomic-invocation` / `transactional`), and
-the JSON:API / collections / active-property / events features once a server advertises them. The
-non-testable-black-box MUSTs (e.g. "a `GET` MUST NOT mutate", TLS transport) are out of scope for an
-HTTP black-box suite.
+44 checks across the core, the `SHOULD`s, authorization, and every advertised optional feature —
+green on both the in-process and process-isolation backends. This covers the black-box-testable
+normative surface for what the reference host advertises.
+
+What is left is, by nature, not testable against this host with an HTTP black-box suite:
+- features the reference host does not advertise (the higher consistency levels
+  `atomic-invocation`/`transactional`, JSON:API, collections, active-property dispatch, events) — the
+  suite SKIPs them and will exercise them against a server that advertises them;
+- MUSTs with no black-box observable (a `GET` MUST NOT mutate observable state; TLS transport);
+- in-runner JSON-Schema validation of the discovery document (today `openapi/scripts/check_discovery.py`
+  does it separately; the runner checks the document's structure + vocabulary instead).
