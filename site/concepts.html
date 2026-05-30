@@ -149,6 +149,12 @@ attr_len(name) · attr_read(name,ptr) · attr_set(name,value)   <span class="c">
       <p class="section-lede" style="margin-top:6px;">In the <a href="playground.html">playground</a>,
         the AssemblyScript you write is compiled to that core form <em>in your browser</em> and
         deployed — no toolchain on the server.</p>
+      <p class="section-lede" style="margin-top:6px;">The object state those <code class="inline">attr</code>
+        calls touch is per-object and private by default. An optional <strong>data-property
+        declaration</strong> can mark a property <code class="inline">shared</code> (one value across
+        all instances — a deliberate global), <code class="inline">final</code> (write-once), or
+        access-controlled per field — so shared or sensitive state is opt-in, never accidental
+        (<a href="uses/code-on-view.html">example</a>).</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="playground.html">Try it →</a>
         <a class="btn ghost" href="../spec/draft-byrd-restact-protocol-00.html">Read the Internet-Draft</a>

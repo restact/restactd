@@ -155,8 +155,20 @@ async function authorAndDeploy() {
     headers: { "content-type": "application/wasm" },
     body: wasm,
   });
-  setStatus("");
   out.innerHTML = fmtResponse(r);
+  // If the example declares data properties, set them right after deploy.
+  if (r.status === 201 && loadedProps) {
+    setStatus("declaring data properties…");
+    const path = "/v1/" + route.replace(/\{/g, "%7B").replace(/\}/g, "%7D") + "/props";
+    const pr = await api("PUT", path, {
+      headers: { "content-type": "application/json" },
+      body: loadedProps,
+    });
+    const ok = pr.status === 204;
+    out.innerHTML +=
+      `\n<span class="${ok ? "ok" : "bad"}">props ${pr.status}</span> ` + esc(loadedProps);
+  }
+  setStatus("");
   if (r.status === 201) refresh();
 }
 
@@ -172,10 +184,20 @@ function setSelect(id, value) {
 }
 
 // Example presets: load the source into the editor and wire up route + invoke.
+// `props` (optional) is a data-property declaration (ADR-0020) deployed via a
+// PUT to …/props right after the wasm.
 const EXAMPLES = {
   hello: { file: "hello.ts", route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
   counter: { file: "counter.ts", route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
+  global: {
+    file: "counter.ts", route: "pages/{id}:hit", kind: "action",
+    invokeRoute: "pages/home:hit", method: "POST", body: "",
+    props: '[{"name":"count","scope":"shared"}]',
+  },
 };
+
+// The data-property declaration for the currently-loaded example (or null).
+let loadedProps = null;
 
 async function loadExample(name) {
   const ex = EXAMPLES[name];
@@ -188,8 +210,11 @@ async function loadExample(name) {
   $("i-route").value = ex.invokeRoute;
   setSelect("i-method", ex.method);
   $("i-body").value = ex.body;
+  loadedProps = ex.props || null;
   $("d-out").textContent = "";
-  $("d-status").textContent = "";
+  $("d-status").textContent = loadedProps
+    ? "this example declares count as a shared (global) property"
+    : "";
 }
 
 async function invoke() {

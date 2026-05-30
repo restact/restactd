@@ -83,7 +83,34 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
 
   <section>
     <div class="wrap">
-      <h2><span class="num">04</span>Where it fits</h2>
+      <h2><span class="num">04</span>A counter that's global — on purpose</h2>
+      <p class="section-lede">Per-profile views are the safe default: each
+        <code class="inline">profiles/{id}</code> keeps its <em>own</em> <code class="inline">views</code>,
+        so one profile can't touch another's state. But sometimes you want the opposite — a single
+        site-wide hit counter that every visitor, on every page, increments together. Allowing that by
+        accident would be dangerous, so REST/ACT makes you <strong style="color:var(--fn)">declare
+        it</strong>: a data property marked <code class="inline">shared</code> stores one value on the
+        defining object instead of one per instance.</p>
+      <pre><span class="c"># declaring it IS the safety: shared, global state is opt-in</span>
+PUT /v1/pages/{id}:hit/props
+    [{ "name": "count", "scope": "shared" }]
+
+<span class="c"># now ONE counter, no matter which page — or who — hits it</span>
+POST /v1/pages/home:hit   <span class="p">→</span> {"count":1}
+POST /v1/pages/about:hit  <span class="p">→</span> {"count":2}   <span class="c"># the same counter</span>
+POST /v1/pages/home:hit   <span class="p">→</span> {"count":3}</pre>
+      <p class="section-lede">The same declaration carries the other guards. <code class="inline">"final": true</code>
+        makes a value write-once — a <code class="inline">createdAt</code> you can set but never change
+        (a second write → <code class="inline">409</code>). An <code class="inline">"acl"</code> restricts
+        who may read or write each field — <code class="inline">{ "write": ["role:admin"] }</code> for a
+        counter only an admin may reset. Anything you <em>don't</em> declare stays per-instance and
+        owner-written, exactly as before.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">05</span>Where it fits</h2>
       <div class="grid">
         <div class="card">
           <h3>Code-on-view</h3>
@@ -96,9 +123,10 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
             is the design's starting assumption.</p>
         </div>
         <div class="card">
-          <h3>Per-object state</h3>
-          <p>Views, status, theme — all attributes on <code class="inline">profiles/{id}</code>, private
-            to that profile and durable.</p>
+          <h3>Per-object &amp; shared state</h3>
+          <p>Attributes default to per-profile and private; declare a property
+            <code class="inline">shared</code> for a deliberate global (a site-wide counter),
+            <code class="inline">final</code> for write-once, with a per-field ACL.</p>
         </div>
         <div class="card">
           <h3>Owned &amp; editable</h3>
