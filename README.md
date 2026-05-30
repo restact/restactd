@@ -44,7 +44,7 @@ protocol assumes **untrusted, possibly malicious or buggy** modules from day one
 
 ## Status
 
-Phases 1–4 are complete. Phase 1 was a security-aware reference spike; Phase 2 the Internet-Draft
+Phases 1–6 are substantially complete. Phase 1 was a security-aware reference spike; Phase 2 the Internet-Draft
 ([`spec/draft-byrd-restact-protocol-00.md`](spec/draft-byrd-restact-protocol-00.md)); Phase 3 froze
 the WIT contract at `rest-act:plugin@0.1.0` (the minimal [`plugin`](wit/) and composition-enabled
 `plugin-compose` worlds), shipped the [`x-restact` OpenAPI 3.1 extension](openapi/), and seeded the
@@ -55,20 +55,25 @@ bearer auth with a MOO policy and runs-as-caller, per-call capability attenuatio
 quotas, cached-`InstancePre` execution under a pooling allocator, the `:verb/{code,policy,meta}`
 management plane, conditional requests, idempotency, asynchronous operations, and a pluggable
 `Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). **Phase 5**
-(the black-box [conformance suite](conformance/), 44 checks) feature-gates on the discovery document
+(the black-box [conformance suite](conformance/), 47 checks) feature-gates on the discovery document
 and passes against both the in-process and process-isolation backends. **Phase 6** (the
-[website](site/) + a live playground served same-origin by the host) is underway. Cross-tenant
-process isolation
+[website](site/) + a live playground served same-origin by the host) adds an **in-browser
+AssemblyScript** path: you write a verb, it compiles to a core wasm module in the browser (no server
+toolchain) against a tiny `restact` byte ABI, and deploys — so the host now runs both wasip2
+components and core modules under the same limits. The optional **declared data properties** profile
+([ADR-0020](spec/decisions/0020-declared-data-properties.md)) lets object state be declared `shared`
+(global), `final` (write-once), or per-property access-controlled — opt-in, so undeclared state stays
+per-instance and private. Cross-tenant process isolation
 ([ADR-0019](spec/decisions/0019-process-isolation-backend.md), `RESTACT_ISOLATION=process`) was
 pulled forward; remaining deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md). See
 [`spec/concepts.md`](spec/concepts.md) for the conceptual model and [`spec/decisions/`](spec/decisions/)
-for the design decisions (ADRs 0001–0019).
+for the design decisions (ADRs 0001–0020).
 
 ## Getting started
 
 ```sh
 ./scripts/bootstrap.sh          # install toolchain + WASM/RFC tooling
-rustup run stable cargo run -p restact-host    # start the (scaffold) host on :8080
+rustup run stable cargo run -p restact-host    # start the reference host on :8080
 curl localhost:8080/healthz
 ```
 
