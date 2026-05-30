@@ -127,6 +127,23 @@ fn setup(c: &Client) {
     deploy("conf:loop&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);
     deploy("conf:tmp&kind=function", &wc); // throwaway, for the DELETE round-trip
+    // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
+    // unbound verb at the service root.
+    deploy("conf:greet", &demo); // resolved from a child path
+    deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard
+    deploy(":rootping", &demo); // unbound at root
+    // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
+    // before the compute budget (429).
+    deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
+    // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
+    for i in 0..9 {
+        let q = if i < 8 {
+            format!("conf:c{i}&calls=conf:c{}", i + 1)
+        } else {
+            format!("conf:c{i}")
+        };
+        deploy(&q, &demo);
+    }
 }
 
 fn main() {
@@ -305,14 +322,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/ASYNC-02", "§Async Operations", Optional("async-operations"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
         let loc = r.location.ok_or("no Location to poll")?;
-        for _ in 0..40 {
+        // Generous window: a process-isolation worker loads the store's verbs
+        // per request (ADR-0019), so completion can take a few seconds.
+        for _ in 0..150 {
             let op = c.send("GET", &loc, &[], None)?;
             if op.body.contains("\"done\":true") {
                 return contains(&op.body, "polled");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
         }
-        Err("operation did not complete".into())
+        Err("operation did not complete within 15s".into())
     });
     r.run("OPT/ASYNC-03", "§Async Operations", Optional("async-operations"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
@@ -372,6 +391,74 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/CODE-04", "§Verb properties", Optional("code-management"), |c| {
         status(&c.send("DELETE", "/v1/conf:tmp/code", &[], None)?, 204)?;
         status(&c.send("GET", "/v1/conf:tmp/code", &[], None)?, 404)
+    });
+
+    // Verb resolution walks up the path hierarchy; bound-verb {id} patterns;
+    // unbound /:verb at the root. Draft §Verb Resolution.
+    r.run("CORE/RES-01", "§Resolution", Must, |c| {
+        // `greet` is defined on `conf`; invoking it on a child resolves up.
+        let r = c.send("POST", "/v1/conf/child:greet", &[], Some(b"echo up"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "up"))
+    });
+    r.run("CORE/RES-02", "§Resolution", Must, |c| {
+        // `conf/{id}:item` matches any concrete entity id.
+        let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "2"))
+    });
+    r.run("CORE/RES-03", "§Resolution", Must, |c| {
+        // Unbound verb at the service root.
+        let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "root"))
+    });
+
+    // Wall-clock timeout → 408 (completing the limit triad with 429/507).
+    // Draft §Limits.
+    r.run("CORE/LIM-04", "§Limits", Must, |c| {
+        let r = c.send("POST", "/v1/conf:slow", &[], Some(b"loop"))?;
+        status(&r, 408).and_then(|_| contains(&r.body, "timeout"))
+    });
+
+    // Composition depth bound → 508 (distinct from the cycle path). Draft
+    // §Composition rule 4.
+    r.run("OPT/COMP-05", "§Composition", Optional("composition"), |c| {
+        let mut cmd = String::from("echo deep");
+        for i in (1..=8).rev() {
+            cmd = format!("call conf:c{i} {cmd}");
+        }
+        let r = c.send("POST", "/v1/conf:c0", &[], Some(cmd.as_bytes()))?;
+        status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
+    });
+
+    // Verb policy property: read the MOO profile, replace it, observe the change.
+    // Draft §Verb properties, §Authorization.
+    r.run("OPT/POL-01", "§Verb properties", Optional("code-management"), |c| {
+        let r = c.send("GET", "/v1/conf:wc/policy", &[], None)?;
+        status(&r, 200).and_then(|_| contains(&r.body, "\"execute\""))
+    });
+    r.run("OPT/POL-02", "§Verb properties", Optional("code-management"), |c| {
+        let body = br#"{"execute":"owner"}"#;
+        status(&c.send("PUT", "/v1/conf:wc/policy", &[("content-type", "application/json")], Some(body))?, 204)?;
+        let r = c.send("GET", "/v1/conf:wc/policy", &[], None)?;
+        contains(&r.body, "\"execute\":\"owner\"")
+    });
+
+    // Discovery descriptors use the defined kind/binding vocabulary. Draft §Discovery.
+    r.run("CORE/DISC-04", "§Discovery", Must, |_c| {
+        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
+        let verbs = v.get("verbs").and_then(|x| x.as_array()).ok_or("verbs[] missing")?;
+        for entry in verbs {
+            let d = entry.get("verb").ok_or("entry without verb descriptor")?;
+            let kind = d.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+            if kind != "function" && kind != "action" {
+                return Err(format!("invalid kind '{kind}'"));
+            }
+            if let Some(b) = d.get("binding").and_then(|b| b.as_str()) {
+                if !matches!(b, "entity" | "collection" | "unbound") {
+                    return Err(format!("invalid binding '{b}'"));
+                }
+            }
+        }
+        Ok(())
     });
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
