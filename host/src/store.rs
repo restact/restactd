@@ -6,7 +6,7 @@
 //! Component bytes are addressed by SHA-256, so identical modules are stored
 //! once.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -91,6 +91,14 @@ pub trait Store: Send + Sync {
     fn delete_deployment(&self, route: &str) -> io::Result<()>;
     /// Human label for logs.
     fn label(&self) -> &'static str;
+
+    /// Read the attribute map for a CONCRETE object path (e.g. `counters/42`).
+    /// Empty if the object has no state yet. This is the per-object state that a
+    /// core (`restact`-ABI) verb reads and mutates; keyed by the concrete path,
+    /// so two entities under one `{id}` definition keep independent state.
+    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
+    /// Replace the attribute map for a concrete object path.
+    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
 }
 
 /// In-memory, ephemeral store (default). Nothing survives a restart.
@@ -98,6 +106,7 @@ pub trait Store: Send + Sync {
 pub struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
+    attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
 }
 
 impl MemStore {
@@ -128,6 +137,13 @@ impl Store for MemStore {
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
     }
+    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+        Ok(self.attrs.lock().unwrap().get(object_path).cloned().unwrap_or_default())
+    }
+    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        self.attrs.lock().unwrap().insert(object_path.to_string(), attrs.clone());
+        Ok(())
+    }
 }
 
 /// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
@@ -136,6 +152,10 @@ pub struct FsStore {
     blobs_dir: PathBuf,
     manifest_path: PathBuf,
     manifest: Mutex<HashMap<String, DeploymentRecord>>,
+    /// Per-object attribute state: `state/<sha256(object_path)>.json`. A lock
+    /// serializes read-modify-write so concurrent mutations don't lose updates.
+    state_dir: PathBuf,
+    state_lock: Mutex<()>,
 }
 
 impl FsStore {
@@ -144,8 +164,10 @@ impl FsStore {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         let blobs_dir = root.join("blobs");
+        let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
         fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(&state_dir)?;
         let manifest = if manifest_path.exists() {
             let data = fs::read(&manifest_path)?;
             let recs: Vec<DeploymentRecord> = serde_json::from_slice(&data).unwrap_or_default();
@@ -153,11 +175,21 @@ impl FsStore {
         } else {
             HashMap::new()
         };
-        Ok(Self { blobs_dir, manifest_path, manifest: Mutex::new(manifest) })
+        Ok(Self {
+            blobs_dir,
+            manifest_path,
+            manifest: Mutex::new(manifest),
+            state_dir,
+            state_lock: Mutex::new(()),
+        })
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
         self.blobs_dir.join(format!("{sha256}.wasm"))
+    }
+
+    fn state_path(&self, object_path: &str) -> PathBuf {
+        self.state_dir.join(format!("{}.json", sha256_hex(object_path.as_bytes())))
     }
 
     fn write_manifest(&self, map: &HashMap<String, DeploymentRecord>) -> io::Result<()> {
@@ -200,6 +232,19 @@ impl Store for FsStore {
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
+    }
+    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+        let _guard = self.state_lock.lock().unwrap();
+        match fs::read(self.state_path(object_path)) {
+            Ok(data) => Ok(serde_json::from_slice(&data).unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        let _guard = self.state_lock.lock().unwrap();
+        let data = serde_json::to_vec_pretty(attrs).map_err(io::Error::other)?;
+        write_atomic(&self.state_path(object_path), &data)
     }
 }
 

@@ -11,9 +11,21 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use wasmtime::component::Component;
+use wasmtime::Module;
 
 use crate::policy::Policy;
 use crate::wasm_exec::{Limits, VerbKind};
+
+/// A verb's executable form. The host runs two shapes of wasm:
+///   * `Component` — a wasip2 component implementing the `plugin`/`plugin-compose`
+///     world (the native form; `cargo-component` guests, composition-capable);
+///   * `Module` — a plain core module implementing the tiny `restact` byte ABI
+///     (e.g. browser-compiled AssemblyScript; leaf-only, no composition).
+/// Both run under the same Store-level fuel/epoch/memory limits.
+pub enum VerbCode {
+    Component(Component),
+    Module(Module),
+}
 
 /// One segment of a verb's definition path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,9 +38,9 @@ pub enum Seg {
 
 /// A deployed verb.
 pub struct DeployedVerb {
-    pub component: Component,
-    /// Content hash: the InstancePre cache key (and the future content-addressed
-    /// store key, Milestone C). Identical components share one InstancePre.
+    pub code: VerbCode,
+    /// Content hash: the InstancePre cache key (and the content-addressed
+    /// store key). Identical components share one InstancePre.
     pub sha256: String,
     /// Invocation taxonomy: a function (GET) or an action (POST).
     pub kind: VerbKind,
@@ -41,6 +53,9 @@ pub struct DeployedVerb {
     pub policy: Policy,
     /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
     pub granted_compose: bool,
+    /// The source language the verb was authored in (MIME; ADR-0010), e.g.
+    /// `application/wasm` or `text/x-assemblyscript`. Surfaced in discovery.
+    pub source_media_type: String,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition
@@ -72,6 +87,7 @@ pub struct VerbInfo {
     pub imports: Vec<String>,
     pub allowed_calls: Vec<String>,
     pub limits: Limits,
+    pub source_media_type: String,
 }
 
 struct Entry {
@@ -150,6 +166,7 @@ impl Registry {
                         imports: e.dv.imports.clone(),
                         allowed_calls: calls,
                         limits: e.dv.limits,
+                        source_media_type: e.dv.source_media_type.clone(),
                     });
                 }
             }
@@ -175,6 +192,7 @@ impl Registry {
                     imports: e.dv.imports.clone(),
                     allowed_calls: calls,
                     limits: e.dv.limits,
+                    source_media_type: e.dv.source_media_type.clone(),
                 }
             })
             .collect();

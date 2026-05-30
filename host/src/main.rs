@@ -135,6 +135,10 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = bootstrap_demo(&state, &demo_path) {
         eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
     }
+    // Pre-deploy the AssemblyScript example verbs if their compiled wasm exists.
+    let as_dir = std::env::var("RESTACT_AS_EXAMPLES_DIR")
+        .unwrap_or_else(|_| "examples/as-build".to_string());
+    bootstrap_examples(&state, &as_dir);
 
     let app = axum::Router::new()
         .route("/healthz", get(healthz))
@@ -251,6 +255,44 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
+}
+
+/// Pre-deploy the AssemblyScript example verbs (`hello:greet`, the counter on
+/// `counters/{id}`), if their compiled wasm is present (built by
+/// `scripts/build-as-examples.sh`). They're the same `.ts` the playground
+/// compiles in-browser — pre-deploying just keeps discovery and the demos page
+/// non-empty on first load. Tagged with their AssemblyScript source media type.
+fn bootstrap_examples(state: &AppState, dir: &str) {
+    let examples: &[(&str, &str, VerbKind)] = &[
+        ("hello.wasm", "hello:greet", VerbKind::Function),
+        ("counter.wasm", "counters/{id}:increment", VerbKind::Action),
+    ];
+    let mut done = Vec::new();
+    for (file, route, kind) in examples {
+        let path = format!("{dir}/{file}");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            // Absent is fine: a checkout that didn't run the build script just
+            // starts without these pre-deployed.
+            Err(_) => continue,
+        };
+        match state.exec.deploy(
+            route,
+            &bytes,
+            *kind,
+            Limits::default(),
+            HashSet::new(),
+            "text/x-assemblyscript",
+            Policy::default_for("anonymous"),
+            false,
+        ) {
+            Ok(_) => done.push(*route),
+            Err(e) => eprintln!("warning: could not bootstrap example '{route}': {e}"),
+        }
+    }
+    if !done.is_empty() {
+        println!("bootstrapped AssemblyScript examples: {}", done.join(", "));
+    }
 }
 
 /// Authenticate a request from its `Authorization: Bearer` header, returning the
@@ -483,7 +525,7 @@ fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
         "binding": vi.binding.as_str(),
         "capabilities": capabilities_json(world, &interfaces, &vi.limits),
         "callGraph": call_graph,
-        "sourceMediaType": "application/wasm",
+        "sourceMediaType": vi.source_media_type,
     })
 }
 
@@ -503,6 +545,11 @@ struct UploadParams {
     fuel: Option<u64>,
     mem_mb: Option<usize>,
     wall_ms: Option<u64>,
+    /// Source language the verb was authored in (MIME; ADR-0010). The compiled
+    /// wasm is uploaded either way; this records provenance (e.g.
+    /// `text/x-assemblyscript` for browser-compiled AssemblyScript). Default
+    /// `application/wasm`.
+    lang: Option<String>,
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -556,6 +603,7 @@ async fn upload_module(
         policy.execute = Visibility::Owner;
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
+    let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
 
     // The executor runs the whole deploy pipeline: validate → import allow-list
     // → persist (content-addressed) → index.
@@ -565,7 +613,7 @@ async fn upload_module(
         kind,
         limits,
         allowed_calls,
-        "application/wasm",
+        source_media_type,
         policy,
         grant_compose,
     ) {

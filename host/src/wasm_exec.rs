@@ -18,20 +18,23 @@
 //! hard-aborting the tree via trap, but their restact_code + HTTP status are
 //! faithful to the frozen §Errors table (Milestone 0).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store};
+use wasmtime::{
+    Caller, Config, Engine, Extern, InstanceAllocationStrategy, Memory, Module,
+    PoolingAllocationConfig, Store,
+};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::{Action, Policy, Visibility};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbInfo};
+use crate::registry::{DeployedVerb, Registry, VerbCode, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, Store as VerbStore};
 
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
@@ -86,23 +89,33 @@ type VerbPre = Arc<PluginComposePre<HostState>>;
 struct ExecCtx {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
+    /// Core (non-component) linker for `restact`-ABI modules.
+    core_linker: Arc<wasmtime::Linker<CoreState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     registry: Arc<Registry>,
+    /// The durable store — reached on the hot path for per-object attribute state.
+    store: Arc<dyn VerbStore>,
     tick_ms: u64,
 }
 
 impl ExecCtx {
-    /// The cached pre-instantiation for a deployed verb, building and caching it
-    /// on first use (keyed by the component's content hash, so identical
-    /// components share one `InstancePre`).
+    /// The cached pre-instantiation for a deployed COMPONENT verb, building and
+    /// caching it on first use (keyed by the component's content hash, so
+    /// identical components share one `InstancePre`).
     fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
+        let component = match &dv.code {
+            VerbCode::Component(c) => c,
+            VerbCode::Module(_) => {
+                return Err(InvokeError::Trap("verb_pre called on a core module".into()))
+            }
+        };
         let mut cache = self.pre_cache.lock().unwrap();
         if let Some(p) = cache.get(&dv.sha256) {
             return Ok(p.clone());
         }
         let ip = self
             .linker
-            .instantiate_pre(&dv.component)
+            .instantiate_pre(component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let pre = Arc::new(PluginComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
         cache.insert(dv.sha256.clone(), pre.clone());
@@ -207,6 +220,47 @@ pub fn check_imports(names: &[String]) -> std::result::Result<(), String> {
     for name in names {
         let iface = name.split('@').next().unwrap_or(name); // strip @version
         if !ALLOWED_IMPORT_PREFIXES.iter().any(|p| iface.starts_with(p)) {
+            return Err(name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Is `bytes` a wasm **component** (vs. a plain core module)? Both start with the
+/// `\0asm` preamble; bytes 6–7 are the layer (0 = core module, 1 = component).
+fn is_component(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[6] == 0x01 && bytes[7] == 0x00
+}
+
+/// The function names the `restact` core ABI exposes to a core (e.g.
+/// browser-compiled AssemblyScript) verb. A core module may import ONLY these,
+/// all under module `restact` — deny-by-default, the analog of the component
+/// import allow-list. No `wasi:*`, no ambient `env`.
+pub const RESTACT_IMPORTS: &[&str] = &[
+    "input_len",
+    "read_input",
+    "write_output",
+    "set_error",
+    "log",
+    "attr_len",
+    "attr_read",
+    "attr_set",
+];
+
+/// Import display ids (`<module>/<name>`) a core module declares.
+fn core_import_names(module: &Module) -> Vec<String> {
+    module.imports().map(|i| format!("{}/{}", i.module(), i.name())).collect()
+}
+
+/// Reject a core module importing anything outside the `restact` ABI. Returns
+/// the offending `<module>/<name>` on rejection.
+pub fn check_core_imports(names: &[String]) -> std::result::Result<(), String> {
+    for name in names {
+        let ok = name
+            .strip_prefix("restact/")
+            .map(|n| RESTACT_IMPORTS.contains(&n))
+            .unwrap_or(false);
+        if !ok {
             return Err(name.clone());
         }
     }
@@ -396,8 +450,10 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
-    if store.data().oom {
+/// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Shared by the
+/// component and core-module paths, which carry different `Store` state types.
+fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
+    if oom {
         return InvokeError::OutOfMemory;
     }
     if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
@@ -410,11 +466,232 @@ fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError 
     InvokeError::Trap(err.to_string())
 }
 
+fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError {
+    classify_trap_inner(store.data().oom, err)
+}
+
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
     PluginCompose::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
     Ok(linker)
+}
+
+// ---- core (`restact`-ABI) module path -----------------------------------------
+//
+// AssemblyScript (and other languages that target plain core wasm) compile to a
+// core MODULE, not a component. Such a verb exports `act_invoke()` and exchanges
+// bytes with the host through host functions in the `restact` import module —
+// the byte-level analog of the component `invoke(list<u8>) -> result<…>` plus
+// `host.log` and per-object attribute access. It runs under the same Store-level
+// fuel / epoch / memory limits and is leaf-only (no composition).
+
+/// Per-`Store` state for a core-module invocation.
+struct CoreState {
+    max_memory: usize,
+    oom: bool,
+    /// The request body, delivered to the guest via `read_input`.
+    input: Vec<u8>,
+    /// The guest's response, set via `write_output`.
+    output: Vec<u8>,
+    /// A structured guest error `{code, message}`, set via `set_error`.
+    error: Option<(String, String)>,
+    /// The verb id, for log prefixes.
+    verb: String,
+    /// The target object's attributes (loaded before the call, persisted after).
+    attrs: BTreeMap<String, String>,
+    /// Whether the guest mutated `attrs` (→ persist on success).
+    attrs_dirty: bool,
+}
+
+impl wasmtime::ResourceLimiter for CoreState {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.max_memory {
+            self.oom = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// The guest's exported linear memory (the ABI passes (ptr,len) offsets into it).
+fn caller_memory<T>(caller: &mut Caller<'_, T>) -> Option<Memory> {
+    match caller.get_export("memory") {
+        Some(Extern::Memory(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// Build the core linker once: the 8 `restact.*` host functions. Bounds-checked
+/// memory access; a bad pointer is a no-op rather than a host fault.
+fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
+    let mut l = wasmtime::Linker::<CoreState>::new(engine);
+
+    l.func_wrap("restact", "input_len", |caller: Caller<'_, CoreState>| -> i32 {
+        caller.data().input.len() as i32
+    })?;
+    l.func_wrap("restact", "read_input", |mut caller: Caller<'_, CoreState>, ptr: i32| {
+        let mem = match caller_memory(&mut caller) {
+            Some(m) => m,
+            None => return,
+        };
+        let input = caller.data().input.clone();
+        let _ = mem.write(&mut caller, ptr as usize, &input);
+    })?;
+    l.func_wrap("restact", "write_output", |mut caller: Caller<'_, CoreState>, ptr: i32, len: i32| {
+        let mem = match caller_memory(&mut caller) {
+            Some(m) => m,
+            None => return,
+        };
+        let mut buf = vec![0u8; len.max(0) as usize];
+        let _ = mem.read(&caller, ptr as usize, &mut buf);
+        caller.data_mut().output = buf;
+    })?;
+    l.func_wrap(
+        "restact",
+        "set_error",
+        |mut caller: Caller<'_, CoreState>, cp: i32, cl: i32, mp: i32, ml: i32| {
+            let mem = match caller_memory(&mut caller) {
+                Some(m) => m,
+                None => return,
+            };
+            let mut code = vec![0u8; cl.max(0) as usize];
+            let _ = mem.read(&caller, cp as usize, &mut code);
+            let mut msg = vec![0u8; ml.max(0) as usize];
+            let _ = mem.read(&caller, mp as usize, &mut msg);
+            caller.data_mut().error = Some((
+                String::from_utf8_lossy(&code).into_owned(),
+                String::from_utf8_lossy(&msg).into_owned(),
+            ));
+        },
+    )?;
+    l.func_wrap("restact", "log", |mut caller: Caller<'_, CoreState>, level: i32, ptr: i32, len: i32| {
+        let mem = match caller_memory(&mut caller) {
+            Some(m) => m,
+            None => return,
+        };
+        let mut buf = vec![0u8; len.max(0) as usize];
+        let _ = mem.read(&caller, ptr as usize, &mut buf);
+        eprintln!("[guest {} log {level}] {}", caller.data().verb, String::from_utf8_lossy(&buf));
+    })?;
+    l.func_wrap("restact", "attr_len", |mut caller: Caller<'_, CoreState>, np: i32, nl: i32| -> i32 {
+        let mem = match caller_memory(&mut caller) {
+            Some(m) => m,
+            None => return -1,
+        };
+        let mut name = vec![0u8; nl.max(0) as usize];
+        let _ = mem.read(&caller, np as usize, &mut name);
+        let name = String::from_utf8_lossy(&name).into_owned();
+        match caller.data().attrs.get(&name) {
+            Some(v) => v.len() as i32,
+            None => -1,
+        }
+    })?;
+    l.func_wrap(
+        "restact",
+        "attr_read",
+        |mut caller: Caller<'_, CoreState>, np: i32, nl: i32, ptr: i32| {
+            let mem = match caller_memory(&mut caller) {
+                Some(m) => m,
+                None => return,
+            };
+            let mut name = vec![0u8; nl.max(0) as usize];
+            let _ = mem.read(&caller, np as usize, &mut name);
+            let name = String::from_utf8_lossy(&name).into_owned();
+            let val = caller.data().attrs.get(&name).cloned().unwrap_or_default();
+            let _ = mem.write(&mut caller, ptr as usize, val.as_bytes());
+        },
+    )?;
+    l.func_wrap(
+        "restact",
+        "attr_set",
+        |mut caller: Caller<'_, CoreState>, np: i32, nl: i32, vp: i32, vl: i32| {
+            let mem = match caller_memory(&mut caller) {
+                Some(m) => m,
+                None => return,
+            };
+            let mut name = vec![0u8; nl.max(0) as usize];
+            let _ = mem.read(&caller, np as usize, &mut name);
+            let mut val = vec![0u8; vl.max(0) as usize];
+            let _ = mem.read(&caller, vp as usize, &mut val);
+            let d = caller.data_mut();
+            d.attrs.insert(
+                String::from_utf8_lossy(&name).into_owned(),
+                String::from_utf8_lossy(&val).into_owned(),
+            );
+            d.attrs_dirty = true;
+        },
+    )?;
+    Ok(l)
+}
+
+/// Instantiate + run a core (`restact`-ABI) verb. Loads the target object's
+/// attributes, runs `act_invoke()` under the shared limits, and persists any
+/// attribute mutations on success. Returns `(result, fuel_consumed)`.
+#[allow(clippy::too_many_arguments)]
+fn run_core_module(
+    ctx: &ExecCtx,
+    module: &Module,
+    object_path: &str,
+    input: Vec<u8>,
+    max_memory: usize,
+    sub_fuel: u64,
+    deadline: u64,
+    verb_label: &str,
+) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+    let attrs = ctx.store.get_attrs(object_path).unwrap_or_default();
+    let state = CoreState {
+        max_memory,
+        oom: false,
+        input,
+        output: Vec::new(),
+        error: None,
+        verb: verb_label.to_string(),
+        attrs,
+        attrs_dirty: false,
+    };
+    let mut store = Store::new(&ctx.engine, state);
+    store.limiter(|s| s);
+    store.set_epoch_deadline(deadline);
+    if let Err(e) = store.set_fuel(sub_fuel) {
+        return (Err(InvokeError::Trap(e.to_string())), 0);
+    }
+
+    let result = (|| -> std::result::Result<Vec<u8>, InvokeError> {
+        let instance = ctx
+            .core_linker
+            .instantiate(&mut store, module)
+            .map_err(|e| classify_trap_inner(store.data().oom, e))?;
+        let func = instance
+            .get_typed_func::<(), ()>(&mut store, "act_invoke")
+            .map_err(|e| InvokeError::Trap(format!("core verb missing act_invoke export: {e}")))?;
+        func.call(&mut store, ()).map_err(|e| classify_trap_inner(store.data().oom, e))?;
+        if let Some((code, message)) = store.data().error.clone() {
+            return Err(InvokeError::Guest { code, message });
+        }
+        Ok(store.data().output.clone())
+    })();
+
+    let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+    // Persist attribute mutations only if the verb succeeded.
+    if result.is_ok() && store.data().attrs_dirty {
+        let _ = ctx.store.put_attrs(object_path, &store.data().attrs);
+    }
+    (result, consumed)
 }
 
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
@@ -470,47 +747,63 @@ fn invoke_core(
         return Err(InvokeError::BudgetExhausted);
     }
     let sub_fuel = remaining.min(dv.limits.fuel);
-
-    // Cached pre-instantiation (linker built once at startup; InstancePre per
-    // component). Built on first use for this component's content hash.
-    let pre = ctx.verb_pre(&dv)?;
-
-    let state = HostState {
-        wasi: WasiCtxBuilder::new().build(),
-        table: ResourceTable::new(),
-        max_memory: dv.limits.memory_bytes,
-        oom: false,
-        ctx: ctx.clone(),
-        pool: pool.clone(),
-        call_stack: call_stack.clone(),
-        allowed_calls: dv.allowed_calls.clone(),
-        verb: route.to_string(),
-        principal: principal.clone(),
-        effective,
-        fan_out: 0,
-    };
-    let mut store = Store::new(&ctx.engine, state);
-    store.limiter(|s| s);
     let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
-    store.set_epoch_deadline(deadline);
-    if let Err(e) = store.set_fuel(sub_fuel) {
-        return Err(InvokeError::Trap(e.to_string()));
-    }
 
     call_stack.lock().unwrap().push(route.to_string());
 
-    let run = (|| {
-        let plugin = pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
-        match plugin.call_invoke(&mut store, &input) {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
-            Err(e) => Err(classify_trap(&store, e)),
-        }
-    })();
+    // Run under the verb's execution form. Both honor the same Store-level
+    // fuel/epoch/memory limits; each reports the fuel it consumed.
+    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match &dv.code {
+        VerbCode::Component(_) => match ctx.verb_pre(&dv) {
+            Err(e) => (Err(e), 0),
+            Ok(pre) => {
+                let state = HostState {
+                    wasi: WasiCtxBuilder::new().build(),
+                    table: ResourceTable::new(),
+                    max_memory: dv.limits.memory_bytes,
+                    oom: false,
+                    ctx: ctx.clone(),
+                    pool: pool.clone(),
+                    call_stack: call_stack.clone(),
+                    allowed_calls: dv.allowed_calls.clone(),
+                    verb: route.to_string(),
+                    principal: principal.clone(),
+                    effective,
+                    fan_out: 0,
+                };
+                let mut store = Store::new(&ctx.engine, state);
+                store.limiter(|s| s);
+                store.set_epoch_deadline(deadline);
+                if let Err(e) = store.set_fuel(sub_fuel) {
+                    (Err(InvokeError::Trap(e.to_string())), 0)
+                } else {
+                    let r = (|| {
+                        let plugin =
+                            pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
+                        match plugin.call_invoke(&mut store, &input) {
+                            Ok(Ok(bytes)) => Ok(bytes),
+                            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
+                            Err(e) => Err(classify_trap(&store, e)),
+                        }
+                    })();
+                    let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+                    (r, consumed)
+                }
+            }
+        },
+        VerbCode::Module(module) => run_core_module(
+            ctx,
+            module,
+            object_path,
+            input,
+            dv.limits.memory_bytes,
+            sub_fuel,
+            deadline,
+            route,
+        ),
+    };
 
     // Debit the shared pool by what this invocation actually consumed.
-    let after = store.get_fuel().unwrap_or(0);
-    let consumed = sub_fuel.saturating_sub(after);
     let cur = pool.load(Ordering::Relaxed);
     pool.store(cur.saturating_sub(consumed), Ordering::Relaxed);
 
@@ -566,14 +859,18 @@ impl WasmtimeExecutor {
             });
         }
 
-        // Build the linker ONCE (wasi + host + compose); reused for every
-        // per-component InstancePre.
+        // Build the linkers ONCE: the component linker (wasi + host + compose),
+        // reused for every per-component InstancePre, and the core linker (the
+        // `restact` byte ABI) for AssemblyScript-style core modules.
         let linker = Arc::new(build_linker(&engine)?);
+        let core_linker = Arc::new(build_core_linker(&engine)?);
         let ctx = ExecCtx {
             engine,
             linker,
+            core_linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
+            store: store.clone(),
             tick_ms,
         };
         let exec = Self { ctx, store, quotas: Quotas::from_env() };
@@ -609,9 +906,7 @@ impl WasmtimeExecutor {
 
     /// Compile stored bytes and insert into the in-memory index (no store write).
     fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
-        let component =
-            self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
-        let imports = self.import_names(&component);
+        let (code, imports) = self.compile_code(bytes)?;
         let limits = Limits {
             fuel: rec.fuel,
             memory_bytes: rec.memory_bytes,
@@ -630,7 +925,7 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                component,
+                code,
                 sha256: rec.sha256.clone(),
                 kind: VerbKind::from_str(&rec.kind),
                 limits,
@@ -638,6 +933,7 @@ impl WasmtimeExecutor {
                 allowed_calls,
                 policy,
                 granted_compose,
+                source_media_type: rec.source_media_type.clone(),
             },
         );
         Ok(())
@@ -646,6 +942,26 @@ impl WasmtimeExecutor {
     /// Compile (and validate) component bytes — the AOT step run once at upload.
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
         Ok(Component::from_binary(&self.ctx.engine, bytes)?)
+    }
+
+    /// Compile uploaded bytes into a runnable verb form plus its import display
+    /// ids, detecting component vs. core module by the wasm preamble. Does NOT
+    /// apply the import allow-list — callers run the form-appropriate check.
+    fn compile_code(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<(VerbCode, Vec<String>), DeployError> {
+        if is_component(bytes) {
+            let component =
+                self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+            let imports = self.import_names(&component);
+            Ok((VerbCode::Component(component), imports))
+        } else {
+            let module = Module::from_binary(&self.ctx.engine, bytes)
+                .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+            let imports = core_import_names(&module);
+            Ok((VerbCode::Module(module), imports))
+        }
     }
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).
@@ -694,7 +1010,7 @@ impl WasmtimeExecutor {
             dv.kind,
             dv.limits,
             dv.allowed_calls.clone(),
-            "application/wasm",
+            &dv.source_media_type,
             dv.policy.clone(),
             dv.granted_compose,
         ))
@@ -720,7 +1036,7 @@ impl WasmtimeExecutor {
                 dv.kind,
                 dv.limits,
                 dv.allowed_calls.clone(),
-                "application/wasm",
+                &dv.source_media_type,
                 policy,
                 dv.granted_compose,
             )
@@ -754,12 +1070,14 @@ impl WasmtimeExecutor {
         policy: Policy,
         grant_compose: bool,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        // Validate + introspect.
-        let component =
-            self.compile(wasm).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
-        let imports = self.import_names(&component);
-        // Deny-by-default import allow-list.
-        if let Err(bad) = check_imports(&imports) {
+        // Validate + introspect (component or core module).
+        let (code, imports) = self.compile_code(wasm)?;
+        // Deny-by-default import allow-list (form-appropriate).
+        let allowed = match &code {
+            VerbCode::Component(_) => check_imports(&imports),
+            VerbCode::Module(_) => check_core_imports(&imports),
+        };
+        if let Err(bad) = allowed {
             return Err(DeployError::DisallowedImport(bad));
         }
         let sha256 = sha256_hex(wasm);
@@ -794,7 +1112,7 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                component,
+                code,
                 sha256: sha256.clone(),
                 kind,
                 limits,
@@ -802,6 +1120,7 @@ impl WasmtimeExecutor {
                 allowed_calls,
                 policy,
                 granted_compose,
+                source_media_type: source_media_type.to_string(),
             },
         );
         Ok(DeployInfo { sha256, imports })

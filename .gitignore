@@ -7,6 +7,7 @@ Cargo.lock          # workspace is a set of bins/libs under active dev; revisit 
 # WASM build artifacts
 *.cwasm             # AOT-precompiled modules are host-version-specific; never commit
 /host/.module-store/
+/examples/as-build/ # AssemblyScript examples compiled by scripts/build-as-examples.sh
 
 # RFC tooling output
 /spec/*.xml
