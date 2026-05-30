@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST/ACT — invoke sandboxed verbs over HTTP</title>
+  <meta name="description" content="REST/ACT extends REST so clients can invoke sandboxed functionality (verbs) on a server, not just operate on data. Upload WebAssembly, invoke over plain HTTP.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav>
+    <div class="wrap">
+      <span class="brand">REST<b>/</b>ACT</span>
+      <span class="spacer"></span>
+      <a href="#how">How it works</a>
+      <a href="../spec/draft-byrd-restact-protocol-00.html">Spec</a>
+      <a href="../openapi/">OpenAPI</a>
+      <a href="playground.html">Playground</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="wrap">
+      <h1>Run code, not just data.</h1>
+      <p class="lede">REST/ACT extends REST so clients can invoke sandboxed <em>functionality</em> —
+        "verbs" — on a server, reusing the HTTP methods, status codes, and headers you already know.</p>
+      <div class="cta">
+        <a class="btn primary" href="playground.html">Open the playground →</a>
+        <a class="btn ghost" href="../spec/draft-byrd-restact-protocol-00.html">Read the Internet-Draft</a>
+      </div>
+
+      <div class="duo">
+        <div class="card fn">
+          <span class="verb-kind">Function · safe · cacheable</span>
+          <code><span class="method get">GET</span>  /v1/docs/123:wordCount</code>
+          <p>A pure function — no side effects. Invoked with <code class="inline">GET</code>; the
+            response is cacheable per RFC 9111.</p>
+        </div>
+        <div class="card act">
+          <span class="verb-kind">Action · side-effecting</span>
+          <code><span class="method post">POST</span> /v1/docs/123:summarize</code>
+          <p>A side-effecting action. Invoked with <code class="inline">POST</code>; the request body
+            is the verb's input.</p>
+        </div>
+      </div>
+      <p class="section-lede">The verb is encoded after a <code class="inline">:</code> separator
+        (Google AIP-136 style); the HTTP method carries the safe/idempotent semantics.</p>
+    </div>
+  </header>
+
+  <section id="why">
+    <div class="wrap">
+      <h2><span class="num">01</span>Why</h2>
+      <p class="section-lede">AI now lets non-experts author code. REST/ACT is the substrate for
+        safely accepting and running that code — a social network where your code runs when others
+        view your profile, user-defined functions uploaded to a database, custom capabilities pushed
+        to a remote MCP service. It assumes <strong>untrusted, possibly malicious</strong> modules
+        from day one.</p>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2><span class="num">02</span>How it works</h2>
+      <p class="section-lede">Every verb is a <code class="inline">wasm32-wasip2</code> WebAssembly
+        component whose WIT world declares exactly which host capabilities it may use —
+        deny-by-default, no ambient authority.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>Sandboxed &amp; metered</h3>
+          <p>Each invocation runs under a wall-clock, CPU (fuel), and memory limit. Exceed one and
+            you get a clean <code class="inline">408</code> / <code class="inline">429</code> /
+            <code class="inline">507</code>.</p>
+        </div>
+        <div class="card">
+          <h3>Capability-scoped</h3>
+          <p>A verb reaches only the interfaces its world imports. Upload one that imports
+            <code class="inline">wasi:sockets</code> and it is refused at the door
+            (<code class="inline">403</code>).</p>
+        </div>
+        <div class="card">
+          <h3>Composable</h3>
+          <p>One verb may call another under a single shared per-request budget, a declared call
+            graph, cycle/depth/fan-out bounds, and authority that only ever narrows.</p>
+        </div>
+        <div class="card">
+          <h3>Runs as the caller</h3>
+          <p>A verb executes with the caller's own authority and a per-verb policy — it can do
+            nothing the caller couldn't, and nothing it didn't declare.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="try">
+    <div class="wrap">
+      <h2><span class="num">03</span>Try it</h2>
+      <p class="section-lede">Start the reference host, then open the playground (served from the
+        same origin):</p>
+      <pre><span class="c"># build the toolchain, then run the host on :8080</span>
+./scripts/bootstrap.sh
+cargo run -p restact-host
+<span class="c"># then visit</span>
+http://localhost:8080/</pre>
+      <a class="btn primary" href="playground.html">Open the playground →</a>
+    </div>
+  </section>
+
+  <section id="status">
+    <div class="wrap">
+      <h2><span class="num">04</span>Status</h2>
+      <p class="section-lede">A security-aware spike, an Internet-Draft, a frozen WIT contract + the
+        <code class="inline">x-restact</code> OpenAPI extension, a feature-complete Rust reference
+        host (incl. process isolation), and a black-box conformance suite that passes on both
+        execution backends.</p>
+      <div class="pills">
+        <span class="pill done">Phase 1 · spike</span>
+        <span class="pill done">Phase 2 · Internet-Draft</span>
+        <span class="pill done">Phase 3 · WIT + OpenAPI</span>
+        <span class="pill done">Phase 4 · reference host</span>
+        <span class="pill done">Phase 5 · conformance</span>
+        <span class="pill">Phase 6 · site</span>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      In the repository: <a href="../spec/draft-byrd-restact-protocol-00.html">the spec</a> ·
+      <a href="../openapi/">the OpenAPI extension</a> ·
+      <a href="../examples/">example verbs</a> ·
+      <a href="../spec/decisions/">design decisions (ADRs)</a> ·
+      <a href="../conformance/">conformance suite</a>.
+      <br>License: provisionally Apache-2.0 OR MIT.
+    </div>
+  </footer>
+</body>
+</html>

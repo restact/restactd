@@ -1,0 +1,132 @@
+/* REST/ACT site — a clean technical aesthetic. The GET-function (safe) vs
+   POST-action (side-effecting) duality is carried in the palette. */
+:root {
+  --ink: #15151b;
+  --ink-soft: #4a4a57;
+  --bg: #fbfbf9;
+  --panel: #ffffff;
+  --line: #e6e6e0;
+  --brand: #5b46e5;     /* the protocol */
+  --fn: #137a52;        /* function / GET / safe */
+  --fn-bg: #e7f4ec;
+  --act: #b4530a;       /* action / POST / side-effecting */
+  --act-bg: #fbeedd;
+  --err: #c0392b;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  font-family: var(--sans);
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.6;
+  font-size: 17px;
+}
+a { color: var(--brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 960px; margin: 0 auto; padding: 0 24px; }
+
+/* nav */
+nav {
+  border-bottom: 1px solid var(--line);
+  background: rgba(251, 251, 249, 0.85);
+  backdrop-filter: blur(8px);
+  position: sticky; top: 0; z-index: 10;
+}
+nav .wrap { display: flex; align-items: center; gap: 22px; height: 60px; }
+nav .brand { font-weight: 700; font-size: 18px; letter-spacing: -0.01em; color: var(--ink); }
+nav .brand b { color: var(--brand); }
+nav .spacer { flex: 1; }
+nav a { color: var(--ink-soft); font-size: 15px; font-weight: 500; }
+nav a:hover { color: var(--ink); text-decoration: none; }
+
+/* hero */
+.hero { padding: 72px 0 40px; }
+.hero h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.05; letter-spacing: -0.03em; margin: 0 0 18px; }
+.hero .lede { font-size: 21px; color: var(--ink-soft); max-width: 40ch; margin: 0 0 28px; }
+.cta { display: flex; gap: 12px; flex-wrap: wrap; }
+
+.btn {
+  display: inline-block; padding: 11px 18px; border-radius: 9px; font-weight: 600;
+  font-size: 15px; border: 1px solid transparent; cursor: pointer;
+}
+.btn.primary { background: var(--brand); color: #fff; }
+.btn.primary:hover { background: #4a37cf; text-decoration: none; }
+.btn.ghost { background: var(--panel); border-color: var(--line); color: var(--ink); }
+.btn.ghost:hover { border-color: #cfcfc6; text-decoration: none; }
+
+/* the verb code example */
+.duo { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 36px 0; }
+@media (max-width: 680px) { .duo { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; }
+.card .verb-kind { font-family: var(--mono); font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.card.fn { border-top: 3px solid var(--fn); }
+.card.act { border-top: 3px solid var(--act); }
+.card.fn .verb-kind { color: var(--fn); }
+.card.act .verb-kind { color: var(--act); }
+.card code { font-family: var(--mono); font-size: 15px; display: block; margin-top: 8px; color: var(--ink); }
+.card p { color: var(--ink-soft); font-size: 14px; margin: 10px 0 0; }
+
+.method { font-family: var(--mono); font-weight: 700; }
+.method.get { color: var(--fn); }
+.method.post { color: var(--act); }
+
+/* sections */
+section { padding: 28px 0; }
+h2 { font-size: 27px; letter-spacing: -0.02em; margin: 8px 0 14px; }
+h2 .num { color: var(--brand); font-family: var(--mono); font-size: 18px; margin-right: 8px; }
+p.section-lede { color: var(--ink-soft); max-width: 62ch; }
+
+.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-top: 20px; }
+@media (max-width: 680px) { .grid { grid-template-columns: 1fr; } }
+.grid .card h3 { margin: 0 0 6px; font-size: 16px; }
+.grid .card p { margin: 0; }
+.tag { font-family: var(--mono); font-size: 12px; color: var(--fn); background: var(--fn-bg); padding: 1px 7px; border-radius: 6px; }
+.tag.act { color: var(--act); background: var(--act-bg); }
+
+pre {
+  background: #1b1b22; color: #e8e8ea; border-radius: 12px; padding: 18px 20px;
+  overflow-x: auto; font-family: var(--mono); font-size: 14px; line-height: 1.55;
+}
+pre .c { color: #7a8aa0; }
+code.inline { font-family: var(--mono); font-size: 0.92em; background: #f0f0ea; padding: 1px 6px; border-radius: 5px; }
+
+footer { border-top: 1px solid var(--line); margin-top: 40px; padding: 28px 0 48px; color: var(--ink-soft); font-size: 14px; }
+footer a { color: var(--ink-soft); }
+
+/* status pills */
+.pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.pill { font-size: 13px; font-family: var(--mono); padding: 4px 11px; border-radius: 20px; border: 1px solid var(--line); background: var(--panel); }
+.pill.done { color: var(--fn); border-color: #bfe3cf; background: var(--fn-bg); }
+
+/* ---- playground ---- */
+.pg { padding-top: 32px; }
+.pg .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; margin-bottom: 18px; }
+.pg h2 { font-size: 19px; margin: 0 0 4px; }
+.pg .hint { color: var(--ink-soft); font-size: 14px; margin: 0 0 14px; }
+.pg label { display: block; font-size: 13px; font-weight: 600; color: var(--ink-soft); margin: 10px 0 4px; }
+.pg input[type=text], .pg select, .pg textarea {
+  width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px;
+  font-family: var(--mono); font-size: 14px; background: #fff; color: var(--ink);
+}
+.pg textarea { min-height: 64px; resize: vertical; }
+.pg .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+.pg .row > * { flex: 1; min-width: 120px; }
+.pg .row .narrow { flex: 0 0 130px; }
+.out {
+  margin-top: 14px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap;
+  word-break: break-word; background: #1b1b22; color: #e8e8ea; border-radius: 10px; padding: 14px 16px; min-height: 24px;
+}
+.out .ok { color: #7ee2a8; }
+.out .bad { color: #ff9a8a; }
+.verbs-table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 10px; }
+.verbs-table th, .verbs-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.verbs-table td { font-family: var(--mono); }
+.chip { font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 5px; }
+.chip.function { color: var(--fn); background: var(--fn-bg); }
+.chip.action { color: var(--act); background: var(--act-bg); }
+.quick { display: flex; gap: 8px; flex-wrap: wrap; }
+.quick .btn { font-size: 13px; padding: 7px 12px; }

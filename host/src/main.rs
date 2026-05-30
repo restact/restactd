@@ -138,6 +138,12 @@ async fn main() -> anyhow::Result<()> {
 
     let app = axum::Router::new()
         .route("/healthz", get(healthz))
+        // Static site (Phase 6): served same-origin so the playground can call
+        // the API without CORS. Fixed filenames only — no path traversal.
+        .route("/", get(|| site_asset("index.html", "text/html; charset=utf-8")))
+        .route("/playground.html", get(|| site_asset("playground.html", "text/html; charset=utf-8")))
+        .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
+        .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
@@ -263,6 +269,25 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Princip
 
 async fn healthz() -> &'static str {
     "ok\n"
+}
+
+/// Serve a fixed static-site asset from `RESTACT_SITE_DIR` (default `site`).
+/// Only the four known filenames are served, so there is no path traversal.
+async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
+    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    match std::fs::read(format!("{dir}/{name}")) {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ctype));
+            resp
+        }
+        Err(_) => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("site asset '{name}' not found (set RESTACT_SITE_DIR)"),
+            name,
+        ),
+    }
 }
 
 /// The discovery document (draft §Discovery), served at /.well-known/restact.

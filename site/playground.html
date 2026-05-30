@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST/ACT — playground</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav>
+    <div class="wrap">
+      <a class="brand" href="index.html">REST<b>/</b>ACT</a>
+      <span class="spacer"></span>
+      <a href="index.html">Home</a>
+      <a href="../spec/draft-byrd-restact-protocol-00.html">Spec</a>
+    </div>
+  </nav>
+
+  <main class="wrap pg">
+    <h1 style="font-size:32px;letter-spacing:-0.02em;margin:24px 0 6px;">Playground</h1>
+    <p class="hint" style="font-size:16px;">Upload a verb, invoke it, and watch the sandbox enforce
+      its limits — live, against the running host. Served same-origin, so it talks to the API with no
+      CORS setup.</p>
+
+    <div class="panel">
+      <h2>Server</h2>
+      <p class="hint">Leave blank to use this origin. <span id="conn"></span></p>
+      <div class="row">
+        <input type="text" id="base" placeholder="(this origin)" aria-label="base URL">
+        <button class="btn ghost narrow" onclick="refresh()">Refresh</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Discovery</h2>
+      <p class="hint"><code class="inline">GET /.well-known/restact</code> — the advertised features
+        and the deployed verbs.</p>
+      <div id="service" class="hint"></div>
+      <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th></tr></thead>
+        <tbody id="verbs"></tbody></table>
+    </div>
+
+    <div class="panel">
+      <h2>Deploy a verb</h2>
+      <p class="hint">Upload a <code class="inline">wasm32-wasip2</code> component (e.g.
+        <code class="inline">examples/word-count/target/.../word_count.wasm</code>).</p>
+      <div class="row">
+        <div><label>route</label><input type="text" id="d-route" value="docs:wordCount"></div>
+        <div class="narrow"><label>kind</label>
+          <select id="d-kind"><option value="function">function</option><option value="action">action</option></select>
+        </div>
+        <div><label>calls (comma)</label><input type="text" id="d-calls" placeholder="(none)"></div>
+      </div>
+      <label>component (.wasm)</label>
+      <input type="file" id="d-file" accept=".wasm,application/wasm">
+      <div class="row" style="margin-top:12px;">
+        <button class="btn primary narrow" onclick="deploy()">Deploy</button>
+      </div>
+      <div id="d-out" class="out"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Invoke</h2>
+      <p class="hint">A <code class="inline">GET</code> invokes a function (browsers can't send a GET
+        body, so the input is empty); a <code class="inline">POST</code> invokes an action with the
+        body below.</p>
+      <div class="row">
+        <div class="narrow"><label>method</label>
+          <select id="i-method"><option>POST</option><option>GET</option></select>
+        </div>
+        <div><label>route</label><input type="text" id="i-route" value="demo:run"></div>
+      </div>
+      <label>body (action input)</label>
+      <textarea id="i-body">echo hello from a verb</textarea>
+      <div class="row" style="margin-top:12px;">
+        <button class="btn primary narrow" onclick="invoke()">Invoke</button>
+      </div>
+      <div id="i-out" class="out"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Watch the limits</h2>
+      <p class="hint">These invoke the bootstrapped <code class="inline">demo:run</code> action and
+        show the sandbox refusing each one.</p>
+      <div class="quick">
+        <button class="btn ghost" onclick="quick('grow 100')">grow 100 MiB → 507</button>
+        <button class="btn ghost" onclick="quick('loop')">infinite loop → 429</button>
+        <button class="btn ghost" onclick="quick('call demo:other loop')">sub-verb budget → 429</button>
+        <button class="btn ghost" onclick="quick('echo it works')">echo → 200</button>
+      </div>
+      <div id="q-out" class="out"></div>
+    </div>
+  </main>
+
+  <footer><div class="wrap">REST/ACT reference playground · talks to <code class="inline">restact-host</code> over plain HTTP.</div></footer>
+  <script src="play.js"></script>
+</body>
+</html>

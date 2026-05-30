@@ -1,12 +1,29 @@
-# Website & docs
+# Website
 
-The REST/ACT website (Phase 6):
+A dependency-free static site (hand-written HTML/CSS/JS — no build step). The reference host serves
+it **same-origin**, so the live playground talks to the API with no CORS setup.
 
-- Rendered spec (HTML from the Internet-Draft).
-- Tutorials ("write your first verb in Rust").
-- The `x-restact` extension reference.
-- A **live playground**: upload a component, invoke it, and watch the limits enforced in real
-  time.
-- The flagship **social-media profile-interaction demo** narrative.
+| File | What |
+|---|---|
+| `index.html` | Landing page: the verb concept (`GET` function / `POST` action), why, how it works, status. |
+| `playground.html` + `play.js` | **Live playground** — view the discovery document, deploy a `.wasm` verb, invoke it, and watch the sandbox enforce its limits (`507`/`429`) in real time. |
+| `style.css` | The design system (the function/action duality is carried in the palette). |
 
-Build tooling TBD (static site). Optional: reserve a domain.
+## View it
+
+```sh
+cargo run -p restact-host           # serves the site + API on :8080
+open http://localhost:8080/         # landing page → "Open the playground →"
+```
+
+The host serves only the four fixed assets above (`RESTACT_SITE_DIR`, default `site/`) — no path
+traversal. The in-repo doc links (`../spec`, `../openapi`, …) resolve when the site is browsed from
+the repository (or via any static server rooted there).
+
+## Next
+
+- Embed/serve the rendered spec (`spec/draft-byrd-restact-protocol-00.html`) and the `x-restact`
+  extension reference.
+- A "write your first verb in Rust" tutorial built from [`sdk/`](../sdk/) + [`examples/`](../examples/).
+- The flagship **profile-interaction** narrative (depends on the deferred events/triggers feature).
+- Build tooling / a reserved domain, if the project goes public.
