@@ -167,8 +167,35 @@ CLOC="$(curl -gs -o /dev/null -D - -X POST -H 'Prefer: respond-async' --data-bin
 cancel_body="$(curl -gs -X DELETE "$B$CLOC")"
 case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $cancel_body)" ;; *) bad "cancel failed: $cancel_body" ;; esac
 
+say "Declared data properties (ADR-0020: shared / instance / final)"
+COUNTER=examples/as-build/counter.wasm
+if [ ! -f "$COUNTER" ] && command -v npx >/dev/null 2>&1; then
+  ./scripts/build-as-examples.sh >/dev/null 2>&1 || true
+fi
+if [ -f "$COUNTER" ]; then
+  WA='Content-Type: application/wasm'; JA='Content-Type: application/json'
+  # shared: one `count` across all {id} instances.
+  check_code "deploy dp/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dp/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_code "declare count shared -> 204"  204 -X PUT -H "$JA" -d '[{"name":"count","scope":"shared"}]' "$B/v1/dp/{id}:bump/props"
+  check_body "shared dp/1 -> count 1"       '"count":1' -X POST "$B/v1/dp/1:bump"
+  check_body "shared dp/2 -> count 2 (shared across ids)" '"count":2' -X POST "$B/v1/dp/2:bump"
+  # instance (undeclared): independent per id (regression).
+  check_code "deploy dpi/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dpi/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_body "instance dpi/1 -> count 1"    '"count":1' -X POST "$B/v1/dpi/1:bump"
+  check_body "instance dpi/2 -> count 1 (independent)" '"count":1' -X POST "$B/v1/dpi/2:bump"
+  # final: a second write to a write-once property -> 409 property-final.
+  check_code "deploy dpf/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dpf/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_code "declare count final -> 204"   204 -X PUT -H "$JA" -d '[{"name":"count","final":true}]' "$B/v1/dpf/{id}:bump/props"
+  check_code "final 1st bump -> 200"        200 -X POST "$B/v1/dpf/3:bump"
+  check_code "final 2nd bump -> 409"        409 -X POST "$B/v1/dpf/3:bump"
+  check_body "final 2nd is property-final"  'property-final' -X POST "$B/v1/dpf/3:bump"
+else
+  echo "  (skip) data-properties — examples/as-build/counter.wasm unavailable (run scripts/build-as-examples.sh)"
+fi
+
 say "Discovery & OPTIONS"
 check_body "discovery advertises composition" "composition" "$B/.well-known/restact"
+check_body "discovery advertises data-properties" "data-properties" "$B/.well-known/restact"
 # The discovery document must validate against the companion x-restact schema
 # (serviceConfig + per-verb descriptors).
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import jsonschema, referencing' >/dev/null 2>&1; then

@@ -102,6 +102,19 @@ fn fixture(var: &str) -> Vec<u8> {
     }
 }
 
+/// Deploy a core (AssemblyScript) action fixture under `route_q` (URL-encoded).
+fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/x-assemblyscript");
+    status(&c.send("POST", &path, &[("content-type", "application/wasm")], Some(bytes))?, 201)
+}
+
+/// Declare data properties on a verb's object via the `props` management plane.
+fn dp_props(c: &Client, route_q: &str, props_json: &str) -> Result<(), String> {
+    let path = format!("/v1/{route_q}/props");
+    let h = &[("content-type", "application/json")];
+    status(&c.send("PUT", &path, h, Some(props_json.as_bytes()))?, 204)
+}
+
 /// Deploy the conformance fixtures via the management plane (our host's upload
 /// shim). A minimal server without it should pre-deploy them and run with
 /// RESTACT_CONFORMANCE_NO_SETUP=1.
@@ -340,6 +353,43 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let del = c.send("DELETE", &loc, &[], None)?;
         status(&del, 200)
     });
+
+    // Declared data properties (ADR-0020), gated on the feature token AND a core
+    // (AssemblyScript) counter fixture that increments a `count` attribute.
+    match std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()) {
+        None => {
+            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03"] {
+                r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER core fixture");
+            }
+        }
+        Some(counter) => {
+            // shared: one `count` across all {id} instances.
+            r.run("OPT/DATAPROP-01", "§Data Properties", Optional("data-properties"), |c| {
+                dp_deploy(c, "dp-shared/%7Bid%7D:bump", &counter)?;
+                dp_props(c, "dp-shared/%7Bid%7D:bump", r#"[{"name":"count","scope":"shared"}]"#)?;
+                let a = c.send("POST", "/v1/dp-shared/1:bump", &[], None)?;
+                status(&a, 200).and_then(|_| contains(&a.body, "\"count\":1"))?;
+                let b = c.send("POST", "/v1/dp-shared/2:bump", &[], None)?;
+                status(&b, 200).and_then(|_| contains(&b.body, "\"count\":2"))
+            });
+            // final: a second write to a write-once property → 409 property-final.
+            r.run("OPT/DATAPROP-02", "§Data Properties", Optional("data-properties"), |c| {
+                dp_deploy(c, "dp-final/%7Bid%7D:bump", &counter)?;
+                dp_props(c, "dp-final/%7Bid%7D:bump", r#"[{"name":"count","final":true}]"#)?;
+                status(&c.send("POST", "/v1/dp-final/1:bump", &[], None)?, 200)?;
+                let second = c.send("POST", "/v1/dp-final/1:bump", &[], None)?;
+                status(&second, 409).and_then(|_| contains(&second.body, "property-final"))
+            });
+            // acl: a write requiring a role the caller lacks → 403 forbidden, and
+            // the refused write does not persist (count stays absent → still 0).
+            r.run("OPT/DATAPROP-03", "§Data Properties", Optional("data-properties"), |c| {
+                dp_deploy(c, "dp-acl/%7Bid%7D:bump", &counter)?;
+                dp_props(c, "dp-acl/%7Bid%7D:bump", r#"[{"name":"count","acl":{"write":["role:editor"]}}]"#)?;
+                let denied = c.send("POST", "/v1/dp-acl/1:bump", &[], None)?;
+                status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
+            });
+        }
+    }
 
     // Discovery shape + consistency level. Draft §Discovery, §Consistency.
     r.run("CORE/DISC-03", "§Discovery", Must, |_c| {

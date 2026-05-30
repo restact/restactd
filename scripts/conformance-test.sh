@@ -15,6 +15,7 @@ TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
+COUNTER=examples/as-build/counter.wasm  # core (AssemblyScript) fixture for data-properties
 LOG="${TMPDIR:-/tmp}/restact-conformance.log"
 HOST=
 SECRET="conf-secret-$$"
@@ -43,6 +44,12 @@ cargo build -p restact-host -p restact-conformance >/dev/null 2>&1 || { echo "na
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+# The data-properties checks need a core (AssemblyScript) fixture; build it if
+# absent and a Node toolchain is available (otherwise those checks SKIP).
+if [ ! -f "$COUNTER" ] && command -v npx >/dev/null 2>&1; then
+  ./scripts/build-as-examples.sh >/dev/null 2>&1 || true
+fi
+[ -f "$COUNTER" ] && FIX_COUNTER="$COUNTER" || FIX_COUNTER=""
 
 # Run the SAME suite against each Executor backend to prove identical observable
 # behavior (the conformance README's goal).
@@ -54,6 +61,7 @@ run_against() {
   HOST=$!
   for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+    RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1

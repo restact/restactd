@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::registry::VerbInfo;
+use crate::store::PropertyDefRecord;
 use crate::wasm_exec::{DeployError, DeployInfo, InvokeError, Limits, VerbKind};
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -64,6 +65,16 @@ pub trait Executor: Send + Sync {
 
     /// Replace an existing verb's policy.
     fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>>;
+
+    /// The resolved verb's declared data properties (`props` property; ADR-0020).
+    fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;
+
+    /// Replace an existing verb's declared data properties (`props` property).
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<PropertyDefRecord>,
+    ) -> Option<Result<(), DeployError>>;
 
     /// Remove a verb. Returns true if it existed.
     fn remove(&self, route: &str) -> bool;

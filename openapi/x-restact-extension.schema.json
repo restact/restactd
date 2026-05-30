@@ -54,7 +54,8 @@
         "conditional-requests",
         "collections",
         "jsonapi",
-        "bare-path-accessor-dispatch"
+        "bare-path-accessor-dispatch",
+        "data-properties"
       ]
     },
     "world": {
@@ -66,6 +67,45 @@
       "description": "A verb-property name from the REST/ACT Verb Property Names registry (e.g. code, policy, meta).",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "subjectMatcher": {
+      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `scope:<s>`, or `claim:<k>=<v>`.",
+      "type": "string",
+      "pattern": "^(public|owner|(sub|role|scope):.+|claim:[^=]+=.*)$"
+    },
+    "propertyAcl": {
+      "description": "Per-property access list: any matching subject is admitted (ADR-0020). Omitted lists default to read=[public], write=[owner].",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read": { "type": "array", "items": { "$ref": "#/$defs/subjectMatcher" } },
+        "write": { "type": "array", "items": { "$ref": "#/$defs/subjectMatcher" } }
+      }
+    },
+    "dataProperty": {
+      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `acl` gates per-property read/write.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "description": "Property name. User data MUST NOT use a `$` prefix (reserved for system fields).",
+          "type": "string",
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["instance", "shared"],
+          "default": "instance"
+        },
+        "final": { "type": "boolean", "default": false },
+        "type": {
+          "description": "Advisory declared type, e.g. `integer`, `string`.",
+          "type": "string"
+        },
+        "default": { "description": "Optional default value (advisory)." },
+        "acl": { "$ref": "#/$defs/propertyAcl" }
+      }
     },
     "capabilityInterface": {
       "description": "A capability interface id from the REST/ACT Capability Interfaces registry, e.g. `rest-act:plugin/host` or `rest-act:plugin/compose`.",
@@ -200,6 +240,12 @@
           "description": "Verb-property names this verb exposes (draft §Verb properties); names are from the Verb Property Names registry.",
           "type": "array",
           "items": { "$ref": "#/$defs/verbProperty" },
+          "uniqueItems": true
+        },
+        "dataProperties": {
+          "description": "Declared data properties on this verb's object (ADR-0020). Requires the `data-properties` feature.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/dataProperty" },
           "uniqueItems": true
         },
         "sourceMediaType": {

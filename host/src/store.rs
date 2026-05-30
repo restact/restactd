@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -57,6 +59,74 @@ pub struct DeploymentRecord {
     // Capability grant (E-3): whether the host grants compose (⊆ declared).
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
+    // Declared data properties on this verb's object (ADR-0020). Empty = none
+    // declared → all attributes default to instance-scoped, mutable, public.
+    #[serde(default)]
+    pub data_properties: Vec<PropertyDefRecord>,
+}
+
+/// Persisted form of a declared data property (policy::PropertyDef). ACL subjects
+/// are stored as their wire tokens (`public`, `owner`, `role:x`, …).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AclRecord {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PropertyDefRecord {
+    pub name: String,
+    #[serde(default = "scope_instance")]
+    pub scope: String, // "instance" | "shared"
+    #[serde(rename = "final", default)]
+    pub final_: bool,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub acl: AclRecord,
+}
+
+fn scope_instance() -> String {
+    "instance".to_string()
+}
+
+impl PropertyDefRecord {
+    /// Resolve into the in-memory model, applying ACL defaults (world-read,
+    /// owner-write) when a list is omitted.
+    pub fn to_def(&self) -> PropertyDef {
+        let parse = |v: &[String]| -> Vec<Subject> { v.iter().map(|s| Subject::parse(s)).collect() };
+        let defaults = PropAcl::default_acl();
+        let acl = PropAcl {
+            read: if self.acl.read.is_empty() { defaults.read } else { parse(&self.acl.read) },
+            write: if self.acl.write.is_empty() { defaults.write } else { parse(&self.acl.write) },
+        };
+        PropertyDef {
+            name: self.name.clone(),
+            scope: PropScope::from_str(&self.scope),
+            final_: self.final_,
+            ty: self.ty.clone(),
+            default: self.default.clone(),
+            acl,
+        }
+    }
+
+    pub fn from_def(d: &PropertyDef) -> Self {
+        Self {
+            name: d.name.clone(),
+            scope: d.scope.as_str().to_string(),
+            final_: d.final_,
+            ty: d.ty.clone(),
+            default: d.default.clone(),
+            acl: AclRecord {
+                read: d.acl.read.iter().map(|s| s.as_token()).collect(),
+                write: d.acl.write.iter().map(|s| s.as_token()).collect(),
+            },
+        }
+    }
 }
 
 fn default_media_type() -> String {

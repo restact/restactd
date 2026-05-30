@@ -82,3 +82,147 @@ impl Policy {
         }
     }
 }
+
+// ---- canonical subject matchers (ADR-0007), used by per-property ACLs --------
+//
+// The verb `Policy` above stays the MOO public/owner subset. The data-properties
+// profile (ADR-0020) needs finer control, so it uses the canonical subject
+// vocabulary against the authenticated `Principal`. The engine is shared and
+// could later upgrade verb policy.
+
+/// One canonical authorization subject matcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// Anyone (including anonymous).
+    Public,
+    /// The resource owner (the verb's `policy.owner`).
+    Owner,
+    /// A specific token subject (`sub:` claim).
+    Sub(String),
+    /// A role the token carries (`roles` claim).
+    Role(String),
+    /// An OAuth scope the token carries (`scope` claim).
+    Scope(String),
+    /// An arbitrary token claim equals a value (`claim:<k>=<v>`).
+    Claim(String, String),
+    /// A malformed/unknown matcher — admits no one (fail closed).
+    Never,
+}
+
+impl Subject {
+    /// Parse one matcher token: `public | owner | sub:<id> | role:<r> |
+    /// scope:<s> | claim:<k>=<v>`. Anything else fails closed (`Never`).
+    pub fn parse(s: &str) -> Subject {
+        let s = s.trim();
+        match s {
+            "public" => Subject::Public,
+            "owner" => Subject::Owner,
+            _ => {
+                if let Some(v) = s.strip_prefix("sub:") {
+                    Subject::Sub(v.to_string())
+                } else if let Some(v) = s.strip_prefix("role:") {
+                    Subject::Role(v.to_string())
+                } else if let Some(v) = s.strip_prefix("scope:") {
+                    Subject::Scope(v.to_string())
+                } else if let Some(v) = s.strip_prefix("claim:") {
+                    match v.split_once('=') {
+                        Some((k, val)) => Subject::Claim(k.to_string(), val.to_string()),
+                        None => Subject::Never,
+                    }
+                } else {
+                    Subject::Never
+                }
+            }
+        }
+    }
+
+    /// Render back to the wire token form.
+    pub fn as_token(&self) -> String {
+        match self {
+            Subject::Public => "public".to_string(),
+            Subject::Owner => "owner".to_string(),
+            Subject::Sub(s) => format!("sub:{s}"),
+            Subject::Role(r) => format!("role:{r}"),
+            Subject::Scope(s) => format!("scope:{s}"),
+            Subject::Claim(k, v) => format!("claim:{k}={v}"),
+            Subject::Never => "never".to_string(),
+        }
+    }
+
+    /// Does this matcher admit `p`? `owner` is the resource owner's subject.
+    pub fn matches(&self, p: &Principal, owner: &str) -> bool {
+        match self {
+            Subject::Public => true,
+            Subject::Owner => match &p.subject {
+                Some(s) => s == owner,
+                None => owner == "anonymous",
+            },
+            Subject::Sub(id) => p.subject.as_deref() == Some(id.as_str()),
+            Subject::Role(r) => p.roles.iter().any(|x| x == r),
+            Subject::Scope(s) => p.scopes.iter().any(|x| x == s),
+            Subject::Claim(k, v) => p.claims.get(k).map(|x| x == v).unwrap_or(false),
+            Subject::Never => false,
+        }
+    }
+}
+
+/// Storage scope of a declared data property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropScope {
+    /// Stored on the concrete object the verb is invoked on (default; today's
+    /// behavior). Each entity instance has independent state.
+    Instance,
+    /// Stored on the object the property is DECLARED on (the definition
+    /// pattern/ancestor) — one value shared across all instances.
+    Shared,
+}
+
+impl PropScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PropScope::Instance => "instance",
+            PropScope::Shared => "shared",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "shared" => PropScope::Shared,
+            _ => PropScope::Instance,
+        }
+    }
+}
+
+/// A per-property access list. Any matching subject in the list admits the
+/// principal; an empty list denies (but the defaults below grant sensibly).
+#[derive(Clone, Debug)]
+pub struct PropAcl {
+    pub read: Vec<Subject>,
+    pub write: Vec<Subject>,
+}
+
+impl PropAcl {
+    /// Default: world-readable, owner-writable (mirrors the MOO verb default).
+    pub fn default_acl() -> Self {
+        Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
+    }
+    pub fn allows_read(&self, p: &Principal, owner: &str) -> bool {
+        self.read.iter().any(|s| s.matches(p, owner))
+    }
+    pub fn allows_write(&self, p: &Principal, owner: &str) -> bool {
+        self.write.iter().any(|s| s.matches(p, owner))
+    }
+}
+
+/// A declared data property on an object (data-properties profile, ADR-0020).
+#[derive(Clone, Debug)]
+pub struct PropertyDef {
+    pub name: String,
+    pub scope: PropScope,
+    /// Write-once: a write to an already-set value MUST fail.
+    pub final_: bool,
+    /// Optional declared type (advisory; e.g. "integer", "string").
+    pub ty: Option<String>,
+    /// Optional default value (string-encoded).
+    pub default: Option<String>,
+    pub acl: PropAcl,
+}

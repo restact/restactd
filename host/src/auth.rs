@@ -6,6 +6,8 @@
 //! configured the host is anonymous-only. RS256/JWKS is a later extension
 //! behind this same `authenticate()` seam.
 
+use std::collections::BTreeMap;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -18,12 +20,12 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Clone, Debug, Default)]
 pub struct Principal {
     pub subject: Option<String>,
-    // Populated from the token; consumed by canonical scope:/role: matchers
-    // (deferred — the reference host implements the MOO subset, ADR-0017).
-    #[allow(dead_code)]
+    // Populated from the token; consumed by the canonical subject matchers
+    // (scope:/role:/claim:) used by per-property ACLs (ADR-0007/ADR-0020).
     pub scopes: Vec<String>,
-    #[allow(dead_code)]
     pub roles: Vec<String>,
+    /// Other scalar token claims (string/number/bool), for `claim:<k>=<v>`.
+    pub claims: BTreeMap<String, String>,
 }
 
 impl Principal {
@@ -66,7 +68,7 @@ pub fn authenticate(
         _ => return Ok(Principal::anonymous()),
     };
     let secret = secret.ok_or_else(|| AuthError::InvalidToken("no issuer configured".into()))?;
-    let claims = verify_hs256(token, secret, now)?;
+    let (claims, extra) = verify_hs256(token, secret, now)?;
     Ok(Principal {
         subject: claims.sub,
         scopes: claims
@@ -74,10 +76,34 @@ pub fn authenticate(
             .map(|s| s.split_whitespace().map(String::from).collect())
             .unwrap_or_default(),
         roles: claims.roles.unwrap_or_default(),
+        claims: extra,
     })
 }
 
-fn verify_hs256(token: &str, secret: &[u8], now: u64) -> Result<Claims, AuthError> {
+/// Flatten the JWT payload's scalar members (string/number/bool) into a
+/// `name → string` map for `claim:<k>=<v>` matching. Arrays/objects are skipped
+/// (the typed `scope`/`roles` claims are handled separately).
+fn scalar_claims(payload: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(payload) {
+        for (k, v) in map {
+            let s = match v {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            out.insert(k, s);
+        }
+    }
+    out
+}
+
+fn verify_hs256(
+    token: &str,
+    secret: &[u8],
+    now: u64,
+) -> Result<(Claims, BTreeMap<String, String>), AuthError> {
     let bad = |m: &str| AuthError::InvalidToken(m.to_string());
     let mut parts = token.split('.');
     let (h, p, sig) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -99,5 +125,6 @@ fn verify_hs256(token: &str, secret: &[u8], now: u64) -> Result<Claims, AuthErro
             return Err(bad("token expired"));
         }
     }
-    Ok(claims)
+    let extra = scalar_claims(&payload);
+    Ok((claims, extra))
 }

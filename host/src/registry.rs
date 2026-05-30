@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use wasmtime::component::Component;
 use wasmtime::Module;
 
-use crate::policy::Policy;
+use crate::policy::{Policy, PropertyDef};
 use crate::wasm_exec::{Limits, VerbKind};
 
 /// A verb's executable form. The host runs two shapes of wasm:
@@ -56,6 +56,8 @@ pub struct DeployedVerb {
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/x-assemblyscript`. Surfaced in discovery.
     pub source_media_type: String,
+    /// Declared data properties on this verb's object (ADR-0020). Empty = none.
+    pub data_properties: Vec<PropertyDef>,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition
@@ -88,6 +90,7 @@ pub struct VerbInfo {
     pub allowed_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
+    pub data_properties: Vec<PropertyDef>,
 }
 
 struct Entry {
@@ -137,6 +140,23 @@ impl Registry {
         None
     }
 
+    /// Like `resolve`, but also returns the DEFINITION path the verb matched on
+    /// (the pattern, e.g. `counters/{id}` or `site`). This is the object a
+    /// `shared` data property's single value is stored against (ADR-0020).
+    pub fn resolve_def(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String)> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read().unwrap();
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            for e in r.iter() {
+                if e.verb == verb && pattern_matches(&e.path, anc) {
+                    return Some((e.dv.clone(), render_path(&e.path)));
+                }
+            }
+        }
+        None
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern).
@@ -167,6 +187,7 @@ impl Registry {
                         allowed_calls: calls,
                         limits: e.dv.limits,
                         source_media_type: e.dv.source_media_type.clone(),
+                        data_properties: e.dv.data_properties.clone(),
                     });
                 }
             }
@@ -193,6 +214,7 @@ impl Registry {
                     allowed_calls: calls,
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
+                    data_properties: e.dv.data_properties.clone(),
                 }
             })
             .collect();
@@ -236,6 +258,11 @@ fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
+    format!("{}:{}", render_path(path), verb)
+}
+
+/// Render just the object-path of a definition pattern (`{id}` for wildcards).
+fn render_path(path: &[Seg]) -> String {
     let segs: Vec<String> = path
         .iter()
         .map(|s| match s {
@@ -243,5 +270,5 @@ fn render_route(path: &[Seg], verb: &str) -> String {
             Seg::Wild => "{id}".to_string(),
         })
         .collect();
-    format!("{}:{}", segs.join("/"), verb)
+    segs.join("/")
 }

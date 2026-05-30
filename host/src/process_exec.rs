@@ -31,6 +31,14 @@ pub struct WireRequest {
     pub input_b64: String,
     pub principal: Option<String>,
     pub required: Option<String>,
+    // Full principal, so per-property ACL matchers (role:/scope:/claim:) behave
+    // identically under process isolation (ADR-0020).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub claims: std::collections::BTreeMap<String, String>,
 }
 
 /// The worker's reply over stdout: the output, or a pre-mapped error.
@@ -73,6 +81,9 @@ impl ProcessExecutor {
             input_b64: b64(&input),
             principal: principal.subject.clone(),
             required: required.map(|k| k.as_str().to_string()),
+            scopes: principal.scopes.clone(),
+            roles: principal.roles.clone(),
+            claims: principal.claims.clone(),
         };
         let req_json = serde_json::to_vec(&req).map_err(|e| host_err(e.to_string()))?;
         let mut child = Command::new(&self.exe)
@@ -150,6 +161,16 @@ impl Executor for ProcessExecutor {
     }
     fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>> {
         self.inner.set_policy(route, policy)
+    }
+    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
+        self.inner.verb_props(route)
+    }
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<crate::store::PropertyDefRecord>,
+    ) -> Option<Result<(), DeployError>> {
+        self.inner.set_properties(route, props)
     }
     fn remove(&self, route: &str) -> bool {
         self.inner.remove(route)

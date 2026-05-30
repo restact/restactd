@@ -209,7 +209,12 @@ fn run_worker() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR"))?;
         let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
         let exec = WasmtimeExecutor::new(store)?;
-        let principal = Principal { subject: req.principal, scopes: Vec::new(), roles: Vec::new() };
+        let principal = Principal {
+            subject: req.principal,
+            scopes: req.scopes,
+            roles: req.roles,
+            claims: req.claims,
+        };
         let required = req.required.as_deref().map(VerbKind::from_str);
         let input = process_exec::unb64(&req.input_b64);
         Ok(match exec.invoke(&req.root, required, &principal, input) {
@@ -513,7 +518,7 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
-            "features": ["composition", "code-management", "conditional-requests", "async-operations"],
+            "features": ["composition", "code-management", "conditional-requests", "async-operations", "data-properties"],
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -555,14 +560,27 @@ fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();
-    serde_json::json!({
+    let mut desc = serde_json::json!({
         "name": vi.name,
         "kind": vi.kind.as_str(),
         "binding": vi.binding.as_str(),
         "capabilities": capabilities_json(world, &interfaces, &vi.limits),
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
-    })
+    });
+    // Declared data properties (ADR-0020), if any — omitted when none declared.
+    if !vi.data_properties.is_empty() {
+        let props: Vec<serde_json::Value> = vi
+            .data_properties
+            .iter()
+            .map(|p| {
+                serde_json::to_value(store::PropertyDefRecord::from_def(p))
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        desc["dataProperties"] = serde_json::Value::Array(props);
+    }
+    desc
 }
 
 #[derive(Deserialize)]
@@ -1069,7 +1087,39 @@ fn property_op(
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
-        ("code" | "policy" | "meta", _) => problem(
+        // Declared data properties (ADR-0020). GET returns the declarations; PUT
+        // replaces them with a JSON array (or { "dataProperties": [...] }).
+        ("props", &Method::GET) => {
+            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+                return r;
+            }
+            match state.exec.verb_props(route) {
+                Some(props) => {
+                    json_response(StatusCode::OK, serde_json::json!({ "dataProperties": props }))
+                }
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            }
+        }
+        ("props", &Method::PUT) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            let props = match parse_props_body(&body) {
+                Ok(p) => p,
+                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+            };
+            match state.exec.set_properties(route, props) {
+                Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+                Some(Err(e)) => problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store-error",
+                    format!("could not update properties: {e}"),
+                    route,
+                ),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            }
+        }
+        ("code" | "policy" | "meta" | "props", _) => problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed",
             format!("method not allowed on property '{prop}'"),
@@ -1078,7 +1128,7 @@ fn property_op(
         _ => problem(
             StatusCode::NOT_FOUND,
             "not-found",
-            format!("no such verb property '{prop}' (try code, policy, meta)"),
+            format!("no such verb property '{prop}' (try code, policy, meta, props)"),
             &read_verb,
         ),
     }
@@ -1153,6 +1203,18 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
     })
 }
 
+/// Parse the body of a `PUT …/props`: a JSON array of data-property
+/// declarations, or an object `{ "dataProperties": [...] }`.
+fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+    let arr = match v.get("dataProperties") {
+        Some(a) => a.clone(),
+        None => v,
+    };
+    serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))
+}
+
 fn options_response(methods: &[&str]) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = StatusCode::NO_CONTENT;
@@ -1192,6 +1254,7 @@ fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
         ),
         Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
+        PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
         Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
         // A worker process already mapped the failure; honor it verbatim.
         Remote { status, code, detail } => {
@@ -1212,7 +1275,7 @@ fn restact_status(code: &str) -> StatusCode {
         "disallowed-import" | "not-declared" | "forbidden" => StatusCode::FORBIDDEN, // 403
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
-        "conflict" => StatusCode::CONFLICT,                            // 409
+        "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
         "not-found" => StatusCode::NOT_FOUND,                          // 404
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input
     }

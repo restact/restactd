@@ -32,10 +32,10 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::policy::{Action, Policy, Visibility};
+use crate::policy::{Action, Policy, PropScope, PropertyDef, Visibility};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbCode, VerbInfo};
-use crate::store::{now_unix, sha256_hex, DeploymentRecord, Store as VerbStore};
+use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
 /// (logging) is always present; `compose` is the gated capability. The
@@ -95,10 +95,23 @@ struct ExecCtx {
     registry: Arc<Registry>,
     /// The durable store — reached on the hot path for per-object attribute state.
     store: Arc<dyn VerbStore>,
+    /// Per-storage-key write locks, so concurrent writers (e.g. a shared
+    /// counter) serialize their load→run→persist cycle (no lost updates).
+    locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     tick_ms: u64,
 }
 
 impl ExecCtx {
+    /// Get-or-create the lock guarding a storage key.
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     /// The cached pre-instantiation for a deployed COMPONENT verb, building and
     /// caching it on first use (keyed by the component's content hash, so
     /// identical components share one `InstancePre`).
@@ -307,6 +320,8 @@ pub enum InvokeError {
     Unauthorized,
     /// The authenticated caller lacks permission for the verb → 403.
     Forbidden(String),
+    /// A write to a `final` (write-once) data property that is already set → 409.
+    PropertyFinal(String),
     /// The caller's per-tenant quota is exhausted → 429.
     Quota,
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
@@ -441,6 +456,7 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
         InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
         InvokeError::Forbidden(m) => ie("forbidden", m),
+        InvokeError::PropertyFinal(m) => ie("property-final", m),
         InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
         // A worker only runs a single request tree in its own process; a remote
         // error never appears on an in-process sub-invocation, but the match
@@ -486,6 +502,16 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 // `host.log` and per-object attribute access. It runs under the same Store-level
 // fuel / epoch / memory limits and is leaf-only (no composition).
 
+/// A host-side refusal of a data-property access (ADR-0020). Recorded by the
+/// `attr_*` ABI and, after the guest returns, aborts the whole invocation.
+#[derive(Clone)]
+enum Deny {
+    /// The caller's identity does not satisfy the property's write ACL → 403.
+    Forbidden(String),
+    /// A write to an already-set `final` (write-once) property → 409.
+    PropertyFinal(String),
+}
+
 /// Per-`Store` state for a core-module invocation.
 struct CoreState {
     max_memory: usize,
@@ -498,10 +524,82 @@ struct CoreState {
     error: Option<(String, String)>,
     /// The verb id, for log prefixes.
     verb: String,
-    /// The target object's attributes (loaded before the call, persisted after).
-    attrs: BTreeMap<String, String>,
-    /// Whether the guest mutated `attrs` (→ persist on success).
-    attrs_dirty: bool,
+    /// The caller, for per-property ACL evaluation (runs-as-caller).
+    principal: Principal,
+    /// The verb's policy owner, for the `owner` subject matcher.
+    owner: String,
+    /// Declared data properties on this object, by name (ADR-0020).
+    props: HashMap<String, PropertyDef>,
+    /// `instance`-scoped attribute state (keyed by the concrete object path).
+    instance_attrs: BTreeMap<String, String>,
+    /// `shared`-scoped attribute state (keyed by the definition object).
+    shared_attrs: BTreeMap<String, String>,
+    instance_dirty: bool,
+    shared_dirty: bool,
+    /// A recorded ACL/final refusal that aborts the invocation on return.
+    deny: Option<Deny>,
+}
+
+impl CoreState {
+    /// Read an attribute, honoring its scope and read ACL. `None` if absent or
+    /// read-denied. Undeclared properties default to instance-scoped, public.
+    fn get_attr(&self, name: &str) -> Option<String> {
+        match self.props.get(name) {
+            Some(p) => {
+                if !p.acl.allows_read(&self.principal, &self.owner) {
+                    return None;
+                }
+                let map = if p.scope == PropScope::Shared {
+                    &self.shared_attrs
+                } else {
+                    &self.instance_attrs
+                };
+                map.get(name).cloned()
+            }
+            None => self.instance_attrs.get(name).cloned(),
+        }
+    }
+
+    /// Write an attribute, honoring scope + write ACL + `final`. On refusal it
+    /// records `deny` and does not mutate (the invocation aborts on return).
+    fn set_attr(&mut self, name: String, value: String) {
+        match self.props.get(&name).cloned() {
+            Some(p) => {
+                if !p.acl.allows_write(&self.principal, &self.owner) {
+                    self.deny = Some(Deny::Forbidden(format!(
+                        "'{}' may not write property '{name}'",
+                        self.principal.label()
+                    )));
+                    return;
+                }
+                let shared = p.scope == PropScope::Shared;
+                let present = if shared {
+                    self.shared_attrs.contains_key(&name)
+                } else {
+                    self.instance_attrs.contains_key(&name)
+                };
+                if p.final_ && present {
+                    self.deny = Some(Deny::PropertyFinal(format!(
+                        "property '{name}' is final (write-once) and already set"
+                    )));
+                    return;
+                }
+                if shared {
+                    self.shared_attrs.insert(name, value);
+                    self.shared_dirty = true;
+                } else {
+                    self.instance_attrs.insert(name, value);
+                    self.instance_dirty = true;
+                }
+            }
+            None => {
+                // Undeclared property: instance-scoped, mutable, write allowed
+                // (backward-compatible default).
+                self.instance_attrs.insert(name, value);
+                self.instance_dirty = true;
+            }
+        }
+    }
 }
 
 impl wasmtime::ResourceLimiter for CoreState {
@@ -596,7 +694,9 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
         let mut name = vec![0u8; nl.max(0) as usize];
         let _ = mem.read(&caller, np as usize, &mut name);
         let name = String::from_utf8_lossy(&name).into_owned();
-        match caller.data().attrs.get(&name) {
+        // Read ACL + scope routing live in get_attr; a read-denied or absent
+        // property reports -1 (absent).
+        match caller.data().get_attr(&name) {
             Some(v) => v.len() as i32,
             None => -1,
         }
@@ -612,7 +712,7 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
             let mut name = vec![0u8; nl.max(0) as usize];
             let _ = mem.read(&caller, np as usize, &mut name);
             let name = String::from_utf8_lossy(&name).into_owned();
-            let val = caller.data().attrs.get(&name).cloned().unwrap_or_default();
+            let val = caller.data().get_attr(&name).unwrap_or_default();
             let _ = mem.write(&mut caller, ptr as usize, val.as_bytes());
         },
     )?;
@@ -628,32 +728,55 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
             let _ = mem.read(&caller, np as usize, &mut name);
             let mut val = vec![0u8; vl.max(0) as usize];
             let _ = mem.read(&caller, vp as usize, &mut val);
-            let d = caller.data_mut();
-            d.attrs.insert(
+            // Write ACL, `final`, and scope routing live in set_attr; a refusal
+            // records `deny` and aborts the invocation on return.
+            caller.data_mut().set_attr(
                 String::from_utf8_lossy(&name).into_owned(),
                 String::from_utf8_lossy(&val).into_owned(),
             );
-            d.attrs_dirty = true;
         },
     )?;
     Ok(l)
 }
 
-/// Instantiate + run a core (`restact`-ABI) verb. Loads the target object's
-/// attributes, runs `act_invoke()` under the shared limits, and persists any
-/// attribute mutations on success. Returns `(result, fuel_consumed)`.
+/// Instantiate + run a core (`restact`-ABI) verb. Loads the object's
+/// `instance`- and `shared`-scoped attribute state, runs `act_invoke()` under
+/// the shared limits, enforces per-property ACL/`final` (ADR-0020), and persists
+/// mutations on success. A keyed lock serializes writers per storage key so
+/// concurrent writes (e.g. a shared counter) don't lose updates. Returns
+/// `(result, fuel_consumed)`.
 #[allow(clippy::too_many_arguments)]
 fn run_core_module(
     ctx: &ExecCtx,
     module: &Module,
     object_path: &str,
+    def_path: &str,
     input: Vec<u8>,
     max_memory: usize,
     sub_fuel: u64,
     deadline: u64,
     verb_label: &str,
+    principal: &Principal,
+    owner: &str,
+    props: HashMap<String, PropertyDef>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
-    let attrs = ctx.store.get_attrs(object_path).unwrap_or_default();
+    // instance state lives at the concrete object; shared state at the
+    // definition object (namespaced so the two never collide).
+    let instance_key = object_path.to_string();
+    let shared_key = format!("@shared/{def_path}");
+
+    // Serialize writers across the load→run→persist cycle, per storage key
+    // (sorted to avoid deadlock). Held until this function returns.
+    let mut keys = vec![instance_key.clone()];
+    if shared_key != instance_key {
+        keys.push(shared_key.clone());
+    }
+    keys.sort();
+    let lock_arcs: Vec<Arc<Mutex<()>>> = keys.iter().map(|k| ctx.lock_for(k)).collect();
+    let _held: Vec<_> = lock_arcs.iter().map(|a| a.lock().unwrap()).collect();
+
+    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    let shared_attrs = ctx.store.get_attrs(&shared_key).unwrap_or_default();
     let state = CoreState {
         max_memory,
         oom: false,
@@ -661,8 +784,14 @@ fn run_core_module(
         output: Vec::new(),
         error: None,
         verb: verb_label.to_string(),
-        attrs,
-        attrs_dirty: false,
+        principal: principal.clone(),
+        owner: owner.to_string(),
+        props,
+        instance_attrs,
+        shared_attrs,
+        instance_dirty: false,
+        shared_dirty: false,
+        deny: None,
     };
     let mut store = Store::new(&ctx.engine, state);
     store.limiter(|s| s);
@@ -680,6 +809,13 @@ fn run_core_module(
             .get_typed_func::<(), ()>(&mut store, "act_invoke")
             .map_err(|e| InvokeError::Trap(format!("core verb missing act_invoke export: {e}")))?;
         func.call(&mut store, ()).map_err(|e| classify_trap_inner(store.data().oom, e))?;
+        // A recorded ACL/final refusal aborts the invocation (nothing persists).
+        if let Some(deny) = store.data().deny.clone() {
+            return Err(match deny {
+                Deny::Forbidden(m) => InvokeError::Forbidden(m),
+                Deny::PropertyFinal(m) => InvokeError::PropertyFinal(m),
+            });
+        }
         if let Some((code, message)) = store.data().error.clone() {
             return Err(InvokeError::Guest { code, message });
         }
@@ -687,9 +823,14 @@ fn run_core_module(
     })();
 
     let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
-    // Persist attribute mutations only if the verb succeeded.
-    if result.is_ok() && store.data().attrs_dirty {
-        let _ = ctx.store.put_attrs(object_path, &store.data().attrs);
+    // Persist mutations only if the verb succeeded (each scope to its key).
+    if result.is_ok() {
+        if store.data().instance_dirty {
+            let _ = ctx.store.put_attrs(&instance_key, &store.data().instance_attrs);
+        }
+        if store.data().shared_dirty {
+            let _ = ctx.store.put_attrs(&shared_key, &store.data().shared_attrs);
+        }
     }
     (result, consumed)
 }
@@ -709,7 +850,10 @@ fn invoke_core(
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
-    let dv: Arc<DeployedVerb> = ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+    // resolve_def also yields the DEFINITION path (the pattern, e.g. `counters/{id}`)
+    // — the object a `shared` data property's single value is stored against.
+    let (dv, def_path) =
+        ctx.registry.resolve_def(object_path, verb).ok_or(InvokeError::NotFound)?;
 
     // Effective authority = caller's effective set ∩ this verb's GRANTED
     // capabilities (E-3). Flows down the tree; a descendant never exceeds an
@@ -791,16 +935,24 @@ fn invoke_core(
                 }
             }
         },
-        VerbCode::Module(module) => run_core_module(
-            ctx,
-            module,
-            object_path,
-            input,
-            dv.limits.memory_bytes,
-            sub_fuel,
-            deadline,
-            route,
-        ),
+        VerbCode::Module(module) => {
+            let props: HashMap<String, PropertyDef> =
+                dv.data_properties.iter().map(|p| (p.name.clone(), p.clone())).collect();
+            run_core_module(
+                ctx,
+                module,
+                object_path,
+                &def_path,
+                input,
+                dv.limits.memory_bytes,
+                sub_fuel,
+                deadline,
+                route,
+                principal,
+                &dv.policy.owner,
+                props,
+            )
+        }
     };
 
     // Debit the shared pool by what this invocation actually consumed.
@@ -871,6 +1023,7 @@ impl WasmtimeExecutor {
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
+            locks: Arc::new(Mutex::new(HashMap::new())),
             tick_ms,
         };
         let exec = Self { ctx, store, quotas: Quotas::from_env() };
@@ -920,6 +1073,8 @@ impl WasmtimeExecutor {
             write: Visibility::from_str(&rec.write),
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
+        let data_properties: Vec<PropertyDef> =
+            rec.data_properties.iter().map(|p| p.to_def()).collect();
         let (object_path, verb) = split_route(&rec.route);
         self.ctx.registry.insert(
             object_path,
@@ -934,6 +1089,7 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 source_media_type: rec.source_media_type.clone(),
+                data_properties,
             },
         );
         Ok(())
@@ -1084,6 +1240,17 @@ impl WasmtimeExecutor {
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
 
+        // Preserve any data-property declarations already set for THIS exact
+        // route, so re-deploys via replace_code / set_policy don't wipe them
+        // (props are managed out-of-band through set_properties).
+        let prior_props: Vec<PropertyDefRecord> = self
+            .store
+            .deployments()
+            .ok()
+            .and_then(|recs| recs.into_iter().find(|r| r.route == route))
+            .map(|r| r.data_properties)
+            .unwrap_or_default();
+
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
@@ -1102,6 +1269,7 @@ impl WasmtimeExecutor {
             execute: policy.execute.as_str().to_string(),
             write: policy.write.as_str().to_string(),
             granted_compose,
+            data_properties: prior_props.clone(),
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -1121,9 +1289,40 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 source_media_type: source_media_type.to_string(),
+                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
             },
         );
         Ok(DeployInfo { sha256, imports })
+    }
+
+    /// Read a verb's declared data properties (the `props` property).
+    pub fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
+        let (op, v) = split_route(route);
+        self.ctx
+            .registry
+            .resolve(op, v)
+            .map(|dv| dv.data_properties.iter().map(PropertyDefRecord::from_def).collect())
+    }
+
+    /// Replace a verb's declared data properties (the `props` property), keeping
+    /// its code/policy/etc. Re-persists the record and re-indexes. None if the
+    /// verb does not exist.
+    pub fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<PropertyDefRecord>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        let recs = self.store.deployments().ok()?;
+        let mut rec = recs.into_iter().find(|r| r.route == route)?;
+        rec.data_properties = props;
+        if let Err(e) = self.store.put_deployment(&rec) {
+            return Some(Err(DeployError::Io(e.to_string())));
+        }
+        let bytes = match self.store.get_blob(&rec.sha256) {
+            Ok(Some(b)) => b,
+            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
+        };
+        Some(self.index_record(&rec, &bytes))
     }
 
     /// Verb descriptors for the discovery document.
@@ -1244,6 +1443,16 @@ impl Executor for WasmtimeExecutor {
         policy: Policy,
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_policy(self, route, policy)
+    }
+    fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
+        WasmtimeExecutor::verb_props(self, route)
+    }
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<PropertyDefRecord>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_properties(self, route, props)
     }
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)
