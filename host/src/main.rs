@@ -26,7 +26,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
-        HeaderMap, HeaderValue, Method, StatusCode,
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
     },
     response::Response,
     routing::{get, post},
@@ -155,6 +155,11 @@ async fn main() -> anyhow::Result<()> {
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
+        // Curated read-only access to in-repo docs (the rendered Internet-Draft,
+        // the OpenAPI extension, ADRs, examples, conformance) so the static
+        // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
+        // Safelisted top-level dirs only, with canonicalized containment.
+        .fallback(repo_doc)
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
@@ -288,6 +293,127 @@ async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
             name,
         ),
     }
+}
+
+/// Serve a curated repository document so the static site's in-repo links
+/// resolve same-origin (the rendered Internet-Draft, the OpenAPI extension, the
+/// ADRs, the examples and conformance sources). Read-only and confined to a
+/// safelist of top-level directories, with a canonicalized containment check —
+/// a request can never escape the repo root via `..` or a symlink.
+async fn repo_doc(uri: Uri) -> Response {
+    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit"];
+    let req_path = uri.path();
+    let rel = req_path.trim_start_matches('/');
+    let first = rel.split('/').next().unwrap_or("");
+    let nope = || {
+        problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no resource at {req_path}"),
+            req_path,
+        )
+    };
+    // Must name a safelisted directory and contain no traversal segments.
+    if first.is_empty()
+        || !SAFE.contains(&first)
+        || rel.split('/').any(|s| s == ".." || s == ".")
+    {
+        return nope();
+    }
+    let canon = match std::fs::canonicalize(rel.trim_end_matches('/')) {
+        Ok(c) => c,
+        Err(_) => return nope(),
+    };
+    // The resolved path must stay inside the repo root (current working dir).
+    match std::env::current_dir() {
+        Ok(cwd) if canon.starts_with(&cwd) => {}
+        _ => return nope(),
+    }
+    if canon.is_dir() {
+        return directory_listing(&canon, req_path);
+    }
+    match std::fs::read(&canon) {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type_for(&canon)));
+            resp
+        }
+        Err(_) => nope(),
+    }
+}
+
+/// Content type for a repo document, by extension. Source/markup files render
+/// inline as text rather than prompting a download.
+fn content_type_for(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "json" => "application/json",
+        "xml" => "application/xml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "wasm" => "application/wasm",
+        "md" | "txt" | "wit" | "toml" | "rs" | "lock" | "sh" | "py" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A minimal dark-themed listing for a safelisted repository directory (the site
+/// links to a few directory roots, e.g. /openapi/ and /spec/decisions/).
+fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    let base = if req_path.ends_with('/') {
+        req_path.to_string()
+    } else {
+        format!("{req_path}/")
+    };
+    let mut entries: Vec<(String, bool)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
+        .collect();
+    // Directories first, then files; each group alphabetical.
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let rows: String = entries
+        .iter()
+        .map(|(name, is_dir)| {
+            let slash = if *is_dir { "/" } else { "" };
+            let icon = if *is_dir { "▸" } else { "·" };
+            let n = esc(name);
+            format!("<li><a href=\"{base}{n}{slash}\">{icon} {n}{slash}</a></li>")
+        })
+        .collect();
+    let title = esc(req_path.trim_matches('/'));
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>/{title} — REST/ACT repo</title><style>\
+:root{{color-scheme:dark}}\
+body{{margin:0;background:#0a0b0d;color:#e9ebef;font:15px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;padding:48px 28px}}\
+.wrap{{max-width:760px;margin:0 auto}}\
+h1{{font-size:18px;letter-spacing:.02em;margin:0 0 4px}}h1 b{{color:#4fd1c5}}\
+.crumb{{color:#636b78;font-size:13px;margin:0 0 22px}}\
+ul{{list-style:none;margin:0;padding:0;border:1px solid #23272f;border-radius:12px;overflow:hidden}}\
+li+li{{border-top:1px solid #1a1d23}}\
+li a{{display:block;padding:11px 16px;color:#cdd3dc;text-decoration:none}}\
+li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
+.back{{display:inline-block;margin-top:20px;color:#9aa1ad;text-decoration:none;font-size:13px}}\
+.back:hover{{color:#4fd1c5}}\
+</style></head><body><div class=\"wrap\">\
+<h1>REST<b>/</b>ACT · /{title}</h1>\
+<div class=\"crumb\">repository directory listing</div>\
+<ul>{rows}</ul><a class=\"back\" href=\"/\">← home</a>\
+</div></body></html>"
+    );
+    let mut resp = Response::new(Body::from(html));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    resp
 }
 
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
