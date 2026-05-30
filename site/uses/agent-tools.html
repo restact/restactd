@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT — agent tool host</title>
-  <meta name="description" content="A shared remote host where AI agents and users publish custom tools — each one untrusted code confined to exactly the capabilities it declared.">
+  <title>REST/ACT — a dynamic MCP</title>
+  <meta name="description" content="A tool host inside your trust boundary: an agent synthesizes the exact tool a task needs — with access to your data and internal services — confined to precisely what you granted.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -25,89 +25,111 @@
   <header class="hero">
     <div class="wrap">
       <div class="eyebrow reveal">Use case · AI</div>
-      <h1 class="reveal d1">A host for tools<br>agents write.</h1>
-      <p class="lede reveal d2">An agent decides it needs a capability that doesn't exist yet — so it
-        writes one and publishes it. A shared remote service (think a multi-tenant MCP) accepts the
-        tool, confines it to what it declared, and lists it for everyone. <strong style="color:var(--fn)">Untrusted
-        tools, safe by construction.</strong></p>
+      <h1 class="reveal d1">The tool doesn't exist yet?<br>The agent writes it.</h1>
+      <p class="lede reveal d2">A static MCP is a fixed catalog someone pre-built. Put the tool host
+        <em>inside</em> your trust boundary — next to the database, the search index, the internal
+        services — and the agent stops picking from a menu. It synthesizes the exact tool the task
+        needs, on the fly, and runs it right there against your data. <strong style="color:var(--fn)">The
+        sandbox is the only reason that's sane:</strong> the generated tool is confined to precisely the
+        data and services you granted, and nothing else.</p>
       <div class="cta reveal d3"><a class="btn ghost" href="/use-cases.html">← all use cases</a></div>
     </div>
   </header>
 
   <section>
     <div class="wrap">
-      <h2><span class="num">01</span>The idea</h2>
-      <p class="section-lede">Agent platforms are converging on a pattern: tools are discoverable,
-        callable units of behavior. REST/ACT <em>is</em> that — a verb is a tool, discovery is the tool
-        list, and a verb's <code class="inline">meta</code> property is its schema. The hard part has
-        always been letting many parties contribute tools to one runtime without trusting any of them.
-        Here, a tool reaches only the interfaces it imported, runs under hard limits, and executes with
-        the <em>caller's</em> authority — so an agent's tool can never do something the agent itself
-        couldn't.</p>
+      <h2><span class="num">01</span>From a fixed catalog to a dynamic one</h2>
+      <p class="section-lede">A normal MCP server exposes a hand-built set of tools. The instant a task
+        needs something a little different, you're back to writing and shipping a new server. And the
+        reason you can't simply let the model generate and run a tool is that the tool host
+        <em>has the keys</em> — it sits beside your database, your vector index, your CRM. Model-written
+        code with that reach is a non-starter.</p>
+      <p class="section-lede">REST/ACT dissolves the dilemma. A generated tool is just a verb: it runs
+        server-side, where the data and the internal verbs already are — but only the slice you handed
+        it. It reaches an interface <strong>only</strong> if it declared the need and you allowed it
+        (deny-by-default). It runs with the <em>requesting user's</em> authority, never more
+        (runs-as-caller). It executes under a hard CPU/memory/time budget, and its code is
+        content-addressed, so every tool that ran is auditable by hash. "The agent wrote a tool that
+        reads this account and checks our fraud signals" becomes something you can actually let happen.</p>
     </div>
   </section>
 
   <section>
     <div class="wrap">
-      <h2><span class="num">02</span>The verb</h2>
-      <p class="section-lede">A tool an agent publishes — count the words in some text. It declares no
-        capabilities, so it runs with zero ambient authority:</p>
-      <pre><span class="c">// A tool an agent can publish to the shared host. Pure and cacheable;</span>
-<span class="c">// it imports nothing, so it has no authority beyond reading its input.</span>
-import { input, reply } from "./act";
+      <h2><span class="num">02</span>A tool, written for one question</h2>
+      <p class="section-lede">Asked <em>"is this account risky right now?"</em>, the agent writes a
+        one-off verb. The account's signals already live on the object — the data is right here — and the
+        tool imports no network, so it can read them but can never leak them:</p>
+      <pre><span class="c">// Generated by the agent for a single question. The signals already</span>
+<span class="c">// live on the account object; this tool reads them and returns a</span>
+<span class="c">// verdict. It imports nothing, so it has no way to exfiltrate.</span>
+import { reply, attr } from "./act";
 
 export function act_invoke(): void {
-  const parts = input().trim().split(" ");
-  let n = 0;
-  for (let i = 0; i &lt; parts.length; i++) {
-    if (parts[i].length &gt; 0) n++;
-  }
-  reply('{"words":' + n.toString() + '}');
+  const fails = I32.parseInt(attr("failedLogins") || "0");
+  const newDevice = (attr("newDevice") || "no") == "yes";
+  const score = fails * 10 + (newDevice ? 30 : 0);
+  reply('{"score":' + score.toString() +
+        ',"verdict":"' + (score &gt;= 50 ? "review" : "ok") + '"}');
 }</pre>
+      <pre><span class="c"># the agent generates the tool, then deploys it for this task</span>
+POST /v1/modules?verb=accounts/{id}:riskCheck&amp;kind=function&amp;lang=text/x-assemblyscript
+
+<span class="c"># ask it about an account whose signals are already stored</span>
+GET  /v1/accounts/42:riskCheck
+<span class="p">→ 200</span>  {"score":70,"verdict":"review"}</pre>
     </div>
   </section>
 
   <section>
     <div class="wrap">
-      <h2><span class="num">03</span>Over HTTP</h2>
-      <p class="section-lede">An agent publishes the tool, the host advertises it in discovery, and any
-        caller invokes it. Updating a tool is a <code class="inline">PUT</code> to its
-        <code class="inline">code</code> property — no redeploy:</p>
-      <pre><span class="c"># publish the tool</span>
-POST /v1/modules?verb=tools:wordCount&amp;kind=function&amp;lang=text/x-assemblyscript
+      <h2><span class="num">03</span>The real leverage: composing your internal services</h2>
+      <p class="section-lede">Reading stored data is the easy case. The unlock is letting a generated
+        tool call your <em>vetted</em> internal verbs — semantic search, a scoped DB query, a CRM lookup
+        — instead of giving model code raw credentials. The tool must declare every internal verb it
+        intends to call; the host grants only those edges, runs each as the original caller, and refuses
+        anything undeclared:</p>
+      <pre><span class="c"># a composing tool declares the internal verbs it may call; the host</span>
+<span class="c"># grants ONLY those edges (deny-by-default), and intersects authority</span>
+POST /v1/modules?verb=support:triage&amp;kind=action&amp;calls=search:semantic,crm:lookup
 
-<span class="c"># discover what tools exist (the agent reads this like an MCP tool list)</span>
-GET  /.well-known/restact
-GET  /v1/tools:wordCount/meta        <span class="c"># the tool's descriptor / schema</span>
+<span class="c"># runs-as-caller: it can only reach what THIS user could already reach</span>
+POST /v1/support:triage    "my refund never arrived"
+<span class="p">→ 200</span>  { ...synthesized from search + crm, scoped to the caller... }
 
-<span class="c"># ship a new version of just the code, in place</span>
-PUT  /v1/tools:wordCount/code        <span class="c"># If-Match: "&lt;etag&gt;"  → 204</span></pre>
+<span class="c"># an edge it did NOT declare is refused — there is no ambient reach</span>
+<span class="c">#   (inside the tool)  compose("billing:refund", ...)</span>
+<span class="p">→ 403</span>  not-declared</pre>
+      <p class="section-lede" style="font-size:15px;margin-top:6px;">Composition is available to verbs
+        built as <a href="/concepts.html">components</a> (the native guest form); the in-browser
+        AssemblyScript path is the quick, leaf-only on-ramp. The host enforces the declared call graph
+        for both — so internal services are reached through narrow, named verbs you control, never raw.</p>
     </div>
   </section>
 
   <section>
     <div class="wrap">
-      <h2><span class="num">04</span>Where it fits</h2>
+      <h2><span class="num">04</span>Why it's safe to run model-written code on your data</h2>
       <div class="grid">
         <div class="card">
-          <h3>Capabilities</h3>
-          <p>A tool that imports <code class="inline">wasi:sockets</code> is refused at upload
-            (<code class="inline">403</code>). What it can touch is exactly what it declared.</p>
+          <h3>Granted, not ambient</h3>
+          <p>The tool touches a data source or service only through an interface it declared and you
+            allowed. Undeclared authority isn't sandboxed — it's absent.</p>
         </div>
         <div class="card">
           <h3>Runs-as-caller</h3>
-          <p>The tool executes with the invoking agent's authority, intersected with its own — it can
-            never escalate beyond the caller.</p>
+          <p>A generated tool executes with the requesting user's authority, intersected with its own.
+            It can never see or do more than the person who asked.</p>
         </div>
         <div class="card">
-          <h3>Discovery &amp; meta</h3>
-          <p>The well-known discovery doc is the tool catalog; each verb's <code class="inline">meta</code>
-            is its machine-readable descriptor.</p>
+          <h3>Named internal verbs</h3>
+          <p>Internal services are exposed as a small set of vetted verbs with their own policies; the
+            tool's call graph is declared up front and enforced.</p>
         </div>
         <div class="card">
-          <h3>Quotas &amp; limits</h3>
-          <p>Per-tenant compute quotas and per-call CPU/memory/time ceilings keep one author's tool from
-            taking down the shared host.</p>
+          <h3>Metered &amp; auditable</h3>
+          <p>Every tool runs under a hard budget (<code class="inline">429</code>/<code class="inline">507</code>
+            on excess), per-tenant quotas apply, and code is content-addressed — auditable by hash.</p>
         </div>
       </div>
     </div>
@@ -116,12 +138,12 @@ PUT  /v1/tools:wordCount/code        <span class="c"># If-Match: "&lt;etag&gt;" 
   <section>
     <div class="wrap">
       <h2><span class="num">→</span>Try it</h2>
-      <p class="section-lede">Paste the verb into the playground, deploy it at
-        <code class="inline">tools:wordCount</code> as a <code class="inline">function</code>, and watch
-        it appear in the Discovery panel — the same list an agent would read.</p>
+      <p class="section-lede">Paste the risk tool into the playground, deploy it at
+        <code class="inline">accounts/{id}:riskCheck</code>, and invoke it — then watch it show up in
+        Discovery, exactly the list an agent would read to find (or replace) a tool.</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="/playground.html">Open the playground →</a>
-        <a class="btn ghost" href="/uses/udf.html">Next: user-defined functions →</a>
+        <a class="btn ghost" href="/uses/guardrails.html">Next: AI guardrails →</a>
       </div>
     </div>
   </section>
