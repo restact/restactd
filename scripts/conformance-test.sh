@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Phase 5 — run the black-box conformance suite against the reference host.
+#
+# Builds the host + the conformance runner + the fixture components, starts the
+# host, and runs `restact-conformance`, which reads the discovery document and
+# asserts the mandatory core plus each advertised optional feature. The runner
+# exits non-zero on any failure.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
+NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
+LOG="${TMPDIR:-/tmp}/restact-conformance.log"
+HOST=
+
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; }
+trap cleanup EXIT
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+
+say "Build host, conformance runner, and fixtures"
+cargo build -p restact-host -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
+( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
+( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+
+# Run the SAME suite against each Executor backend to prove identical observable
+# behavior (the conformance README's goal).
+RC=0
+run_against() {
+  local label="$1"; shift
+  say "Backend: $label"
+  ( "$@" ) >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+    RESTACT_BASE_URL="http://127.0.0.1:8080" \
+    ./target/debug/restact-conformance || RC=1
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
+}
+
+# Backend 1: in-process (default in-memory store).
+run_against "in-process executor" env RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+
+# Backend 2: per-request worker process isolation (needs a durable data dir).
+DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
+run_against "process-isolation worker (ADR-0019)" \
+  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+rm -rf "$DATA"
+
+[ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend"
+exit "$RC"

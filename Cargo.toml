@@ -1,12 +1,12 @@
 # REST/ACT reference implementation — Cargo workspace.
 #
-# The workspace contains only the native host crate(s). Guest-side crates
-# (`sdk/`, `examples/`) target `wasm32-wasip2` and are built with
-# `cargo-component`, so they are intentionally EXCLUDED from this workspace
+# The workspace contains the native host + the black-box conformance runner.
+# Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2` and are built
+# with `cargo-component`, so they are intentionally EXCLUDED from this workspace
 # (different target, different build tool).
 [workspace]
 resolver = "2"
-members = ["host"]
+members = ["host", "conformance"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]

@@ -54,8 +54,10 @@ RFC 9457 error fidelity, discovery + `OPTIONS`, durable content-addressed storag
 bearer auth with a MOO policy and runs-as-caller, per-call capability attenuation, per-tenant
 quotas, cached-`InstancePre` execution under a pooling allocator, the `:verb/{code,policy,meta}`
 management plane, conditional requests, idempotency, asynchronous operations, and a pluggable
-`Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). The conformance
-suite (Phase 5) and website (Phase 6) are upcoming. Cross-tenant process isolation
+`Executor` seam — with clean [`examples/`](examples/) and an [authoring guide](sdk/). **Phase 5**
+(the black-box [conformance suite](conformance/)) is underway — it feature-gates on the discovery
+document and passes against both the in-process and process-isolation backends; the website (Phase 6)
+is upcoming. Cross-tenant process isolation
 ([ADR-0019](spec/decisions/0019-process-isolation-backend.md), `RESTACT_ISOLATION=process`) was
 pulled forward; remaining deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md). See
 [`spec/concepts.md`](spec/concepts.md) for the conceptual model and [`spec/decisions/`](spec/decisions/)

@@ -1,0 +1,68 @@
+//! Minimal blocking HTTP client over `ureq` for the conformance runner. 4xx/5xx
+//! responses are returned as a normal `Resp`, not an error (the suite asserts on
+//! error statuses).
+
+use std::time::Duration;
+
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+    token: Option<String>,
+}
+
+pub struct Resp {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub allow: Option<String>,
+    pub location: Option<String>,
+    pub ctype: Option<String>,
+    pub body: String,
+}
+
+impl Client {
+    pub fn new(base: String, token: Option<String>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .build();
+        Self { agent, base, token }
+    }
+
+    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
+    /// a `Location` header returned by the server).
+    pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
+        let url = if path.starts_with("http") {
+            path.to_string()
+        } else {
+            format!("{}{}", self.base, path)
+        };
+        let mut req = self.agent.request(method, &url);
+        if let Some(t) = &self.token {
+            req = req.set("authorization", &format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let result = match body {
+            Some(b) => req.send_bytes(b),
+            None => req.call(),
+        };
+        let resp = match result {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => return Err(format!("transport: {e}")),
+        };
+        let status = resp.status();
+        let etag = resp.header("etag").map(String::from);
+        let allow = resp.header("allow").map(String::from);
+        let location = resp.header("location").map(String::from);
+        let ctype = resp.header("content-type").map(String::from);
+        let body = resp.into_string().unwrap_or_default();
+        Ok(Resp { status, etag, allow, location, ctype, body })
+    }
+}

@@ -1,0 +1,350 @@
+//! REST/ACT black-box conformance suite.
+//!
+//! Drives any REST/ACT server over HTTP, reads its `/.well-known/restact`
+//! discovery document to learn which OPTIONAL features it advertises, and
+//! asserts the spec's mandatory core + each advertised optional feature. Every
+//! check has an id and a draft reference. Exit code is non-zero on any failure.
+//!
+//! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
+//! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
+//! deploying fixtures (assume they exist), and fixture component paths
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET`.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+mod client;
+use client::{Client, Resp};
+
+#[derive(Clone, Copy)]
+enum Level {
+    Must,
+    Should,
+    Optional(&'static str), // the featureToken that must be advertised
+}
+
+enum Outcome {
+    Pass,
+    Fail(String),
+    Skip(String),
+    Warn(String),
+}
+
+struct Record {
+    id: &'static str,
+    draft: &'static str,
+    outcome: Outcome,
+}
+
+struct Runner {
+    c: Client,
+    features: HashSet<String>,
+    records: Vec<Record>,
+}
+
+impl Runner {
+    fn run(&mut self, id: &'static str, draft: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
+        let outcome = match level {
+            Level::Optional(tok) if !self.features.contains(tok) => {
+                Outcome::Skip(format!("feature '{tok}' not advertised"))
+            }
+            Level::Should => match f(&self.c) {
+                Ok(()) => Outcome::Pass,
+                Err(e) => Outcome::Warn(e),
+            },
+            _ => match f(&self.c) {
+                Ok(()) => Outcome::Pass,
+                Err(e) => Outcome::Fail(e),
+            },
+        };
+        self.records.push(Record { id, draft, outcome });
+    }
+}
+
+// ---- assertion helpers ----------------------------------------------------
+
+fn status(r: &Resp, want: u16) -> Result<(), String> {
+    if r.status == want {
+        Ok(())
+    } else {
+        Err(format!("status {} (wanted {want}); body={}", r.status, truncate(&r.body)))
+    }
+}
+fn contains(hay: &str, needle: &str) -> Result<(), String> {
+    if hay.contains(needle) {
+        Ok(())
+    } else {
+        Err(format!("expected to contain '{needle}', got '{}'", truncate(hay)))
+    }
+}
+fn truncate(s: &str) -> String {
+    if s.len() > 160 {
+        format!("{}…", &s[..160])
+    } else {
+        s.to_string()
+    }
+}
+
+fn fixture(var: &str) -> Vec<u8> {
+    match std::env::var(var) {
+        Ok(p) => std::fs::read(&p).unwrap_or_else(|e| {
+            eprintln!("fatal: cannot read fixture {var}={p}: {e}");
+            std::process::exit(2);
+        }),
+        Err(_) => {
+            eprintln!("fatal: fixture path env {var} not set");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Deploy the conformance fixtures via the management plane (our host's upload
+/// shim). A minimal server without it should pre-deploy them and run with
+/// RESTACT_CONFORMANCE_NO_SETUP=1.
+fn setup(c: &Client) {
+    let demo = fixture("RESTACT_FIX_DEMO");
+    let wc = fixture("RESTACT_FIX_WC");
+    let deploy = |q: &str, bytes: &[u8]| {
+        let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
+        match r {
+            Ok(resp) if resp.status == 201 => {}
+            Ok(resp) => {
+                eprintln!("fatal: fixture deploy '{q}' returned {} (need 201); is this our reference host?", resp.status);
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("fatal: fixture deploy '{q}' failed: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    deploy("conf:run&calls=conf:other", &demo);
+    deploy("conf:other", &demo);
+    deploy("conf:loop&calls=conf:loop", &demo);
+    deploy("conf:wc&kind=function", &wc);
+}
+
+fn main() {
+    let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
+    let c = Client::new(base.clone(), token);
+
+    // Discovery first — it drives feature gating.
+    let disc = match c.send("GET", "/.well-known/restact", &[], None) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fatal: cannot reach {base}/.well-known/restact: {e}");
+            std::process::exit(2);
+        }
+    };
+    let features = parse_features(&disc.body);
+    eprintln!("target: {base}");
+    eprintln!("advertised features: {}", sorted(&features).join(", "));
+
+    if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
+        setup(&c);
+    }
+
+    let mut r = Runner { c, features, records: Vec::new() };
+    checks(&mut r, &disc);
+    report_and_exit(&r.records);
+}
+
+/// Extract the advertised optional-feature set from the discovery document.
+fn parse_features(body: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(arr) = v.get("service").and_then(|s| s.get("features")).and_then(|f| f.as_array()) {
+            for f in arr {
+                if let Some(s) = f.as_str() {
+                    out.insert(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sorted(s: &HashSet<String>) -> Vec<String> {
+    let mut v: Vec<String> = s.iter().cloned().collect();
+    v.sort();
+    v
+}
+
+// ---- the checks -----------------------------------------------------------
+
+fn checks(r: &mut Runner, disc: &Resp) {
+    use Level::*;
+
+    // Mandatory core (every conformant server). Draft §Conformance.
+    r.run("CORE/ADDR-01", "§Addressing", Must, |c| {
+        status(&c.send("POST", "/v1/nocolon", &[], Some(b"x"))?, 400)
+    });
+    r.run("CORE/ADDR-02", "§Resolution", Must, |c| {
+        status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
+    });
+    r.run("CORE/METH-01", "§taxonomy", Must, |c| {
+        let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
+    r.run("CORE/METH-02", "§taxonomy", Must, |c| {
+        status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
+    });
+    r.run("CORE/METH-03", "§taxonomy", Must, |c| {
+        status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
+    });
+    r.run("CORE/METH-04", "§taxonomy", Must, |c| {
+        let r = c.send("POST", "/v1/conf:run", &[], Some(b"echo hi"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "hi"))
+    });
+    r.run("CORE/ERR-01", "§Errors", Must, |c| {
+        let r = c.send("POST", "/v1/no:such", &[], Some(b"x"))?;
+        let ct = r.ctype.clone().unwrap_or_default();
+        contains(&ct, "application/problem+json")
+            .and_then(|_| contains(&r.body, "restact_code"))
+            .and_then(|_| contains(&r.body, "restact_verb"))
+    });
+    r.run("CORE/LIM-01", "§Limits", Must, |c| {
+        let r = c.send("POST", "/v1/conf:run", &[], Some(b"grow 100"))?;
+        status(&r, 507).and_then(|_| contains(&r.body, "memory-limit"))
+    });
+    r.run("CORE/LIM-02", "§Limits", Must, |c| {
+        let r = c.send("POST", "/v1/conf:run", &[], Some(b"loop"))?;
+        status(&r, 429).and_then(|_| contains(&r.body, "cpu-budget"))
+    });
+    r.run("CORE/DISC-01", "§Discovery", Must, |_c| {
+        contains(&disc.body, "\"features\"").and_then(|_| contains(&disc.body, "\"consistency\""))
+    });
+    r.run("CORE/DISC-02", "§Discovery", Must, |c| {
+        let r = c.send("OPTIONS", "/v1/conf:run", &[], None)?;
+        status(&r, 204).and_then(|_| contains(&r.allow.clone().unwrap_or_default(), "POST"))
+    });
+
+    // Recommended (SHOULD). Draft §taxonomy (Idempotency-Key).
+    r.run("REC/IDEM-01", "§taxonomy", Should, |c| {
+        let h = &[("idempotency-key", "conf-K1")];
+        c.send("POST", "/v1/conf:run", h, Some(b"echo one"))?;
+        let replay = c.send("POST", "/v1/conf:run", h, Some(b"echo two"))?;
+        // A repeated key must return the ORIGINAL ("one"), not the new body.
+        contains(&replay.body, "one").and_then(|_| {
+            if replay.body.contains("two") {
+                Err("idempotent replay returned the new body".into())
+            } else {
+                Ok(())
+            }
+        })
+    });
+
+    // Optional features, gated on the advertised set. Draft §Conformance.
+    r.run("OPT/COMP-01", "§Composition", Optional("composition"), |c| {
+        let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other echo z"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "z"))
+    });
+    r.run("OPT/COMP-02", "§Composition", Optional("composition"), |c| {
+        let r = c.send("POST", "/v1/conf:other", &[], Some(b"call conf:run x"))?;
+        status(&r, 403).and_then(|_| contains(&r.body, "not-declared"))
+    });
+    r.run("OPT/COMP-03", "§Composition", Optional("composition"), |c| {
+        let r = c.send("POST", "/v1/conf:loop", &[], Some(b"call conf:loop echo x"))?;
+        status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
+    });
+    r.run("OPT/COMP-04", "§Composition", Optional("composition"), |c| {
+        let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other loop"))?;
+        status(&r, 429).and_then(|_| contains(&r.body, "cpu-budget"))
+    });
+
+    r.run("OPT/CAP-01", "§Capability Model", Optional("code-management"), |c| {
+        let net = fixture("RESTACT_FIX_NET");
+        let r = c.send("POST", "/v1/modules?verb=conf:evil", &[("content-type", "application/wasm")], Some(&net))?;
+        status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
+    });
+    r.run("OPT/CODE-01", "§Verb properties", Optional("code-management"), |c| {
+        let r = c.send("GET", "/v1/conf:wc/code", &[], None)?;
+        status(&r, 200).and_then(|_| {
+            if r.etag.is_some() {
+                Ok(())
+            } else {
+                Err("no ETag on GET :verb/code".into())
+            }
+        })
+    });
+    r.run("OPT/CODE-02", "§Verb code", Optional("code-management"), |c| {
+        status(&c.send("PUT", "/v1/conf:wc/code", &[("content-type", "text/plain")], Some(b"x"))?, 415)
+    });
+    r.run("OPT/CODE-03", "§Verb properties", Optional("code-management"), |c| {
+        let r = c.send("GET", "/v1/conf:wc/meta", &[], None)?;
+        status(&r, 200).and_then(|_| contains(&r.body, "function"))
+    });
+
+    r.run("OPT/COND-01", "§Consistency", Optional("conditional-requests"), |c| {
+        let g = c.send("GET", "/v1/conf:wc/code", &[], None)?;
+        let etag = g.etag.ok_or("no ETag to test If-None-Match")?;
+        status(&c.send("GET", "/v1/conf:wc/code", &[("if-none-match", &etag)], None)?, 304)
+    });
+    r.run("OPT/COND-02", "§Consistency", Optional("conditional-requests"), |c| {
+        let wc = fixture("RESTACT_FIX_WC");
+        let h = &[("content-type", "application/wasm"), ("if-match", "\"bogus\"")];
+        status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
+    });
+
+    r.run("OPT/ASYNC-01", "§Async Operations", Optional("async-operations"), |c| {
+        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
+        status(&r, 202).and_then(|_| {
+            if r.location.is_some() {
+                Ok(())
+            } else {
+                Err("202 without a Location header".into())
+            }
+        })
+    });
+    r.run("OPT/ASYNC-02", "§Async Operations", Optional("async-operations"), |c| {
+        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo polled"))?;
+        let loc = r.location.ok_or("no Location to poll")?;
+        for _ in 0..40 {
+            let op = c.send("GET", &loc, &[], None)?;
+            if op.body.contains("\"done\":true") {
+                return contains(&op.body, "polled");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("operation did not complete".into())
+    });
+    r.run("OPT/ASYNC-03", "§Async Operations", Optional("async-operations"), |c| {
+        let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"loop"))?;
+        let loc = r.location.ok_or("no Location to cancel")?;
+        let del = c.send("DELETE", &loc, &[], None)?;
+        status(&del, 200)
+    });
+}
+
+// ---- reporting ------------------------------------------------------------
+
+fn report_and_exit(records: &[Record]) {
+    let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
+    println!();
+    for rec in records {
+        let (tag, detail) = match &rec.outcome {
+            Outcome::Pass => {
+                pass += 1;
+                ("\x1b[32mPASS\x1b[0m", String::new())
+            }
+            Outcome::Fail(m) => {
+                fail += 1;
+                ("\x1b[31mFAIL\x1b[0m", format!(" — {m}"))
+            }
+            Outcome::Skip(m) => {
+                skip += 1;
+                ("\x1b[90mSKIP\x1b[0m", format!(" ({m})"))
+            }
+            Outcome::Warn(m) => {
+                warn += 1;
+                ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
+            }
+        };
+        println!("  {tag} {:<13} {:<22}{detail}", rec.id, rec.draft);
+    }
+    println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if fail > 0 {
+        std::process::exit(1);
+    }
+}
