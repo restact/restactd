@@ -22,9 +22,13 @@ on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composi
 - **Core:** addressing grammar + `404` resolution; the function/action method taxonomy (`405` on
   mismatch); RFC 9457 Problem Details shape; resource limits (memory `507`, compute `429`);
   discovery + `OPTIONS`.
+- **Core:** discovery document shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result.
+- **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
+  refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, cycle `508`, shared
-  budget); capability denial (`403 disallowed-import`); the code/policy/meta management plane + `415`;
+  budget); capability denial (`403 disallowed-import`); the code/policy/meta management plane,
+  per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code DELETE round-trip;
   conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async operations
   (`202`/poll/cancel).
 
@@ -44,7 +48,9 @@ and pass `RESTACT_CONFORMANCE_NO_SETUP=1`.
 
 ## Status / next
 
-This is the foundation: ~25 checks exercising the host's main surface across both backends.
-Expanding it toward "every normative requirement → a test ID" — authorization with multiple
-principals, the full consistency-level matrix, oversized-upload `413`, per-property `OPTIONS` Allow
-sets, schema-validating the discovery document — is ongoing Phase 5 work.
+35 checks across the core, the `SHOULD`s, authorization, and every advertised optional feature —
+green on both backends. Remaining toward "every normative requirement → a test ID":
+schema-validating the discovery document against the x-restact `serviceConfig`/`verb` defs (today
+`openapi/scripts/check_discovery.py` does this separately), the full consistency-level matrix
+(atomic-invocation / transactional behavior), composition depth/fan-out bounds (`508`), and the
+JSON:API / collections / active-property features once a server advertises them.

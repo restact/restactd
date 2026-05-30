@@ -59,6 +59,10 @@ impl Runner {
         };
         self.records.push(Record { id, draft, outcome });
     }
+
+    fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
+    }
 }
 
 // ---- assertion helpers ----------------------------------------------------
@@ -122,6 +126,7 @@ fn setup(c: &Client) {
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);
+    deploy("conf:tmp&kind=function", &wc); // throwaway, for the DELETE round-trip
 }
 
 fn main() {
@@ -314,6 +319,100 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let loc = r.location.ok_or("no Location to cancel")?;
         let del = c.send("DELETE", &loc, &[], None)?;
         status(&del, 200)
+    });
+
+    // Discovery shape + consistency level. Draft §Discovery, §Consistency.
+    r.run("CORE/DISC-03", "§Discovery", Must, |_c| {
+        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
+        let svc = v.get("service").ok_or("no service block")?;
+        svc.get("version").ok_or("service.version missing")?;
+        svc.get("defaultCapabilities").ok_or("service.defaultCapabilities missing")?;
+        let verbs = v.get("verbs").and_then(|x| x.as_array()).ok_or("verbs[] missing")?;
+        let first = verbs.first().ok_or("no verbs advertised")?;
+        first.get("route").ok_or("verb entry without route")?;
+        first.get("verb").and_then(|d| d.get("kind")).ok_or("verb descriptor without kind")?;
+        Ok(())
+    });
+    r.run("CORE/CONS-01", "§Consistency", Must, |_c| {
+        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
+        let level = v.get("service").and_then(|s| s.get("consistency")).and_then(|c| c.as_str()).unwrap_or("");
+        match level {
+            "eventual" | "conditional" | "atomic-invocation" | "transactional" => Ok(()),
+            other => Err(format!("invalid consistency level '{other}'")),
+        }
+    });
+
+    // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
+    r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {
+        let r = c.send("OPTIONS", "/v1/conf:wc/code", &[], None)?;
+        let allow = r.allow.clone().unwrap_or_default();
+        status(&r, 204)
+            .and_then(|_| contains(&allow, "PUT"))
+            .and_then(|_| contains(&allow, "DELETE"))
+    });
+    r.run("OPT/OPTS-02", "§Discovery", Optional("code-management"), |c| {
+        let r = c.send("OPTIONS", "/v1/conf:wc/meta", &[], None)?;
+        let allow = r.allow.clone().unwrap_or_default();
+        status(&r, 204).and_then(|_| contains(&allow, "GET")).and_then(|_| {
+            if allow.contains("PUT") {
+                Err("meta is read-only but Allow lists PUT".into())
+            } else {
+                Ok(())
+            }
+        })
+    });
+
+    // Oversized upload is rejected (413). Draft §Limits / management plane.
+    r.run("OPT/LIM-03", "§Limits", Optional("code-management"), |c| {
+        let big = vec![0u8; 11 * 1024 * 1024];
+        status(&c.send("POST", "/v1/modules?verb=conf:big", &[("content-type", "application/wasm")], Some(&big))?, 413)
+    });
+
+    // Code DELETE round-trip. Draft §Verb properties.
+    r.run("OPT/CODE-04", "§Verb properties", Optional("code-management"), |c| {
+        status(&c.send("DELETE", "/v1/conf:tmp/code", &[], None)?, 204)?;
+        status(&c.send("GET", "/v1/conf:tmp/code", &[], None)?, 404)
+    });
+
+    // Authorization (runs-as-caller). Requires a server with auth + test tokens.
+    let alice = std::env::var("RESTACT_TOKEN_ALICE").ok();
+    let bob = std::env::var("RESTACT_TOKEN_BOB").ok();
+    match (alice, bob) {
+        (Some(a), Some(b)) => authz_checks(r, &a, &b),
+        _ => {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401"] {
+                r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
+            }
+        }
+    }
+}
+
+/// Authorization checks against an owner-only verb (`conf:secret`, owned by
+/// alice, `execute=owner`). Draft §Authorization, §Execution identity.
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str) {
+    use Level::Must;
+    let ah = format!("Bearer {alice}");
+    let bh = format!("Bearer {bob}");
+    // Deploy the owner-only fixture as alice.
+    r.run("AUTHZ/OWNER-01", "§Authorization", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let dep = c.send("POST", "/v1/modules?verb=conf:secret&exec=owner", &h, Some(&demo))?;
+        status(&dep, 201)?;
+        // The owner can invoke it.
+        let r = c.send("POST", "/v1/conf:secret", &[("authorization", ah.as_str())], Some(b"echo ok"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "ok"))
+    });
+    r.run("AUTHZ/ANON-401", "§Authorization", Must, |c| {
+        // Anonymous lacks credentials for a protected verb → 401.
+        status(&c.send("POST", "/v1/conf:secret", &[], Some(b"echo ok"))?, 401)
+    });
+    r.run("AUTHZ/OTHER-403", "§Execution identity", Must, |c| {
+        // Authenticated non-owner → 403.
+        status(&c.send("POST", "/v1/conf:secret", &[("authorization", bh.as_str())], Some(b"echo ok"))?, 403)
+    });
+    r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
+        status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
     });
 }
 

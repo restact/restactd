@@ -149,6 +149,10 @@ async fn main() -> anyhow::Result<()> {
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
+        // Allow request bodies up to the module cap (axum defaults to 2 MiB),
+        // so the explicit MAX_MODULE_BYTES check is the effective gate and
+        // legitimate multi-MiB modules upload + oversized ones get a clean 413.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_MODULE_BYTES + 2 * 1024 * 1024))
         .with_state(state);
 
     let addr = "127.0.0.1:8080";

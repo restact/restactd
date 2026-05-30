@@ -17,9 +17,24 @@ WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 LOG="${TMPDIR:-/tmp}/restact-conformance.log"
 HOST=
+SECRET="conf-secret-$$"
 
 cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; }
 trap cleanup EXIT
+
+# Mint HS256 test tokens (so the suite can exercise authorization). If openssl
+# is unavailable, the AUTHZ checks SKIP.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() {
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+ALICE=""; BOB=""
+if command -v openssl >/dev/null 2>&1; then ALICE="$(mint alice)"; BOB="$(mint bob)"; fi
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -39,18 +54,21 @@ run_against() {
   HOST=$!
   for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+    RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
 }
 
-# Backend 1: in-process (default in-memory store).
-run_against "in-process executor" env RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+# Backend 1: in-process (default in-memory store), HS256 auth enabled.
+run_against "in-process executor" \
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
-  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" \
+  RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 rm -rf "$DATA"
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend"
