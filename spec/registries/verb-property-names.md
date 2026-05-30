@@ -20,6 +20,7 @@ metadata. This registry reserves the well-known property names.
 | `code` | `GET`, `PUT`, `DELETE` | `read-code`, `write-code` | The verb's program. `PUT` sets it (the `Content-Type` declares the source language); `GET` returns a representation selected by `Accept` (source or the `application/wasm` executable). `DELETE` removes the verb on that object. | provisional | draft §Verb code |
 | `policy` | `GET`, `PUT` | `read`, `manage` | The authorization policy governing the verb (canonical rules or the simple MOO-style profile). | provisional | draft §Authorization |
 | `meta` | `GET` | `read` | The per-verb authoritative declaration record: kind (function/action), binding, declared capabilities and call graph, applicable limits, accepted source languages, and consistency requirement. Field-for-field the `x-restact-verb` descriptor. | provisional | draft §Discovery; [`../../openapi/`](../../openapi/) |
+| `props` | `GET`, `PUT` | `read`, `write` | The declared **data properties** on the verb's object (the Declared Data Properties feature): each `name` with its `scope` (`instance`/`shared`), `final` flag, and `acl`. The reference host's submission surface for the `data-properties` feature; a server MAY instead derive declarations from an object schema. | provisional | draft §Declared Data Properties |
 
 ## Notes
 

@@ -191,8 +191,8 @@ Everything else is OPTIONAL and independently advertised, including: the object 
 (stored representations and their CRUD); verb **code management** and which non-`application/wasm`
 source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
 triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
-**consistency level** ({{consistency-txn}}); collection **pagination/filtering/field masks**; and
-the **JSON:API** representation.
+**consistency level** ({{consistency-txn}}); **declared data properties** ({{data-properties}});
+collection **pagination/filtering/field masks**; and the **JSON:API** representation.
 
 A client MUST NOT assume an unadvertised feature is present. A verb MAY declare the features and the
 minimum consistency level it requires; a server that cannot satisfy a verb's requirements MUST
@@ -315,8 +315,9 @@ returns the *effective* definition (resolving up) and, when the definition is in
 include a header identifying the defining object.
 
 By convention, an object's *data properties* MAY also be inherited from ancestors; the precise
-semantics of data-property inheritance and overriding are implementation-defined in this version
-and expected to be specified by a future profile.
+semantics of data-property inheritance and overriding are implementation-defined in this version.
+The OPTIONAL **Declared Data Properties** profile ({{data-properties}}) specifies a declaration for
+properties whose value is shared across instances, write-once, or access-controlled.
 
 # Representations {#representations}
 
@@ -442,6 +443,45 @@ serve the stored representation. A server that performs such dispatch SHOULD adv
 discovery ({{discovery}}). Whether an accessor wraps underlying storage or computes a purely virtual
 representation is determined solely by the capabilities granted to the verb ({{capabilities}}); this
 document defines no separate mechanism for it.
+
+# Declared Data Properties {#data-properties}
+
+This OPTIONAL feature (token `data-properties`) lets an object **declare** named data properties with
+storage and access semantics, so that shared or sensitive state is defined deliberately rather than
+emerging by accident. A server that does not implement it treats all object state as undeclared (see
+below). A server that does SHOULD advertise `data-properties` in discovery, and MAY advertise each
+object's declarations.
+
+A **declaration** has a `name` (a data-property name; user data MUST NOT use a `$`-prefixed name,
+which is reserved for system fields), an optional advisory `type`, and three modifiers:
+
+- **`scope`** — `instance` (default) or `shared`. An `instance` property's value is stored on the
+  concrete object the verb is invoked on, so sibling instances under one bound-verb definition (for
+  example `counters/{id}`) have independent values. A `shared` property's value is stored on the
+  object the property is **declared on** (the definition object — the resolution ancestor reached by
+  the inheritance walk, {{resolution}}), so every instance observes and updates one common value. A
+  global counter is a `shared` property; the absence of a declaration MUST NOT be treated as shared.
+
+- **`final`** — when true, the property is write-once: a write to a value that is already set MUST
+  fail with `property-final` (409) and MUST NOT mutate state.
+
+- **`acl`** — an optional `{ read, write }` pair, each a list of authorization subjects ({{authz}}:
+  `public`, `owner`, `sub:`, `role:`, `scope:`, `claim:`). A read or write is permitted only if the
+  caller (the runs-as-caller principal, {{authz}}) matches a listed subject; an omitted list defaults
+  to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the verb's
+  own `execute` policy — it can only further restrict. A denied read behaves as if the property is
+  absent; a denied write MUST fail with `forbidden` (403) and MUST NOT mutate state.
+
+An **undeclared** property is equivalent to `{ scope: instance, final: false, acl: { read:
+[public], write: [owner-or-anyone-the-verb-admits] } }` — i.e. the pre-existing behavior — so adding
+this feature is backward-compatible. A write refused under `final` or `acl` MUST abort the
+invocation, discarding any other state changes it made (an `atomic-invocation` server, {{consistency-txn}},
+already guarantees this). Concurrent writers of a `shared` property MUST NOT lose updates; a server
+MAY serialize them or use the optimistic-concurrency / transactional mechanisms of
+{{consistency-txn}}.
+
+How declarations are submitted is server-defined. The reference host accepts them through a `props`
+verb property ({{verb-properties}}); a server MAY instead derive them from the object's schema.
 
 # Authorization and Identity {#authz}
 
@@ -608,8 +648,10 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `composition-cycle` | 508 | composition cycle or depth limit |
 | `disallowed-import` | 403 | module imports a forbidden capability |
 | `not-declared` | 403 | undeclared composition target |
+| `forbidden` | 403 | caller not authorized for the action |
 | `unsupported-feature` | 501 | optional feature/level not supported |
 | `conflict` | 409 | unresolved write conflict (transactional level) |
+| `property-final` | 409 | write to a write-once (`final`) data property |
 | `invalid-input` | 400/422 | malformed or rejected input |
 
 Additional values MAY be registered ({{iana}}). For multi-field validation failures, a response MAY
