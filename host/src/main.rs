@@ -145,10 +145,15 @@ async fn main() -> anyhow::Result<()> {
         // Static site (Phase 6): served same-origin so the playground can call
         // the API without CORS. Fixed filenames only — no path traversal.
         .route("/", get(|| site_asset("index.html", "text/html; charset=utf-8")))
+        .route("/index.html", get(|| site_asset("index.html", "text/html; charset=utf-8")))
         .route("/playground.html", get(|| site_asset("playground.html", "text/html; charset=utf-8")))
         .route("/why.html", get(|| site_asset("why.html", "text/html; charset=utf-8")))
         .route("/concepts.html", get(|| site_asset("concepts.html", "text/html; charset=utf-8")))
         .route("/demos.html", get(|| site_asset("demos.html", "text/html; charset=utf-8")))
+        .route("/use-cases.html", get(|| site_asset("use-cases.html", "text/html; charset=utf-8")))
+        // Use-case detail pages live under site/uses/<name>.html — one handler,
+        // name validated to a bare *.html filename (no traversal).
+        .route("/uses/{name}", get(use_case_page))
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
         // The example verb sources, served as text so the in-browser compiler
@@ -465,6 +470,28 @@ li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     resp
+}
+
+/// Serve a use-case detail page from `RESTACT_SITE_DIR/uses/<name>`. `name` is
+/// validated to a bare `*.html` filename (alnum/dash/dot only), so there is no
+/// path traversal.
+async fn use_case_page(Path(name): Path<String>) -> Response {
+    let valid = name.ends_with(".html")
+        && !name.contains("..")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !valid {
+        return problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name);
+    }
+    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
+    match std::fs::read(format!("{dir}/uses/{name}")) {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            resp
+        }
+        Err(_) => problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name),
+    }
 }
 
 /// The discovery document (draft §Discovery), served at /.well-known/restact.

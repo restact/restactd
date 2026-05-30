@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST/ACT — code-on-view profiles</title>
+  <meta name="description" content="A profile that runs its owner's code when someone views it — a live status, a visit counter, a tiny game — with thousands of untrusted authors safely confined.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <nav>
+    <div class="wrap">
+      <a class="brand" href="/">REST<b>/</b>ACT</a>
+      <span class="spacer"></span>
+      <a href="/use-cases.html">use cases</a>
+      <a href="/concepts.html">concepts</a>
+      <a href="/playground.html">playground →</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="wrap">
+      <div class="eyebrow reveal">Use case · Fun</div>
+      <h1 class="reveal d1">Your page<br>runs your code.</h1>
+      <p class="lede reveal d2">The old web let you put a hit counter on your homepage. Imagine that,
+        but the counter — and the bio, and the little game — is <em>a program you wrote</em> that runs
+        when someone visits. Thousands of authors, none trusted, <strong style="color:var(--fn)">all
+        safely confined to their own object</strong>.</p>
+      <div class="cta reveal d3"><a class="btn ghost" href="/use-cases.html">← all use cases</a></div>
+    </div>
+  </header>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">01</span>The idea</h2>
+      <p class="section-lede">"Run a stranger's code when another stranger loads a page" is about the
+        most hostile environment there is — it's why user scripting died on the social web. REST/ACT
+        makes it tractable: a profile's verb reaches only its own object's state, has no network or
+        host access, and runs under a tight budget, so a malicious profile can't attack the viewer, the
+        host, or anybody else's page. The worst it can do is be boring.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">02</span>The verb</h2>
+      <p class="section-lede">The owner's verb runs on each view: bump the visit count and return their
+        chosen greeting. It's their code, on their object:</p>
+      <pre><span class="c">// Runs when someone views the profile: bump the visit counter and</span>
+<span class="c">// return the owner's greeting. Confined to THIS object's state —</span>
+<span class="c">// no host access, no reach into the viewer or other profiles.</span>
+import { reply, attr, setAttr } from "./act";
+
+export function act_invoke(): void {
+  const views = I32.parseInt(attr("views") || "0") + 1;
+  setAttr("views", views.toString());
+  const who = attr("displayName") || "a netizen";
+  reply("👋 " + who + " — you're visitor #" + views.toString());
+}</pre>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">03</span>Over HTTP</h2>
+      <p class="section-lede">Each profile is an object; the owner deploys their own verb on it.
+        Viewing the profile invokes it:</p>
+      <pre><span class="c"># the owner publishes their on-view code</span>
+POST /v1/modules?verb=profiles/{id}:view&amp;kind=action&amp;lang=text/x-assemblyscript
+
+<span class="c"># someone views ada's profile</span>
+POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen — you're visitor #1
+POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen — you're visitor #2
+
+<span class="c"># a different profile runs entirely different code, with its own state</span>
+POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's views...</pre>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">04</span>Where it fits</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Code-on-view</h3>
+          <p>The page's behavior <em>is</em> a verb invocation. The platform never ships the author's
+            code to the viewer's browser — it runs server-side, sandboxed.</p>
+        </div>
+        <div class="card">
+          <h3>Hostile-by-default</h3>
+          <p>No network, no filesystem, a hard budget. The threat model — untrusted authors at scale —
+            is the design's starting assumption.</p>
+        </div>
+        <div class="card">
+          <h3>Per-object state</h3>
+          <p>Views, status, theme — all attributes on <code class="inline">profiles/{id}</code>, private
+            to that profile and durable.</p>
+        </div>
+        <div class="card">
+          <h3>Owned &amp; editable</h3>
+          <p>Each owner controls their verb's code and policy; they can edit it live without touching
+            anyone else's.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2><span class="num">→</span>Try it</h2>
+      <p class="section-lede">It's the counter pattern with personality. Open the playground, set the
+        route to <code class="inline">profiles/{id}:view</code>, paste the verb, then view
+        <code class="inline">profiles/ada</code> a few times.</p>
+      <div class="cta" style="margin-top:18px;">
+        <a class="btn primary" href="/playground.html#counter">Open in the playground →</a>
+        <a class="btn ghost" href="/uses/mud.html">Next: a modern MUD →</a>
+      </div>
+    </div>
+  </section>
+
+  <footer><div class="wrap">
+    <a href="/use-cases.html">← all use cases</a> ·
+    <a href="/concepts.html">concepts</a> ·
+    <a href="/playground.html">playground</a>
+  </div></footer>
+</body>
+</html>
