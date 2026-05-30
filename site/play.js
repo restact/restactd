@@ -76,7 +76,7 @@ async function deploy() {
   const file = $("d-file").files[0];
   if (!file) { out.innerHTML = `<span class="bad">choose a .wasm file first</span>`; return; }
   const route = encodeURIComponent($("d-route").value.trim());
-  const kind = $("d-kind").value;
+  const kind = $("d-kind").dataset.value;
   const calls = $("d-calls").value.trim();
   let q = `/v1/modules?verb=${route}&kind=${kind}`;
   if (calls) q += `&calls=${encodeURIComponent(calls)}`;
@@ -89,7 +89,7 @@ async function deploy() {
 
 async function invoke() {
   const out = $("i-out");
-  const method = $("i-method").value;
+  const method = $("i-method").dataset.value;
   const route = $("i-route").value.trim().replace(/^\//, "");
   const opts = {};
   if (method === "POST") { opts.body = $("i-body").value; }
@@ -105,4 +105,39 @@ async function quick(cmd) {
   out.innerHTML = `<span class="hint">demo:run «${esc(cmd)}»</span>\n` + fmtResponse(r);
 }
 
-window.addEventListener("DOMContentLoaded", refresh);
+// Custom dropdowns. The current value lives in `el.dataset.value`; click or
+// keyboard picks an <li>, which updates the label and aria-selected state.
+function initSelects() {
+  const allSelects = [...document.querySelectorAll(".select")];
+  for (const sel of allSelects) {
+    const btn = sel.querySelector(".select-btn");
+    const label = sel.querySelector(".select-label");
+    const opts = [...sel.querySelectorAll("li")];
+    const choose = (li) => {
+      sel.dataset.value = li.dataset.value;
+      label.textContent = li.textContent;
+      opts.forEach((o) => o.setAttribute("aria-selected", String(o === li)));
+    };
+    const close = () => { sel.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
+    const open = () => {
+      for (const o of allSelects) if (o !== sel) o.classList.remove("open");
+      sel.classList.add("open"); btn.setAttribute("aria-expanded", "true");
+    };
+    const toggle = () => (sel.classList.contains("open") ? close() : open());
+
+    btn.addEventListener("click", (e) => { e.stopPropagation(); toggle(); });
+    opts.forEach((li) =>
+      li.addEventListener("click", (e) => { e.stopPropagation(); choose(li); close(); btn.focus(); }));
+    btn.addEventListener("keydown", (e) => {
+      const cur = opts.findIndex((o) => o.getAttribute("aria-selected") === "true");
+      if (e.key === "ArrowDown") { e.preventDefault(); open(); choose(opts[Math.min(cur + 1, opts.length - 1)]); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); open(); choose(opts[Math.max(cur - 1, 0)]); }
+      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+      else if (e.key === "Escape") { close(); }
+    });
+  }
+  // One outside-click listener closes any open menu.
+  document.addEventListener("click", () => allSelects.forEach((s) => s.classList.remove("open")));
+}
+
+window.addEventListener("DOMContentLoaded", () => { initSelects(); refresh(); });

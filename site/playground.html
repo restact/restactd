@@ -52,7 +52,16 @@
       <div class="row">
         <div><label>route</label><input type="text" id="d-route" value="docs:wordCount"></div>
         <div class="narrow"><label>kind</label>
-          <select id="d-kind"><option value="function">function</option><option value="action">action</option></select>
+          <div class="select" id="d-kind" data-value="function">
+            <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="select-label">function</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <ul class="select-menu" role="listbox">
+              <li role="option" data-value="function" aria-selected="true">function</li>
+              <li role="option" data-value="action" aria-selected="false">action</li>
+            </ul>
+          </div>
         </div>
         <div><label>calls (comma)</label><input type="text" id="d-calls" placeholder="(none)"></div>
       </div>
@@ -68,7 +77,16 @@
         is empty); a <code>POST</code> invokes an action with the body below.</p>
       <div class="row">
         <div class="narrow"><label>method</label>
-          <select id="i-method"><option>POST</option><option>GET</option></select>
+          <div class="select" id="i-method" data-value="POST">
+            <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="select-label">POST</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <ul class="select-menu" role="listbox">
+              <li role="option" data-value="POST" aria-selected="true">POST</li>
+              <li role="option" data-value="GET" aria-selected="false">GET</li>
+            </ul>
+          </div>
         </div>
         <div><label>route</label><input type="text" id="i-route" value="demo:run"></div>
       </div>
