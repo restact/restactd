@@ -215,6 +215,11 @@ input[type=text]:focus, textarea:focus { outline: none; border-color: var(--fn);
 input[type=file] { font-family: var(--mono); font-size: 13px; color: var(--ink-soft); }
 input[type=file]::file-selector-button { font-family: var(--mono); background: var(--panel); color: var(--ink); border: 1px solid var(--line-2); border-radius: 7px; padding: 7px 12px; margin-right: 12px; cursor: pointer; }
 textarea { min-height: 66px; resize: vertical; }
+/* Code editor: taller, no wrapping, horizontal scroll for long lines. */
+textarea.code {
+  min-height: 270px; line-height: 1.55; tab-size: 2; -moz-tab-size: 2;
+  white-space: pre; overflow-wrap: normal; overflow-x: auto; color: #d7dbe2;
+}
 .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
 .row > * { flex: 1; min-width: 130px; }
 .row .narrow { flex: 0 0 140px; }

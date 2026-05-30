@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST/ACT — demos</title>
+  <meta name="description" content="Runnable REST/ACT demos: a hello-world function, a stateful counter action, the sandbox refusing runaway code, and composition.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav>
+    <div class="wrap">
+      <a class="brand" href="index.html">REST<b>/</b>ACT</a>
+      <span class="spacer"></span>
+      <a href="index.html">home</a>
+      <a href="why.html">why</a>
+      <a href="concepts.html">concepts</a>
+      <a href="playground.html">playground →</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="wrap">
+      <div class="eyebrow reveal">Demos</div>
+      <h1 class="reveal d1">Four things<br>to try.</h1>
+      <p class="lede reveal d2">Each opens in the playground, prefilled and ready. Start the reference
+        host (<code class="inline">cargo run -p restact-host</code>), then run them against it — the
+        page talks to the live API same-origin.</p>
+    </div>
+  </header>
+
+  <section>
+    <div class="wrap">
+      <div class="grid">
+        <div class="card fn">
+          <span class="verb-kind">Function · GET</span>
+          <h3 style="margin-top:10px;">Hello, world</h3>
+          <p>The smallest verb: read the input, return a greeting. Pure and cacheable. See an
+            AssemblyScript snippet become a running <code class="inline">GET /v1/hello:greet</code> in
+            one click.</p>
+          <div class="cta" style="margin-top:16px;"><a class="btn primary" href="playground.html#hello">Open hello →</a></div>
+        </div>
+
+        <div class="card act">
+          <span class="verb-kind">Action · POST · stateful</span>
+          <h3 style="margin-top:10px;">A counter that remembers</h3>
+          <p>An action that reads, increments, and persists a <code class="inline">count</code>
+            attribute on its object. Invoke <code class="inline">counters/42</code> and
+            <code class="inline">counters/99</code> — each keeps its own count, across restarts.</p>
+          <div class="cta" style="margin-top:16px;"><a class="btn primary" href="playground.html#counter">Open counter →</a></div>
+        </div>
+
+        <div class="card">
+          <span class="verb-kind" style="color:var(--err)">Sandbox · refused</span>
+          <h3 style="margin-top:10px;">Watch the limits bite</h3>
+          <p>Buttons that ask the sandbox to do the forbidden: allocate 100&nbsp;MiB
+            (<code class="inline">507</code>), spin forever (<code class="inline">429</code>), or burn
+            a shared sub-verb budget. Each is refused in real time, cleanly.</p>
+          <div class="cta" style="margin-top:16px;"><a class="btn ghost" href="playground.html">Open limits →</a></div>
+        </div>
+
+        <div class="card">
+          <span class="verb-kind">Composition</span>
+          <h3 style="margin-top:10px;">Verbs calling verbs</h3>
+          <p>The <code class="inline">summarize</code> action composes the
+            <code class="inline">wordCount</code> function under one shared budget and runs-as-caller
+            authority. Browse the example sources and the call-graph rules.</p>
+          <div class="cta" style="margin-top:16px;"><a class="btn ghost" href="../examples/">Browse examples →</a></div>
+        </div>
+      </div>
+
+      <h2 style="margin-top:46px;"><span class="num">↗</span>How a demo flows</h2>
+      <p class="section-lede">Every demo is the same four steps you can watch happen in the network tab:</p>
+      <pre><span class="c"># 1 · compile in the browser (AssemblyScript → wasm, no server toolchain)</span>
+<span class="c"># 2 · deploy the wasm</span>
+POST /v1/modules?verb=hello:greet&amp;kind=function&amp;lang=text/x-assemblyscript
+<span class="c"># 3 · the host validates imports (only `restact` allowed), stores, indexes</span>
+<span class="c"># 4 · invoke under the sandbox</span>
+GET  /v1/hello:greet            → 200  Hello, world!</pre>
+      <div class="cta" style="margin-top:18px;"><a class="btn primary" href="playground.html">Open the playground →</a></div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      in the repo&nbsp;→ <a href="why.html">why</a> ·
+      <a href="concepts.html">concepts</a> ·
+      <a href="../examples/">examples</a> ·
+      <a href="../spec/draft-byrd-restact-protocol-00.html">spec</a>
+      <br>license: provisionally Apache-2.0 OR MIT
+    </div>
+  </footer>
+</body>
+</html>

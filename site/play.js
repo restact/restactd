@@ -60,9 +60,10 @@ async function refresh() {
       const d = e.verb || {};
       return `<tr><td>${esc(e.route || d.name || "")}</td>` +
         `<td><span class="chip ${esc(d.kind)}">${esc(d.kind || "")}</span></td>` +
-        `<td>${esc(d.binding || "")}</td></tr>`;
+        `<td>${esc(d.binding || "")}</td>` +
+        `<td class="dim">${esc(srcLabel(d.sourceMediaType))}</td></tr>`;
     }).join("");
-    $("verbs").innerHTML = rows || `<tr><td colspan="3" class="dim">no verbs deployed yet</td></tr>`;
+    $("verbs").innerHTML = rows || `<tr><td colspan="4" class="dim">no verbs deployed yet</td></tr>`;
     setDot(true);
     $("conn").innerHTML = `<span class="ok">connected</span>`;
   } catch (e) {
@@ -71,20 +72,124 @@ async function refresh() {
   }
 }
 
-async function deploy() {
+// Short label for a source media type, for the discovery table.
+function srcLabel(mt) {
+  if (!mt) return "";
+  if (mt === "text/x-assemblyscript") return "AssemblyScript";
+  if (mt === "application/wasm") return "wasm";
+  return mt;
+}
+
+// ---- in-browser AssemblyScript compilation -----------------------------------
+
+let _ascPromise = null;
+// Lazily load the AssemblyScript compiler. web.js (in the page head) installed
+// an import map, so the bare specifier `assemblyscript/asc` resolves to the
+// bundled compiler; binaryen loads on demand. ~multi-MB, hence lazy + cached.
+function loadAsc() {
+  if (!_ascPromise) {
+    _ascPromise = import("assemblyscript/asc").then((m) => m.default || m);
+  }
+  return _ascPromise;
+}
+
+let _prelude = null;
+async function preludeSource() {
+  if (_prelude == null) {
+    const r = await fetch(base() + "/examples/act.ts");
+    _prelude = await r.text();
+  }
+  return _prelude;
+}
+
+// Compile an AssemblyScript snippet (which imports "./act") to a wasm module.
+// Returns a Uint8Array, or throws with the compiler diagnostics.
+async function compileAS(userSource, onStage) {
+  if (onStage) onStage("loading compiler…");
+  const asc = await loadAsc();
+  const prelude = await preludeSource();
+  const sources = { "input.ts": userSource, "act.ts": prelude };
+  let wasm = null;
+  if (onStage) onStage("compiling…");
+  const { error, stderr } = await asc.main(
+    // -O3, no-GC stub runtime, drop the `env.abort` import (only `restact` remains).
+    ["input.ts", "--outFile", "output.wasm", "-O3", "--runtime", "stub", "--use", "abort="],
+    {
+      readFile: (name) => {
+        let key = name.startsWith("./") ? name.slice(2) : name;
+        if (sources[key] != null) return sources[key];
+        if (sources[key + ".ts"] != null) return sources[key + ".ts"];
+        return null; // not ours → AS resolves its own stdlib internally
+      },
+      writeFile: (name, contents) => { if (name.endsWith(".wasm")) wasm = contents; },
+      listFiles: () => [],
+    }
+  );
+  if (error) {
+    const msg = (stderr && stderr.toString && stderr.toString()) || String(error);
+    throw new Error(msg);
+  }
+  if (!wasm) throw new Error("compiler produced no wasm output");
+  return wasm;
+}
+
+// Compile the editor's source in the browser, then deploy the wasm to the host.
+async function authorAndDeploy() {
   const out = $("d-out");
-  const file = $("d-file").files[0];
-  if (!file) { out.innerHTML = `<span class="bad">choose a .wasm file first</span>`; return; }
-  const route = encodeURIComponent($("d-route").value.trim());
+  const status = $("d-status");
+  const route = $("d-route").value.trim();
   const kind = $("d-kind").dataset.value;
-  const calls = $("d-calls").value.trim();
-  let q = `/v1/modules?verb=${route}&kind=${kind}`;
-  if (calls) q += `&calls=${encodeURIComponent(calls)}`;
-  out.textContent = "deploying…";
-  const bytes = await file.arrayBuffer();
-  const r = await api("POST", q, { headers: { "content-type": "application/wasm" }, body: bytes });
+  out.textContent = "";
+  const setStatus = (t) => { status.textContent = t; };
+  let wasm;
+  try {
+    wasm = await compileAS($("code").value, setStatus);
+  } catch (e) {
+    setStatus("");
+    out.innerHTML = `<span class="bad">compile failed</span>\n` + esc(String(e.message || e));
+    return;
+  }
+  setStatus(`deploying… (${wasm.byteLength.toLocaleString()} bytes of wasm)`);
+  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=text/x-assemblyscript`;
+  const r = await api("POST", q, {
+    headers: { "content-type": "application/wasm" },
+    body: wasm,
+  });
+  setStatus("");
   out.innerHTML = fmtResponse(r);
   if (r.status === 201) refresh();
+}
+
+// Programmatically set a custom dropdown's value (label + dataset + aria).
+function setSelect(id, value) {
+  const sel = $(id);
+  if (!sel) return;
+  const li = [...sel.querySelectorAll("li")].find((o) => o.dataset.value === value);
+  if (!li) return;
+  sel.dataset.value = value;
+  sel.querySelector(".select-label").textContent = li.textContent;
+  sel.querySelectorAll("li").forEach((o) => o.setAttribute("aria-selected", String(o === li)));
+}
+
+// Example presets: load the source into the editor and wire up route + invoke.
+const EXAMPLES = {
+  hello: { file: "hello.ts", route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
+  counter: { file: "counter.ts", route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
+};
+
+async function loadExample(name) {
+  const ex = EXAMPLES[name];
+  if (!ex) return;
+  $("code").value = "loading…";
+  const r = await fetch(base() + "/examples/" + ex.file);
+  $("code").value = await r.text();
+  $("d-route").value = ex.route;
+  setSelect("d-kind", ex.kind);
+  $("i-route").value = ex.invokeRoute;
+  setSelect("i-method", ex.method);
+  $("i-body").value = ex.body;
+  $("d-out").textContent = "";
+  $("d-status").textContent = "";
 }
 
 async function invoke() {
@@ -140,4 +245,13 @@ function initSelects() {
   document.addEventListener("click", () => allSelects.forEach((s) => s.classList.remove("open")));
 }
 
-window.addEventListener("DOMContentLoaded", () => { initSelects(); refresh(); });
+window.addEventListener("DOMContentLoaded", () => {
+  initSelects();
+  refresh();
+  // Prefill the editor (only on the playground page). A `#counter` / `#hello`
+  // hash (e.g. from the demos page) selects which example to load.
+  if ($("code")) {
+    const want = location.hash.replace(/^#/, "");
+    loadExample(EXAMPLES[want] ? want : "hello");
+  }
+});

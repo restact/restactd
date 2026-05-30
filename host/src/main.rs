@@ -146,8 +146,17 @@ async fn main() -> anyhow::Result<()> {
         // the API without CORS. Fixed filenames only — no path traversal.
         .route("/", get(|| site_asset("index.html", "text/html; charset=utf-8")))
         .route("/playground.html", get(|| site_asset("playground.html", "text/html; charset=utf-8")))
+        .route("/why.html", get(|| site_asset("why.html", "text/html; charset=utf-8")))
+        .route("/concepts.html", get(|| site_asset("concepts.html", "text/html; charset=utf-8")))
+        .route("/demos.html", get(|| site_asset("demos.html", "text/html; charset=utf-8")))
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
+        // The example verb sources, served as text so the in-browser compiler
+        // (and the editor's "load example") can fetch them — single source of
+        // truth with scripts/build-as-examples.sh and the host bootstrap.
+        .route("/examples/act.ts", get(|| site_asset("examples/act.ts", "text/plain; charset=utf-8")))
+        .route("/examples/hello.ts", get(|| site_asset("examples/hello.ts", "text/plain; charset=utf-8")))
+        .route("/examples/counter.ts", get(|| site_asset("examples/counter.ts", "text/plain; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST

@@ -9,6 +9,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
+  <!-- The AssemblyScript compiler runs in YOUR browser. web.js installs an
+       import map (assemblyscript/asc → the bundled compiler + binaryen); the
+       heavy bits load lazily on first compile. `process` is a Node-ism it expects. -->
+  <script>window.process = window.process || { env: {}, argv: [], platform: "browser" };</script>
+  <script src="https://cdn.jsdelivr.net/npm/assemblyscript@0.27.36/dist/web.js"></script>
 </head>
 <body>
   <nav>
@@ -16,6 +21,8 @@
       <a class="brand" href="index.html">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
       <a href="index.html">home</a>
+      <a href="why.html">why</a>
+      <a href="concepts.html">concepts</a>
       <a href="../spec/draft-byrd-restact-protocol-00.html">spec</a>
     </div>
   </nav>
@@ -24,8 +31,9 @@
     <div class="pg-head reveal">
       <div class="eyebrow">live console</div>
       <h1>Playground</h1>
-      <p class="lede">Upload a verb, invoke it, and watch the sandbox enforce its limits — live,
-        against the running host. Served same-origin, so it talks to the API with no CORS.</p>
+      <p class="lede">Write a verb in AssemblyScript, compile it <em>in your browser</em>, deploy it to
+        the running host, and invoke it — watching the sandbox enforce its limits in real time. Served
+        same-origin, so it talks to the API with no CORS.</p>
     </div>
 
     <div class="panel reveal d1" data-n="01 · server">
@@ -41,16 +49,21 @@
       <h2>Discovery</h2>
       <p class="hint"><code>GET /.well-known/restact</code> — advertised features and deployed verbs.</p>
       <div id="service" class="hint"></div>
-      <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th></tr></thead>
+      <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th><th>source</th></tr></thead>
         <tbody id="verbs"></tbody></table>
     </div>
 
-    <div class="panel reveal d3" data-n="03 · deploy">
-      <h2>Deploy a verb</h2>
-      <p class="hint">Upload a <code>wasm32-wasip2</code> component (e.g.
-        <code>examples/word-count/…/word_count.wasm</code>).</p>
+    <div class="panel reveal d3" data-n="03 · author">
+      <h2>Write a verb</h2>
+      <p class="hint">Edit the AssemblyScript below and hit <b>Compile &amp; Deploy</b>. Your snippet plus
+        the <a href="examples/act.ts" target="_blank"><code>act</code></a> prelude compile to a
+        <code>wasm</code> module in the browser, then upload to the host.</p>
+      <div class="quick" style="margin-bottom:14px;">
+        <button class="btn ghost" onclick="loadExample('hello')">↻ Hello (function)</button>
+        <button class="btn ghost" onclick="loadExample('counter')">↻ Counter (action)</button>
+      </div>
       <div class="row">
-        <div><label>route</label><input type="text" id="d-route" value="docs:wordCount"></div>
+        <div><label>route</label><input type="text" id="d-route" value="hello:greet"></div>
         <div class="narrow"><label>kind</label>
           <div class="select" id="d-kind" data-value="function">
             <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
@@ -63,11 +76,13 @@
             </ul>
           </div>
         </div>
-        <div><label>calls (comma)</label><input type="text" id="d-calls" placeholder="(none)"></div>
       </div>
-      <label>component (.wasm)</label>
-      <input type="file" id="d-file" accept=".wasm,application/wasm">
-      <div class="row" style="margin-top:14px;"><button class="btn primary narrow" onclick="deploy()">Deploy</button></div>
+      <label>source (AssemblyScript)</label>
+      <textarea id="code" class="code" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      <div class="row" style="margin-top:14px;">
+        <button class="btn primary narrow" onclick="authorAndDeploy()">Compile &amp; Deploy</button>
+        <span id="d-status" class="hint" style="margin:0;align-self:center;flex:1;"></span>
+      </div>
       <div id="d-out" class="out"></div>
     </div>
 
@@ -77,21 +92,21 @@
         is empty); a <code>POST</code> invokes an action with the body below.</p>
       <div class="row">
         <div class="narrow"><label>method</label>
-          <div class="select" id="i-method" data-value="POST">
+          <div class="select" id="i-method" data-value="GET">
             <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
-              <span class="select-label">POST</span>
+              <span class="select-label">GET</span>
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <ul class="select-menu" role="listbox">
-              <li role="option" data-value="POST" aria-selected="true">POST</li>
-              <li role="option" data-value="GET" aria-selected="false">GET</li>
+              <li role="option" data-value="GET" aria-selected="true">GET</li>
+              <li role="option" data-value="POST" aria-selected="false">POST</li>
             </ul>
           </div>
         </div>
-        <div><label>route</label><input type="text" id="i-route" value="demo:run"></div>
+        <div><label>route</label><input type="text" id="i-route" value="hello:greet"></div>
       </div>
       <label>body (action input)</label>
-      <textarea id="i-body">echo hello from a verb</textarea>
+      <textarea id="i-body">Ada</textarea>
       <div class="row" style="margin-top:14px;"><button class="btn primary narrow" onclick="invoke()">Invoke</button></div>
       <div id="i-out" class="out"></div>
     </div>
