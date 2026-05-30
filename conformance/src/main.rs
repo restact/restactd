@@ -135,6 +135,7 @@ fn setup(c: &Client) {
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
+    deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
     // A declared call chain c0→c1→…→c8 to exceed the composition depth bound.
     for i in 0..9 {
         let q = if i < 8 {
@@ -426,6 +427,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             cmd = format!("call conf:c{i} {cmd}");
         }
         let r = c.send("POST", "/v1/conf:c0", &[], Some(cmd.as_bytes()))?;
+        status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
+    });
+    r.run("OPT/COMP-06", "§Composition", Optional("composition"), |c| {
+        // Exceed the per-invocation fan-out bound (rule 4).
+        let r = c.send("POST", "/v1/conf:fan", &[], Some(b"fanout conf:other 40"))?;
         status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
     });
 

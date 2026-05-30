@@ -10,9 +10,11 @@
 //!   loop                -> busy-loop forever               (epoch deadline test)
 //!   grow  <MiB>         -> allocate <MiB> MiB              (memory-limiter test)
 //!   call  <verb> <text> -> compose.invoke(verb, text)      (composition test)
+//!   fanout <verb> <n>   -> compose.invoke(verb) n times    (fan-out bound test)
 //!
 //! `call`-ing your own route exercises cycle detection; `call`-ing a partner
-//! route exercises depth / shared-budget propagation.
+//! route exercises depth / shared-budget propagation; `fanout` exceeds the
+//! per-invocation fan-out bound.
 #[allow(warnings)]
 mod bindings;
 
@@ -73,6 +75,21 @@ impl Guest for Component {
                 let mut prefixed = format!("via {verb}: ").into_bytes();
                 prefixed.extend_from_slice(&out);
                 Ok(prefixed)
+            }
+            "fanout" => {
+                let (verb, n) = match rest.split_once(char::is_whitespace) {
+                    Some((v, n)) => (v, n.trim().parse::<u32>().unwrap_or(1)),
+                    None => (rest, 1),
+                };
+                if verb.is_empty() {
+                    return Err(err("invalid-input", "fanout requires a verb id"));
+                }
+                // The host bounds per-invocation fan-out; the call past the cap
+                // returns an error, which `?` propagates to the caller.
+                for _ in 0..n {
+                    compose::invoke(verb, b"echo x")?;
+                }
+                Ok(format!("fanned out {n}").into_bytes())
             }
             "" => Err(err("invalid-input", "empty input; expected a command word")),
             other => Err(err("unknown-command", format!("unknown command: {other}"))),
