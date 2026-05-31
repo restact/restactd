@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT — concepts</title>
+  <title>REST/ACT · concepts</title>
   <meta name="description" content="The REST/ACT model: objects, verbs, functions vs actions, addressing and resolution, capabilities, composition, and the two execution forms.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -14,13 +14,18 @@
 <body>
   <nav>
     <div class="wrap">
-      <a class="brand" href="index.html">REST<b>/</b>ACT</a>
+      <a class="brand" href="/">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
-      <a href="index.html">home</a>
-      <a href="why.html">why</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="demos.html">demos</a>
-      <a href="playground.html">playground →</a>
+      <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
+      <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
+      <div class="nav-links">
+        <a href="/why.html">why</a>
+        <a href="/concepts.html">concepts</a>
+        <a href="/use-cases.html">use cases</a>
+        <a href="/history.html">history</a>
+        <a href="/demos.html">demos</a>
+        <a href="/playground.html">playground →</a>
+      </div>
     </div>
   </nav>
 
@@ -29,7 +34,7 @@
       <div class="eyebrow reveal">Concepts</div>
       <h1 class="reveal d1">The model<br>in six ideas.</h1>
       <p class="lede reveal d2">REST/ACT adds one thing to REST: resources can expose
-        <em>verbs</em> — sandboxed functions and actions you invoke over HTTP. Everything else is
+        <em>verbs</em>, sandboxed functions and actions you invoke over HTTP. Everything else is
         addressing, taxonomy, and confinement around that idea.</p>
     </div>
   </header>
@@ -38,7 +43,7 @@
     <div class="wrap">
       <h2><span class="num">01</span>Objects, verbs, properties</h2>
       <p class="section-lede">A REST/ACT service is a tree of <strong>objects</strong> (resources). An
-        object can carry <strong>verbs</strong> — units of behavior — and each verb has
+        object can carry <strong>verbs</strong>, units of behavior, and each verb has
         <strong>properties</strong> you manage like sub-resources:
         <code class="inline">code</code> (the wasm), <code class="inline">policy</code> (who may
         invoke it), and <code class="inline">meta</code> (its descriptor).</p>
@@ -79,7 +84,7 @@ PUT  /v1/counters/42:increment/policy <span class="c"># who may execute it</span
       <p class="section-lede">A verb is named after a <code class="inline">:</code> separator
         (AIP-136 style): <code class="inline">object/path:verbName</code>. Define a verb on a wildcard
         path and it binds to every matching entity; invoking it resolves by walking <em>up</em> the
-        hierarchy — target object, then ancestors, then the root — first definition wins.</p>
+        hierarchy, target object, then ancestors, then the root, first definition wins.</p>
       <pre><span class="c"># defined once, on the entity pattern:</span>
 counters/<span class="p">{id}</span>:increment
 
@@ -95,7 +100,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
       <h2><span class="num">04</span>Capabilities: deny by default</h2>
       <p class="section-lede">A verb is a WebAssembly module whose interface declares exactly which
         host capabilities it may touch. The host links <em>only</em> those. Import something outside
-        the allow-list — a socket, the filesystem — and you're refused at the door with a
+        the allow-list, a socket, the filesystem, and you're refused at the door with a
         <code class="inline">403</code>, before the code ever runs.</p>
       <div class="grid">
         <div class="card">
@@ -115,7 +120,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
         </div>
         <div class="card">
           <h3>Interfaces</h3>
-          <p>Reach only what you declared. Undeclared authority isn't sandboxed — it's
+          <p>Reach only what you declared. Undeclared authority isn't sandboxed; it's
             <em>absent</em>.</p>
         </div>
       </div>
@@ -128,7 +133,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
       <p class="section-lede">A verb may invoke another, building behavior from parts. But composition
         is bounded and confined: one shared compute budget across the whole call tree, a declared call
         graph (undeclared edges are refused), cycle/depth/fan-out limits, and
-        <strong>runs-as-caller</strong> — the callee executes with the original caller's authority,
+        <strong>runs-as-caller</strong>, the callee executes with the original caller's authority,
         intersected with its own. Authority only ever narrows as you go deeper.</p>
     </div>
   </section>
@@ -137,7 +142,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
     <div class="wrap">
       <h2><span class="num">06</span>Two execution forms, one contract</h2>
       <p class="section-lede">The native verb form is a <strong>WebAssembly component</strong>
-        (wasip2) implementing the frozen <code class="inline">rest-act:plugin</code> world — that's
+        (wasip2) implementing the frozen <code class="inline">rest-act:plugin</code> world: that's
         what <code class="inline">cargo-component</code> guests produce, and it's composition-capable.
         For lightweight, browser-authored verbs, the host also runs a plain
         <strong>core module</strong> against a tiny byte ABI in the <code class="inline">restact</code>
@@ -148,12 +153,12 @@ set_error(code,msg) · log(level,msg)
 attr_len(name) · attr_read(name,ptr) · attr_set(name,value)   <span class="c"># object state</span></pre>
       <p class="section-lede" style="margin-top:6px;">In the <a href="playground.html">playground</a>,
         the AssemblyScript you write is compiled to that core form <em>in your browser</em> and
-        deployed — no toolchain on the server.</p>
+        deployed, no toolchain on the server.</p>
       <p class="section-lede" style="margin-top:6px;">The object state those <code class="inline">attr</code>
         calls touch is per-object and private by default. An optional <strong>data-property
         declaration</strong> can mark a property <code class="inline">shared</code> (one value across
-        all instances — a deliberate global), <code class="inline">final</code> (write-once), or
-        access-controlled per field — so shared or sensitive state is opt-in, never accidental
+        all instances, a deliberate global), <code class="inline">final</code> (write-once), or
+        access-controlled per field, so shared or sensitive state is opt-in, never accidental
         (<a href="uses/code-on-view.html">example</a>).</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="playground.html">Try it →</a>

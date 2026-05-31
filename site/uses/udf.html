@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT — user-defined functions</title>
-  <meta name="description" content="Let SaaS customers upload transforms, validators, and computed fields that run beside their own records — isolated per tenant, versioned, hot-swappable.">
+  <title>REST/ACT · user-defined functions</title>
+  <meta name="description" content="Let SaaS customers upload transforms, validators, and computed fields that run beside their own records, isolated per tenant, versioned, hot-swappable.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%23f59e42' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,9 +16,16 @@
     <div class="wrap">
       <a class="brand" href="/">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
-      <a href="/use-cases.html">use cases</a>
-      <a href="/concepts.html">concepts</a>
-      <a href="/playground.html">playground →</a>
+      <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
+      <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
+      <div class="nav-links">
+        <a href="/why.html">why</a>
+        <a href="/concepts.html">concepts</a>
+        <a href="/use-cases.html">use cases</a>
+        <a href="/history.html">history</a>
+        <a href="/demos.html">demos</a>
+        <a href="/playground.html">playground →</a>
+      </div>
     </div>
   </nav>
 
@@ -28,7 +35,7 @@
       <h1 class="reveal d1">Customer logic,<br>beside their data.</h1>
       <p class="lede reveal d2">The feature customers always ask for: "can it just run <em>my</em>
         rule?" REST/ACT lets them upload a transform, a validator, or a computed field that runs next to
-        their records — <strong style="color:var(--act)">isolated per tenant</strong>, versioned, and
+        their records, <strong style="color:var(--act)">isolated per tenant</strong>, versioned, and
         swapped without a deploy of yours.</p>
       <div class="cta reveal d3"><a class="btn ghost" href="/use-cases.html">← all use cases</a></div>
     </div>
@@ -41,7 +48,7 @@
         "custom fields" feature, and each one reinvents a little sandbox. REST/ACT gives you the sandbox
         as a primitive: a verb bound to <code class="inline">customers/{id}</code> resolves for every
         customer object, and each object carries its <em>own</em> state. A tenant's verb reads and
-        writes attributes on that object and nothing else — cross-tenant isolation is the addressing
+        writes attributes on that object and nothing else; cross-tenant isolation is the addressing
         model, not a code review.</p>
     </div>
   </section>
@@ -71,7 +78,7 @@ export function act_invoke(): void {
     <div class="wrap">
       <h2><span class="num">03</span>Over HTTP</h2>
       <p class="section-lede">One definition, deployed on the entity pattern, resolves for every
-        customer — and each keeps independent, durable state:</p>
+        customer, and each keeps independent, durable state:</p>
       <pre><span class="c"># deploy once, on the {id} pattern</span>
 POST /v1/modules?verb=customers/{id}:recordOrder&amp;kind=action&amp;lang=text/x-assemblyscript
 
@@ -98,12 +105,12 @@ POST /v1/customers/99:recordOrder   1000   <span class="p">→</span> {"orders":
         </div>
         <div class="card">
           <h3>Versioned code</h3>
-          <p>The <code class="inline">code</code> property is content-addressed and ETag'd —
+          <p>The <code class="inline">code</code> property is content-addressed and ETag'd:
             <code class="inline">PUT</code> a new version, conditionally, with no downtime.</p>
         </div>
         <div class="card">
           <h3>Owner policy</h3>
-          <p>The verb's <code class="inline">policy</code> decides who may execute or edit it — the
+          <p>The verb's <code class="inline">policy</code> decides who may execute or edit it, the
             tenant owns theirs (the MOO authorization subset).</p>
         </div>
       </div>

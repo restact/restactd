@@ -151,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/concepts.html", get(|| site_asset("concepts.html", "text/html; charset=utf-8")))
         .route("/demos.html", get(|| site_asset("demos.html", "text/html; charset=utf-8")))
         .route("/use-cases.html", get(|| site_asset("use-cases.html", "text/html; charset=utf-8")))
+        .route("/history.html", get(|| site_asset("history.html", "text/html; charset=utf-8")))
         // Use-case detail pages live under site/uses/<name>.html — one handler,
         // name validated to a bare *.html filename (no traversal).
         .route("/uses/{name}", get(use_case_page))

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT — code-on-view profiles</title>
-  <meta name="description" content="A profile that runs its owner's code when someone views it — a live status, a visit counter, a tiny game — with thousands of untrusted authors safely confined.">
+  <title>REST/ACT · code-on-view profiles</title>
+  <meta name="description" content="A profile that runs its owner's code when someone views it, a live status, a visit counter, a tiny game, with thousands of untrusted authors safely confined.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,9 +16,16 @@
     <div class="wrap">
       <a class="brand" href="/">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
-      <a href="/use-cases.html">use cases</a>
-      <a href="/concepts.html">concepts</a>
-      <a href="/playground.html">playground →</a>
+      <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
+      <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
+      <div class="nav-links">
+        <a href="/why.html">why</a>
+        <a href="/concepts.html">concepts</a>
+        <a href="/use-cases.html">use cases</a>
+        <a href="/history.html">history</a>
+        <a href="/demos.html">demos</a>
+        <a href="/playground.html">playground →</a>
+      </div>
     </div>
   </nav>
 
@@ -27,7 +34,7 @@
       <div class="eyebrow reveal">Use case · Fun</div>
       <h1 class="reveal d1">Your page<br>runs your code.</h1>
       <p class="lede reveal d2">The old web let you put a hit counter on your homepage. Imagine that,
-        but the counter — and the bio, and the little game — is <em>a program you wrote</em> that runs
+        but the counter (and the bio, and the little game) is <em>a program you wrote</em> that runs
         when someone visits. Thousands of authors, none trusted, <strong style="color:var(--fn)">all
         safely confined to their own object</strong>.</p>
       <div class="cta reveal d3"><a class="btn ghost" href="/use-cases.html">← all use cases</a></div>
@@ -38,7 +45,7 @@
     <div class="wrap">
       <h2><span class="num">01</span>The idea</h2>
       <p class="section-lede">"Run a stranger's code when another stranger loads a page" is about the
-        most hostile environment there is — it's why user scripting died on the social web. REST/ACT
+        most hostile environment there is; it's why user scripting died on the social web. REST/ACT
         makes it tractable: a profile's verb reaches only its own object's state, has no network or
         host access, and runs under a tight budget, so a malicious profile can't attack the viewer, the
         host, or anybody else's page. The worst it can do is be boring.</p>
@@ -51,7 +58,7 @@
       <p class="section-lede">The owner's verb runs on each view: bump the visit count and return their
         chosen greeting. It's their code, on their object:</p>
       <pre><span class="c">// Runs when someone views the profile: bump the visit counter and</span>
-<span class="c">// return the owner's greeting. Confined to THIS object's state —</span>
+<span class="c">// return the owner's greeting. Confined to THIS object's state:</span>
 <span class="c">// no host access, no reach into the viewer or other profiles.</span>
 import { reply, attr, setAttr } from "./act";
 
@@ -59,7 +66,7 @@ export function act_invoke(): void {
   const views = I32.parseInt(attr("views") || "0") + 1;
   setAttr("views", views.toString());
   const who = attr("displayName") || "a netizen";
-  reply("👋 " + who + " — you're visitor #" + views.toString());
+  reply("👋 " + who + ", you're visitor #" + views.toString());
 }</pre>
     </div>
   </section>
@@ -73,8 +80,8 @@ export function act_invoke(): void {
 POST /v1/modules?verb=profiles/{id}:view&amp;kind=action&amp;lang=text/x-assemblyscript
 
 <span class="c"># someone views ada's profile</span>
-POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen — you're visitor #1
-POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen — you're visitor #2
+POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen, you're visitor #1
+POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen, you're visitor #2
 
 <span class="c"># a different profile runs entirely different code, with its own state</span>
 POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's views...</pre>
@@ -83,10 +90,10 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
 
   <section>
     <div class="wrap">
-      <h2><span class="num">04</span>A counter that's global — on purpose</h2>
+      <h2><span class="num">04</span>A counter that's global, on purpose</h2>
       <p class="section-lede">Per-profile views are the safe default: each
         <code class="inline">profiles/{id}</code> keeps its <em>own</em> <code class="inline">views</code>,
-        so one profile can't touch another's state. But sometimes you want the opposite — a single
+        so one profile can't touch another's state. But sometimes you want the opposite, a single
         site-wide hit counter that every visitor, on every page, increments together. Allowing that by
         accident would be dangerous, so REST/ACT makes you <strong style="color:var(--fn)">declare
         it</strong>: a data property marked <code class="inline">shared</code> stores one value on the
@@ -95,14 +102,14 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
 PUT /v1/pages/{id}:hit/props
     [{ "name": "count", "scope": "shared" }]
 
-<span class="c"># now ONE counter, no matter which page — or who — hits it</span>
+<span class="c"># now ONE counter, no matter which page, or who, hits it</span>
 POST /v1/pages/home:hit   <span class="p">→</span> {"count":1}
 POST /v1/pages/about:hit  <span class="p">→</span> {"count":2}   <span class="c"># the same counter</span>
 POST /v1/pages/home:hit   <span class="p">→</span> {"count":3}</pre>
       <p class="section-lede">The same declaration carries the other guards. <code class="inline">"final": true</code>
-        makes a value write-once — a <code class="inline">createdAt</code> you can set but never change
+        makes a value write-once, a <code class="inline">createdAt</code> you can set but never change
         (a second write → <code class="inline">409</code>). An <code class="inline">"acl"</code> restricts
-        who may read or write each field — <code class="inline">{ "write": ["role:admin"] }</code> for a
+        who may read or write each field, <code class="inline">{ "write": ["role:admin"] }</code> for a
         counter only an admin may reset. Anything you <em>don't</em> declare stays per-instance and
         owner-written, exactly as before.</p>
     </div>
@@ -115,11 +122,11 @@ POST /v1/pages/home:hit   <span class="p">→</span> {"count":3}</pre>
         <div class="card">
           <h3>Code-on-view</h3>
           <p>The page's behavior <em>is</em> a verb invocation. The platform never ships the author's
-            code to the viewer's browser — it runs server-side, sandboxed.</p>
+            code to the viewer's browser; it runs server-side, sandboxed.</p>
         </div>
         <div class="card">
           <h3>Hostile-by-default</h3>
-          <p>No network, no filesystem, a hard budget. The threat model — untrusted authors at scale —
+          <p>No network, no filesystem, a hard budget. The threat model, untrusted authors at scale,
             is the design's starting assumption.</p>
         </div>
         <div class="card">

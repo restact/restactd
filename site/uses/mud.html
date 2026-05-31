@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT — a modern MUD/MOO</title>
-  <meta name="description" content="A shared world where players author verbs on rooms, items, and NPCs — mapping directly onto the spec's MOO authorization profile.">
+  <title>REST/ACT · a modern MUD/MOO</title>
+  <meta name="description" content="A shared world where players author verbs on rooms, items, and NPCs, mapping directly onto the spec's MOO authorization profile.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,9 +16,16 @@
     <div class="wrap">
       <a class="brand" href="/">REST<b>/</b>ACT</a>
       <span class="spacer"></span>
-      <a href="/use-cases.html">use cases</a>
-      <a href="/concepts.html">concepts</a>
-      <a href="/playground.html">playground →</a>
+      <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
+      <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
+      <div class="nav-links">
+        <a href="/why.html">why</a>
+        <a href="/concepts.html">concepts</a>
+        <a href="/use-cases.html">use cases</a>
+        <a href="/history.html">history</a>
+        <a href="/demos.html">demos</a>
+        <a href="/playground.html">playground →</a>
+      </div>
     </div>
   </nav>
 
@@ -26,8 +33,8 @@
     <div class="wrap">
       <div class="eyebrow reveal">Use case · Fun</div>
       <h1 class="reveal d1">A world the players<br>can program.</h1>
-      <p class="lede reveal d2">The MOO — a text world where players write the behavior of rooms,
-        items, and characters — was decades ahead of its security model. REST/ACT is, almost by
+      <p class="lede reveal d2">The MOO, a text world where players write the behavior of rooms,
+        items, and characters, was decades ahead of its security model. REST/ACT is, almost by
         accident, the runtime it always wanted: objects with verbs, <strong style="color:var(--fn)">runs-as-caller
         authority, and confinement by default</strong>. The spec even names a MOO authorization profile.</p>
       <div class="cta reveal d3"><a class="btn ghost" href="/use-cases.html">← all use cases</a></div>
@@ -39,7 +46,7 @@
       <h2><span class="num">01</span>The idea</h2>
       <p class="section-lede">In a MOO, the world <em>is</em> code: a room knows how to describe itself,
         a sword knows what happens when you wield it, and players extend all of it live. That's exactly
-        the REST/ACT object model — objects carrying verbs and state — with the one thing classic MOOs
+        the REST/ACT object model, objects carrying verbs and state, with the one thing classic MOOs
         lacked: a principled answer to "what is a player's verb allowed to do?" Here it's runs-as-caller
         (a verb acts with the player's authority, never more) plus deny-by-default capabilities, which
         is precisely the spec's MOO authorization profile.</p>
@@ -53,7 +60,7 @@
         attributes other verbs have set:</p>
       <pre><span class="c">// A verb on a world object, MOO-style: describe this room. Players</span>
 <span class="c">// author verbs on their own objects; runs-as-caller means a verb</span>
-<span class="c">// acts with the looking player's authority — never more.</span>
+<span class="c">// acts with the looking player's authority, never more.</span>
 import { reply, attr } from "./act";
 
 export function act_invoke(): void {
@@ -69,7 +76,7 @@ export function act_invoke(): void {
       <h2><span class="num">03</span>Over HTTP</h2>
       <p class="section-lede">Rooms are objects; <code class="inline">look</code> is a verb on them.
         A builder verb sets the room's attributes; players invoke <code class="inline">look</code> to
-        explore. Verbs compose — a room's verb can call an item's verb under one budget:</p>
+        explore. Verbs compose, a room's verb can call an item's verb under one budget:</p>
       <pre><span class="c"># define `look` once for every room</span>
 POST /v1/modules?verb=rooms/{id}:look&amp;kind=function&amp;lang=text/x-assemblyscript
 
@@ -89,7 +96,7 @@ POST /v1/rooms/tavern:enter   <span class="c"># may call items/torch:ignite unde
       <div class="grid">
         <div class="card">
           <h3>MOO profile</h3>
-          <p>The draft defines a MOO authorization profile — owner-write, public-execute objects with
+          <p>The draft defines a MOO authorization profile, owner-write, public-execute objects with
             player-authored verbs. This is that, on HTTP.</p>
         </div>
         <div class="card">
@@ -100,7 +107,7 @@ POST /v1/rooms/tavern:enter   <span class="c"># may call items/torch:ignite unde
         <div class="card">
           <h3>Composition</h3>
           <p>A verb calls another (room → item → NPC) under one shared budget, a declared call graph,
-            and cycle/depth limits — no runaway worlds.</p>
+            and cycle/depth limits, no runaway worlds.</p>
         </div>
         <div class="card">
           <h3>Runs-as-caller</h3>
@@ -116,7 +123,7 @@ POST /v1/rooms/tavern:enter   <span class="c"># may call items/torch:ignite unde
       <h2><span class="num">→</span>Try it</h2>
       <p class="section-lede">Open the playground, deploy <code class="inline">rooms/{id}:look</code>
         as a <code class="inline">function</code>, and read a room. (To see attributes populated, pair
-        it with a <code class="inline">set</code> action — the counter demo shows the pattern.)</p>
+        it with a <code class="inline">set</code> action, the counter demo shows the pattern.)</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="/playground.html">Open the playground →</a>
         <a class="btn ghost" href="/use-cases.html">← back to all use cases</a>
