@@ -67,7 +67,7 @@ per-instance and private. Cross-tenant process isolation
 ([ADR-0019](spec/decisions/0019-process-isolation-backend.md), `RESTACT_ISOLATION=process`) was
 pulled forward; remaining deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md). See
 [`spec/concepts.md`](spec/concepts.md) for the conceptual model and [`spec/decisions/`](spec/decisions/)
-for the design decisions (ADRs 0001–0020).
+for the design decisions (ADRs 0001–0022).
 
 ## Getting started
 
@@ -76,6 +76,18 @@ for the design decisions (ADRs 0001–0020).
 cargo run -p restact-host       # start the reference host on :8080
 curl localhost:8080/healthz
 ```
+
+> ⚠️ **Security: the default configuration is OPEN (no access control).** With no
+> `RESTACT_JWT_SECRET` set, the host runs **anonymous-only**: every request is the
+> `anonymous` principal, every anonymously-uploaded verb is owned by `anonymous`,
+> and any caller is therefore its owner — so anyone can upload, **replace the code
+> of, re-policy, or delete any verb** via the management plane (`PUT/DELETE
+> :verb/code|policy|props`). This is intentional for the local spike/demo, which
+> binds `127.0.0.1` only (override with `RESTACT_BIND`). **Do not expose a host beyond
+> localhost without setting `RESTACT_JWT_SECRET`** (enables HS256 bearer auth + the MOO
+> owner/public policy), and consider `RESTACT_ISOLATION=process`, `RESTACT_QUOTA_FUEL`/
+> `_CALLS` (per-tenant caps, enforced on both backends), and the request/worker timeouts
+> (`RESTACT_REQUEST_TIMEOUT_MS`, `RESTACT_MAX_INFLIGHT`, `RESTACT_WORKER_TIMEOUT_MS`).
 
 ## Key design choices
 

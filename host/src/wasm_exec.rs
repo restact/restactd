@@ -34,8 +34,9 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::{Action, Policy, PropScope, PropertyDef, Visibility};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbCode, VerbInfo};
+use crate::registry::{DeployedVerb, Registry, VerbForm, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
+use crate::sync::LockExt;
 
 /// The attenuable capability set for an invocation (Milestone E-3). `host`
 /// (logging) is always present; `compose` is the gated capability. The
@@ -81,6 +82,14 @@ use rest_act::plugin::types::LogLevel;
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginComposePre<HostState>>;
 
+/// A freshly compiled verb artifact. Internal to the deploy/validation path; the
+/// registry stores only the [`VerbForm`] and the runnable artifact is compiled
+/// lazily and cached by content hash (PERF-C2).
+enum VerbCode {
+    Component(Component),
+    Module(Module),
+}
+
 /// Shared execution context: the engine, the linker (built once), the cache of
 /// per-component `InstancePre`s (keyed by content hash), and the registry. Cheap
 /// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
@@ -92,6 +101,8 @@ struct ExecCtx {
     /// Core (non-component) linker for `restact`-ABI modules.
     core_linker: Arc<wasmtime::Linker<CoreState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// Lazily-compiled core (`restact`-ABI) modules, keyed by content hash.
+    module_cache: Arc<Mutex<HashMap<String, Module>>>,
     registry: Arc<Registry>,
     /// The durable store — reached on the hot path for per-object attribute state.
     store: Arc<dyn VerbStore>,
@@ -105,34 +116,60 @@ impl ExecCtx {
     /// Get-or-create the lock guarding a storage key.
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.locks
-            .lock()
-            .unwrap()
+            .lock_safe()
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
-    /// The cached pre-instantiation for a deployed COMPONENT verb, building and
-    /// caching it on first use (keyed by the component's content hash, so
-    /// identical components share one `InstancePre`).
+    /// Fetch a verb's wasm bytes from the content-addressed store by hash.
+    fn load_blob(&self, sha256: &str) -> std::result::Result<Vec<u8>, InvokeError> {
+        match self.store.get_blob(sha256) {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
+        }
+    }
+
+    /// The cached pre-instantiation for a deployed COMPONENT verb. Compiles the
+    /// component from its stored bytes on first use (lazy; PERF-C2) and caches
+    /// the `InstancePre` by content hash, so identical components share one and
+    /// the hot path only instantiates.
     fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
-        let component = match &dv.code {
-            VerbCode::Component(c) => c,
-            VerbCode::Module(_) => {
-                return Err(InvokeError::Trap("verb_pre called on a core module".into()))
-            }
-        };
-        let mut cache = self.pre_cache.lock().unwrap();
+        if dv.form != VerbForm::Component {
+            return Err(InvokeError::Trap("verb_pre called on a core module".into()));
+        }
+        let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(&dv.sha256) {
             return Ok(p.clone());
         }
+        let bytes = self.load_blob(&dv.sha256)?;
+        let component = Component::from_binary(&self.engine, &bytes)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let ip = self
             .linker
-            .instantiate_pre(component)
+            .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let pre = Arc::new(PluginComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
         cache.insert(dv.sha256.clone(), pre.clone());
         Ok(pre)
+    }
+
+    /// The compiled core (`restact`-ABI) MODULE for a deployed verb. Compiles
+    /// from stored bytes on first use (lazy; PERF-C2) and caches by content hash.
+    fn module_for(&self, dv: &DeployedVerb) -> std::result::Result<Module, InvokeError> {
+        if dv.form != VerbForm::Module {
+            return Err(InvokeError::Trap("module_for called on a component".into()));
+        }
+        let mut cache = self.module_cache.lock_safe();
+        if let Some(m) = cache.get(&dv.sha256) {
+            return Ok(m.clone());
+        }
+        let bytes = self.load_blob(&dv.sha256)?;
+        let module = Module::from_binary(&self.engine, &bytes)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        cache.insert(dv.sha256.clone(), module.clone());
+        Ok(module)
     }
 }
 
@@ -634,6 +671,36 @@ fn caller_memory<T>(caller: &mut Caller<'_, T>) -> Option<Memory> {
     }
 }
 
+/// Hard ceiling on a single host-side ABI buffer, as defence in depth on top of
+/// the per-instance memory clamp below.
+const MAX_ABI_BYTES: usize = 64 * 1024 * 1024;
+
+/// Read a guest `(ptr, len)` region into an owned host buffer.
+///
+/// The length comes from untrusted guest code, so we MUST clamp the host-side
+/// allocation: the wasm `ResourceLimiter` only governs the guest's own linear
+/// memory, not these host `Vec`s, so `vec![0u8; len]` with a guest-chosen `len`
+/// (e.g. `i32::MAX`) is an unbounded host allocation / OOM-DoS. Clamp to the
+/// guest's actual memory size (it can't legitimately hand us more bytes than it
+/// holds) and again to a fixed ceiling. A bad pointer/range still yields an
+/// empty buffer rather than a host fault.
+fn read_guest_bytes<T>(caller: &Caller<'_, T>, mem: &Memory, ptr: i32, len: i32) -> Vec<u8> {
+    let cap = clamp_abi_len(len, mem.data_size(caller));
+    let mut buf = vec![0u8; cap];
+    if mem.read(caller, ptr as usize, &mut buf).is_err() {
+        buf.clear();
+    }
+    buf
+}
+
+/// Clamp a guest-supplied ABI length to a safe HOST allocation size (SEC-C1):
+/// never more than the guest's own linear memory (`mem_size`) — it can't hand us
+/// more bytes than it holds — and never more than a fixed ceiling. A negative
+/// length clamps to 0. Pure for unit testing.
+fn clamp_abi_len(len: i32, mem_size: usize) -> usize {
+    (len.max(0) as usize).min(mem_size).min(MAX_ABI_BYTES)
+}
+
 /// Build the core linker once: the 8 `restact.*` host functions. Bounds-checked
 /// memory access; a bad pointer is a no-op rather than a host fault.
 fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
@@ -655,8 +722,7 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
             Some(m) => m,
             None => return,
         };
-        let mut buf = vec![0u8; len.max(0) as usize];
-        let _ = mem.read(&caller, ptr as usize, &mut buf);
+        let buf = read_guest_bytes(&caller, &mem, ptr, len);
         caller.data_mut().output = buf;
     })?;
     l.func_wrap(
@@ -667,10 +733,8 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
                 Some(m) => m,
                 None => return,
             };
-            let mut code = vec![0u8; cl.max(0) as usize];
-            let _ = mem.read(&caller, cp as usize, &mut code);
-            let mut msg = vec![0u8; ml.max(0) as usize];
-            let _ = mem.read(&caller, mp as usize, &mut msg);
+            let code = read_guest_bytes(&caller, &mem, cp, cl);
+            let msg = read_guest_bytes(&caller, &mem, mp, ml);
             caller.data_mut().error = Some((
                 String::from_utf8_lossy(&code).into_owned(),
                 String::from_utf8_lossy(&msg).into_owned(),
@@ -682,8 +746,7 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
             Some(m) => m,
             None => return,
         };
-        let mut buf = vec![0u8; len.max(0) as usize];
-        let _ = mem.read(&caller, ptr as usize, &mut buf);
+        let buf = read_guest_bytes(&caller, &mem, ptr, len);
         eprintln!("[guest {} log {level}] {}", caller.data().verb, String::from_utf8_lossy(&buf));
     })?;
     l.func_wrap("restact", "attr_len", |mut caller: Caller<'_, CoreState>, np: i32, nl: i32| -> i32 {
@@ -691,8 +754,7 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
             Some(m) => m,
             None => return -1,
         };
-        let mut name = vec![0u8; nl.max(0) as usize];
-        let _ = mem.read(&caller, np as usize, &mut name);
+        let name = read_guest_bytes(&caller, &mem, np, nl);
         let name = String::from_utf8_lossy(&name).into_owned();
         // Read ACL + scope routing live in get_attr; a read-denied or absent
         // property reports -1 (absent).
@@ -709,8 +771,7 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
                 Some(m) => m,
                 None => return,
             };
-            let mut name = vec![0u8; nl.max(0) as usize];
-            let _ = mem.read(&caller, np as usize, &mut name);
+            let name = read_guest_bytes(&caller, &mem, np, nl);
             let name = String::from_utf8_lossy(&name).into_owned();
             let val = caller.data().get_attr(&name).unwrap_or_default();
             let _ = mem.write(&mut caller, ptr as usize, val.as_bytes());
@@ -724,10 +785,8 @@ fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
                 Some(m) => m,
                 None => return,
             };
-            let mut name = vec![0u8; nl.max(0) as usize];
-            let _ = mem.read(&caller, np as usize, &mut name);
-            let mut val = vec![0u8; vl.max(0) as usize];
-            let _ = mem.read(&caller, vp as usize, &mut val);
+            let name = read_guest_bytes(&caller, &mem, np, nl);
+            let val = read_guest_bytes(&caller, &mem, vp, vl);
             // Write ACL, `final`, and scope routing live in set_attr; a refusal
             // records `deny` and aborts the invocation on return.
             caller.data_mut().set_attr(
@@ -773,7 +832,7 @@ fn run_core_module(
     }
     keys.sort();
     let lock_arcs: Vec<Arc<Mutex<()>>> = keys.iter().map(|k| ctx.lock_for(k)).collect();
-    let _held: Vec<_> = lock_arcs.iter().map(|a| a.lock().unwrap()).collect();
+    let _held: Vec<_> = lock_arcs.iter().map(|a| a.lock_safe()).collect();
 
     let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
     let shared_attrs = ctx.store.get_attrs(&shared_key).unwrap_or_default();
@@ -872,7 +931,7 @@ fn invoke_core(
 
     // Cycle + depth checks against the shared call stack.
     {
-        let stack = call_stack.lock().unwrap();
+        let stack = call_stack.lock_safe();
         if stack.iter().any(|v| v == route) {
             return Err(InvokeError::Composition(format!(
                 "cycle detected: '{route}' is already on the call stack"
@@ -886,19 +945,20 @@ fn invoke_core(
     }
 
     // Shared budget: this invocation may use at most what remains in the pool.
-    let remaining = pool.load(Ordering::Relaxed);
+    // Acquire so a concurrent debit (composed sub-invocation) is observed.
+    let remaining = pool.load(Ordering::Acquire);
     if remaining == 0 {
         return Err(InvokeError::BudgetExhausted);
     }
     let sub_fuel = remaining.min(dv.limits.fuel);
     let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
-    call_stack.lock().unwrap().push(route.to_string());
+    call_stack.lock_safe().push(route.to_string());
 
     // Run under the verb's execution form. Both honor the same Store-level
     // fuel/epoch/memory limits; each reports the fuel it consumed.
-    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match &dv.code {
-        VerbCode::Component(_) => match ctx.verb_pre(&dv) {
+    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match dv.form {
+        VerbForm::Component => match ctx.verb_pre(&dv) {
             Err(e) => (Err(e), 0),
             Ok(pre) => {
                 let state = HostState {
@@ -935,31 +995,37 @@ fn invoke_core(
                 }
             }
         },
-        VerbCode::Module(module) => {
-            let props: HashMap<String, PropertyDef> =
-                dv.data_properties.iter().map(|p| (p.name.clone(), p.clone())).collect();
-            run_core_module(
-                ctx,
-                module,
-                object_path,
-                &def_path,
-                input,
-                dv.limits.memory_bytes,
-                sub_fuel,
-                deadline,
-                route,
-                principal,
-                &dv.policy.owner,
-                props,
-            )
-        }
+        VerbForm::Module => match ctx.module_for(&dv) {
+            Err(e) => (Err(e), 0),
+            Ok(module) => {
+                let props: HashMap<String, PropertyDef> =
+                    dv.data_properties.iter().map(|p| (p.name.clone(), p.clone())).collect();
+                run_core_module(
+                    ctx,
+                    &module,
+                    object_path,
+                    &def_path,
+                    input,
+                    dv.limits.memory_bytes,
+                    sub_fuel,
+                    deadline,
+                    route,
+                    principal,
+                    &dv.policy.owner,
+                    props,
+                )
+            }
+        },
     };
 
-    // Debit the shared pool by what this invocation actually consumed.
-    let cur = pool.load(Ordering::Relaxed);
-    pool.store(cur.saturating_sub(consumed), Ordering::Relaxed);
+    // Debit the shared pool by what this invocation actually consumed. Atomic
+    // read-modify-write so concurrent debits within a tree can't lose updates and
+    // overspend the shared budget (A-H4).
+    let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(consumed))
+    });
 
-    call_stack.lock().unwrap().pop();
+    call_stack.lock_safe().pop();
     run
 }
 
@@ -1021,6 +1087,7 @@ impl WasmtimeExecutor {
             linker,
             core_linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            module_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1057,9 +1124,19 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// Compile stored bytes and insert into the in-memory index (no store write).
+    /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). The form comes from
+    /// the wasm preamble (cheap), imports from the record. Only a record that
+    /// predates persisted imports falls back to a one-time compile to recover
+    /// them. The runnable artifact is compiled on first invocation.
     fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
-        let (code, imports) = self.compile_code(bytes)?;
+        let form = if is_component(bytes) { VerbForm::Component } else { VerbForm::Module };
+        let imports = if !rec.imports.is_empty() {
+            rec.imports.clone()
+        } else {
+            // Backward compatibility: older manifests didn't persist imports.
+            let (_code, imports) = self.compile_code(bytes)?;
+            imports
+        };
         let limits = Limits {
             fuel: rec.fuel,
             memory_bytes: rec.memory_bytes,
@@ -1080,7 +1157,7 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                code,
+                form,
                 sha256: rec.sha256.clone(),
                 kind: VerbKind::from_str(&rec.kind),
                 limits,
@@ -1270,9 +1347,28 @@ impl WasmtimeExecutor {
             write: policy.write.as_str().to_string(),
             granted_compose,
             data_properties: prior_props.clone(),
+            imports: imports.clone(),
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+
+        // We compiled `code` to validate; warm the lazy cache with it so the
+        // first invocation after deploy doesn't recompile (the registry itself
+        // only records the form — PERF-C2).
+        let form = match code {
+            VerbCode::Component(component) => {
+                if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
+                    if let Ok(pre) = PluginComposePre::new(ip) {
+                        self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
+                    }
+                }
+                VerbForm::Component
+            }
+            VerbCode::Module(module) => {
+                self.ctx.module_cache.lock_safe().insert(sha256.clone(), module);
+                VerbForm::Module
+            }
+        };
 
         // Index in memory.
         let (object_path, verb) = split_route(route);
@@ -1280,7 +1376,7 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                code,
+                form,
                 sha256: sha256.clone(),
                 kind,
                 limits,
@@ -1358,6 +1454,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
+        let tenant = principal.label().to_string();
         let (object_path, verb) = split_route(route);
         let dv = self.ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
         if let Some(req) = required {
@@ -1366,7 +1463,6 @@ impl WasmtimeExecutor {
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
-        let tenant = principal.label().to_string();
         if self.quotas.is_exceeded(&tenant) {
             return Err(InvokeError::Quota);
         }
@@ -1374,15 +1470,53 @@ impl WasmtimeExecutor {
         // also covers every composed sub-invocation against this caller. The
         // root starts with the full capability grant; attenuation narrows it
         // down the tree (E-3).
-        let budget = dv.limits.fuel;
-        let pool = Arc::new(AtomicU64::new(budget));
-        let call_stack = Arc::new(Mutex::new(Vec::new()));
-        let result = invoke_core(&self.ctx, route, input, &pool, &call_stack, principal, CapSet::all());
+        let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // Debit the whole tree's compute against the caller's tenant.
-        let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
         self.quotas.debit(&tenant, consumed);
         result
     }
+
+    /// Like [`invoke`](Self::invoke), but returns `(result, fuel_consumed)` and
+    /// does NOT touch quota. The process-isolation worker uses this to run the
+    /// tree and report consumption back to the parent, which owns the quota
+    /// ledger (the worker's own quota state is fresh and meaningless). Resolution
+    /// and the method/kind check still apply; on an early error consumption is 0.
+    pub fn invoke_metered(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+        let (object_path, verb) = split_route(route);
+        let dv = match self.ctx.registry.resolve(object_path, verb) {
+            Some(d) => d,
+            None => return (Err(InvokeError::NotFound), 0),
+        };
+        if let Some(req) = required {
+            if dv.kind != req {
+                return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
+            }
+        }
+        run_tree(&self.ctx, route, dv.limits.fuel, input, principal)
+    }
+}
+
+/// Establish the shared compute budget (from the root verb's fuel limit) and an
+/// empty call stack, run the verb tree as a request root, and return the result
+/// plus the total fuel the whole tree consumed.
+fn run_tree(
+    ctx: &ExecCtx,
+    route: &str,
+    budget: u64,
+    input: Vec<u8>,
+    principal: &Principal,
+) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+    let pool = Arc::new(AtomicU64::new(budget));
+    let call_stack = Arc::new(Mutex::new(Vec::new()));
+    let result = invoke_core(ctx, route, input, &pool, &call_stack, principal, CapSet::all());
+    let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
+    (result, consumed)
 }
 
 /// Adopt the `Executor` seam: the protocol layer holds `Arc<dyn Executor>`, so a
@@ -1456,5 +1590,53 @@ impl Executor for WasmtimeExecutor {
     }
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_abi_len_bounds_host_allocation() {
+        // SEC-C1: negative → 0, never alloc more than guest memory or the ceiling.
+        assert_eq!(clamp_abi_len(-1, 1 << 20), 0);
+        assert_eq!(clamp_abi_len(i32::MIN, 1 << 20), 0);
+        assert_eq!(clamp_abi_len(100, 1 << 20), 100);
+        // a hostile huge length is bounded by the guest's actual memory size...
+        assert_eq!(clamp_abi_len(i32::MAX, 4096), 4096);
+        // ...and by the fixed ceiling when memory is (implausibly) larger.
+        assert_eq!(clamp_abi_len(i32::MAX, usize::MAX), MAX_ABI_BYTES);
+        assert_eq!(clamp_abi_len(0, 0), 0);
+    }
+
+    #[test]
+    fn is_component_detects_layer_byte() {
+        // \0asm, version=1, layer bytes [6..8]: 0x0000 = core module, 0x0100 wasm-component?
+        let core = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let component = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        assert!(!is_component(&core));
+        assert!(is_component(&component));
+        // not wasm / too short
+        assert!(!is_component(&[0, 1, 2]));
+        assert!(!is_component(b"notwasm!"));
+    }
+
+    #[test]
+    fn declares_compose_detects_capability() {
+        assert!(declares_compose(&["rest-act:plugin/compose@0.1.0".to_string()]));
+        assert!(declares_compose(&[
+            "rest-act:plugin/host".to_string(),
+            "rest-act:plugin/compose".to_string(),
+        ]));
+        assert!(!declares_compose(&["rest-act:plugin/host".to_string()]));
+        assert!(!declares_compose(&[]));
+    }
+
+    #[test]
+    fn capset_intersection_narrows() {
+        assert!(CapSet::all().compose);
+        assert!(!CapSet::all().intersect(CapSet { compose: false }).compose);
+        assert!(CapSet::all().intersect(CapSet::all()).compose);
     }
 }

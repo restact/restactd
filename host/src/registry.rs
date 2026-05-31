@@ -10,10 +10,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use wasmtime::component::Component;
-use wasmtime::Module;
-
 use crate::policy::{Policy, PropertyDef};
+use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
 /// A verb's executable form. The host runs two shapes of wasm:
@@ -21,10 +19,15 @@ use crate::wasm_exec::{Limits, VerbKind};
 ///     world (the native form; `cargo-component` guests, composition-capable);
 ///   * `Module` — a plain core module implementing the tiny `restact` byte ABI
 ///     (e.g. browser-compiled AssemblyScript; leaf-only, no composition).
-/// Both run under the same Store-level fuel/epoch/memory limits.
-pub enum VerbCode {
-    Component(Component),
-    Module(Module),
+///
+/// Both run under the same Store-level fuel/epoch/memory limits. The registry
+/// records only the FORM; the runnable artifact is compiled lazily on first
+/// invocation and cached by content hash, so loading a store (or spawning an
+/// isolation worker) is O(records), not O(compile all verbs) (PERF-C2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerbForm {
+    Component,
+    Module,
 }
 
 /// One segment of a verb's definition path.
@@ -38,9 +41,11 @@ pub enum Seg {
 
 /// A deployed verb.
 pub struct DeployedVerb {
-    pub code: VerbCode,
-    /// Content hash: the InstancePre cache key (and the content-addressed
-    /// store key). Identical components share one InstancePre.
+    /// Which wasm form to compile/run. The compiled artifact is produced lazily
+    /// and cached by `sha256` (PERF-C2).
+    pub form: VerbForm,
+    /// Content hash: the lazy-compile cache key (and the content-addressed store
+    /// key). Identical components share one compiled artifact / InstancePre.
     pub sha256: String,
     /// Invocation taxonomy: a function (GET) or an action (POST).
     pub kind: VerbKind,
@@ -117,7 +122,7 @@ impl Registry {
     pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) {
         let path = parse_pattern(object_path);
         let verb = verb.to_string();
-        let mut w = self.inner.write().unwrap();
+        let mut w = self.inner.write_safe();
         w.retain(|e| !(e.verb == verb && e.path == path));
         w.push(Entry { path, verb, dv: Arc::new(dv) });
     }
@@ -127,7 +132,7 @@ impl Registry {
     /// `object_path` is `""` for an unbound verb, which resolves only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let concrete = split_segments(object_path);
-        let r = self.inner.read().unwrap();
+        let r = self.inner.read_safe();
         // Most specific (full path) first, down to the root (empty prefix).
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
@@ -145,7 +150,7 @@ impl Registry {
     /// `shared` data property's single value is stored against (ADR-0020).
     pub fn resolve_def(&self, object_path: &str, verb: &str) -> Option<(Arc<DeployedVerb>, String)> {
         let concrete = split_segments(object_path);
-        let r = self.inner.read().unwrap();
+        let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
             for e in r.iter() {
@@ -162,7 +167,7 @@ impl Registry {
     /// literally (a concrete path becomes a literal pattern).
     pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
         let path = parse_pattern(object_path);
-        let mut w = self.inner.write().unwrap();
+        let mut w = self.inner.write_safe();
         let before = w.len();
         w.retain(|e| !(e.verb == verb && e.path == path));
         w.len() != before
@@ -171,7 +176,7 @@ impl Registry {
     /// Build a descriptor for a single resolved verb (for the `meta` property).
     pub fn info(&self, object_path: &str, verb: &str) -> Option<VerbInfo> {
         let concrete = split_segments(object_path);
-        let r = self.inner.read().unwrap();
+        let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
             for e in r.iter() {
@@ -199,8 +204,7 @@ impl Registry {
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         let mut v: Vec<VerbInfo> = self
             .inner
-            .read()
-            .unwrap()
+            .read_safe()
             .iter()
             .map(|e| {
                 let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
@@ -271,4 +275,106 @@ fn render_path(path: &[Seg]) -> String {
         })
         .collect();
     segs.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm_exec::Limits;
+
+    fn dv(kind: VerbKind) -> DeployedVerb {
+        DeployedVerb {
+            form: VerbForm::Module,
+            sha256: "deadbeef".into(),
+            kind,
+            limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
+            imports: vec![],
+            allowed_calls: HashSet::new(),
+            policy: Policy::default_for("anonymous"),
+            granted_compose: false,
+            source_media_type: "application/wasm".into(),
+            data_properties: vec![],
+        }
+    }
+
+    // ---- pure segment/pattern helpers ------------------------------------
+
+    #[test]
+    fn parse_pattern_distinguishes_literal_and_wildcard() {
+        assert_eq!(parse_pattern("counters/{id}"), vec![Seg::Lit("counters".into()), Seg::Wild]);
+        assert_eq!(parse_pattern(""), Vec::<Seg>::new()); // root
+        assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
+        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
+        assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
+    }
+
+    #[test]
+    fn binding_classification() {
+        assert!(matches!(binding_of(&parse_pattern("counters/{id}")), Binding::Entity));
+        assert!(matches!(binding_of(&parse_pattern("docs")), Binding::Collection));
+        assert!(matches!(binding_of(&parse_pattern("")), Binding::Unbound));
+    }
+
+    // ---- resolution / ancestor walk --------------------------------------
+
+    #[test]
+    fn resolve_exact_and_ancestor_walk() {
+        let r = Registry::new();
+        r.insert("docs", "ping", dv(VerbKind::Function));
+        // exact
+        assert!(r.resolve("docs", "ping").is_some());
+        // ancestor walk: a verb defined on `docs` resolves for a child object
+        assert!(r.resolve("docs/123", "ping").is_some());
+        // wrong verb name does not resolve
+        assert!(r.resolve("docs", "nope").is_none());
+    }
+
+    #[test]
+    fn resolve_wildcard_entity() {
+        let r = Registry::new();
+        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
+        assert!(r.resolve("counters/42", "inc").is_some());
+        // the bare collection path doesn't match the 2-segment {id} pattern
+        assert!(r.resolve("counters", "inc").is_none());
+    }
+
+    #[test]
+    fn resolve_most_specific_wins() {
+        let r = Registry::new();
+        r.insert("docs", "ping", dv(VerbKind::Function)); // ancestor
+        r.insert("docs/{id}", "ping", dv(VerbKind::Action)); // more specific
+        // docs/5 should bind the more-specific docs/{id} definition (Action)
+        assert_eq!(r.resolve("docs/5", "ping").unwrap().kind, VerbKind::Action);
+        // docs (collection) only matches the ancestor definition (Function)
+        assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Function);
+    }
+
+    #[test]
+    fn resolve_def_returns_definition_pattern() {
+        let r = Registry::new();
+        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
+        let (_dv, def) = r.resolve_def("counters/42", "inc").unwrap();
+        assert_eq!(def, "counters/{id}"); // shared-state key target
+    }
+
+    #[test]
+    fn remove_exact_is_literal_not_pattern() {
+        let r = Registry::new();
+        r.insert("counters/{id}", "inc", dv(VerbKind::Action));
+        // a concrete path is matched literally and does NOT remove the pattern
+        assert!(!r.remove_exact("counters/42", "inc"));
+        assert!(r.resolve("counters/42", "inc").is_some());
+        // the exact definition pattern removes it
+        assert!(r.remove_exact("counters/{id}", "inc"));
+        assert!(r.resolve("counters/42", "inc").is_none());
+    }
+
+    #[test]
+    fn insert_replaces_identical_definition() {
+        let r = Registry::new();
+        r.insert("docs", "ping", dv(VerbKind::Function));
+        r.insert("docs", "ping", dv(VerbKind::Action)); // replace
+        assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Action);
+        assert_eq!(r.descriptors().len(), 1);
+    }
 }

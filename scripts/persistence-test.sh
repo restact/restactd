@@ -58,6 +58,24 @@ got=$(curl -gs -X POST --data-binary 'echo survived' "$B/v1/persist:echo")
 curl -gs "$B/.well-known/restact" | grep -q 'persist:echo' && ok "discovery lists restored verb" || bad "discovery missing restored verb"
 stop_host
 
+say "Backward-compat: a pre-PERF-C2 manifest (no \"imports\") recovers by compiling"
+# Lazy loading reads imports from the record; strip them to simulate an older
+# manifest and confirm the host falls back to compiling to recover imports —
+# the verb must still load, invoke, and advertise its capabilities.
+python3 - "$DATA/deployments.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+recs = json.load(open(p))
+for r in recs:
+    r.pop("imports", None)
+json.dump(recs, open(p, "w"), indent=2)
+PY
+if grep -q '"imports"' "$DATA/deployments.json"; then bad "imports not stripped from manifest"; else ok "stripped imports from manifest (simulates old store)"; fi
+start_host || { echo "host did not restart; see $LOG"; exit 2; }
+got=$(curl -gs -X POST --data-binary 'echo legacy' "$B/v1/persist:echo")
+[ "$got" = "legacy" ] && ok "invoke after import-strip -> '$got' (compile-fallback)" || bad "invoke after import-strip -> '$got'"
+stop_host
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

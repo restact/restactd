@@ -9,9 +9,10 @@
 //! (`RESTACT_DATA_DIR`), since the worker reaches the verbs through the store.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -41,7 +42,11 @@ pub struct WireRequest {
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
-/// The worker's reply over stdout: the output, or a pre-mapped error.
+/// The worker's reply over stdout: the output, or a pre-mapped error. Carries
+/// the fuel the whole composition tree consumed so the parent — which owns the
+/// quota ledger — can debit the tenant (the worker's own quota state is
+/// ephemeral). Reported on both success and error, since a trap can still burn
+/// fuel before failing.
 #[derive(Serialize, Deserialize)]
 pub struct WireResponse {
     pub ok: bool,
@@ -49,6 +54,8 @@ pub struct WireResponse {
     pub status: Option<u16>,
     pub code: Option<String>,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub consumed_fuel: u64,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -58,24 +65,41 @@ pub fn unb64(s: &str) -> Vec<u8> {
     STANDARD.decode(s).unwrap_or_default()
 }
 
+/// Default hard wall-clock cap on a worker subprocess. The in-worker epoch
+/// thread bounds runaway *wasm*, so this only has to backstop a worker wedged
+/// OUTSIDE wasm (a store lock, slow disk, a stalled pipe). Generous, since a
+/// composition tree's per-hop wall-clock budgets add up. Override with
+/// `RESTACT_WORKER_TIMEOUT_MS`.
+const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
+/// Poll interval while waiting for the worker to exit.
+const WORKER_POLL_MS: u64 = 5;
+
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
     data_dir: String,
     exe: PathBuf,
+    worker_timeout_ms: u64,
 }
 
 impl ProcessExecutor {
     pub fn new(inner: WasmtimeExecutor, data_dir: String) -> std::io::Result<Self> {
-        Ok(Self { inner, data_dir, exe: std::env::current_exe()? })
+        let worker_timeout_ms = std::env::var("RESTACT_WORKER_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
+        Ok(Self { inner, data_dir, exe: std::env::current_exe()?, worker_timeout_ms })
     }
 
+    /// Spawn a worker, run the verb tree in it, and return `(result, fuel
+    /// consumed)`. The worker is killed if it outlives `worker_timeout_ms`.
     fn run_in_worker(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> Result<Vec<u8>, InvokeError> {
+    ) -> (Result<Vec<u8>, InvokeError>, u64) {
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -85,8 +109,11 @@ impl ProcessExecutor {
             roles: principal.roles.clone(),
             claims: principal.claims.clone(),
         };
-        let req_json = serde_json::to_vec(&req).map_err(|e| host_err(e.to_string()))?;
-        let mut child = Command::new(&self.exe)
+        let req_json = match serde_json::to_vec(&req) {
+            Ok(j) => j,
+            Err(e) => return (Err(host_err(e.to_string())), 0),
+        };
+        let mut child = match Command::new(&self.exe)
             .env("RESTACT_WORKER", "1")
             .env("RESTACT_DATA_DIR", &self.data_dir)
             .env_remove("RESTACT_ISOLATION")
@@ -97,25 +124,95 @@ impl ProcessExecutor {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| host_err(format!("spawn worker: {e}")))?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&req_json)
-            .map_err(|e| host_err(format!("write worker stdin: {e}")))?;
-        let out = child.wait_with_output().map_err(|e| host_err(format!("worker wait: {e}")))?;
-        let resp: WireResponse = serde_json::from_slice(&out.stdout).map_err(|e| {
-            host_err(format!("decode worker response: {e}; stderr was inherited"))
-        })?;
+        {
+            Ok(c) => c,
+            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0),
+        };
+
+        // Send the request and close stdin so the worker's `read_to_end` returns.
+        match child.stdin.take() {
+            Some(mut stdin) => {
+                if let Err(e) = stdin.write_all(&req_json) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (Err(host_err(format!("write worker stdin: {e}"))), 0);
+                }
+                // `stdin` drops here, closing the pipe.
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (Err(host_err("worker stdin unavailable".into())), 0);
+            }
+        }
+
+        // Drain stdout on a thread so a full pipe can't deadlock the wait loop.
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (Err(host_err("worker stdout unavailable".into())), 0);
+            }
+        };
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+
+        // Hard parent-side deadline: kill a worker that outlives the timeout so a
+        // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
+        let deadline = Duration::from_millis(self.worker_timeout_ms);
+        let start = Instant::now();
+        let timed_out = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break false,
+                Ok(None) => {
+                    if start.elapsed() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break true;
+                    }
+                    std::thread::sleep(Duration::from_millis(WORKER_POLL_MS));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return (Err(host_err(format!("worker wait: {e}"))), 0);
+                }
+            }
+        };
+
+        let out = match reader.join() {
+            Ok(b) => b,
+            Err(_) => return (Err(host_err("worker stdout reader panicked".into())), 0),
+        };
+        if timed_out {
+            return (Err(InvokeError::Timeout), 0);
+        }
+        let resp: WireResponse = match serde_json::from_slice(&out) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    Err(host_err(format!("decode worker response: {e}; stderr was inherited"))),
+                    0,
+                )
+            }
+        };
+        let consumed = resp.consumed_fuel;
         if resp.ok {
-            Ok(unb64(&resp.output_b64.unwrap_or_default()))
+            (Ok(unb64(&resp.output_b64.unwrap_or_default())), consumed)
         } else {
-            Err(InvokeError::Remote {
-                status: resp.status.unwrap_or(500),
-                code: resp.code.unwrap_or_else(|| "host-error".to_string()),
-                detail: resp.detail.unwrap_or_default(),
-            })
+            (
+                Err(InvokeError::Remote {
+                    status: resp.status.unwrap_or(500),
+                    code: resp.code.unwrap_or_else(|| "host-error".to_string()),
+                    detail: resp.detail.unwrap_or_default(),
+                }),
+                consumed,
+            )
         }
     }
 }
@@ -185,13 +282,15 @@ impl Executor for ProcessExecutor {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
         let label = principal.label().to_string();
-        // Quota stays parent-side. Count-based here; fuel attribution under
-        // process isolation (worker reporting consumed fuel) is a refinement.
+        // Quota stays parent-side: fail-closed before dispatch.
         if self.inner.quota_exceeded(&label) {
             return Err(InvokeError::Quota);
         }
-        let result = self.run_in_worker(route, required, principal, input);
-        self.inner.quota_debit(&label, 0);
+        // The worker reports the fuel its tree consumed; debit it here so the
+        // per-tenant compute (denial-of-wallet) cap is enforced under process
+        // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
+        let (result, consumed_fuel) = self.run_in_worker(route, required, principal, input);
+        self.inner.quota_debit(&label, consumed_fuel);
         result
     }
 }

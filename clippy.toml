@@ -1,0 +1,5 @@
+# `unwrap`/`expect` are denied in production code (see [workspace.lints] in
+# Cargo.toml — BP-H1) but permitted in #[cfg(test)] modules, where a failed
+# unwrap is the test failure.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

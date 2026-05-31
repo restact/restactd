@@ -55,6 +55,18 @@ code "infinite loop (fuel 429) via worker"  429 -X POST --data-binary 'loop'    
 code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a"
 body "cycle detected (508 code) via worker" "composition-cycle" -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 
+say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
+# Restart (verbs persist in the durable store) with a tiny cumulative fuel cap.
+# The worker must report the fuel its tree consumed back to the parent; with the
+# old behavior (debit 0) the cap would never trip and the 2nd call would be 200.
+kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_QUOTA_FUEL=1 \
+  ./target/debug/restact-host >"$LOG" 2>&1 &
+HOST=$!
+for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+code "1st call under fuel cap=1 -> 200"             200 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
+code "worker-reported fuel debited; 2nd call -> 429" 429 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

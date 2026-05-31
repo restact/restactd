@@ -15,9 +15,10 @@ mod process_exec;
 mod quota;
 mod registry;
 mod store;
+mod sync;
 mod wasm_exec;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,7 @@ use executors::Executor;
 use policy::{Policy, Visibility};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
+use sync::LockExt;
 use wasm_exec::{DeployError, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 
 /// Version of the x-restact extension this host targets.
@@ -46,15 +48,57 @@ const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Caps on the in-memory idempotency cache and operations table. Both hold
+/// attacker-influenced entries (distinct Idempotency-Keys / async POSTs), so
+/// without a bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past
+/// the cap keeps them best-effort and ephemeral.
+const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+const MAX_OPERATIONS: usize = 1024;
+
+/// A size-bounded map with FIFO eviction: inserting a new key past `cap` evicts
+/// the oldest. Keeps the idempotency cache and operations table from growing
+/// without limit. Updating an existing key does not change its eviction order.
+struct BoundedMap<V> {
+    cap: usize,
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    fn new(cap: usize) -> Self {
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
+    }
+    fn get(&self, k: &str) -> Option<&V> {
+        self.map.get(k)
+    }
+    fn get_mut(&mut self, k: &str) -> Option<&mut V> {
+        self.map.get_mut(k)
+    }
+    fn insert(&mut self, k: String, v: V) {
+        if !self.map.contains_key(&k) {
+            self.order.push_back(k.clone());
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+        self.map.insert(k, v);
+    }
+}
+
 struct AppState {
     /// The execution backend, behind the `Executor` seam (G-1).
     exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     jwt_secret: Option<Vec<u8>>,
-    /// Idempotency-Key cache: "principal\0key" → cached successful result (F-3).
-    idempotency: Mutex<HashMap<String, Vec<u8>>>,
+    /// Idempotency-Key cache: "principal\0route\0key" → cached successful result
+    /// (F-3). Size-bounded, and scoped to the route so a key reused on a
+    /// different route re-executes rather than replaying an unrelated result
+    /// (SEC-M1).
+    idempotency: Mutex<BoundedMap<Vec<u8>>>,
     /// Asynchronous operation resources, by id (F-4, AIP-151).
-    operations: Mutex<HashMap<String, Operation>>,
+    operations: Mutex<BoundedMap<Operation>>,
     op_counter: AtomicU64,
 }
 
@@ -121,8 +165,8 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
-        idempotency: Mutex::new(HashMap::new()),
-        operations: Mutex::new(HashMap::new()),
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
     });
 
@@ -185,11 +229,63 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_MODULE_BYTES + 2 * 1024 * 1024))
         .with_state(state);
 
-    let addr = "127.0.0.1:8080";
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
+    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // bounds total client-visible request time (the in-process backend otherwise
+    // relies solely on the per-verb epoch deadline). BP-M1.
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
+    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
+    let app = if request_timeout_ms > 0 {
+        app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_millis(request_timeout_ms),
+        ))
+    } else {
+        app
+    };
+    let app = if max_inflight > 0 {
+        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+    } else {
+        app
+    };
+
+    // Bind address is configurable (default localhost-only, preserving the safe
+    // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
+    let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("REST/ACT host (spike) on http://{addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    println!("shutdown complete");
     Ok(())
+}
+
+/// Parse a `u64` env var, falling back to `default` if unset or unparseable.
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
+/// k8s rollout), so in-flight requests drain instead of being killed mid-flight.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+    eprintln!("shutdown signal received; draining in-flight requests");
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
@@ -218,13 +314,17 @@ fn run_worker() -> anyhow::Result<()> {
         };
         let required = req.required.as_deref().map(VerbKind::from_str);
         let input = process_exec::unb64(&req.input_b64);
-        Ok(match exec.invoke(&req.root, required, &principal, input) {
+        // Meter without debiting: the worker's quota state is ephemeral, so it
+        // reports consumed fuel and the parent debits the tenant (ADR-0019).
+        let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
+        Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
                 status: None,
                 code: None,
                 detail: None,
+                consumed_fuel,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -234,6 +334,7 @@ fn run_worker() -> anyhow::Result<()> {
                     status: Some(status.as_u16()),
                     code: Some(code),
                     detail: Some(detail),
+                    consumed_fuel,
                 }
             }
         })
@@ -394,6 +495,17 @@ async fn repo_doc(uri: Uri) -> Response {
     if canon.is_dir() {
         return directory_listing(&canon, req_path);
     }
+    // Serve only intended documentation types. Even inside a safelisted dir, a
+    // hostile-threat-model host should not hand out lockfiles or build scripts
+    // (Cargo.lock, *.sh, *.py); restrict to docs/markup/example-source (SEC-H4).
+    const DOC_EXTS: &[&str] = &[
+        "md", "txt", "html", "htm", "css", "js", "json", "xml", "yaml", "yml", "svg", "png", "wit",
+        "rs", "toml", "wasm",
+    ];
+    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !DOC_EXTS.contains(&ext) {
+        return nope();
+    }
     match std::fs::read(&canon) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
@@ -417,7 +529,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "wasm" => "application/wasm",
-        "md" | "txt" | "wit" | "toml" | "rs" | "lock" | "sh" | "py" => "text/plain; charset=utf-8",
+        "md" | "txt" | "wit" | "toml" | "rs" | "yaml" | "yml" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -833,8 +945,12 @@ async fn invoke_action(
     let Some(key) = idem else {
         return invoke_op(state, route, VerbKind::Action, principal, body).await;
     };
-    let ck = format!("{}\u{0}{}", principal.label(), key);
-    if let Some(bytes) = state.idempotency.lock().unwrap().get(&ck).cloned() {
+    // Scope the cache entry to (principal, route, key), not just (principal,
+    // key): a key reused against a *different* route then re-executes instead of
+    // replaying an unrelated verb's result (SEC-M1). A repeat on the same route
+    // replays per the idempotency contract, regardless of body.
+    let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
+    if let Some(bytes) = state.idempotency.lock_safe().get(&ck).cloned() {
         return octet_response(StatusCode::OK, bytes); // replay
     }
     let input = body.to_vec();
@@ -846,7 +962,7 @@ async fn invoke_action(
     .await;
     match result {
         Ok(Ok(bytes)) => {
-            state.idempotency.lock().unwrap().insert(ck, bytes.clone());
+            state.idempotency.lock_safe().insert(ck, bytes.clone());
             octet_response(StatusCode::OK, bytes)
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
@@ -863,7 +979,7 @@ async fn invoke_action(
 /// verb in the background, and respond 202 + Location + the accepted body.
 fn start_async(state: &Arc<AppState>, route: &str, principal: Principal, body: Bytes) -> Response {
     let id = format!("op-{}", state.op_counter.fetch_add(1, Ordering::Relaxed));
-    state.operations.lock().unwrap().insert(id.clone(), Operation::default());
+    state.operations.lock_safe().insert(id.clone(), Operation::default());
 
     let st = state.clone();
     let route_s = route.to_string();
@@ -876,7 +992,7 @@ fn start_async(state: &Arc<AppState>, route: &str, principal: Principal, body: B
             st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input)
         })
         .await;
-        let mut ops = st.operations.lock().unwrap();
+        let mut ops = st.operations.lock_safe();
         if let Some(op) = ops.get_mut(&id2) {
             if op.cancelled {
                 return; // cancelled while running — discard the result
@@ -924,7 +1040,7 @@ fn operation_json(id: &str, op: &Operation) -> serde_json::Value {
 
 /// Poll an asynchronous operation (AIP-151).
 async fn get_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    match state.operations.lock().unwrap().get(&id) {
+    match state.operations.lock_safe().get(&id) {
         Some(op) => json_response(StatusCode::OK, operation_json(&id, op)),
         None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }
@@ -932,7 +1048,7 @@ async fn get_operation(State(state): State<Arc<AppState>>, Path(id): Path<String
 
 /// Request cancellation of an asynchronous operation (best-effort).
 async fn cancel_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let mut ops = state.operations.lock().unwrap();
+    let mut ops = state.operations.lock_safe();
     match ops.get_mut(&id) {
         Some(op) => {
             if !op.done {
@@ -1206,17 +1322,22 @@ fn policy_json(p: &Policy) -> serde_json::Value {
 fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
-    let vis = |key: &str, default: Visibility| {
-        v.get(key)
-            .and_then(|x| x.as_str())
-            .map(Visibility::from_str)
-            .unwrap_or(default)
+    // Fail CLOSED on the untrusted management path: an absent key keeps the
+    // current value, but an unrecognized token (e.g. "Owner", "private") is a
+    // 400 rather than silently coercing to Public (which would open the verb up).
+    let vis = |key: &str, default: Visibility| -> Result<Visibility, String> {
+        match v.get(key).and_then(|x| x.as_str()) {
+            None => Ok(default),
+            Some(s) => Visibility::try_parse(s).ok_or_else(|| {
+                format!("invalid visibility '{s}' for '{key}' (expected \"public\" or \"owner\")")
+            }),
+        }
     };
     Ok(Policy {
         owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
-        read: vis("read", current.read),
-        execute: vis("execute", current.execute),
-        write: vis("write", current.write),
+        read: vis("read", current.read)?,
+        execute: vis("execute", current.execute)?,
+        write: vis("write", current.write)?,
     })
 }
 
@@ -1361,4 +1482,46 @@ fn empty_response(status: StatusCode) -> Response {
     let mut resp = Response::new(Body::empty());
     *resp.status_mut() = status;
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_map_evicts_oldest_at_cap() {
+        // SEC-M1/PERF-H1: the cache is bounded; past `cap` the oldest entry is
+        // evicted so an attacker can't grow it without limit.
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("c".into(), 3); // evicts "a" (first inserted)
+        assert!(m.get("a").is_none());
+        assert_eq!(m.get("b"), Some(&2));
+        assert_eq!(m.get("c"), Some(&3));
+    }
+
+    #[test]
+    fn bounded_map_updates_in_place_without_growing() {
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("a".into(), 10); // update existing key: no new slot consumed
+        assert_eq!(m.get("a"), Some(&10));
+        assert_eq!(m.get("b"), Some(&2));
+        // get_mut mutates in place (the operations table path)
+        *m.get_mut("b").unwrap() = 20;
+        assert_eq!(m.get("b"), Some(&20));
+    }
+
+    #[test]
+    fn bounded_map_eviction_is_by_first_insertion_order() {
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("a".into(), 10); // update does not refresh insertion order
+        m.insert("c".into(), 3); // evicts "a" (oldest by first insertion)
+        assert!(m.get("a").is_none());
+        assert_eq!(m.get("c"), Some(&3));
+    }
 }

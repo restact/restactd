@@ -16,5 +16,16 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.85"
 
+# Security-critical host: encode the invariants we already satisfy so they can't
+# silently rot (BP-H1). The host contains zero `unsafe` and zero panicking calls
+# on request paths; lock both in. `unwrap`/`expect` remain allowed in tests via
+# clippy.toml (allow-*-in-tests).
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

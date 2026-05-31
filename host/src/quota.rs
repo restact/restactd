@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::sync::LockExt;
+
 #[derive(Default, Clone, Copy)]
 struct Usage {
     fuel: u64,
@@ -43,7 +45,7 @@ impl Quotas {
         if !self.enabled() {
             return false;
         }
-        let u = self.usage.lock().unwrap();
+        let u = self.usage.lock_safe();
         let cur = u.get(principal).copied().unwrap_or_default();
         self.max_fuel.is_some_and(|m| cur.fuel >= m)
             || self.max_calls.is_some_and(|m| cur.calls >= m)
@@ -54,7 +56,7 @@ impl Quotas {
         if !self.enabled() {
             return;
         }
-        let mut u = self.usage.lock().unwrap();
+        let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
         e.fuel = e.fuel.saturating_add(fuel);
         e.calls = e.calls.saturating_add(1);

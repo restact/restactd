@@ -44,13 +44,19 @@ composition tree — in a fresh worker subprocess** that **shares the durable st
 
 - Requires a durable data dir (the worker reaches verbs through the store) — reasonable, since
   isolation is a production posture and production uses durable storage.
-- **Cost:** a process spawn + engine init + load/compile of the store's verbs per request. Fine for
-  a reference; production pools/reuses workers (and a per-tenant, long-lived worker would also let
-  fuel-quota be attributed across the boundary).
-- **Quota** stays parent-side and is **count-based** under isolation; fuel attribution (the worker
-  reporting consumed fuel) is a refinement.
+- **Cost:** a process spawn + engine init per request. Verb compilation is now **lazy** (see
+  [ADR-0022](0022-review-hardening-decisions.md) / PERF-C2): the worker indexes deployment records
+  without compiling and compiles only the verb(s) the request actually invokes (root + composed),
+  so cost is O(verbs touched), not O(all deployed). Production pools/reuses workers.
+- **Quota** is enforced parent-side for both the call count **and fuel**. The worker reports the
+  fuel its whole tree consumed (`WireResponse.consumed_fuel`) and the parent debits the tenant, so
+  the denial-of-wallet cap holds under isolation (SEC-H2; see [ADR-0022](0022-review-hardening-decisions.md)).
+  Earlier this was count-only; that was a denial-of-wallet gap and has been closed.
+- The worker has a **hard parent-side wall-clock deadline** (`RESTACT_WORKER_TIMEOUT_MS`, default
+  30 s): a worker wedged *outside* wasm (a slow store, a stalled pipe) is killed so it can't pin a
+  blocking thread indefinitely (PERF-C1).
 - This is genuine address-space isolation but still shares a kernel; the strongest posture
   (microVM, e.g. Hyperlight-Wasm) remains a further `Executor` backend.
-- Verified by `scripts/isolation-test.sh` (9/9): invocation, composition (whole tree in the worker),
-  memory/fuel limits, and error-code fidelity all cross the process boundary. The default in-process
-  path is unchanged (smoke 64/64).
+- Verified by `scripts/isolation-test.sh` (11/11): invocation, composition (whole tree in the
+  worker), memory/fuel limits, error-code fidelity, **and per-tenant fuel-quota enforcement** all
+  cross the process boundary. The default in-process path is unchanged.

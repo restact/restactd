@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+use crate::sync::LockExt;
 
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -43,6 +44,11 @@ pub struct DeploymentRecord {
     pub wall_clock_ms: u64,
     #[serde(default)]
     pub allowed_calls: Vec<String>,
+    /// Interface ids the verb imports (its capability manifest), captured at
+    /// deploy time so the verb can be indexed WITHOUT recompiling on load
+    /// (PERF-C2). Absent in pre-existing manifests → recovered by compiling once.
+    #[serde(default)]
+    pub imports: Vec<String>,
     #[serde(default = "default_media_type")]
     pub source_media_type: String,
     #[serde(default)]
@@ -187,31 +193,31 @@ impl MemStore {
 
 impl Store for MemStore {
     fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
-        self.blobs.lock().unwrap().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
+        self.blobs.lock_safe().entry(sha256.to_string()).or_insert_with(|| bytes.to_vec());
         Ok(())
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.blobs.lock().unwrap().get(sha256).cloned())
+        Ok(self.blobs.lock_safe().get(sha256).cloned())
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
-        self.deployments.lock().unwrap().insert(rec.route.clone(), rec.clone());
+        self.deployments.lock_safe().insert(rec.route.clone(), rec.clone());
         Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.deployments.lock().unwrap().values().cloned().collect())
+        Ok(self.deployments.lock_safe().values().cloned().collect())
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
-        self.deployments.lock().unwrap().remove(route);
+        self.deployments.lock_safe().remove(route);
         Ok(())
     }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
-        Ok(self.attrs.lock().unwrap().get(object_path).cloned().unwrap_or_default())
+        Ok(self.attrs.lock_safe().get(object_path).cloned().unwrap_or_default())
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        self.attrs.lock().unwrap().insert(object_path.to_string(), attrs.clone());
+        self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
         Ok(())
     }
 }
@@ -222,10 +228,12 @@ pub struct FsStore {
     blobs_dir: PathBuf,
     manifest_path: PathBuf,
     manifest: Mutex<HashMap<String, DeploymentRecord>>,
-    /// Per-object attribute state: `state/<sha256(object_path)>.json`. A lock
-    /// serializes read-modify-write so concurrent mutations don't lose updates.
+    /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
+    /// is atomic (temp + rename) and each object maps to its own file, so a torn
+    /// read/write is impossible; the read-modify-write *cycle* is serialized by
+    /// the executor's per-storage-key lock (`ExecCtx::lock_for`). No store-level
+    /// global lock is needed — one would only serialize unrelated objects (PERF-H3).
     state_dir: PathBuf,
-    state_lock: Mutex<()>,
 }
 
 impl FsStore {
@@ -250,7 +258,6 @@ impl FsStore {
             manifest_path,
             manifest: Mutex::new(manifest),
             state_dir,
-            state_lock: Mutex::new(()),
         })
     }
 
@@ -286,15 +293,15 @@ impl Store for FsStore {
         }
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
-        let mut map = self.manifest.lock().unwrap();
+        let mut map = self.manifest.lock_safe();
         map.insert(rec.route.clone(), rec.clone());
         self.write_manifest(&map)
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.manifest.lock().unwrap().values().cloned().collect())
+        Ok(self.manifest.lock_safe().values().cloned().collect())
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
-        let mut map = self.manifest.lock().unwrap();
+        let mut map = self.manifest.lock_safe();
         if map.remove(route).is_some() {
             self.write_manifest(&map)?;
         }
@@ -304,7 +311,6 @@ impl Store for FsStore {
         "filesystem (durable)"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
-        let _guard = self.state_lock.lock().unwrap();
         match fs::read(self.state_path(object_path)) {
             Ok(data) => Ok(serde_json::from_slice(&data).unwrap_or_default()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -312,7 +318,6 @@ impl Store for FsStore {
         }
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        let _guard = self.state_lock.lock().unwrap();
         let data = serde_json::to_vec_pretty(attrs).map_err(io::Error::other)?;
         write_atomic(&self.state_path(object_path), &data)
     }
@@ -323,4 +328,44 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_hex_is_deterministic_content_address() {
+        // Same bytes → same key (the content-address invariant); different bytes
+        // → different key.
+        assert_eq!(sha256_hex(b"hello"), sha256_hex(b"hello"));
+        assert_ne!(sha256_hex(b"hello"), sha256_hex(b"world"));
+        // 32-byte digest rendered as 64 lowercase hex chars.
+        let h = sha256_hex(b"hello");
+        assert_eq!(h.len(), 64);
+        assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn memstore_blob_round_trip_and_write_once() {
+        let s = MemStore::new();
+        assert!(s.get_blob("abc").unwrap().is_none());
+        s.put_blob("abc", b"first").unwrap();
+        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+        // content-addressed: write-once, a second put under the same key is a no-op
+        s.put_blob("abc", b"second").unwrap();
+        assert_eq!(s.get_blob("abc").unwrap().as_deref(), Some(&b"first"[..]));
+    }
+
+    #[test]
+    fn memstore_attrs_round_trip_per_object() {
+        let s = MemStore::new();
+        assert!(s.get_attrs("counters/1").unwrap().is_empty());
+        let mut a = BTreeMap::new();
+        a.insert("count".to_string(), "7".to_string());
+        s.put_attrs("counters/1", &a).unwrap();
+        assert_eq!(s.get_attrs("counters/1").unwrap().get("count").map(String::as_str), Some("7"));
+        // distinct object path keeps independent state
+        assert!(s.get_attrs("counters/2").unwrap().is_empty());
+    }
 }

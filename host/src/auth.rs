@@ -121,10 +121,115 @@ fn verify_hs256(
     let payload = URL_SAFE_NO_PAD.decode(p).map_err(|_| bad("bad payload encoding"))?;
     let claims: Claims = serde_json::from_slice(&payload).map_err(|_| bad("bad claims"))?;
     if let Some(exp) = claims.exp {
+        // Fail closed if the wall clock is unavailable (`now == 0`, e.g. a
+        // pre-epoch system clock): we cannot prove the token is unexpired, so we
+        // must not honor it rather than silently accepting an expired one (SEC-M3).
+        if now == 0 {
+            return Err(bad("clock unavailable; cannot verify token freshness"));
+        }
         if now >= exp {
             return Err(bad("token expired"));
         }
     }
     let extra = scalar_claims(&payload);
     Ok((claims, extra))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"test-secret-key";
+
+    /// Mint an HS256 token over the given header + payload JSON with `secret`.
+    fn mint(header_json: &str, payload_json: &str, secret: &[u8]) -> String {
+        let h = URL_SAFE_NO_PAD.encode(header_json);
+        let p = URL_SAFE_NO_PAD.encode(payload_json);
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(format!("{h}.{p}").as_bytes());
+        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{h}.{p}.{sig}")
+    }
+
+    fn hs256(payload_json: &str) -> String {
+        mint(r#"{"alg":"HS256","typ":"JWT"}"#, payload_json, SECRET)
+    }
+
+    #[test]
+    fn valid_token_yields_principal() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.subject.as_deref(), Some("alice"));
+        assert!(!p.is_anonymous());
+    }
+
+    #[test]
+    fn no_token_is_anonymous() {
+        let p = authenticate(None, Some(SECRET), 1000).unwrap();
+        assert!(p.is_anonymous());
+        assert_eq!(p.label(), "anonymous");
+        // whitespace-only bearer is also anonymous
+        assert!(authenticate(Some("   "), Some(SECRET), 1000).unwrap().is_anonymous());
+    }
+
+    #[test]
+    fn token_without_secret_is_rejected() {
+        let t = hs256(r#"{"sub":"alice"}"#);
+        assert!(authenticate(Some(&t), None, 1000).is_err());
+    }
+
+    #[test]
+    fn expired_token_rejected() {
+        let t = hs256(r#"{"sub":"alice","exp":100}"#);
+        assert!(verify_hs256(&t, SECRET, 200).is_err());
+        // still valid one second before expiry
+        assert!(verify_hs256(&t, SECRET, 99).is_ok());
+    }
+
+    #[test]
+    fn clock_zero_does_not_resurrect_expired_token() {
+        // SEC-M3 regression: with the wall clock unavailable (now == 0) an
+        // expired token must NOT validate.
+        let t = hs256(r#"{"sub":"alice","exp":100}"#);
+        assert!(verify_hs256(&t, SECRET, 0).is_err());
+    }
+
+    #[test]
+    fn alg_none_and_unsigned_rejected() {
+        // alg is ignored; the signature is what matters. An alg:none token with
+        // an empty / garbage signature must fail HMAC verification.
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let p = URL_SAFE_NO_PAD.encode(r#"{"sub":"attacker","exp":9999999999}"#);
+        let none_token = format!("{h}.{p}.");
+        assert!(verify_hs256(&none_token, SECRET, 1000).is_err());
+        let garbage_sig = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode("garbage"));
+        assert!(verify_hs256(&garbage_sig, SECRET, 1000).is_err());
+    }
+
+    #[test]
+    fn wrong_secret_rejected() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        assert!(verify_hs256(&t, b"different-secret", 1000).is_err());
+    }
+
+    #[test]
+    fn wrong_segment_count_rejected() {
+        assert!(verify_hs256("a.b", SECRET, 1000).is_err());
+        assert!(verify_hs256("a.b.c.d", SECRET, 1000).is_err());
+        assert!(verify_hs256("nodots", SECRET, 1000).is_err());
+    }
+
+    #[test]
+    fn scopes_roles_and_scalar_claims_are_extracted() {
+        let t = hs256(
+            r#"{"sub":"bob","exp":9999999999,"scope":"read write","roles":["editor","admin"],"dept":"eng","level":7,"active":true}"#,
+        );
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
+        // scalar claims flattened to strings for claim:<k>=<v> matching
+        assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
+        assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
+        assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
+    }
 }

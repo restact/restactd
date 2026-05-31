@@ -113,6 +113,11 @@ check_body "GET :verb/policy execute=public" "\"execute\":\"public\"" -X GET "$B
 check_header "OPTIONS :verb/code Allow PUT" "PUT" -X OPTIONS "$B/v1/mgmt:op/code"
 check_code "PUT code wrong type -> 415"  415 -X PUT -H 'Content-Type: text/plain' --data-binary 'x' "$B/v1/mgmt:op/code"
 check_code "PUT code (anon owner) -> 204" 204 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/mgmt:op/code"
+# Policy parsing fails CLOSED: a valid visibility token applies, but an
+# unrecognized one (a typo like "Owner"/"private") is a 400 — never silently
+# coerced to public, which would open the verb up.
+check_code "PUT policy valid (execute owner) -> 204" 204 -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"owner"}' "$B/v1/mgmt:op/policy"
+check_code "PUT policy bad visibility -> 400 (fail-closed)" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"Owner"}' "$B/v1/mgmt:op/policy"
 check_code "DELETE code -> 204"          204 -X DELETE "$B/v1/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/v1/mgmt:op/code"
 
@@ -150,6 +155,9 @@ say "Idempotency-Key (F-3: same key replays the original result)"
 check_body "first key -> alpha"      "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo alpha' "$B/v1/demo:run"
 check_body "same key replays alpha"  "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo beta' "$B/v1/demo:run"
 check_body "new key -> gamma"        "gamma" -X POST -H 'Idempotency-Key: K2' --data-binary 'echo gamma' "$B/v1/demo:run"
+# SEC-M1: the cache key is scoped to the route, so reusing K1 on a DIFFERENT
+# route re-executes rather than replaying demo:run's 'alpha'.
+check_body "same key, different route re-executes" "delta" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo delta' "$B/v1/demo:other"
 
 say "Asynchronous operations (F-4: Prefer: respond-async; AIP-151)"
 check_code "async invoke -> 202"     202    -X POST -H 'Prefer: respond-async' --data-binary 'echo x' "$B/v1/demo:run"

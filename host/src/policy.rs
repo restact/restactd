@@ -21,10 +21,24 @@ impl Visibility {
             Visibility::Owner => "owner",
         }
     }
+    /// Parse a canonical visibility token, returning `None` for anything
+    /// unrecognized. Use this on the untrusted policy-management path so a typo
+    /// (`"Owner"`, `"private"`, …) is rejected rather than silently coerced.
+    pub fn try_parse(s: &str) -> Option<Self> {
+        match s {
+            "public" => Some(Visibility::Public),
+            "owner" => Some(Visibility::Owner),
+            _ => None,
+        }
+    }
+
+    /// Lenient parse for already-validated persisted records. Fails CLOSED:
+    /// anything unrecognized is treated as `Owner` (the more restrictive value),
+    /// never `Public`, so a corrupt record can't silently open a verb up.
     pub fn from_str(s: &str) -> Self {
         match s {
-            "owner" => Visibility::Owner,
-            _ => Visibility::Public,
+            "public" => Visibility::Public,
+            _ => Visibility::Owner,
         }
     }
 }
@@ -225,4 +239,137 @@ pub struct PropertyDef {
     /// Optional default value (string-encoded).
     pub default: Option<String>,
     pub acl: PropAcl,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn principal(sub: Option<&str>, roles: &[&str], scopes: &[&str], claims: &[(&str, &str)]) -> Principal {
+        Principal {
+            subject: sub.map(String::from),
+            roles: roles.iter().map(|s| s.to_string()).collect(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            claims: claims.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        }
+    }
+    fn anon() -> Principal {
+        Principal::anonymous()
+    }
+
+    // ---- Visibility -------------------------------------------------------
+
+    #[test]
+    fn visibility_try_parse_is_strict() {
+        assert_eq!(Visibility::try_parse("public"), Some(Visibility::Public));
+        assert_eq!(Visibility::try_parse("owner"), Some(Visibility::Owner));
+        // SEC-H3: unknown tokens must NOT parse (the management path turns these
+        // into a 400 instead of silently coercing to public).
+        assert_eq!(Visibility::try_parse("Owner"), None);
+        assert_eq!(Visibility::try_parse("private"), None);
+        assert_eq!(Visibility::try_parse(""), None);
+        assert_eq!(Visibility::try_parse("public "), None);
+    }
+
+    #[test]
+    fn visibility_from_str_fails_closed() {
+        // SEC-H3: the lenient persisted-record parse must default to the MORE
+        // restrictive value (Owner), never Public.
+        assert_eq!(Visibility::from_str("public"), Visibility::Public);
+        assert_eq!(Visibility::from_str("owner"), Visibility::Owner);
+        assert_eq!(Visibility::from_str("garbage"), Visibility::Owner);
+        assert_eq!(Visibility::from_str(""), Visibility::Owner);
+    }
+
+    // ---- Policy.allows (MOO public/owner) ---------------------------------
+
+    #[test]
+    fn policy_owner_action_is_owner_only() {
+        let pol = Policy::default_for("alice"); // write = Owner
+        assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Write, &anon()));
+        // read/execute are public
+        assert!(pol.allows(Action::Read, &anon()));
+        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[])));
+    }
+
+    #[test]
+    fn anonymous_owner_admits_anonymous_caller() {
+        // The open default: an "anonymous"-owned verb treats anonymous callers
+        // as the owner (documented SEC-L4 behavior).
+        let pol = Policy::default_for("anonymous");
+        assert!(pol.allows(Action::Write, &anon()));
+        // a NAMED caller is not the "anonymous" owner
+        assert!(!pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[])));
+    }
+
+    // ---- Subject matchers (canonical, ADR-0007) ---------------------------
+
+    #[test]
+    fn subject_parse_round_trip_and_fail_closed() {
+        for tok in ["public", "owner", "sub:alice", "role:editor", "scope:write", "claim:dept=eng"] {
+            assert_eq!(Subject::parse(tok).as_token(), tok);
+        }
+        // claim: without '=' fails closed
+        assert_eq!(Subject::parse("claim:dept"), Subject::Never);
+        // unknown prefixes fail closed
+        assert_eq!(Subject::parse("group:admins"), Subject::Never);
+        assert_eq!(Subject::parse("garbage"), Subject::Never);
+    }
+
+    #[test]
+    fn subject_matches_allow_and_deny_per_variant() {
+        let owner = "alice";
+        let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
+        // public admits anyone; never admits no one
+        assert!(Subject::Public.matches(&p, owner));
+        assert!(!Subject::Never.matches(&p, owner));
+        // owner matcher compares against the resource owner
+        assert!(!Subject::Owner.matches(&p, owner));
+        assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
+        // sub / role / scope / claim — allow path
+        assert!(Subject::parse("sub:bob").matches(&p, owner));
+        assert!(Subject::parse("role:editor").matches(&p, owner));
+        assert!(Subject::parse("scope:write").matches(&p, owner));
+        assert!(Subject::parse("claim:dept=eng").matches(&p, owner));
+        // deny path
+        assert!(!Subject::parse("sub:carol").matches(&p, owner));
+        assert!(!Subject::parse("role:admin").matches(&p, owner));
+        assert!(!Subject::parse("scope:read").matches(&p, owner));
+        assert!(!Subject::parse("claim:dept=sales").matches(&p, owner));
+    }
+
+    #[test]
+    fn owner_matcher_treats_anonymous_owner() {
+        assert!(Subject::Owner.matches(&anon(), "anonymous"));
+        assert!(!Subject::Owner.matches(&anon(), "alice"));
+    }
+
+    // ---- PropAcl ----------------------------------------------------------
+
+    #[test]
+    fn prop_acl_default_is_world_read_owner_write() {
+        let acl = PropAcl::default_acl();
+        assert!(acl.allows_read(&anon(), "alice"));
+        assert!(acl.allows_write(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!acl.allows_write(&principal(Some("bob"), &[], &[], &[]), "alice"));
+    }
+
+    #[test]
+    fn prop_acl_empty_list_denies() {
+        let acl = PropAcl { read: vec![], write: vec![] };
+        assert!(!acl.allows_read(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!acl.allows_write(&principal(Some("alice"), &[], &[], &[]), "alice"));
+    }
+
+    #[test]
+    fn prop_acl_role_scoped_write() {
+        let acl = PropAcl {
+            read: vec![Subject::Public],
+            write: vec![Subject::parse("role:editor")],
+        };
+        assert!(acl.allows_write(&principal(Some("bob"), &["editor"], &[], &[]), "alice"));
+        assert!(!acl.allows_write(&principal(Some("bob"), &["viewer"], &[], &[]), "alice"));
+    }
 }
