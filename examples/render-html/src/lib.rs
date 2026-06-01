@@ -91,27 +91,33 @@ fn render_markdown(md: &str) -> String {
     out
 }
 
+// Dark theme matching the REST/ACT site palette (style.css), so the rendered
+// page blends when embedded in the site's docs reader (and reads well stand-alone).
+// Self-contained — system fonts only, so it works under the strict CSP the host
+// sends on text/html responses (no external font/style fetches).
 const STYLE: &str = "\
-:root{--ink:#1a1d23;--soft:#5b6370;--line:#e3e6ea;--accent:#0a7d72;--bg:#fbfcfd;--code:#f3f5f7}\
+:root{--ink:#e9ebef;--soft:#9aa1ad;--faint:#636b78;--line:#23272f;--accent:#4fd1c5;--bg:#0a0b0d;--panel:#121419;--code:#1a1d23}\
 *{box-sizing:border-box}\
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}\
-.doc{max-width:46rem;margin:0 auto;padding:4rem 1.5rem 6rem}\
-.doc h1,.doc h2,.doc h3{line-height:1.25;margin:2.2em 0 .6em;font-weight:650}\
-.doc h1{font-size:2rem;margin-top:0}.doc h2{font-size:1.45rem;border-bottom:1px solid var(--line);padding-bottom:.3em}\
-.doc h3{font-size:1.15rem}\
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 \"Hanken Grotesk\",system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}\
+.doc{max-width:46rem;margin:0 auto;padding:2.5rem 1.6rem 5rem}\
+.doc h1,.doc h2,.doc h3{line-height:1.25;margin:2em 0 .55em;font-weight:600;color:#f4f6f8}\
+.doc h1{font-size:2rem;margin-top:.1em}\
+.doc h2{font-size:1.4rem;border-bottom:1px solid var(--line);padding-bottom:.3em}\
+.doc h3{font-size:1.12rem}\
 .doc a{color:var(--accent);text-decoration:none}.doc a:hover{text-decoration:underline}\
-.doc code{background:var(--code);padding:.12em .4em;border-radius:4px;font:.88em ui-monospace,SFMono-Regular,Menlo,monospace}\
-.doc pre{background:#0d1117;color:#e6edf3;padding:1rem 1.1rem;border-radius:10px;overflow-x:auto}\
+.doc p,.doc li{color:#d7dbe2}\
+.doc code{background:var(--code);padding:.12em .42em;border-radius:5px;color:var(--accent);font:.88em \"Space Mono\",ui-monospace,SFMono-Regular,Menlo,monospace}\
+.doc pre{background:#07080a;color:#d7dbe2;border:1px solid var(--line);padding:1rem 1.1rem;border-radius:12px;overflow-x:auto}\
 .doc pre code{background:none;padding:0;color:inherit}\
 .doc blockquote{margin:1.2em 0;padding:.2em 1.1em;border-left:3px solid var(--accent);color:var(--soft)}\
 .doc table{border-collapse:collapse;width:100%;margin:1.3em 0;font-size:.94em}\
 .doc th,.doc td{border:1px solid var(--line);padding:.5em .7em;text-align:left}\
-.doc th{background:var(--code)}\
+.doc th{background:var(--panel)}\
 .doc img{max-width:100%}\
 .doc hr{border:none;border-top:1px solid var(--line);margin:2.5em 0}\
 .doc ul,.doc ol{padding-left:1.4em}\
-.foot{max-width:46rem;margin:0 auto;padding:0 1.5rem 4rem;color:var(--soft);font-size:.82em}\
-.foot code{background:var(--code);padding:.1em .35em;border-radius:4px}";
+.foot{max-width:46rem;margin:0 auto;padding:0 1.6rem 3rem;color:var(--faint);font-size:.82em}\
+.foot code{background:var(--code);padding:.1em .35em;border-radius:5px;color:var(--accent)}";
 
 fn page(title: &str, body_html: &str) -> String {
     format!(

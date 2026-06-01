@@ -58,6 +58,7 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 ( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
 ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
+( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
 
 say "Starting host"
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
@@ -281,6 +282,9 @@ if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then
   check_code "seed XSS doc -> 204"             204 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
   check_body "dangerous URL schemes neutralized to #" 'href="#"' -X GET "$B/v1/docs/xss:renderHTML"
   check_body "no live javascript: scheme in output" 'src="#"' -X GET "$B/v1/docs/xss:renderHTML"
+  # renderPDF: a second accessor on `docs` producing a different media type.
+  check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/architecture:renderPDF"
+  check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/architecture:renderPDF"
 else
   echo "  (skip) docs not seeded — render-html wasm or docs/ unavailable"
 fi

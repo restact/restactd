@@ -36,3 +36,7 @@ node_modules/
 *.swp
 .idea/
 .vscode/
+
+# Runtime data dir (RESTACT_DATA_DIR) and full-review scratch
+/.data/
+/.full-review/

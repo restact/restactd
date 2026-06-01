@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for ex in render-html obj-probe word-count summarize; do
+for ex in render-html render-pdf obj-probe word-count summarize; do
   if [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex"
     ( cd "examples/$ex" && cargo component build --release )

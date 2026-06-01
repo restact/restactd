@@ -193,7 +193,10 @@ async fn main() -> anyhow::Result<()> {
     let render_wasm = std::env::var("RESTACT_RENDER_WASM").unwrap_or_else(|_| {
         "examples/render-html/target/wasm32-wasip1/release/render_html.wasm".to_string()
     });
-    bootstrap_docs(&state, &docs_dir, &render_wasm);
+    let pdf_wasm = std::env::var("RESTACT_RENDER_PDF_WASM").unwrap_or_else(|_| {
+        "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm".to_string()
+    });
+    bootstrap_docs(&state, &docs_dir, &render_wasm, &pdf_wasm);
 
     let app = axum::Router::new()
         .route("/healthz", get(healthz))
@@ -459,29 +462,41 @@ fn doc_title(md: &str, stem: &str) -> String {
 /// sandboxed REST/ACT verb (resolved on `docs` via the inheritance walk).
 /// Skipped gracefully if the renderer wasm or the docs dir is absent (a checkout
 /// that didn't build the example). Honors `RESTACT_DATA_DIR` for persistence.
-fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str) {
-    let wasm = match std::fs::read(render_wasm) {
-        Ok(b) => b,
-        // No renderer built → skip the whole demo (cargo component build it).
-        Err(_) => return,
+fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str, pdf_wasm: &str) {
+    // Deploy a renderer verb on `docs` with a declared output media type. Each is
+    // optional: if its wasm isn't built, we just skip that one.
+    let deploy_renderer = |route: &str, path: &str, produces: &str| -> bool {
+        let wasm = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        match state.exec.deploy(
+            route,
+            &wasm,
+            DeployOptions {
+                kind: VerbKind::Function,
+                limits: Limits::default(),
+                allowed_calls: HashSet::new(),
+                source_media_type: "application/wasm".to_string(),
+                policy: Policy::default_for("anonymous"),
+                grant_compose: false,
+                grant_data: true,
+                produces: Some(produces.to_string()),
+            },
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("warning: could not deploy {route}: {e}");
+                false
+            }
+        }
     };
-    if let Err(e) = state.exec.deploy(
-        "docs:renderHTML",
-        &wasm,
-        DeployOptions {
-            kind: VerbKind::Function,
-            limits: Limits::default(),
-            allowed_calls: HashSet::new(),
-            source_media_type: "application/wasm".to_string(),
-            policy: Policy::default_for("anonymous"),
-            grant_compose: false,
-            grant_data: true,
-            produces: Some("text/html".to_string()),
-        },
-    ) {
-        eprintln!("warning: could not deploy docs:renderHTML: {e}");
+    // The HTML renderer gates the demo (no renderer → nothing to show); the PDF
+    // renderer is a bonus deployed alongside it when present.
+    if !deploy_renderer("docs:renderHTML", render_wasm, "text/html") {
         return;
     }
+    deploy_renderer("docs:renderPDF", pdf_wasm, "application/pdf");
     let anon = Principal::anonymous();
     let entries = match std::fs::read_dir(docs_dir) {
         Ok(e) => e,
