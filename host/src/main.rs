@@ -26,7 +26,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{
-        header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
+        header::{ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
     },
     response::Response,
@@ -50,6 +50,11 @@ use wasm_exec::{
 const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Representative fuel cost debited to a tenant per accepted source deploy, so the
+/// validation-parse work on the upload path is metered (security-F1). Matches the
+/// compile-only validation budget; the actual parse is bounded well under it.
+const SOURCE_DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Caps on the in-memory idempotency cache and operations table. Both hold
 /// attacker-influenced entries (distinct Idempotency-Keys / async POSTs), so
@@ -182,10 +187,15 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = bootstrap_demo(&state, &demo_path) {
         eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
     }
-    // Pre-deploy the AssemblyScript example verbs if their compiled wasm exists.
-    let as_dir = std::env::var("RESTACT_AS_EXAMPLES_DIR")
-        .unwrap_or_else(|_| "examples/as-build".to_string());
-    bootstrap_examples(&state, &as_dir);
+    // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
+    // pre-deploy the JS example verbs (the same sources the playground offers).
+    let js_runner = std::env::var("RESTACT_JS_RUNNER_WASM").unwrap_or_else(|_| {
+        "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm".to_string()
+    });
+    bootstrap_js_runner(&state, &js_runner);
+    let site_examples =
+        format!("{}/examples", std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".into()));
+    bootstrap_js_examples(&state, &site_examples);
 
     // Dogfood the object-data capability: render the project's own docs through
     // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
@@ -218,12 +228,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
         .route("/reference.js", get(|| site_asset("reference.js", "application/javascript; charset=utf-8")))
-        // The example verb sources, served as text so the in-browser compiler
-        // (and the editor's "load example") can fetch them — single source of
-        // truth with scripts/build-as-examples.sh and the host bootstrap.
-        .route("/examples/act.ts", get(|| site_asset("examples/act.ts", "text/plain; charset=utf-8")))
-        .route("/examples/hello.ts", get(|| site_asset("examples/hello.ts", "text/plain; charset=utf-8")))
-        .route("/examples/counter.ts", get(|| site_asset("examples/counter.ts", "text/plain; charset=utf-8")))
+        // The example verb sources, served so the playground editor's "load
+        // example" can fetch them — the same files the host bootstraps as the JS
+        // example verbs (ADR-0024).
+        .route("/examples/hello.js", get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")))
+        .route("/examples/counter.js", get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
@@ -403,33 +412,63 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Pre-deploy the AssemblyScript example verbs (`hello:greet`, the counter on
-/// `counters/{id}`), if their compiled wasm is present (built by
-/// `scripts/build-as-examples.sh`). They're the same `.ts` the playground
-/// compiles in-browser — pre-deploying just keeps discovery and the demos page
-/// non-empty on first load. Tagged with their AssemblyScript source media type.
-fn bootstrap_examples(state: &AppState, dir: &str) {
+/// Register the shared embedded-QuickJS JavaScript runtime (ADR-0024) if its
+/// component is present (built by `scripts/build-js-runner.sh`). Absent is fine:
+/// the host then starts without the JavaScript tier (PUT `text/javascript` →
+/// 415; discovery omits the language).
+fn bootstrap_js_runner(state: &AppState, path: &str) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    // Integrity gate (review 4B-F3 / security-S1): this runner is the untrusted-JS
+    // TCB. If RESTACT_JS_RUNNER_SHA is set it is a pin — the file's sha256 MUST
+    // match before we register it, so a swapped/rebuilt artifact (the WASI-SDK
+    // build is not yet bit-reproducible) cannot silently become the interpreter.
+    // On mismatch we refuse and leave the JS tier OFF rather than run unverified
+    // bytes. Unset → register whatever is at `path` (dev default); the printed
+    // sha is what an operator pins.
+    let actual = store::sha256_hex(&bytes);
+    if let Ok(expected) = std::env::var("RESTACT_JS_RUNNER_SHA") {
+        let expected = expected.trim();
+        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
+            eprintln!(
+                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA \
+                 pins {expected}; refusing to register (JavaScript tier disabled)"
+            );
+            return;
+        }
+    }
+    match state.exec.register_script_runtime("text/javascript", &bytes) {
+        Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
+        Err(e) => eprintln!("warning: could not register JS runtime from {path}: {e}"),
+    }
+}
+
+/// Pre-deploy the JavaScript example verbs (`hello:greet`, the counter on
+/// `counters/{id}`) from `dir` — the same `site/examples/*.js` the playground
+/// offers — so discovery and the demos page are non-empty on first load. Skipped
+/// per-example if the file is absent or the JS runtime isn't registered.
+fn bootstrap_js_examples(state: &AppState, dir: &str) {
     let examples: &[(&str, &str, VerbKind)] = &[
-        ("hello.wasm", "hello:greet", VerbKind::Function),
-        ("counter.wasm", "counters/{id}:increment", VerbKind::Action),
+        ("hello.js", "hello:greet", VerbKind::Function),
+        ("counter.js", "counters/{id}:increment", VerbKind::Action),
     ];
     let mut done = Vec::new();
     for (file, route, kind) in examples {
         let path = format!("{dir}/{file}");
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
-            // Absent is fine: a checkout that didn't run the build script just
-            // starts without these pre-deployed.
             Err(_) => continue,
         };
-        match state.exec.deploy(
+        match state.exec.deploy_source(
             route,
             &bytes,
             DeployOptions {
                 kind: *kind,
                 limits: Limits::default(),
                 allowed_calls: HashSet::new(),
-                source_media_type: "text/x-assemblyscript".to_string(),
+                source_media_type: "text/javascript".to_string(),
                 policy: Policy::default_for("anonymous"),
                 grant_compose: false,
                 grant_data: true,
@@ -437,11 +476,11 @@ fn bootstrap_examples(state: &AppState, dir: &str) {
             },
         ) {
             Ok(_) => done.push(*route),
-            Err(e) => eprintln!("warning: could not bootstrap example '{route}': {e}"),
+            Err(e) => eprintln!("warning: could not bootstrap JS example '{route}': {e}"),
         }
     }
     if !done.is_empty() {
-        println!("bootstrapped AssemblyScript examples: {}", done.join(", "));
+        println!("bootstrapped JavaScript examples: {}", done.join(", "));
     }
 }
 
@@ -736,13 +775,35 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
         .iter()
         .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_json(&state, vi) }))
         .collect();
+    // Accepted source languages (ADR-0010): the executable `application/wasm`
+    // plus any source language with a registered interpreter runtime (ADR-0024).
+    // The `source-languages` feature is advertised only when a non-wasm language
+    // is actually available, so a checkout without the runner built does not
+    // claim it.
+    let langs = state.exec.script_languages();
+    let mut features = vec![
+        "data-plane",
+        "composition",
+        "code-management",
+        "conditional-requests",
+        "async-operations",
+        "data-properties",
+        "object-data-access",
+        "query-input",
+    ];
+    if !langs.is_empty() {
+        features.push("source-languages");
+    }
+    let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
+    accepted.extend(langs);
     Json(serde_json::json!({
         "service": {
             "version": EXT_VERSION,
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
-            "features": ["data-plane", "composition", "code-management", "conditional-requests", "async-operations", "data-properties", "object-data-access", "query-input"],
+            "features": features,
+            "acceptedSourceLanguages": accepted,
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -763,15 +824,30 @@ fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> ser
 
 /// Render a deployed verb as an x-restact-verb descriptor.
 fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
-    // Capability manifest from the component's own imports.
-    let interfaces: Vec<String> = vi
-        .imports
-        .iter()
-        .filter(|i| i.starts_with("rest-act:plugin/"))
-        .map(|i| i.split('@').next().unwrap_or(i).to_string())
-        .collect();
-    let has_compose = interfaces.iter().any(|i| i == "rest-act:plugin/compose");
-    let has_object = interfaces.iter().any(|i| i == "rest-act:plugin/object");
+    // Capability manifest. For a hand-written wasm verb the component's imports
+    // ARE its per-verb manifest. A source-language verb instead shares the runner
+    // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
+    // otherwise every JS verb would over-report plugin-object-compose (ADR-0024 F3).
+    let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
+        let mut ifaces = vec!["rest-act:plugin/host".to_string()];
+        if vi.granted_compose {
+            ifaces.push("rest-act:plugin/compose".to_string());
+        }
+        if vi.granted_data {
+            ifaces.push("rest-act:plugin/object".to_string());
+        }
+        (ifaces, vi.granted_compose, vi.granted_data)
+    } else {
+        let ifaces: Vec<String> = vi
+            .imports
+            .iter()
+            .filter(|i| i.starts_with("rest-act:plugin/"))
+            .map(|i| i.split('@').next().unwrap_or(i).to_string())
+            .collect();
+        let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
+        let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
+        (ifaces, hc, ho)
+    };
     let world = match (has_object, has_compose) {
         (true, true) => "plugin-object-compose",
         (true, false) => "plugin-object",
@@ -838,8 +914,7 @@ struct UploadParams {
     wall_ms: Option<u64>,
     /// Source language the verb was authored in (MIME; ADR-0010). The compiled
     /// wasm is uploaded either way; this records provenance (e.g.
-    /// `text/x-assemblyscript` for browser-compiled AssemblyScript). Default
-    /// `application/wasm`.
+    /// `text/javascript` for a JS source verb). Default `application/wasm`.
     lang: Option<String>,
 }
 
@@ -909,22 +984,46 @@ async fn upload_module(
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
 
-    // The executor runs the whole deploy pipeline: validate → import allow-list
-    // → persist (content-addressed) → index.
-    match state.exec.deploy(
-        &p.verb,
-        &bytes,
-        DeployOptions {
-            kind,
-            limits,
-            allowed_calls,
-            source_media_type: source_media_type.to_string(),
-            policy,
-            grant_compose,
-            grant_data,
-            produces: p.produces.clone(),
-        },
-    ) {
+    let opts = DeployOptions {
+        kind,
+        limits,
+        allowed_calls,
+        source_media_type: source_media_type.to_string(),
+        policy,
+        grant_compose,
+        grant_data,
+        produces: p.produces.clone(),
+    };
+    // `application/wasm` is a component, deployed directly. Any other media type
+    // is SOURCE for a language the host interprets via a shared runtime
+    // (ADR-0010 / ADR-0024): deploy_source stores it and binds the runner, or
+    // returns UnsupportedLanguage (→ 415) when no runtime is registered.
+    // Deploy (and, for source, the compile-only validation parse) is CPU-bound
+    // wasm work; run it off the async runtime thread like the invoke/data-plane
+    // handlers, so an upload can't stall the runtime (perf-F5).
+    let want_wasm = source_media_type == "application/wasm";
+    // Meter the source-deploy path against the uploader's quota: validating a
+    // source runs the interpreter over untrusted bytes, so an over-quota tenant is
+    // refused before that work, and each accepted source deploy is debited a
+    // representative cost (closes the denial-of-wallet, security-F1).
+    if !want_wasm && state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(&p.verb, InvokeError::Quota);
+    }
+    let exec = state.exec.clone();
+    let verb = p.verb.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if want_wasm {
+            exec.deploy(&verb, &bytes, opts)
+        } else {
+            exec.deploy_source(&verb, &bytes, opts)
+        }
+    })
+    .await
+    .unwrap_or_else(|j| Err(DeployError::Io(format!("deploy task failed: {j}"))));
+    if !want_wasm && result.is_ok() {
+        state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
+    }
+    match result {
         Ok(info) => json_response(
             StatusCode::CREATED,
             serde_json::json!({
@@ -953,6 +1052,15 @@ async fn upload_module(
             &p.verb,
         ),
         Err(DeployError::Conflict(m)) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
+        Err(DeployError::UnsupportedLanguage(l)) => problem(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported-language",
+            format!("no runtime for source language '{l}'"),
+            &p.verb,
+        ),
+        Err(DeployError::InvalidSource(m)) => {
+            problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
+        }
     }
 }
 
@@ -1021,7 +1129,23 @@ async fn handle_v1(
     };
 
     match property {
-        Some(prop) => property_op(&state, &route, &prop, &method, &principal, &headers, body),
+        Some(prop) => {
+            // The management plane can do CPU-bound wasm work (compile-only source
+            // validation on PUT :code) and synchronous FsStore I/O; run it off the
+            // async runtime thread like the data plane / invoke handlers (perf-F5).
+            let st = state.clone();
+            let (r2, pr, h2, m2) = (route.clone(), principal.clone(), headers.clone(), method.clone());
+            tokio::task::spawn_blocking(move || property_op(&st, &r2, &prop, &m2, &pr, &h2, body))
+                .await
+                .unwrap_or_else(|j| {
+                    problem(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "host-error",
+                        format!("management task failed: {j}"),
+                        &route,
+                    )
+                })
+        }
         None => match method {
             Method::GET => {
                 // A function reads its input from the request body, but a browser
@@ -1399,42 +1523,50 @@ fn property_op(
             if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
                 return r;
             }
-            let (bytes, sha) = match state.exec.verb_code(route) {
-                Some(x) => x,
-                None => return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route),
+            // Content negotiation (ADR-0010): a source-language verb returns its
+            // SOURCE by default (and for `text/javascript` / `*/*`); an explicit
+            // `Accept: application/wasm` returns the executable (the shared
+            // runner). A wasm verb only has the wasm representation.
+            let wants_wasm =
+                header_str(headers, ACCEPT).unwrap_or("*/*").contains("application/wasm");
+            let (bytes, sha, ctype) = match (wants_wasm, state.exec.verb_source(route)) {
+                (false, Some((b, s, mt))) => (b, s, mt),
+                _ => match state.exec.verb_code(route) {
+                    Some((b, s)) => (b, s, "application/wasm".to_string()),
+                    None => {
+                        return problem(StatusCode::NOT_FOUND, "not-found", "no code stored".into(), route)
+                    }
+                },
             };
             let etag = format!("\"{sha}\"");
             // Conditional GET (F-2): If-None-Match → 304.
             if let Some(inm) = header_str(headers, IF_NONE_MATCH) {
                 if inm == "*" || inm.split(',').any(|t| t.trim() == etag) {
-                    return etag_response(StatusCode::NOT_MODIFIED, &etag, "application/wasm", Vec::new());
+                    return etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new());
                 }
             }
-            etag_response(StatusCode::OK, &etag, "application/wasm", bytes)
+            etag_response(StatusCode::OK, &etag, &ctype, bytes)
         }
         ("code", &Method::PUT) => {
             if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
                 return r;
             }
-            // Only application/wasm is accepted as a source language for now.
-            match header_str(headers, CONTENT_TYPE) {
-                Some(ct) if ct.starts_with("application/wasm") => {}
-                _ => {
-                    return problem(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "unsupported-language",
-                        "PUT :verb/code requires Content-Type: application/wasm".into(),
-                        route,
-                    )
-                }
-            }
-            // Optimistic concurrency (F-2): If-Match must match current ETag.
+            // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
+            // component, replaced directly; any other media type is SOURCE for a
+            // host runtime (ADR-0024) — `replace_source`, which 415s if the
+            // language is unregistered. Parameters (`; charset=…`) are stripped.
+            let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+            let media = ct.split(';').next().unwrap_or(ct).trim();
+            let is_wasm = media.is_empty() || media == "application/wasm";
+            // Optimistic concurrency (F-2): If-Match compares the representation
+            // being replaced — the source hash for a source verb, else the wasm.
             if let Some(im) = header_str(headers, IF_MATCH) {
-                let cur = state
-                    .exec
-                    .verb_code(route)
-                    .map(|(_, sha)| format!("\"{sha}\""))
-                    .unwrap_or_default();
+                let cur = if is_wasm {
+                    state.exec.verb_code(route).map(|(_, sha)| format!("\"{sha}\""))
+                } else {
+                    state.exec.verb_source(route).map(|(_, sha, _)| format!("\"{sha}\""))
+                }
+                .unwrap_or_default();
                 if im != "*" && im.split(',').all(|t| t.trim() != cur) {
                     return problem(
                         StatusCode::PRECONDITION_FAILED,
@@ -1444,7 +1576,21 @@ fn property_op(
                     );
                 }
             }
-            match state.exec.replace_code(route, &body) {
+            // Meter the source-replace path against the uploader's quota, like the
+            // POST upload (security-F1): replacing source re-validates (re-parses)
+            // it, so refuse an over-quota tenant and debit on success.
+            if !is_wasm && state.exec.quota_exceeded(principal.label()) {
+                return invoke_error_to_problem(route, InvokeError::Quota);
+            }
+            let put_result = if is_wasm {
+                state.exec.replace_code(route, &body)
+            } else {
+                state.exec.replace_source(route, &body, media)
+            };
+            if !is_wasm && matches!(put_result, Some(Ok(_))) {
+                state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
+            }
+            match put_result {
                 Some(Ok(info)) => {
                     let etag = format!("\"{}\"", info.sha256);
                     etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
@@ -1469,6 +1615,15 @@ fn property_op(
                 ),
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
+                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported-language",
+                    format!("no runtime for source language '{l}'"),
+                    route,
+                ),
+                Some(Err(DeployError::InvalidSource(m))) => {
+                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
                 None => problem(
                     StatusCode::NOT_FOUND,
@@ -1724,7 +1879,9 @@ fn restact_status(code: &str) -> StatusCode {
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
         "not-found" => StatusCode::NOT_FOUND,                          // 404
-        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input
+        // A broken runner/frame is a host fault, not a client error (ADR-0024).
+        "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
+        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
     }
 }
 
@@ -1805,11 +1962,13 @@ fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Resp
 }
 
 /// A response carrying a content type + an `ETag` (for conditional requests).
-fn etag_response(status: StatusCode, etag: &str, content_type: &'static str, body: Vec<u8>) -> Response {
+fn etag_response(status: StatusCode, etag: &str, content_type: &str, body: Vec<u8>) -> Response {
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status;
     let h = resp.headers_mut();
-    h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        h.insert(CONTENT_TYPE, ct);
+    }
     if let Ok(v) = HeaderValue::from_str(etag) {
         h.insert(ETAG, v);
     }

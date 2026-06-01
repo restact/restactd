@@ -10,8 +10,10 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cach
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`, ACL- and
-scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). The threat model is
-**untrusted, possibly malicious uploads** from day one.
+scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). Every verb is a wasip2
+component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
+runner component (no per-upload compilation). The threat model is **untrusted, possibly malicious
+uploads** from day one.
 
 ## Toolchain gotchas (read first)
 
@@ -20,8 +22,11 @@ scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). The threat
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is just `host` + `conformance`).
-- **AssemblyScript** examples compile with `npx assemblyscript` (no global install) — see
-  `scripts/build-as-examples.sh`; output lands in `examples/as-build/` (gitignored).
+- **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
+  component (`examples/js-runner/`) is built once by the maintainer with `scripts/build-js-runner.sh`
+  (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
+  fresh checkout that skips it just starts without the JS tier (discovery omits it; `PUT
+  text/javascript` → 415).
 - **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (a Ruby gem) and `xml2rfc` in a
   venv built from Homebrew python (the pyenv python here lacks `blake2`). The rendered
   `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
@@ -39,7 +44,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
-./scripts/build-as-examples.sh  # compile the AssemblyScript example verbs (needs Node/npx)
+./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
 ```
@@ -47,7 +52,10 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
 `RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR`), `RESTACT_DEMO_WASM` (demo bootstrap path),
-`RESTACT_AS_EXAMPLES_DIR` (default `examples/as-build`; bootstraps the AS examples if present),
+`RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
+the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
+`RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →
+refuse to register, JS tier stays off; unset → register + print the sha to pin),
 `RESTACT_DOCS_DIR` (default `docs`) / `RESTACT_RENDER_WASM` (default the built `render-html` path) —
 `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm
 is present (ADR-0023), else skips,
@@ -65,16 +73,22 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
   /v1/<obj>` — the noun, ADR-0023), per-verb `produces` response content-type, async operations,
   RFC 9457 error mapping, the static site + curated in-repo doc serving, and verb bootstrap
   (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`).
-- **`wasm_exec.rs`** — `WasmtimeExecutor`. **Two execution paths under the same limits:** wasip2
-  **components** (`bindgen!` on the superset `plugin-object-compose` WIT world) and plain **core
-  modules** via the tiny `restact` byte ABI (browser-compiled AssemblyScript; leaf-only, no compose).
-  Fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object` data
-  capability (ADR-0023: `get`/`set`/`get-at`, deadlock-safe snapshot+merge), and the data-property
-  enforcement shared with the core `attr_*` ABI (`prop_read`/`prop_write_check`: scope/`final`/ACL).
+- **`wasm_exec.rs`** — `WasmtimeExecutor`. **One execution path:** every verb is a wasip2
+  **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
+  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023:
+  `get`/`set`/`get-at`, deadlock-safe snapshot+merge), and data-property enforcement
+  (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
+  shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
+  verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
+  *interpreted* under the same limits/capabilities as any component (no per-upload compilation; the
+  retired core-module `restact` byte ABI is gone).
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
-  `Binding` = Entity (`{id}`) / Collection / Unbound; `VerbCode` = `Component | Module`; carries the
-  `PropertyDef` declarations and `granted_compose`/`granted_data` grants. `resolve_property` walks the
-  ancestry to find a property's declaration + owner + def-path (for the data plane and `object.get-at`).
+  `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
+  `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
+  `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants.
+  `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
+  data plane and `object.get-at`).
 - **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
   `blobs/`, `deployments.json`, per-object attribute `state/`; `@shared/<def-path>` keys hold
   `shared`-scoped properties).
@@ -94,7 +108,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0023); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0024); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

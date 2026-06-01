@@ -12,7 +12,9 @@ should take about ten minutes.
 - A Unix-like environment (macOS or Linux). The host binds `127.0.0.1:8080` by default.
 - [`rustup`](https://rustup.rs) — everything else is installed by the bootstrap script.
 - `curl` for talking to the running host.
-- *(Optional)* Node/`npx` if you want to compile the AssemblyScript examples locally.
+- *(Optional)* `cargo-component` if you want to build the JavaScript runner locally and enable the
+  server-side `text/javascript` verb tier (`./scripts/build-js-runner.sh`; see
+  [Authoring Verbs](authoring-verbs.md)).
 
 ## 1. Install the toolchain
 

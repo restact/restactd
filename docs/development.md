@@ -23,8 +23,11 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
   across steps.
 - **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
   build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
-- **AssemblyScript examples** compile with `npx assemblyscript` (no global install) via
-  `scripts/build-as-examples.sh`; output lands in `examples/as-build/` (gitignored).
+- **The JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) is
+  *interpreted*, not compiled: build the trusted QuickJS runner component once with
+  `scripts/build-js-runner.sh` (needs `cargo-component` + the `wasm32-wasip2` target; the `rquickjs`
+  build fetches a WASI SDK and compiles QuickJS from C). A checkout that skips it just starts without
+  the JS tier (discovery omits it; `PUT text/javascript` → `415`).
 - **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (Ruby gem) and `xml2rfc` in a
   venv built from Homebrew Python (the pyenv Python here lacks `blake2`). The rendered
   `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
@@ -76,7 +79,7 @@ RESTACT_BASE_URL=https://your-host ./scripts/conformance-test.sh
   break it. New capabilities arrive as new, individually-gated worlds/interfaces.
 - **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
   `additionalProperties: false`; extend via new `$defs`, then run the validator.
-- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0022). When you make a
+- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0024). When you make a
   non-obvious design decision, add or extend an ADR. Deferred work goes in
   [`DEFERRED.md`](../DEFERRED.md).
 - **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to

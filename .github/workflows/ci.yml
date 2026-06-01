@@ -90,15 +90,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
-      # Advisories/bans/sources are robust gates. (RustSec covers the Rust crates
-      # only — the vendored QuickJS C is tracked manually; see DEFERRED.md.)
-      - name: deny — workspace (advisories, bans, sources)
-        run: cargo deny check advisories bans sources
-      # Licenses: advisory until the allow-list is confirmed against the full tree
-      # (a newly-pulled transitive license should be reviewed, not break CI blindly).
-      - name: deny — workspace (licenses)
-        continue-on-error: true
-        run: cargo deny check licenses
-      - name: deny — js-runner TCB (advisories, bans, sources)
-        run: cargo deny --manifest-path examples/js-runner/Cargo.toml --config deny.toml check advisories bans sources
+          tool: cargo-deny@0.19.8
+      # Full hard gate — advisories/licenses/bans/sources all pass clean against
+      # both trees (validated locally; the licenses allow-list covers the whole
+      # graph). RustSec covers the Rust crates only — the vendored QuickJS C is
+      # tracked manually; see DEFERRED.md.
+      - name: deny — workspace
+        run: cargo deny check
+      # The js-runner is workspace-excluded, so check its rquickjs/QuickJS tree
+      # (the TCB) separately against the same config.
+      - name: deny — js-runner TCB
+        run: cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml

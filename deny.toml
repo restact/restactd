@@ -4,8 +4,11 @@
 # runner — the untrusted-code TCB that embeds QuickJS — is EXCLUDED from the
 # Cargo workspace, so a root-level run does NOT see its dependency tree:
 #
-#   cargo deny --all-features check                       # host + conformance
-#   cargo deny --manifest-path examples/js-runner/Cargo.toml check   # the runner/TCB
+#   cargo deny check                                                          # host + conformance
+#   cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml   # the runner/TCB
+#
+# (For the runner pass --config explicitly: it's workspace-excluded and has no
+# deny.toml of its own, so cargo-deny would otherwise fall back to its defaults.)
 #
 # NOTE: RustSec advisories cover the Rust crates, NOT the QuickJS *C* source
 # vendored by `rquickjs-sys`. A QuickJS CVE will not trip this — it is tracked

@@ -102,10 +102,11 @@ fn fixture(var: &str) -> Vec<u8> {
     }
 }
 
-/// Deploy a core (AssemblyScript) action fixture under `route_q` (URL-encoded).
+/// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
+/// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
-    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/x-assemblyscript");
-    status(&c.send("POST", &path, &[("content-type", "application/wasm")], Some(bytes))?, 201)
+    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript");
+    status(&c.send("POST", &path, &[("content-type", "text/javascript")], Some(bytes))?, 201)
 }
 
 /// Declare data properties on a verb's object via the `props` management plane.
@@ -412,12 +413,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&del, 200)
     });
 
-    // Declared data properties (ADR-0020), gated on the feature token AND a core
-    // (AssemblyScript) counter fixture that increments a `count` attribute.
+    // Declared data properties (ADR-0020), gated on the feature token AND a
+    // JavaScript counter fixture (source) that increments a `count` attribute.
     match std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()) {
         None => {
             for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03"] {
-                r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER core fixture");
+                r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
             }
         }
         Some(counter) => {
@@ -473,6 +474,31 @@ fn checks(r: &mut Runner, disc: &Resp) {
             });
         }
     }
+
+    // JavaScript scripting tier (ADR-0024): a source verb gets the runner's full
+    // surface but is contained by the SAME per-verb gates as a wasm verb. Gated on
+    // the `source-languages` feature (advertised only when a runtime is registered)
+    // so these run on every JS-capable backend and skip cleanly elsewhere. Source
+    // is uploaded inline, so no extra fixture is required.
+    r.run("OPT/JS-COMPOSE-DENY", "§Composition", Optional("source-languages"), |c| {
+        // compose is gated by allowed_calls: a target not declared via `calls=`
+        // is denied (not-declared → 403), exactly as for a wasm verb.
+        let src = br#"function invoke(i){ return compose("noexist:verb", i); }"#;
+        let h = [("content-type", "text/javascript")];
+        let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript", &h, Some(src))?;
+        status(&dep, 201)?;
+        let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
+        status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
+    });
+    r.run("OPT/JS-OBJECT-DENY", "§Object data", Optional("source-languages"), |c| {
+        // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
+        let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
+        let h = [("content-type", "text/javascript")];
+        let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript", &h, Some(src))?;
+        status(&dep, 201)?;
+        let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
+        status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+    });
 
     // Discovery shape + consistency level. Draft §Discovery, §Consistency.
     r.run("CORE/DISC-03", "§Discovery", Must, |_c| {
@@ -639,6 +665,33 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str) {
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // runs-as-caller holds for a JS (source) verb too: execute is checked against
+    // the REAL caller at every hop, not the verb's owner. Gated on source-languages
+    // so it skips on a server without a JS runtime. Draft §Execution identity.
+    r.run("AUTHZ/JS-OTHER-403", "§Execution identity", Level::Optional("source-languages"), |c| {
+        let js = br#"function invoke(i){ return "secret"; }"#;
+        let h = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+        let dep =
+            c.send("POST", "/v1/modules?verb=jsconf:secret&kind=action&exec=owner&lang=text/javascript", &h, Some(js))?;
+        status(&dep, 201)?;
+        // Owner can invoke it; an authenticated non-owner is refused (403).
+        status(&c.send("POST", "/v1/jsconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
+        status(&c.send("POST", "/v1/jsconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
+    });
+    // runs-as-caller propagates THROUGH compose: a public JS verb that composes an
+    // owner-only JS callee is authorized at the inner hop against the ORIGINAL
+    // caller, not the composer's owner. Owner composes through (200); a non-owner
+    // is refused at the inner hop, surfacing as 403 from the outer invoke.
+    r.run("AUTHZ/JS-COMPOSE-CALLER", "§Execution identity", Level::Optional("source-languages"), |c| {
+        let callee = br#"function invoke(i){ return "inner"; }"#;
+        let caller = br#"function invoke(i){ return compose("jschain:inner", i); }"#;
+        let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+        // Inner: owned by alice, owner-only. Outer: public, declares the call.
+        status(&c.send("POST", "/v1/modules?verb=jschain:inner&kind=action&exec=owner&lang=text/javascript", &ha, Some(callee))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+        status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
+        status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
 }
 

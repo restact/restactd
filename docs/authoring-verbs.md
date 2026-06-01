@@ -1,8 +1,10 @@
 # Authoring Verbs
 
 A **verb** is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it's a
-`wasm32-wasip2` WebAssembly component (or a core wasm module via the byte ABI) that implements the
-frozen [`rest-act:plugin@0.1.0`](../wit/world.wit) contract. This guide shows how to write one.
+`wasm32-wasip2` WebAssembly component implementing the frozen
+[`rest-act:plugin@0.1.0`](../wit/world.wit) contract — written directly (Rust), or as a JavaScript
+file the host *interprets* through a shared runner component (no toolchain;
+[below](#javascript-server-side-no-toolchain)). This guide shows how to write one.
 
 ## Concepts you need first
 
@@ -175,35 +177,101 @@ The host enforces the declared graph (undeclared edge → `403`), a shared per-r
 depth/fan-out limits, cycle detection (`508`), and capability attenuation. Functions may chain
 freely; actions chain only when declared. See [Architecture → Composition](architecture.md#composition).
 
-## In-browser AssemblyScript (no server toolchain)
+## JavaScript (server-side, no toolchain)
 
-The [playground](../site/playground.html) compiles AssemblyScript to a **core wasm module** in the
-browser against a tiny `restact` byte ABI, then deploys it — no `cargo-component`, no server-side
-build step. This is the core-module execution path: leaf verbs only (no composition), run under
-the same fuel/epoch/memory limits as components.
+You can author a verb in plain JavaScript and upload it as **source** — no `cargo-component`, no
+build step. The host does **not** compile it; it stores the script and **interprets** it at invoke
+time through one trusted, shared QuickJS **runner** component it ships
+([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)). The script runs inside the
+same wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
+capabilities — so a JS verb has the same behaviors (path inheritance, object data, composition,
+ACLs, runs-as-caller) as a wasm one, gated identically.
 
-The example sources live in [`site/examples/`](../site/) (`act.ts`, `hello.ts`, `counter.ts`) and
-compile to `examples/as-build/` (gitignored) via:
+Write a single file defining `function invoke(input)`:
 
-```sh
-./scripts/build-as-examples.sh        # needs Node/npx; same sources the playground uses
+```js
+function invoke(input) {
+  const n = Number(obj.get("views") ?? "0") + 1;   // read this.views
+  obj.set("views", String(n));                       // write it back
+  log(`viewed ${n} times`);                          // host.log
+  return `views: ${n}`;                              // string body; an object/array is JSON-stringified
+}
 ```
 
-If `examples/as-build/` is present, the host bootstraps these examples on startup
-(`RESTACT_AS_EXAMPLES_DIR`, default `examples/as-build`).
+The host capabilities are available as **globals** (each bridges to the matching WIT import; per-verb
+authority is still gated by `allowed_calls` + the property ACLs + grants + policy):
+
+| Global | Maps to | Notes |
+|---|---|---|
+| `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
+| `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
+| `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
+| `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
+| `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
+
+Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
+
+```sh
+# As a new route (POST /v1/modules), declaring the source language:
+curl -X POST -H 'Content-Type: text/javascript' --data-binary @view.js \
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'   # -> 201
+
+# Or as a verb's code property after the route exists:
+curl -X PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
+  'localhost:8080/v1/profiles/{id}:view/code'                                            # -> 204
+```
+
+`GET …:verb/code` with `Accept: text/javascript` returns the stored source (the source representation
+of the verb; there is no compiled twin — the executable is the shared runner). The JavaScript tier is
+**optional**: it is present only when the host was started with the runner
+(`scripts/build-js-runner.sh`; `RESTACT_JS_RUNNER_WASM`). When it's absent, discovery omits
+`text/javascript` and a `text/javascript` upload returns `415`. Check
+`acceptedSourceLanguages` in the [discovery document](http-api.md) (`/.well-known/restact`).
+
+A source upload is syntax-checked at deploy by a compile-only parse; a script that does not parse is
+rejected up front with `422` (`restact_code: invalid-source`), carrying the engine's message, rather
+than a `201` that only fails at first invoke. Runtime errors (reference errors, thrown values) still
+surface at invoke as `script-error`.
+
+### Caveats and operational notes
+
+The JavaScript tier is interpreted ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md));
+a few properties follow from that design:
+
+- **Text in, text out.** A script's `invoke(input)` receives the request input decoded as UTF-8
+  (invalid bytes are replaced lossily — binary input is **not** preserved), and its return value is
+  coerced to a text body: a string passes through, an object/array is JSON-stringified, and
+  `null`/`undefined` is an empty body. Compose results are likewise decoded as UTF-8. For binary
+  payloads, author the verb in Rust.
+- **A thrown error's message reaches the caller.** An uncaught exception surfaces as a `script-error`
+  whose **message text** (including any QuickJS source location) is returned in the RFC 9457
+  `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
+  caller-visible.
+- **The source is parsed on every invoke.** There is no persistent per-invoke bytecode cache yet
+  (deferred — see [ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md) and
+  [`DEFERRED.md`](../DEFERRED.md)); each invocation re-evaluates the stored script. Keep hot scripts
+  small.
+- **The runner is trusted (TCB).** Every JS verb shares the one runner component, so a script's
+  capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
+  policy), not by a per-verb WIT world. The runner is built from a network-fetched WASI SDK; its
+  content hash is only reproducible once the build is pinned (the runner's `Cargo.lock` is now
+  committed and `rquickjs` is pinned to `=0.12.0`).
 
 ## Language-agnostic uploads
 
 WASM is the substrate, but the upload `Content-Type` declares the *source language* and the host
-decides how to store and run it:
+decides how to store and run it — either compiling the source to a component, or storing it and
+**interpreting** it through a host-provided runtime component:
 
 - `application/wasm` → run directly.
-- `text/javascript` → compile via Javy/QuickJS at upload (host-dependent).
-- other source types → transpile if the host has a toolchain.
+- `text/javascript` → stored as source and **interpreted** by the embedded QuickJS runner
+  ([above](#javascript-server-side-no-toolchain)); no per-upload compilation.
+- other source types (e.g. `text/x-rust`) → compiled/transpiled to a component *if* the host has a
+  sandboxed toolchain — still aspirational; server-side Rust compilation is deferred.
 
-The host stores *both* the original source and the compiled WASM (content-addressed);
-`GET …:verb/code` honors `Accept` to return either. Discovery advertises which source languages a
-host accepts; an unsupported one returns `415`. See
+The host stores the original source (and, for the compile path, the compiled WASM —
+content-addressed); `GET …:verb/code` honors `Accept` to return the source. Discovery advertises
+which source languages a host accepts; an unsupported one returns `415`. See
 [ADR-0010](../spec/decisions/0010-language-agnostic-via-mime.md) and the
 [source-languages registry](../spec/registries/).
 
@@ -224,7 +292,10 @@ python3 openapi/scripts/validate.py
 - **Tier 1 (Rust):** the pattern above is verified end-to-end by the examples and the smoke suite.
   A reusable `restact-sdk` wrapper crate (a `Verb` trait + `log`/`compose` helpers + an
   `export_verb!` macro) is planned.
-- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and a size-capped JS/Javy option — any
-  source the host can compile to a `rest-act:plugin@0.1.0` component.
+- **JavaScript:** a first-class, **host-interpreted** tier (no toolchain), shipped via the shared
+  QuickJS runner ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) — see
+  [above](#javascript-server-side-no-toolchain).
+- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), Rust-as-source — any source the host can
+  compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred).
 
 See [`sdk/README.md`](../sdk/) for the latest.

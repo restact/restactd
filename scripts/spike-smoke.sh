@@ -89,9 +89,12 @@ LOG="${TMPDIR:-/tmp}/restact-spike.log"
 ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
-for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+# Generous window: a cold CI runner AOT-compiles the JS runner (+ examples +
+# docs renderer) at bootstrap before binding, which is sub-second locally but
+# can take tens of seconds cold. The poll breaks the instant healthz responds.
+for _ in $(seq 1 600); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
-  echo "host did not start within 8s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
+  echo "host did not start within 60s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
 fi
 
 B=localhost:8080

@@ -24,17 +24,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{
-    Caller, Config, Engine, Extern, InstanceAllocationStrategy, Memory, Module,
-    PoolingAllocationConfig, Store,
-};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::{Action, Policy, PropScope, PropertyDef, Visibility};
 use crate::quota::Quotas;
-use crate::registry::{DeployedVerb, Registry, VerbForm, VerbInfo};
+use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
 use crate::sync::LockExt;
 
@@ -104,12 +101,16 @@ use rest_act::plugin::types::LogLevel;
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginObjectComposePre<HostState>>;
 
-/// A freshly compiled verb artifact. Internal to the deploy/validation path; the
-/// registry stores only the [`VerbForm`] and the runnable artifact is compiled
-/// lazily and cached by content hash (PERF-C2).
-enum VerbCode {
-    Component(Component),
-    Module(Module),
+/// A registered source-language runtime (ADR-0024): the shared interpreter
+/// component that backs every verb authored in some source media type. Built
+/// once at bootstrap; every script verb reuses its compiled artifact.
+#[derive(Clone)]
+struct ScriptRuntime {
+    /// Content hash of the runner component (each script verb's executable hash).
+    sha256: String,
+    /// The runner's import ids (its capability manifest), shared by every verb
+    /// it backs.
+    imports: Vec<String>,
 }
 
 /// Shared execution context: the engine, the linker (built once), the cache of
@@ -120,11 +121,7 @@ enum VerbCode {
 struct ExecCtx {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
-    /// Core (non-component) linker for `restact`-ABI modules.
-    core_linker: Arc<wasmtime::Linker<CoreState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
-    /// Lazily-compiled core (`restact`-ABI) modules, keyed by content hash.
-    module_cache: Arc<Mutex<HashMap<String, Module>>>,
     registry: Arc<Registry>,
     /// The durable store — reached on the hot path for per-object attribute state.
     store: Arc<dyn VerbStore>,
@@ -132,6 +129,14 @@ struct ExecCtx {
     /// counter) serialize their load→run→persist cycle (no lost updates).
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     tick_ms: u64,
+    /// Registered source-language runtimes (ADR-0024): media type → the shared
+    /// interpreter component. Populated at bootstrap and rebuilt from the store
+    /// on restart; consulted by `deploy_source`.
+    script_runners: Arc<Mutex<HashMap<String, ScriptRuntime>>>,
+    /// In-memory cache of source blobs (content-addressed, immutable) so a hot
+    /// source-language verb doesn't re-read the store every invoke (perf-F1).
+    /// Bounded; keyed by `source_sha256`.
+    source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
 }
 
 impl ExecCtx {
@@ -153,19 +158,39 @@ impl ExecCtx {
         }
     }
 
+    /// Fetch a source blob by hash through a bounded in-memory cache (perf-F1).
+    /// Source is content-addressed and immutable, so the hash is the cache key and
+    /// entries never need invalidation. Bounded so many distinct verbs can't grow
+    /// it without limit (a miss past the cap just re-reads the store).
+    fn source_bytes(&self, sha256: &str) -> std::result::Result<Arc<Vec<u8>>, InvokeError> {
+        if let Some(b) = self.source_cache.lock_safe().get(sha256) {
+            return Ok(b.clone());
+        }
+        let bytes = Arc::new(self.load_blob(sha256)?);
+        let mut cache = self.source_cache.lock_safe();
+        if cache.len() < 256 {
+            cache.insert(sha256.to_string(), bytes.clone());
+        }
+        Ok(bytes)
+    }
+
     /// The cached pre-instantiation for a deployed COMPONENT verb. Compiles the
     /// component from its stored bytes on first use (lazy; PERF-C2) and caches
     /// the `InstancePre` by content hash, so identical components share one and
     /// the hot path only instantiates.
     fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
-        if dv.form != VerbForm::Component {
-            return Err(InvokeError::Trap("verb_pre called on a core module".into()));
-        }
+        self.pre_for_sha(&dv.sha256)
+    }
+
+    /// Like [`verb_pre`](Self::verb_pre) but keyed directly on a content hash —
+    /// used to run the shared script runtime (which has no `DeployedVerb` of its
+    /// own) for compile-only source validation (ADR-0024).
+    fn pre_for_sha(&self, sha: &str) -> std::result::Result<VerbPre, InvokeError> {
         let mut cache = self.pre_cache.lock_safe();
-        if let Some(p) = cache.get(&dv.sha256) {
+        if let Some(p) = cache.get(sha) {
             return Ok(p.clone());
         }
-        let bytes = self.load_blob(&dv.sha256)?;
+        let bytes = self.load_blob(sha)?;
         let component = Component::from_binary(&self.engine, &bytes)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let ip = self
@@ -173,25 +198,13 @@ impl ExecCtx {
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let pre = Arc::new(PluginObjectComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
-        cache.insert(dv.sha256.clone(), pre.clone());
+        cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
     }
 
-    /// The compiled core (`restact`-ABI) MODULE for a deployed verb. Compiles
-    /// from stored bytes on first use (lazy; PERF-C2) and caches by content hash.
-    fn module_for(&self, dv: &DeployedVerb) -> std::result::Result<Module, InvokeError> {
-        if dv.form != VerbForm::Module {
-            return Err(InvokeError::Trap("module_for called on a component".into()));
-        }
-        let mut cache = self.module_cache.lock_safe();
-        if let Some(m) = cache.get(&dv.sha256) {
-            return Ok(m.clone());
-        }
-        let bytes = self.load_blob(&dv.sha256)?;
-        let module = Module::from_binary(&self.engine, &bytes)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        cache.insert(dv.sha256.clone(), module.clone());
-        Ok(module)
+    /// The registered runtime for a source media type (ADR-0024), if any.
+    fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
+        self.script_runners.lock_safe().get(media_type).cloned()
     }
 }
 
@@ -246,6 +259,12 @@ pub enum DeployError {
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
+    /// The supplied source language has no registered runtime on this host
+    /// (ADR-0010 / ADR-0024) → 415.
+    UnsupportedLanguage(String),
+    /// The uploaded source failed the compile-only validation at deploy (e.g. a
+    /// JavaScript syntax error; ADR-0024) → 422. Carries the engine's message.
+    InvalidSource(String),
 }
 
 impl std::fmt::Display for DeployError {
@@ -255,6 +274,8 @@ impl std::fmt::Display for DeployError {
             DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
+            DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
+            DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
         }
     }
 }
@@ -325,47 +346,6 @@ pub fn check_imports(names: &[String]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Is `bytes` a wasm **component** (vs. a plain core module)? Both start with the
-/// `\0asm` preamble; bytes 6–7 are the layer (0 = core module, 1 = component).
-fn is_component(bytes: &[u8]) -> bool {
-    bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[6] == 0x01 && bytes[7] == 0x00
-}
-
-/// The function names the `restact` core ABI exposes to a core (e.g.
-/// browser-compiled AssemblyScript) verb. A core module may import ONLY these,
-/// all under module `restact` — deny-by-default, the analog of the component
-/// import allow-list. No `wasi:*`, no ambient `env`.
-pub const RESTACT_IMPORTS: &[&str] = &[
-    "input_len",
-    "read_input",
-    "write_output",
-    "set_error",
-    "log",
-    "attr_len",
-    "attr_read",
-    "attr_set",
-];
-
-/// Import display ids (`<module>/<name>`) a core module declares.
-fn core_import_names(module: &Module) -> Vec<String> {
-    module.imports().map(|i| format!("{}/{}", i.module(), i.name())).collect()
-}
-
-/// Reject a core module importing anything outside the `restact` ABI. Returns
-/// the offending `<module>/<name>` on rejection.
-pub fn check_core_imports(names: &[String]) -> std::result::Result<(), String> {
-    for name in names {
-        let ok = name
-            .strip_prefix("restact/")
-            .map(|n| RESTACT_IMPORTS.contains(&n))
-            .unwrap_or(false);
-        if !ok {
-            return Err(name.clone());
-        }
-    }
-    Ok(())
-}
-
 /// Resource limits for a single invocation (executor-native units).
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -417,6 +397,28 @@ pub enum InvokeError {
     Remote { status: u16, code: String, detail: String },
     /// The guest trapped, or instantiation failed.
     Trap(String),
+}
+
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvokeError::Timeout => write!(f, "wall-clock deadline exceeded"),
+            InvokeError::OutOfMemory => write!(f, "memory limit exceeded"),
+            InvokeError::OutOfFuel => write!(f, "CPU budget exhausted"),
+            InvokeError::BudgetExhausted => write!(f, "shared request compute budget exhausted"),
+            InvokeError::Composition(m) => write!(f, "composition error: {m}"),
+            InvokeError::NotFound => write!(f, "no verb deployed"),
+            InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
+            InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
+            InvokeError::Unauthorized => write!(f, "authentication required"),
+            InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
+            InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
+            InvokeError::Quota => write!(f, "per-tenant quota exhausted"),
+            InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
+            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Trap(m) => write!(f, "trap: {m}"),
+        }
+    }
 }
 
 /// Per-`Store` host state.
@@ -701,8 +703,8 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Shared by the
-/// component and core-module paths, which carry different `Store` state types.
+/// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
+/// `oom` flag directly so it is independent of the concrete `Store` state type.
 fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
     if oom {
         return InvokeError::OutOfMemory;
@@ -728,17 +730,9 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     Ok(linker)
 }
 
-// ---- core (`restact`-ABI) module path -----------------------------------------
-//
-// AssemblyScript (and other languages that target plain core wasm) compile to a
-// core MODULE, not a component. Such a verb exports `act_invoke()` and exchanges
-// bytes with the host through host functions in the `restact` import module —
-// the byte-level analog of the component `invoke(list<u8>) -> result<…>` plus
-// `host.log` and per-object attribute access. It runs under the same Store-level
-// fuel / epoch / memory limits and is leaf-only (no composition).
-
-/// A host-side refusal of a data-property access (ADR-0020). Recorded by the
-/// `attr_*` ABI and, after the guest returns, aborts the whole invocation.
+/// A host-side refusal of a data-property access (ADR-0020). Returned by
+/// `prop_write_check` and, when the component `object::set` surfaces it, aborts
+/// the whole invocation.
 #[derive(Clone)]
 enum Deny {
     /// The caller's identity does not satisfy the property's write ACL → 403.
@@ -748,12 +742,12 @@ enum Deny {
 }
 
 // ---- Shared property-access decision logic (ADR-0020 / ADR-0023) -----------
-// Pure functions over the loaded attribute maps, used by BOTH the core-module
-// `attr_*` ABI (CoreState) and the component `object` interface (HostState), so
-// scope/ACL/`final` semantics are defined once. The I/O lifecycle (load, lock,
-// persist) is NOT shared — each execution path owns its own (the core path
-// holds a lock across the whole invocation; the composition-capable component
-// path must not, to avoid deadlock — see ObjData / persist_object_data).
+// Pure functions over the loaded attribute maps, used by the component `object`
+// interface (HostState) and the bare-object data plane, so scope/ACL/`final`
+// semantics are defined once. The I/O lifecycle (load, lock, persist) is NOT
+// shared — each call site owns its own (the composition-capable component path
+// must not hold a store lock across a guest run, to avoid deadlock — see
+// ObjData / persist_object_data).
 
 /// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).
 /// The host manages them; they are never readable or writable by a guest verb or
@@ -828,325 +822,68 @@ fn prop_write_check(
     }
 }
 
-/// Per-`Store` state for a core-module invocation.
-struct CoreState {
-    max_memory: usize,
-    oom: bool,
-    /// The request body, delivered to the guest via `read_input`.
-    input: Vec<u8>,
-    /// The guest's response, set via `write_output`.
-    output: Vec<u8>,
-    /// A structured guest error `{code, message}`, set via `set_error`.
-    error: Option<(String, String)>,
-    /// The verb id, for log prefixes.
-    verb: String,
-    /// The caller, for per-property ACL evaluation (runs-as-caller).
-    principal: Principal,
-    /// The verb's policy owner, for the `owner` subject matcher.
-    owner: String,
-    /// Declared data properties on this object, by name (ADR-0020).
-    props: HashMap<String, PropertyDef>,
-    /// `instance`-scoped attribute state (keyed by the concrete object path).
-    instance_attrs: BTreeMap<String, String>,
-    /// `shared`-scoped attribute state (keyed by the definition object).
-    shared_attrs: BTreeMap<String, String>,
-    instance_dirty: bool,
-    shared_dirty: bool,
-    /// A recorded ACL/final refusal that aborts the invocation on return.
-    deny: Option<Deny>,
+/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs.
+const FRAME_RUN: u8 = 0x01;
+const FRAME_VALIDATE: u8 = 0x02;
+
+/// Cap on the source bytes a runtime parses at upload (sec-F1) — far below the
+/// wasm `MAX_MODULE_BYTES`, since a single verb script is small.
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+
+/// Tight budget for compile-only validation, so a pathological parser is bounded
+/// well below the run-time limits (sec-F1 / perf-F5).
+const VALIDATE_LIMITS: Limits =
+    Limits { fuel: 50_000_000, memory_bytes: 64 * 1024 * 1024, wall_clock_ms: 1000 };
+
+/// Cheap check that `bytes` begin a wasm *component* (layer byte `0x01` at offset
+/// 6), not a core module (`0x00`). Used to detect a pre-ADR-0024 core-module
+/// deployment record at load and skip it instead of 500-trapping at invoke.
+fn looks_like_component(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && &bytes[0..4] == b"\0asm" && bytes[6] == 0x01
 }
 
-impl CoreState {
-    /// Read an attribute, honoring its scope and read ACL. `None` if absent or
-    /// read-denied. Undeclared properties default to instance-scoped, public.
-    fn get_attr(&self, name: &str) -> Option<String> {
-        prop_read(
-            &self.props,
-            &self.principal,
-            &self.owner,
-            &self.instance_attrs,
-            &self.shared_attrs,
-            name,
-        )
-    }
-
-    /// Write an attribute, honoring scope + write ACL + `final`. On refusal it
-    /// records `deny` and does not mutate (the invocation aborts on return).
-    fn set_attr(&mut self, name: String, value: String) {
-        match prop_write_check(
-            &self.props,
-            &self.principal,
-            &self.owner,
-            &self.instance_attrs,
-            &self.shared_attrs,
-            &name,
-        ) {
-            Ok(true) => {
-                self.shared_attrs.insert(name, value);
-                self.shared_dirty = true;
-            }
-            Ok(false) => {
-                self.instance_attrs.insert(name, value);
-                self.instance_dirty = true;
-            }
-            Err(d) => self.deny = Some(d),
-        }
-    }
+/// Frame a script + the request input into the single payload the JS runner
+/// component receives (ADR-0024): magic "RA", a 1-byte mode, u32-LE script
+/// length, the script bytes, then the input. The runner validates the length and
+/// fails closed, so a mis-framed payload is a clean error, never an OOB read.
+fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(7 + script.len() + input.len());
+    framed.extend_from_slice(&[0x52, 0x41, mode]);
+    framed.extend_from_slice(&(script.len() as u32).to_le_bytes());
+    framed.extend_from_slice(script);
+    framed.extend_from_slice(input);
+    framed
 }
 
-impl wasmtime::ResourceLimiter for CoreState {
-    fn memory_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        if desired > self.max_memory {
-            self.oom = true;
-            Ok(false)
-        } else {
-            Ok(true)
-        }
-    }
-    fn table_growing(
-        &mut self,
-        _current: usize,
-        _desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(true)
-    }
-}
-
-/// The guest's exported linear memory (the ABI passes (ptr,len) offsets into it).
-fn caller_memory<T>(caller: &mut Caller<'_, T>) -> Option<Memory> {
-    match caller.get_export("memory") {
-        Some(Extern::Memory(m)) => Some(m),
-        _ => None,
-    }
-}
-
-/// Hard ceiling on a single host-side ABI buffer, as defence in depth on top of
-/// the per-instance memory clamp below.
-const MAX_ABI_BYTES: usize = 64 * 1024 * 1024;
-
-/// Read a guest `(ptr, len)` region into an owned host buffer.
-///
-/// The length comes from untrusted guest code, so we MUST clamp the host-side
-/// allocation: the wasm `ResourceLimiter` only governs the guest's own linear
-/// memory, not these host `Vec`s, so `vec![0u8; len]` with a guest-chosen `len`
-/// (e.g. `i32::MAX`) is an unbounded host allocation / OOM-DoS. Clamp to the
-/// guest's actual memory size (it can't legitimately hand us more bytes than it
-/// holds) and again to a fixed ceiling. A bad pointer/range still yields an
-/// empty buffer rather than a host fault.
-fn read_guest_bytes<T>(caller: &Caller<'_, T>, mem: &Memory, ptr: i32, len: i32) -> Vec<u8> {
-    let cap = clamp_abi_len(len, mem.data_size(caller));
-    let mut buf = vec![0u8; cap];
-    if mem.read(caller, ptr as usize, &mut buf).is_err() {
-        buf.clear();
-    }
-    buf
-}
-
-/// Clamp a guest-supplied ABI length to a safe HOST allocation size (SEC-C1):
-/// never more than the guest's own linear memory (`mem_size`) — it can't hand us
-/// more bytes than it holds — and never more than a fixed ceiling. A negative
-/// length clamps to 0. Pure for unit testing.
-fn clamp_abi_len(len: i32, mem_size: usize) -> usize {
-    (len.max(0) as usize).min(mem_size).min(MAX_ABI_BYTES)
-}
-
-/// Build the core linker once: the 8 `restact.*` host functions. Bounds-checked
-/// memory access; a bad pointer is a no-op rather than a host fault.
-fn build_core_linker(engine: &Engine) -> Result<wasmtime::Linker<CoreState>> {
-    let mut l = wasmtime::Linker::<CoreState>::new(engine);
-
-    l.func_wrap("restact", "input_len", |caller: Caller<'_, CoreState>| -> i32 {
-        caller.data().input.len() as i32
-    })?;
-    l.func_wrap("restact", "read_input", |mut caller: Caller<'_, CoreState>, ptr: i32| {
-        let mem = match caller_memory(&mut caller) {
-            Some(m) => m,
-            None => return,
-        };
-        let input = caller.data().input.clone();
-        let _ = mem.write(&mut caller, ptr as usize, &input);
-    })?;
-    l.func_wrap("restact", "write_output", |mut caller: Caller<'_, CoreState>, ptr: i32, len: i32| {
-        let mem = match caller_memory(&mut caller) {
-            Some(m) => m,
-            None => return,
-        };
-        let buf = read_guest_bytes(&caller, &mem, ptr, len);
-        caller.data_mut().output = buf;
-    })?;
-    l.func_wrap(
-        "restact",
-        "set_error",
-        |mut caller: Caller<'_, CoreState>, cp: i32, cl: i32, mp: i32, ml: i32| {
-            let mem = match caller_memory(&mut caller) {
-                Some(m) => m,
-                None => return,
-            };
-            let code = read_guest_bytes(&caller, &mem, cp, cl);
-            let msg = read_guest_bytes(&caller, &mem, mp, ml);
-            caller.data_mut().error = Some((
-                String::from_utf8_lossy(&code).into_owned(),
-                String::from_utf8_lossy(&msg).into_owned(),
-            ));
-        },
-    )?;
-    l.func_wrap("restact", "log", |mut caller: Caller<'_, CoreState>, level: i32, ptr: i32, len: i32| {
-        let mem = match caller_memory(&mut caller) {
-            Some(m) => m,
-            None => return,
-        };
-        let buf = read_guest_bytes(&caller, &mem, ptr, len);
-        eprintln!("[guest {} log {level}] {}", caller.data().verb, String::from_utf8_lossy(&buf));
-    })?;
-    l.func_wrap("restact", "attr_len", |mut caller: Caller<'_, CoreState>, np: i32, nl: i32| -> i32 {
-        let mem = match caller_memory(&mut caller) {
-            Some(m) => m,
-            None => return -1,
-        };
-        let name = read_guest_bytes(&caller, &mem, np, nl);
-        let name = String::from_utf8_lossy(&name).into_owned();
-        // Read ACL + scope routing live in get_attr; a read-denied or absent
-        // property reports -1 (absent).
-        match caller.data().get_attr(&name) {
-            Some(v) => v.len() as i32,
-            None => -1,
-        }
-    })?;
-    l.func_wrap(
-        "restact",
-        "attr_read",
-        |mut caller: Caller<'_, CoreState>, np: i32, nl: i32, ptr: i32| {
-            let mem = match caller_memory(&mut caller) {
-                Some(m) => m,
-                None => return,
-            };
-            let name = read_guest_bytes(&caller, &mem, np, nl);
-            let name = String::from_utf8_lossy(&name).into_owned();
-            let val = caller.data().get_attr(&name).unwrap_or_default();
-            let _ = mem.write(&mut caller, ptr as usize, val.as_bytes());
-        },
-    )?;
-    l.func_wrap(
-        "restact",
-        "attr_set",
-        |mut caller: Caller<'_, CoreState>, np: i32, nl: i32, vp: i32, vl: i32| {
-            let mem = match caller_memory(&mut caller) {
-                Some(m) => m,
-                None => return,
-            };
-            let name = read_guest_bytes(&caller, &mem, np, nl);
-            let val = read_guest_bytes(&caller, &mem, vp, vl);
-            // Write ACL, `final`, and scope routing live in set_attr; a refusal
-            // records `deny` and aborts the invocation on return.
-            caller.data_mut().set_attr(
-                String::from_utf8_lossy(&name).into_owned(),
-                String::from_utf8_lossy(&val).into_owned(),
-            );
-        },
-    )?;
-    Ok(l)
-}
-
-/// Instantiate + run a core (`restact`-ABI) verb. Loads the object's
-/// `instance`- and `shared`-scoped attribute state, runs `act_invoke()` under
-/// the shared limits, enforces per-property ACL/`final` (ADR-0020), and persists
-/// mutations on success. A keyed lock serializes writers per storage key so
-/// concurrent writes (e.g. a shared counter) don't lose updates. Returns
-/// `(result, fuel_consumed)`.
-#[allow(clippy::too_many_arguments)]
-fn run_core_module(
-    ctx: &ExecCtx,
-    module: &Module,
-    object_path: &str,
-    def_path: &str,
-    input: Vec<u8>,
-    max_memory: usize,
-    sub_fuel: u64,
+/// Instantiate `pre` into a fresh `Store` under the given fuel/epoch/memory
+/// limits and call its `invoke` export with `payload`. The single place both the
+/// request path (`invoke_core`) and the validate path (`run_runtime`) drive a
+/// component, so the limit wiring and trap classification can't drift between
+/// them. The store is returned alongside the result so the caller can read back
+/// consumed fuel and any buffered object-data writes (only `invoke_core` does).
+fn instantiate_and_call(
+    engine: &wasmtime::Engine,
+    pre: &VerbPre,
+    state: HostState,
     deadline: u64,
-    verb_label: &str,
-    principal: &Principal,
-    owner: &str,
-    props: HashMap<String, PropertyDef>,
-) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
-    // instance state lives at the concrete object; shared state at the
-    // definition object (namespaced so the two never collide).
-    let instance_key = object_path.to_string();
-    let shared_key = format!("@shared/{def_path}");
-
-    // Serialize writers across the load→run→persist cycle, per storage key
-    // (sorted to avoid deadlock). Held until this function returns.
-    let mut keys = vec![instance_key.clone()];
-    if shared_key != instance_key {
-        keys.push(shared_key.clone());
-    }
-    keys.sort();
-    let lock_arcs: Vec<Arc<Mutex<()>>> = keys.iter().map(|k| ctx.lock_for(k)).collect();
-    let _held: Vec<_> = lock_arcs.iter().map(|a| a.lock_safe()).collect();
-
-    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
-    let shared_attrs = ctx.store.get_attrs(&shared_key).unwrap_or_default();
-    let state = CoreState {
-        max_memory,
-        oom: false,
-        input,
-        output: Vec::new(),
-        error: None,
-        verb: verb_label.to_string(),
-        principal: principal.clone(),
-        owner: owner.to_string(),
-        props,
-        instance_attrs,
-        shared_attrs,
-        instance_dirty: false,
-        shared_dirty: false,
-        deny: None,
-    };
-    let mut store = Store::new(&ctx.engine, state);
+    fuel: u64,
+    payload: Vec<u8>,
+) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
+    let mut store = Store::new(engine, state);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
-    if let Err(e) = store.set_fuel(sub_fuel) {
-        return (Err(InvokeError::Trap(e.to_string())), 0);
+    if let Err(e) = store.set_fuel(fuel) {
+        return (Err(InvokeError::Trap(e.to_string())), store);
     }
-
-    let result = (|| -> std::result::Result<Vec<u8>, InvokeError> {
-        let instance = ctx
-            .core_linker
-            .instantiate(&mut store, module)
-            .map_err(|e| classify_trap_inner(store.data().oom, e))?;
-        let func = instance
-            .get_typed_func::<(), ()>(&mut store, "act_invoke")
-            .map_err(|e| InvokeError::Trap(format!("core verb missing act_invoke export: {e}")))?;
-        func.call(&mut store, ()).map_err(|e| classify_trap_inner(store.data().oom, e))?;
-        // A recorded ACL/final refusal aborts the invocation (nothing persists).
-        if let Some(deny) = store.data().deny.clone() {
-            return Err(match deny {
-                Deny::Forbidden(m) => InvokeError::Forbidden(m),
-                Deny::PropertyFinal(m) => InvokeError::PropertyFinal(m),
-            });
+    let r = (|| {
+        let plugin = pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
+        match plugin.call_invoke(&mut store, &payload) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
+            Err(e) => Err(classify_trap(&store, e)),
         }
-        if let Some((code, message)) = store.data().error.clone() {
-            return Err(InvokeError::Guest { code, message });
-        }
-        Ok(store.data().output.clone())
     })();
-
-    let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
-    // Persist mutations only if the verb succeeded (each scope to its key).
-    if result.is_ok() {
-        if store.data().instance_dirty {
-            let _ = ctx.store.put_attrs(&instance_key, &store.data().instance_attrs);
-        }
-        if store.data().shared_dirty {
-            let _ = ctx.store.put_attrs(&shared_key, &store.data().shared_attrs);
-        }
-    }
-    (result, consumed)
+    (r, store)
 }
 
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
@@ -1185,6 +922,15 @@ fn invoke_core(
         });
     }
 
+    // Script-backed verb (ADR-0024): the executable is the shared interpreter
+    // component, so frame its stored source ahead of the request input — the
+    // frozen `invoke(payload)` then carries both. Done before the call-stack push
+    // so a missing-source blob is a clean early return.
+    let input = match &dv.source_sha256 {
+        None => input,
+        Some(src) => frame(FRAME_RUN, ctx.source_bytes(src)?.as_slice(), &input),
+    };
+
     // Cycle + depth checks against the shared call stack.
     {
         let stack = call_stack.lock_safe();
@@ -1211,117 +957,82 @@ fn invoke_core(
 
     call_stack.lock_safe().push(route.to_string());
 
-    // Run under the verb's execution form. Both honor the same Store-level
-    // fuel/epoch/memory limits; each reports the fuel it consumed.
-    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match dv.form {
-        VerbForm::Component => match ctx.verb_pre(&dv) {
-            Err(e) => (Err(e), 0),
-            Ok(pre) => {
-                // Load the object-data snapshot ONLY for a verb granted `object`
-                // (ADR-0023). Lock both keys briefly to read a consistent
-                // snapshot, then release — no lock is held across the guest run
-                // or a nested compose (deadlock-safe).
-                let data = if effective.data {
-                    let instance_key = object_path.to_string();
-                    // Only touch the `@shared/<def>` key when this verb actually
-                    // declares a shared property — otherwise the second read +
-                    // parse is pure waste (review M-perf2; e.g. render-html).
-                    let needs_shared =
-                        dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
-                    let shared_key = format!("@shared/{def_path}");
-                    let mut keys = vec![instance_key.clone()];
-                    if needs_shared && shared_key != instance_key {
-                        keys.push(shared_key.clone());
-                    }
-                    keys.sort();
-                    let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
-                    let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-                    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
-                    let shared_attrs = if needs_shared {
-                        ctx.store.get_attrs(&shared_key).unwrap_or_default()
-                    } else {
-                        BTreeMap::new()
-                    };
-                    drop(guards);
-                    Some(ObjData {
-                        object_path: instance_key,
-                        def_path: def_path.clone(),
-                        owner: dv.policy.owner.clone(),
-                        props: dv
-                            .data_properties
-                            .iter()
-                            .map(|p| (p.name.clone(), p.clone()))
-                            .collect(),
-                        instance_attrs,
-                        shared_attrs,
-                        wrote_instance: HashSet::new(),
-                        wrote_shared: HashSet::new(),
-                    })
+    // Instantiate + run the verb component under the same Store-level
+    // fuel/epoch/memory limits; report the fuel it consumed.
+    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match ctx.verb_pre(&dv) {
+        Err(e) => (Err(e), 0),
+        Ok(pre) => {
+            // Load the object-data snapshot ONLY for a verb granted `object`
+            // (ADR-0023). Lock both keys briefly to read a consistent
+            // snapshot, then release — no lock is held across the guest run
+            // or a nested compose (deadlock-safe).
+            let data = if effective.data {
+                let instance_key = object_path.to_string();
+                // Only touch the `@shared/<def>` key when this verb actually
+                // declares a shared property — otherwise the second read +
+                // parse is pure waste (review M-perf2; e.g. render-html).
+                let needs_shared =
+                    dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+                let shared_key = format!("@shared/{def_path}");
+                let mut keys = vec![instance_key.clone()];
+                if needs_shared && shared_key != instance_key {
+                    keys.push(shared_key.clone());
+                }
+                keys.sort();
+                let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
+                let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
+                let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+                let shared_attrs = if needs_shared {
+                    ctx.store.get_attrs(&shared_key).unwrap_or_default()
                 } else {
-                    None
+                    BTreeMap::new()
                 };
-                let state = HostState {
-                    wasi: WasiCtxBuilder::new().build(),
-                    table: ResourceTable::new(),
-                    max_memory: dv.limits.memory_bytes,
-                    oom: false,
-                    ctx: ctx.clone(),
-                    pool: pool.clone(),
-                    call_stack: call_stack.clone(),
-                    allowed_calls: dv.allowed_calls.clone(),
-                    verb: route.to_string(),
-                    principal: principal.clone(),
-                    effective,
-                    fan_out: 0,
-                    data,
-                };
-                let mut store = Store::new(&ctx.engine, state);
-                store.limiter(|s| s);
-                store.set_epoch_deadline(deadline);
-                if let Err(e) = store.set_fuel(sub_fuel) {
-                    (Err(InvokeError::Trap(e.to_string())), 0)
-                } else {
-                    let r = (|| {
-                        let plugin =
-                            pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
-                        match plugin.call_invoke(&mut store, &input) {
-                            Ok(Ok(bytes)) => Ok(bytes),
-                            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
-                            Err(e) => Err(classify_trap(&store, e)),
-                        }
-                    })();
-                    // Persist buffered object-data writes only on success.
-                    if r.is_ok() {
-                        if let Some(d) = store.data().data.as_ref() {
-                            persist_object_data(ctx, d);
-                        }
-                    }
-                    let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
-                    (r, consumed)
+                drop(guards);
+                Some(ObjData {
+                    object_path: instance_key,
+                    def_path: def_path.clone(),
+                    owner: dv.policy.owner.clone(),
+                    props: dv
+                        .data_properties
+                        .iter()
+                        .map(|p| (p.name.clone(), p.clone()))
+                        .collect(),
+                    instance_attrs,
+                    shared_attrs,
+                    wrote_instance: HashSet::new(),
+                    wrote_shared: HashSet::new(),
+                })
+            } else {
+                None
+            };
+            let state = HostState {
+                wasi: WasiCtxBuilder::new().build(),
+                table: ResourceTable::new(),
+                max_memory: dv.limits.memory_bytes,
+                oom: false,
+                ctx: ctx.clone(),
+                pool: pool.clone(),
+                call_stack: call_stack.clone(),
+                allowed_calls: dv.allowed_calls.clone(),
+                verb: route.to_string(),
+                principal: principal.clone(),
+                effective,
+                fan_out: 0,
+                data,
+            };
+            let (r, store) =
+                instantiate_and_call(&ctx.engine, &pre, state, deadline, sub_fuel, input);
+            // Persist buffered object-data writes only on success.
+            if r.is_ok() {
+                if let Some(d) = store.data().data.as_ref() {
+                    persist_object_data(ctx, d);
                 }
             }
-        },
-        VerbForm::Module => match ctx.module_for(&dv) {
-            Err(e) => (Err(e), 0),
-            Ok(module) => {
-                let props: HashMap<String, PropertyDef> =
-                    dv.data_properties.iter().map(|p| (p.name.clone(), p.clone())).collect();
-                run_core_module(
-                    ctx,
-                    &module,
-                    object_path,
-                    &def_path,
-                    input,
-                    dv.limits.memory_bytes,
-                    sub_fuel,
-                    deadline,
-                    route,
-                    principal,
-                    &dv.policy.owner,
-                    props,
-                )
-            }
-        },
+            // Fuel actually burned; `map_or(0, …)` keeps consumed at 0 if the
+            // store never had fuel set (the set_fuel error path above).
+            let consumed = store.get_fuel().map_or(0, |left| sub_fuel.saturating_sub(left));
+            (r, consumed)
+        }
     };
 
     // Debit the shared pool by what this invocation actually consumed. Atomic
@@ -1351,6 +1062,14 @@ impl WasmtimeExecutor {
         config.wasm_component_model(true);
         config.epoch_interruption(true);
         config.consume_fuel(true);
+        // Cross-process compile cache: a process-isolation worker (ADR-0019) is a
+        // fresh process whose in-memory `pre_cache` is empty, so it would otherwise
+        // recompile the ~900 KB QuickJS runner component on every request. The
+        // on-disk cache lets workers (and a cold parent) deserialize instead.
+        // Best-effort — skip silently if it can't initialize (perf-only).
+        if let Ok(cache) = wasmtime::Cache::from_file(None) {
+            config.cache(Some(cache));
+        }
         // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
@@ -1383,21 +1102,19 @@ impl WasmtimeExecutor {
             });
         }
 
-        // Build the linkers ONCE: the component linker (wasi + host + compose),
-        // reused for every per-component InstancePre, and the core linker (the
-        // `restact` byte ABI) for AssemblyScript-style core modules.
+        // Build the component linker ONCE (wasi + host + compose + object),
+        // reused for every per-component InstancePre.
         let linker = Arc::new(build_linker(&engine)?);
-        let core_linker = Arc::new(build_core_linker(&engine)?);
         let ctx = ExecCtx {
             engine,
             linker,
-            core_linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
-            module_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             tick_ms,
+            script_runners: Arc::new(Mutex::new(HashMap::new())),
+            source_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         let exec = Self { ctx, store, quotas: Quotas::from_env() };
         exec.load_from_store();
@@ -1424,18 +1141,43 @@ impl WasmtimeExecutor {
                 Err(e) => eprintln!("warning: blob read failed for '{}': {e}", rec.route),
             }
         }
+        // Reconstruct the source-language runtime registry (ADR-0024) from the
+        // records: a process-isolation worker never runs bootstrap, and a restart
+        // whose runner file is missing still has the runner blob in the store. So
+        // any record carrying a source binding re-registers its runtime (the
+        // record holds the runner's hash + imports).
+        for rec in &recs {
+            if rec.source_sha256.is_some() {
+                self.ctx
+                    .script_runners
+                    .lock_safe()
+                    .entry(rec.source_media_type.clone())
+                    .or_insert_with(|| ScriptRuntime {
+                        sha256: rec.sha256.clone(),
+                        imports: rec.imports.clone(),
+                    });
+            }
+        }
         if loaded > 0 {
             // stderr, not stdout: a `--worker` process writes only its response to stdout.
             eprintln!("restored {loaded} verb(s) from {}", self.store.label());
         }
     }
 
-    /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). The form comes from
-    /// the wasm preamble (cheap), imports from the record. Only a record that
-    /// predates persisted imports falls back to a one-time compile to recover
-    /// them. The runnable artifact is compiled on first invocation.
+    /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
+    /// the record; only a record that predates persisted imports falls back to a
+    /// one-time compile to recover them. The runnable component is compiled on
+    /// first invocation.
     fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
-        let form = if is_component(bytes) { VerbForm::Component } else { VerbForm::Module };
+        // A record from before ADR-0024 retired the core-module path points at
+        // core-module bytes (no source binding, not a component) — it would
+        // 500-trap at invoke. Skip it at load with a clear message rather than
+        // indexing a landmine that masquerades as healthy in discovery.
+        if rec.source_sha256.is_none() && !looks_like_component(bytes) {
+            return Err(DeployError::InvalidComponent(
+                "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
+            ));
+        }
         let imports = if !rec.imports.is_empty() {
             rec.imports.clone()
         } else {
@@ -1464,7 +1206,6 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                form,
                 sha256: rec.sha256.clone(),
                 kind: VerbKind::from_str(&rec.kind),
                 limits,
@@ -1474,6 +1215,7 @@ impl WasmtimeExecutor {
                 granted_compose,
                 granted_data,
                 source_media_type: rec.source_media_type.clone(),
+                source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 data_properties,
             },
@@ -1486,24 +1228,18 @@ impl WasmtimeExecutor {
         Ok(Component::from_binary(&self.ctx.engine, bytes)?)
     }
 
-    /// Compile uploaded bytes into a runnable verb form plus its import display
-    /// ids, detecting component vs. core module by the wasm preamble. Does NOT
-    /// apply the import allow-list — callers run the form-appropriate check.
+    /// Compile uploaded bytes into a runnable component plus its import display
+    /// ids. A non-component upload (e.g. a plain core module) fails here as
+    /// `InvalidComponent` — `Component::from_binary` rejects it. Does NOT apply
+    /// the import allow-list — callers run `check_imports`.
     fn compile_code(
         &self,
         bytes: &[u8],
-    ) -> std::result::Result<(VerbCode, Vec<String>), DeployError> {
-        if is_component(bytes) {
-            let component =
-                self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
-            let imports = self.import_names(&component);
-            Ok((VerbCode::Component(component), imports))
-        } else {
-            let module = Module::from_binary(&self.ctx.engine, bytes)
-                .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
-            let imports = core_import_names(&module);
-            Ok((VerbCode::Module(module), imports))
-        }
+    ) -> std::result::Result<(Component, Vec<String>), DeployError> {
+        let component =
+            self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+        let imports = self.import_names(&component);
+        Ok((component, imports))
     }
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).
@@ -1529,6 +1265,16 @@ impl WasmtimeExecutor {
         let dv = self.ctx.registry.resolve(op, v)?;
         let bytes = self.store.get_blob(&dv.sha256).ok().flatten()?;
         Some((bytes, dv.sha256.clone()))
+    }
+
+    /// The resolved verb's SOURCE representation (bytes, source hash, media type)
+    /// for a source-language verb (ADR-0024); `None` for a wasm verb.
+    pub fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        let src_sha = dv.source_sha256.clone()?;
+        let bytes = self.store.get_blob(&src_sha).ok().flatten()?;
+        Some((bytes, src_sha, dv.source_media_type.clone()))
     }
 
     /// The resolved verb's descriptor (the `meta` property).
@@ -1562,6 +1308,33 @@ impl WasmtimeExecutor {
         ))
     }
 
+    /// Replace a source-language verb's source (ADR-0024), preserving its
+    /// kind/limits/policy/grants and binding to the runtime for `media_type`.
+    /// None if the verb does not exist.
+    pub fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        media_type: &str,
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        Some(self.deploy_source(
+            route,
+            source,
+            DeployOptions {
+                kind: dv.kind,
+                limits: dv.limits,
+                allowed_calls: dv.allowed_calls.clone(),
+                source_media_type: media_type.to_string(),
+                policy: dv.policy.clone(),
+                grant_compose: dv.granted_compose,
+                grant_data: dv.granted_data,
+                produces: dv.produces.clone(),
+            },
+        ))
+    }
+
     /// Replace a verb's policy, preserving its code/kind/limits/grant. Returns
     /// None if the verb does not exist.
     pub fn set_policy(
@@ -1571,6 +1344,33 @@ impl WasmtimeExecutor {
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
+        // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
+        // that blob as code would orphan the source and break invocation (the
+        // runner expects a framed payload). Re-persist via deploy_source instead,
+        // preserving the source binding while swapping the policy.
+        if let Some(src_sha) = &dv.source_sha256 {
+            let source = match self.store.get_blob(src_sha) {
+                Ok(Some(b)) => b,
+                _ => return Some(Err(DeployError::Io("source blob missing".into()))),
+            };
+            return Some(
+                self.deploy_source(
+                    route,
+                    &source,
+                    DeployOptions {
+                        kind: dv.kind,
+                        limits: dv.limits,
+                        allowed_calls: dv.allowed_calls.clone(),
+                        source_media_type: dv.source_media_type.clone(),
+                        policy,
+                        grant_compose: dv.granted_compose,
+                        grant_data: dv.granted_data,
+                        produces: dv.produces.clone(),
+                    },
+                )
+                .map(|_| ()),
+            );
+        }
         let bytes = match self.store.get_blob(&dv.sha256) {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
@@ -1767,14 +1567,10 @@ impl WasmtimeExecutor {
             grant_data,
             produces,
         } = opts;
-        // Validate + introspect (component or core module).
-        let (code, imports) = self.compile_code(wasm)?;
-        // Deny-by-default import allow-list (form-appropriate).
-        let allowed = match &code {
-            VerbCode::Component(_) => check_imports(&imports),
-            VerbCode::Module(_) => check_core_imports(&imports),
-        };
-        if let Err(bad) = allowed {
+        // Validate + introspect the component.
+        let (component, imports) = self.compile_code(wasm)?;
+        // Deny-by-default import allow-list.
+        if let Err(bad) = check_imports(&imports) {
             return Err(DeployError::DisallowedImport(bad));
         }
         let sha256 = sha256_hex(wasm);
@@ -1815,27 +1611,18 @@ impl WasmtimeExecutor {
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
+            source_sha256: None,
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
-        // We compiled `code` to validate; warm the lazy cache with it so the
-        // first invocation after deploy doesn't recompile (the registry itself
-        // only records the form — PERF-C2).
-        let form = match code {
-            VerbCode::Component(component) => {
-                if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-                    if let Ok(pre) = PluginObjectComposePre::new(ip) {
-                        self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
-                    }
-                }
-                VerbForm::Component
+        // We compiled `component` to validate; warm the lazy pre-cache with it so
+        // the first invocation after deploy doesn't recompile (PERF-C2).
+        if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
+            if let Ok(pre) = PluginObjectComposePre::new(ip) {
+                self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
             }
-            VerbCode::Module(module) => {
-                self.ctx.module_cache.lock_safe().insert(sha256.clone(), module);
-                VerbForm::Module
-            }
-        };
+        }
 
         // Index in memory.
         let (object_path, verb) = split_route(route);
@@ -1843,7 +1630,6 @@ impl WasmtimeExecutor {
             object_path,
             verb,
             DeployedVerb {
-                form,
                 sha256: sha256.clone(),
                 kind,
                 limits,
@@ -1853,11 +1639,187 @@ impl WasmtimeExecutor {
                 granted_compose,
                 granted_data,
                 source_media_type: source_media_type.to_string(),
+                source_sha256: None,
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
             },
         );
         Ok(DeployInfo { sha256, imports })
+    }
+
+    /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
+    /// source is stored as-is (content-addressed) and bound to the shared
+    /// interpreter runtime registered for its media type — there is NO per-upload
+    /// compilation. At invoke time the host frames the source ahead of the
+    /// request input and runs it through that runner.
+    /// Run the shared runner component (by content hash) with a framed payload
+    /// under default limits, no object data and no granted capabilities — used to
+    /// compile-only-validate a source upload (ADR-0024). Validate mode never runs
+    /// the script, so the denied caps are belt-and-suspenders; the fuel/epoch/
+    /// memory limits bound a pathological parser.
+    fn run_runtime(
+        &self,
+        runner_sha: &str,
+        payload: Vec<u8>,
+        limits: Limits,
+    ) -> std::result::Result<Vec<u8>, InvokeError> {
+        let pre = self.ctx.pre_for_sha(runner_sha)?;
+        let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
+        let state = HostState {
+            wasi: WasiCtxBuilder::new().build(),
+            table: ResourceTable::new(),
+            max_memory: limits.memory_bytes,
+            oom: false,
+            ctx: self.ctx.clone(),
+            pool: Arc::new(AtomicU64::new(limits.fuel)),
+            call_stack: Arc::new(Mutex::new(Vec::new())),
+            allowed_calls: HashSet::new(),
+            verb: "<validate>".to_string(),
+            principal: Principal::anonymous(),
+            effective: CapSet { compose: false, data: false },
+            fan_out: 0,
+            data: None,
+        };
+        instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload).0
+    }
+
+    pub fn deploy_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type,
+            policy,
+            grant_compose,
+            grant_data,
+            produces,
+        } = opts;
+        let runtime = self
+            .ctx
+            .script_runtime(&source_media_type)
+            .ok_or_else(|| DeployError::UnsupportedLanguage(source_media_type.clone()))?;
+
+        // Bound the source a runtime ever parses (sec-F1): far below the 10 MiB
+        // wasm cap, since a single verb script is small.
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(DeployError::InvalidSource(format!(
+                "source is {} bytes; the limit for {source_media_type} is {MAX_SOURCE_BYTES}",
+                source.len()
+            )));
+        }
+
+        // Compile-only syntax check at upload (ADR-0024): reject a source that
+        // won't parse — with the engine's message — rather than accepting it and
+        // failing only at first invoke. Runs under a TIGHT budget so a pathological
+        // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
+        // Runtime errors still surface at invoke.
+        match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
+            Ok(_) => {}
+            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
+            // A trap / limit hit while *parsing* means the source is rejected, not
+            // a clean syntax diagnostic — still 422, with the engine's detail.
+            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+        }
+
+        // Store the source (content-addressed); the executable is the shared
+        // runner, already in the blob store + pre-cache.
+        let source_sha = sha256_hex(source);
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
+
+        // Grants are computed against the RUNNER's imports (its world is the
+        // superset); a grant only ever withholds a declared capability, and the
+        // host still enforces allowed_calls + ACLs per verb at runtime.
+        let granted_compose = declares_compose(&runtime.imports) && grant_compose;
+        let granted_data = declares_data(&runtime.imports) && grant_data;
+
+        // Preserve any data-property declarations already set for this route.
+        let prior_props: Vec<PropertyDefRecord> = self
+            .store
+            .deployments()
+            .ok()
+            .and_then(|recs| recs.into_iter().find(|r| r.route == route))
+            .map(|r| r.data_properties)
+            .unwrap_or_default();
+
+        let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
+        calls.sort();
+        let rec = DeploymentRecord {
+            route: route.to_string(),
+            kind: kind.as_str().to_string(),
+            sha256: runtime.sha256.clone(),
+            source_sha256: Some(source_sha.clone()),
+            fuel: limits.fuel,
+            memory_bytes: limits.memory_bytes,
+            wall_clock_ms: limits.wall_clock_ms,
+            allowed_calls: calls,
+            source_media_type: source_media_type.clone(),
+            created_at_unix: now_unix(),
+            owner: policy.owner.clone(),
+            read: policy.read.as_str().to_string(),
+            execute: policy.execute.as_str().to_string(),
+            write: policy.write.as_str().to_string(),
+            granted_compose,
+            granted_data,
+            produces: produces.clone(),
+            data_properties: prior_props.clone(),
+            imports: runtime.imports.clone(),
+        };
+        self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
+
+        let (object_path, verb) = split_route(route);
+        self.ctx.registry.insert(
+            object_path,
+            verb,
+            DeployedVerb {
+                sha256: runtime.sha256.clone(),
+                source_sha256: Some(source_sha.clone()),
+                kind,
+                limits,
+                imports: runtime.imports.clone(),
+                allowed_calls,
+                policy,
+                granted_compose,
+                granted_data,
+                source_media_type: source_media_type.clone(),
+                produces,
+                data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+            },
+        );
+        // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
+        // is shared across all script verbs), so report the source hash.
+        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
+    }
+
+    /// Register the shared interpreter runtime for a source media type
+    /// (ADR-0024): validate it is an import-allow-listed component, store it
+    /// (content-addressed), warm its pre-instantiation, and record it so
+    /// `deploy_source` can bind script verbs to it. Returns the runner hash.
+    pub fn register_script_runtime(
+        &self,
+        media_type: &str,
+        wasm: &[u8],
+    ) -> std::result::Result<String, DeployError> {
+        // A non-component upload fails in compile_code as InvalidComponent.
+        let (component, imports) = self.compile_code(wasm)?;
+        check_imports(&imports).map_err(DeployError::DisallowedImport)?;
+        let sha256 = sha256_hex(wasm);
+        self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        // Warm the lazy pre-cache so the first script invocation doesn't compile.
+        if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
+            if let Ok(pre) = PluginObjectComposePre::new(ip) {
+                self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
+            }
+        }
+        self.ctx
+            .script_runners
+            .lock_safe()
+            .insert(media_type.to_string(), ScriptRuntime { sha256: sha256.clone(), imports });
+        Ok(sha256)
     }
 
     /// Read a verb's declared data properties (the `props` property).
@@ -1903,6 +1865,14 @@ impl WasmtimeExecutor {
     /// Verb descriptors for the discovery document.
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         self.ctx.registry.descriptors()
+    }
+
+    /// Registered source-language media types (ADR-0024), sorted. Empty if no
+    /// interpreter runtime is built/registered.
+    pub fn script_languages(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.ctx.script_runners.lock_safe().keys().cloned().collect();
+        v.sort();
+        v
     }
 
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
@@ -2019,6 +1989,21 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy(self, route, wasm, opts)
     }
+    fn deploy_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::deploy_source(self, route, source, opts)
+    }
+    fn register_script_runtime(
+        &self,
+        media_type: &str,
+        wasm: &[u8],
+    ) -> std::result::Result<String, DeployError> {
+        WasmtimeExecutor::register_script_runtime(self, media_type, wasm)
+    }
     fn invoke(
         &self,
         route: &str,
@@ -2030,6 +2015,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
+    }
+    fn script_languages(&self) -> Vec<String> {
+        WasmtimeExecutor::script_languages(self)
     }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
@@ -2043,6 +2031,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         WasmtimeExecutor::verb_code(self, route)
     }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        WasmtimeExecutor::verb_source(self, route)
+    }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
@@ -2052,6 +2043,14 @@ impl Executor for WasmtimeExecutor {
         wasm: &[u8],
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         WasmtimeExecutor::replace_code(self, route, wasm)
+    }
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        media_type: &str,
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        WasmtimeExecutor::replace_source(self, route, source, media_type)
     }
     fn set_policy(
         &self,
@@ -2100,31 +2099,6 @@ impl Executor for WasmtimeExecutor {
 mod tests {
     use super::*;
     use crate::policy::{PropAcl, Subject};
-
-    #[test]
-    fn clamp_abi_len_bounds_host_allocation() {
-        // SEC-C1: negative → 0, never alloc more than guest memory or the ceiling.
-        assert_eq!(clamp_abi_len(-1, 1 << 20), 0);
-        assert_eq!(clamp_abi_len(i32::MIN, 1 << 20), 0);
-        assert_eq!(clamp_abi_len(100, 1 << 20), 100);
-        // a hostile huge length is bounded by the guest's actual memory size...
-        assert_eq!(clamp_abi_len(i32::MAX, 4096), 4096);
-        // ...and by the fixed ceiling when memory is (implausibly) larger.
-        assert_eq!(clamp_abi_len(i32::MAX, usize::MAX), MAX_ABI_BYTES);
-        assert_eq!(clamp_abi_len(0, 0), 0);
-    }
-
-    #[test]
-    fn is_component_detects_layer_byte() {
-        // \0asm, version=1, layer bytes [6..8]: 0x0000 = core module, 0x0100 wasm-component?
-        let core = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-        let component = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-        assert!(!is_component(&core));
-        assert!(is_component(&component));
-        // not wasm / too short
-        assert!(!is_component(&[0, 1, 2]));
-        assert!(!is_component(b"notwasm!"));
-    }
 
     #[test]
     fn declares_compose_detects_capability() {
@@ -2231,5 +2205,42 @@ mod tests {
         let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
         shared.insert("once".to_string(), "set".to_string());
         assert!(matches!(prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"), Err(Deny::PropertyFinal(_))));
+    }
+
+    /// Pin the host side of the cross-crate frame contract (ADR-0024). The runner
+    /// has the mirror `parse_frame` unit test; this asserts the exact bytes the
+    /// host emits and that a parser built from that layout recovers the parts —
+    /// so a drift on either side fails a test rather than mis-framing at runtime.
+    #[test]
+    fn frame_pins_wire_format_and_roundtrips() {
+        let script = b"export function invoke(i){return i}";
+        let input = b"hello";
+        let f = frame(FRAME_RUN, script, input);
+
+        // Exact wire layout: "RA", mode, u32-LE script length, script, input.
+        assert_eq!(&f[0..2], &[0x52, 0x41], "magic must be 'RA'");
+        assert_eq!(f[2], FRAME_RUN, "byte 2 is the mode, not a version");
+        assert_eq!(&f[3..7], &(script.len() as u32).to_le_bytes(), "len is u32 little-endian");
+        assert_eq!(&f[7..7 + script.len()], script);
+        assert_eq!(&f[7 + script.len()..], input);
+
+        // Decode exactly as the runner's parse_frame does; both parts recover.
+        let (mode, parsed_script, parsed_input) = {
+            assert_eq!(&f[0..2], &[0x52, 0x41]);
+            let mode = f[2];
+            let len = u32::from_le_bytes(f[3..7].try_into().unwrap()) as usize;
+            (mode, &f[7..7 + len], &f[7 + len..])
+        };
+        assert_eq!(mode, FRAME_RUN);
+        assert_eq!(parsed_script, script);
+        assert_eq!(parsed_input, input);
+
+        // Validate frames carry no input and a distinct mode byte.
+        let v = frame(FRAME_VALIDATE, script, &[]);
+        assert_eq!(v[2], FRAME_VALIDATE);
+        assert_ne!(FRAME_RUN, FRAME_VALIDATE);
+        let vlen = u32::from_le_bytes(v[3..7].try_into().unwrap()) as usize;
+        assert_eq!(vlen, script.len());
+        assert!(v[7 + vlen..].is_empty(), "validate frame has empty input");
     }
 }

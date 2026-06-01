@@ -10,8 +10,6 @@ Cargo.lock
 # AOT-precompiled modules are host-version-specific; never commit
 *.cwasm
 /host/.module-store/
-# AssemblyScript examples compiled by scripts/build-as-examples.sh
-/examples/as-build/
 
 # RFC tooling output
 /spec/*.xml

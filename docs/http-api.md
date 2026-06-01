@@ -134,6 +134,20 @@ The host validates the upload, checks the import allow-list (rejecting disallowe
 curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount'
 ```
 
+**Source languages (ADR-0024).** A non-`application/wasm` `Content-Type` (matched by the `?lang=`
+query value if given) declares a *source* language. With the optional `source-languages` feature the
+host accepts `text/javascript`: the script is stored as the verb's source and **interpreted**
+server-side by the shared QuickJS runner (no client compile, no per-upload compilation). The upload
+is syntax-checked at deploy by a compile-only parse; a script that does not parse is rejected
+**`422` (`restact_code: invalid-source`)**, carrying the engine's message — instead of a `201` that
+only fails at first invoke. Runtime faults still surface at invoke (`script-error`). A language with
+no registered runtime returns `415` (`unsupported-language`).
+
+```sh
+curl -X POST -H 'Content-Type: text/javascript' --data-binary @verb.js \
+     'localhost:8080/v1/modules?verb=docs:summarize&kind=function&lang=text/javascript'   # -> 201
+```
+
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
@@ -174,6 +188,12 @@ The discovery document advertises the service `version`, `consistency` level, th
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
 declared capabilities, and call graph.
 
+`service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
+`["application/wasm"]`, plus each source language with a registered runtime (e.g.
+`"text/javascript"`, ADR-0024). When a non-wasm language is available the host also advertises the
+`source-languages` feature token; a checkout started without the JS runner advertises neither, and a
+`text/javascript` upload returns `415`.
+
 ## Cross-cutting semantics
 
 ### Errors — RFC 9457 Problem Details
@@ -193,6 +213,7 @@ Errors use `application/problem+json` with REST/ACT extension members (`restact_
 | `412` | precondition (`If-Match` ETag) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`) |
 | `429` | quota / rate / fuel budget exhausted |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `507` | memory limit exceeded |

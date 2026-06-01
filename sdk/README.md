@@ -55,6 +55,11 @@ Build: `cargo component build --release`, then upload via the management plane
   `compose` helpers + an `export_verb!` macro, so verb crates avoid the raw `bindings` module) is
   planned; it needs the `wit-bindgen` reusable cross-crate export setup (`pub_export_macro`), which
   is a focused follow-up.
-- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and a size-capped JS/Javy option. Any source
-  language is accepted that the host can compile to a `rest-act:plugin@0.1.0` component
-  ([source-languages registry](../spec/registries/source-languages.md)).
+- **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as
+  `text/javascript` and the reference host *interprets* it through a shared embedded-QuickJS runner
+  component — no toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm
+  verb ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md); see
+  [docs/authoring-verbs.md](../docs/authoring-verbs.md#javascript-server-side-no-toolchain)).
+- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
+  compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
+  [source-languages registry](../spec/registries/source-languages.md)).

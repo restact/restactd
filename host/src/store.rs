@@ -75,6 +75,12 @@ pub struct DeploymentRecord {
     // absent → default `application/octet-stream` (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produces: Option<String>,
+    // Content hash of the SOURCE representation for a verb deployed from a source
+    // language interpreted by a shared runtime (ADR-0024). `sha256` then points at
+    // the shared runner component; this points at the stored source. `None` for an
+    // ordinary wasm verb (so framing/interpretation is keyed on its presence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
     // Declared data properties on this verb's object (ADR-0020). Empty = none
     // declared → all attributes default to instance-scoped, mutable, public.
     #[serde(default)]

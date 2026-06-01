@@ -22,7 +22,8 @@ Configuration is by environment variable (all optional):
 | `RESTACT_DATA_DIR` | Durable filesystem store (content-addressed blobs + `deployments.json` + per-object `state/`). Absent → in-memory, ephemeral. |
 | `RESTACT_JWT_SECRET` | Enable HS256 bearer auth. Absent → anonymous-only. |
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
-| `RESTACT_DEMO_WASM`, `RESTACT_AS_EXAMPLES_DIR` | Paths to bootstrap the demo / AssemblyScript example verbs on startup. |
+| `RESTACT_DEMO_WASM` | Path to a demo component bootstrapped on startup. |
+| `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
 | `RESTACT_DOCS_DIR`, `RESTACT_RENDER_WASM` | `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm is present (ADR-0023); else skipped. |
 | `RESTACT_SITE_DIR` | Static-site root (default `site`). |
 | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |
@@ -32,8 +33,8 @@ Configuration is by environment variable (all optional):
 | Module | Responsibility |
 |---|---|
 | `main.rs` | HTTP layer: routing/dispatch (`handle_v1`), discovery, the verb-property management plane, async operations, RFC 9457 error mapping, static-site + in-repo doc serving, verb bootstrap. |
-| `wasm_exec.rs` | `WasmtimeExecutor`. **Two execution paths under one set of limits:** wasip2 **components** (`bindgen!` on the superset `plugin-object-compose` WIT world) and core **modules** via the tiny `restact` byte ABI (browser-compiled AssemblyScript). Fuel/epoch/memory limits, composition, the gated `object` data capability (`get`/`set`/`get-at`, deadlock-safe), and data-property enforcement shared with the core ABI. |
-| `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound; `VerbCode` Component\|Module; carries `PropertyDef` declarations + capability grants; `resolve_property` (declaration + owner + def-path) backs the data plane and `get-at`. |
+| `wasm_exec.rs` | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory limits, composition, the gated `object` data capability (`get`/`set`/`get-at`, deadlock-safe), and data-property enforcement (`prop_read`/`prop_write_check`). The **JavaScript tier** ([ADR-0024]) registers a shared QuickJS runner: a `text/javascript` verb's stored source is framed with the request input and *interpreted* under the same limits/capabilities (no per-upload compilation). |
+| `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script, [ADR-0024]), `imports`, `allowed_calls`, `PropertyDef` declarations + capability grants; `resolve_property` (declaration + owner + def-path) backs the data plane and `get-at`. |
 | `store.rs` | The `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (blobs, deployment records, per-object attribute state incl. `@shared/` keys). |
 | `policy.rs` | Authorization: the MOO `public`/`owner` verb policy + canonical subject matchers (`role:`/`scope:`/`claim:`…) for per-property ACLs. |
 | `auth.rs` | HS256 bearer-JWT verification → `Principal`. |
@@ -46,3 +47,4 @@ design decisions behind it are recorded in [`spec/decisions/`](../spec/decisions
 the host-specific ones). For the full developer workflow see [`../CLAUDE.md`](../CLAUDE.md).
 
 [ADR-0019]: ../spec/decisions/0019-process-isolation-backend.md
+[ADR-0024]: ../spec/decisions/0024-js-scripting-embed-interpret.md

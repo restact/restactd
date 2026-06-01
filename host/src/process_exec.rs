@@ -230,8 +230,22 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy(route, wasm, opts)
     }
+    fn deploy_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy_source(route, source, opts)
+    }
+    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
+        self.inner.register_script_runtime(media_type, wasm)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         self.inner.descriptors()
+    }
+    fn script_languages(&self) -> Vec<String> {
+        self.inner.script_languages()
     }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
@@ -245,11 +259,22 @@ impl Executor for ProcessExecutor {
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         self.inner.verb_code(route)
     }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.inner.verb_source(route)
+    }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
     fn replace_code(&self, route: &str, wasm: &[u8]) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_code(route, wasm)
+    }
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        media_type: &str,
+    ) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_source(route, source, media_type)
     }
     fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>> {
         self.inner.set_policy(route, policy)

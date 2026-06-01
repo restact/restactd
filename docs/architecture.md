@@ -20,7 +20,7 @@ that implements them.
 | [`sdk/`](../sdk/) | **Guest SDK** | Guidance and (eventually) libraries for *writing* verbs. Rust is the reference path today. |
 | [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the spike test verbs that exercise the security spine. |
 | [`conformance/`](../conformance/) | **Conformance suite** | A black-box runner that drives *any* compliant server and is the executable definition of "compliant". |
-| [`site/`](../site/) | **Website + playground** | Static site and an in-browser AssemblyScript playground, served same-origin by the host. |
+| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host. |
 | [`scripts/`](../scripts/) | **Dev/test scripts** | Bootstrap, builds, and the black-box test suites. See [Development](development.md). |
 
 ## The host (`host/src/`)
@@ -59,8 +59,8 @@ The reference server has two planes — a **management plane** (deploy and confi
 | Module | Responsibility |
 |---|---|
 | **`main.rs`** | The axum HTTP layer: routing/dispatch (`handle_v1`), discovery (`/.well-known/restact`), the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, and verb bootstrap. |
-| **`wasm_exec.rs`** | `WasmtimeExecutor`. **Two execution paths under one set of limits:** wasip2 **components** (`bindgen!` on the frozen `plugin`/`plugin-compose` WIT world) and plain **core modules** via the tiny `restact` byte ABI (browser-compiled AssemblyScript; leaf-only, no compose). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), and data-property enforcement (`CoreState`). |
-| **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound; `VerbCode` = `Component | Module`; carries the `PropertyDef` declarations. |
+| **`wasm_exec.rs`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), and data-property enforcement (`prop_read`/`prop_write_check`). The **JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) registers a shared QuickJS **runner** component: a `text/javascript` verb's stored source is framed with the request input and *interpreted* under the same limits/capabilities (no per-upload compilation). |
+| **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script), `imports`, `allowed_calls`, and the `PropertyDef` declarations. |
 | **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/`; `@shared/<def-path>` keys hold `shared`-scoped properties). |
 | **`policy.rs`** | Verb policy as the MOO `public`/`owner` subset, backed by canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) for per-property ACLs. |
 | **`auth.rs`** | HS256 JWT → `Principal`. Absent secret → anonymous-only. |
@@ -84,18 +84,21 @@ only reach capabilities its WIT world *imports*.
   falls out for free. See [`wit/`](../wit/) and [Authoring Verbs](authoring-verbs.md#the-two-worlds).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
   data properties) is the first member of the "world"/object-graph tier (`concepts.md` §6). It is
-  ACL- and scope-aware and attenuated like `compose`; the shared decision logic
-  (`prop_read`/`prop_write_check`) backs both this interface and the core-module `attr_*` ABI. The
-  bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same data viewed as the object's
-  representation.
+  ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
+  `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
+  data viewed as the object's representation.
 - **Resource limits (the triad).** Epoch interruption (wall-clock → `408`), fuel (deterministic
   CPU → `429`), and a `ResourceLimiter` (memory → `507`). These are normative regardless of which
   executor backend runs the verb.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).
-- **Core-module path.** Besides full components, the host also runs plain core wasm modules through
-  a tiny `restact` byte ABI. This is the path the in-browser AssemblyScript playground compiles to
-  — leaf verbs only, no composition.
+- **JavaScript tier (interpreted, not compiled).** A `text/javascript` upload is stored as the
+  verb's *source* and **interpreted** at invoke time by one trusted, shared QuickJS **runner**
+  component the host ships ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)): the
+  host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
+  bridges the host capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
+  verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
+  (no compiler attack surface), and no second execution path: the runner is itself a component.
 
 ### Composition
 

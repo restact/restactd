@@ -51,14 +51,14 @@ Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
 |---|---|
 | [Getting Started](docs/getting-started.md) | Install, run, upload and invoke your first verb. |
 | [Architecture](docs/architecture.md) | Components, host internals, execution & capability model. |
-| [Authoring Verbs](docs/authoring-verbs.md) | Write a verb in Rust or in-browser AssemblyScript; acting on object data; composition. |
+| [Authoring Verbs](docs/authoring-verbs.md) | Write a verb in Rust, or in JavaScript (server-side, no toolchain); acting on object data; composition. |
 | [HTTP API](docs/http-api.md) | The wire surface: invocation, management, data plane, discovery, errors, async. |
 | [Configuration](docs/configuration.md) | Every environment variable, security posture, prod checklist. |
 | [Development](docs/development.md) | Build, run, test, conventions, how to extend the host. |
 
 Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md), the normative
 wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
-decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0023).
+decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
 
 ## Repository layout
 
@@ -71,7 +71,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0023).
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs — `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
-| [`site/`](site/) | Website + in-browser AssemblyScript playground (served by the host). |
+| [`site/`](site/) | Website + interactive verb playground (served by the host). |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 
 ## Status
@@ -82,8 +82,10 @@ reference host (addressing/resolution, RFC 9457 errors, discovery, durable conte
 storage, OAuth2/OIDC bearer auth with a MOO policy + runs-as-caller, per-call capability
 attenuation, per-tenant quotas, the `:verb/{code,policy,meta}` management plane, conditional
 requests, idempotency, async operations, and a pluggable `Executor` seam with a process-isolation
-backend), a black-box conformance suite that passes on **both** executor backends, and a website
-with an in-browser AssemblyScript path. The gated **object-data capability**
+backend), a black-box conformance suite that passes on **both** executor backends, a server-side
+**JavaScript verb tier** interpreted by an embedded QuickJS runner
+([ADR-0024](spec/decisions/0024-js-scripting-embed-interpret.md)), and an interactive website. The
+gated **object-data capability**
 ([ADR-0023](spec/decisions/0023-object-data-capability.md)) lets verbs read and write the data of
 the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane — dogfooded by
 rendering this project's own docs through a sandboxed verb (`docs/<name>:renderHTML`; see

@@ -15,14 +15,14 @@ These docs are the *how*.
 |---|---|
 | [Getting Started](getting-started.md) | Install the toolchain, run the host, upload and invoke your first verb. |
 | [Architecture](architecture.md) | Understand the components — repo layout, host internals, the execution and capability model, request flow. |
-| [Authoring Verbs](authoring-verbs.md) | Write a verb: Rust with `cargo-component`, in-browser AssemblyScript, the WIT worlds, and composition. |
+| [Authoring Verbs](authoring-verbs.md) | Write a verb: Rust with `cargo-component`, JavaScript (server-side, no toolchain), the WIT worlds, and composition. |
 | [HTTP API](http-api.md) | Use the wire surface: invocation plane, management plane, discovery, errors, conditional/idempotent/async requests. |
 | [Configuration](configuration.md) | Configure and secure a host: every environment variable, the security posture, production checklist. |
 | [Development](development.md) | Build, run, and test the project; toolchain gotchas; conventions; how to extend it. |
 
 ## See also
 
-- [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0022).
+- [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0024).
 - [`DEFERRED.md`](../DEFERRED.md) — work intentionally postponed and why.
 - [`CLAUDE.md`](../CLAUDE.md) — the repo's working notes / agent guidance.
 - Component-local READMEs: [`host/`](../host/) · [`wit/`](../wit/) · [`sdk/`](../sdk/) ·

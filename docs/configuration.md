@@ -40,9 +40,23 @@ every variable, explains the security posture, and gives a production checklist.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component to bootstrap on startup. |
-| `RESTACT_AS_EXAMPLES_DIR` | `examples/as-build` | If present, the AssemblyScript example verbs are bootstrapped from here. |
+| `RESTACT_JS_RUNNER_WASM` | *(built `js-runner` path)* | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)). If absent, the host starts **without** the JavaScript tier (discovery omits it; a `text/javascript` upload returns `415`). Built by `scripts/build-js-runner.sh`. |
 | `RESTACT_DOCS_DIR` | `docs` | Directory of `*.md` seeded as object data at startup (ADR-0023). |
 | `RESTACT_RENDER_WASM` | *(built `render-html` path)* | The markdown renderer deployed on `docs:renderHTML`; if absent, `bootstrap_docs` is skipped. |
+
+> ⚠️ **Breaking change (ADR-0024) — upgrading from the AssemblyScript tier.** The browser-compiled
+> AssemblyScript on-ramp and the core-module execution path it used are **retired**, replaced by the
+> server-interpreted JavaScript tier:
+>
+> - **`RESTACT_AS_EXAMPLES_DIR` is removed; use `RESTACT_JS_RUNNER_WASM`** (above) to point at the
+>   shared QuickJS runner. The build script **`scripts/build-as-examples.sh` is removed** — build the
+>   runner with `scripts/build-js-runner.sh` instead.
+> - **`text/x-assemblyscript` uploads now return `415`** (`unsupported-language`); author verbs in
+>   `text/javascript` (interpreted) or `application/wasm`.
+> - **Durable pre-ADR-0024 AssemblyScript verbs must be re-deployed.** With a `RESTACT_DATA_DIR`
+>   store, a stale core-module deployment record (no source binding, not a component) is **skipped at
+>   load** with a `warning: skip '<route>': …` line on stderr — it is no longer invokable, because the
+>   core-module path is gone. Re-deploy each such verb as `application/wasm` or `text/javascript`.
 
 ## Security
 

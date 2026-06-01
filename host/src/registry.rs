@@ -14,22 +14,6 @@ use crate::policy::{Policy, PropertyDef};
 use crate::sync::RwLockExt;
 use crate::wasm_exec::{Limits, VerbKind};
 
-/// A verb's executable form. The host runs two shapes of wasm:
-///   * `Component` — a wasip2 component implementing the `plugin`/`plugin-compose`
-///     world (the native form; `cargo-component` guests, composition-capable);
-///   * `Module` — a plain core module implementing the tiny `restact` byte ABI
-///     (e.g. browser-compiled AssemblyScript; leaf-only, no composition).
-///
-/// Both run under the same Store-level fuel/epoch/memory limits. The registry
-/// records only the FORM; the runnable artifact is compiled lazily on first
-/// invocation and cached by content hash, so loading a store (or spawning an
-/// isolation worker) is O(records), not O(compile all verbs) (PERF-C2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VerbForm {
-    Component,
-    Module,
-}
-
 /// One segment of a verb's definition path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seg {
@@ -41,9 +25,6 @@ pub enum Seg {
 
 /// A deployed verb.
 pub struct DeployedVerb {
-    /// Which wasm form to compile/run. The compiled artifact is produced lazily
-    /// and cached by `sha256` (PERF-C2).
-    pub form: VerbForm,
     /// Content hash: the lazy-compile cache key (and the content-addressed store
     /// key). Identical components share one compiled artifact / InstancePre.
     pub sha256: String,
@@ -61,8 +42,12 @@ pub struct DeployedVerb {
     /// Whether the host GRANTS the object-data capability (⊆ declared; ADR-0023).
     pub granted_data: bool,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
-    /// `application/wasm` or `text/x-assemblyscript`. Surfaced in discovery.
+    /// `application/wasm` or `text/javascript`. Surfaced in discovery.
     pub source_media_type: String,
+    /// Content hash of the source representation for a source-language verb
+    /// (ADR-0024); `sha256` is then the shared runner component. `None` for a
+    /// wasm verb. Its presence is what marks a verb as interpreted.
+    pub source_sha256: Option<String>,
     /// Output media type the invocation response carries (e.g. `text/html`).
     /// `None` → the default `application/octet-stream` (ADR-0023).
     pub produces: Option<String>,
@@ -100,6 +85,11 @@ pub struct VerbInfo {
     pub allowed_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
+    /// Effective (granted) capability flags. For a source-language verb these are
+    /// the EFFECTIVE caps (the shared runner imports the superset), so discovery
+    /// can advertise the attenuated manifest rather than the runner's world.
+    pub granted_compose: bool,
+    pub granted_data: bool,
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -254,6 +244,8 @@ impl Registry {
                         allowed_calls: calls,
                         limits: e.dv.limits,
                         source_media_type: e.dv.source_media_type.clone(),
+                        granted_compose: e.dv.granted_compose,
+                        granted_data: e.dv.granted_data,
                         produces: e.dv.produces.clone(),
                         data_properties: e.dv.data_properties.clone(),
                     });
@@ -281,6 +273,8 @@ impl Registry {
                     allowed_calls: calls,
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
+                    granted_compose: e.dv.granted_compose,
+                    granted_data: e.dv.granted_data,
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                 }
@@ -348,7 +342,6 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
-            form: VerbForm::Module,
             sha256: "deadbeef".into(),
             kind,
             limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
@@ -358,6 +351,7 @@ mod tests {
             granted_compose: false,
             granted_data: false,
             source_media_type: "application/wasm".into(),
+            source_sha256: None,
             produces: None,
             data_properties: vec![],
         }

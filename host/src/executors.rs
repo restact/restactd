@@ -27,6 +27,22 @@ pub trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
+    /// Deploy a verb from SOURCE authored in a language interpreted by a shared
+    /// runtime (ADR-0024): store the source and bind it to the runtime — no
+    /// per-upload compilation. `opts.source_media_type` selects the runtime;
+    /// `UnsupportedLanguage` if none is registered.
+    fn deploy_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError>;
+
+    /// Register the shared interpreter runtime for a source media type
+    /// (ADR-0024). Returns the runner component's content hash.
+    fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
+        -> Result<String, DeployError>;
+
     /// Invoke a verb as a request root for `principal` (enforces method/kind,
     /// authorization, attenuation, limits, and the per-tenant quota).
     fn invoke(
@@ -40,6 +56,9 @@ pub trait Executor: Send + Sync {
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 
+    /// Registered source-language media types (ADR-0024), for discovery.
+    fn script_languages(&self) -> Vec<String>;
+
     /// The resolved verb's kind (function/action), for OPTIONS / method checks.
     fn resolve_kind(&self, route: &str) -> Option<VerbKind>;
 
@@ -52,11 +71,25 @@ pub trait Executor: Send + Sync {
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;
 
+    /// The resolved verb's SOURCE representation — bytes, source hash, media
+    /// type — for a source-language verb (ADR-0024); `None` for a wasm verb.
+    /// Backs `GET …:verb/code` content negotiation on `Accept`.
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)>;
+
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
 
     /// Replace an existing verb's code, preserving its other metadata.
     fn replace_code(&self, route: &str, wasm: &[u8]) -> Option<Result<DeployInfo, DeployError>>;
+
+    /// Replace a source-language verb's source (ADR-0024), preserving its other
+    /// metadata and binding to the runtime for `media_type`.
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        media_type: &str,
+    ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace an existing verb's policy.
     fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>>;

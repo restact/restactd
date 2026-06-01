@@ -65,9 +65,11 @@ run_against() {
   say "Backend: $label"
   ( "$@" ) >"$LOG" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  # Generous window for a cold CI runner: the host AOT-compiles the JS runner +
+  # examples + docs renderer at bootstrap before binding. Breaks early when ready.
+  for _ in $(seq 1 600); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
   if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
-    echo "host ($label) did not start within 8s; log follows:"; cat "$LOG" 2>/dev/null
+    echo "host ($label) did not start within 60s; log follows:"; cat "$LOG" 2>/dev/null
     kill "$HOST" 2>/dev/null; exit 2
   fi
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
