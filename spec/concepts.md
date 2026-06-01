@@ -287,17 +287,26 @@ are decided by the accessor's granted capabilities, not by new core rules.
 ## 9. Language-agnostic verbs **[ADR-0010]**
 
 WASM is the execution substrate, but authors aren't limited to it. The upload **`Content-Type`
-declares the source language**; the host decides how to store and run it:
+declares the source language**; the host decides how to store and run it — either by compiling the
+source to a component at upload, or by storing the source and **interpreting** it through a
+host-provided runtime that is itself a component:
 
 - `application/wasm` → run directly.
-- `text/javascript` → compile to WASM via Javy/QuickJS (or a JS-in-WASM sandbox) at upload.
-- `text/x-python`, `text/x-moocode`, … → transpile, if the host has a toolchain.
+- `text/javascript` → stored as source and **interpreted** at invoke time by an embedded QuickJS
+  runner — one trusted `wasm32-wasip2` component the host ships, which `eval`s the uploaded
+  `function invoke(input){…}` inside the same sandbox/limits as any verb and bridges the host
+  capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals. There is **no per-upload
+  compilation** (so no compiler attack surface), and a JS verb has the same behaviors as a wasm verb
+  **[ADR-0024]**.
+- `text/x-rust`, `text/x-moocode`, … → compiled/transpiled to a component, *if* the host has a
+  (sandboxed) toolchain — still aspirational; server-side Rust compilation is deferred.
 
-The host stores **both** the original source *and* the compiled WASM (content-addressed);
-`GET …:verb/code` honors `Accept` to return either. The executable WASM always passes the import
-allow-list + limits. Discovery advertises which source languages a host accepts (`415` otherwise).
-This is what makes JavaScript upload — and an eventual **LambdaMOO-core transpiler** — possible
-without touching the core protocol.
+The host stores the original source (and, for the compile path, the compiled WASM —
+content-addressed); `GET …:verb/code` honors `Accept` to return the source. The executable is always
+a component, so it passes the import allow-list + limits regardless of source language. Discovery
+advertises which source languages a host accepts via a `source-languages` feature and an
+`acceptedSourceLanguages` list (`415` otherwise). This is what makes JavaScript upload — and an
+eventual **LambdaMOO-core transpiler** — possible without touching the core protocol.
 
 ## 10. Executor abstraction & cloud portability
 

@@ -353,14 +353,18 @@ representation** (a WebAssembly component {{WASI}}). On `PUT …:verb/code`, the
 declares the source language:
 
 * `application/wasm` — a WebAssembly component, executed directly.
-* `text/javascript` and other source media types — the server, if it supports the language,
+* `text/javascript` and other source media types — the server, if it supports the language, either
   compiles or transpiles the source to a WebAssembly component at upload time and stores both
-  representations.
+  representations, **or** stores only the source and executes it through a server-provided runtime
+  component (an interpreter) at invocation time. Either way the executable that runs is a
+  WebAssembly component subject to the same capability confinement and limits, and the source
+  representation is retained for `GET …:verb/code`.
 
 If the server does not support the supplied language it MUST return `415`. On `GET …:verb/code`,
-the server selects the representation by `Accept`. A server MUST be able to produce and execute the
-WebAssembly representation; support for any non-`application/wasm` source language is OPTIONAL and
-advertised via discovery ({{discovery}}).
+the server selects the representation by `Accept` (for a source-only language, the source
+representation is the one available). A server MUST be able to produce and execute the WebAssembly
+representation; support for any non-`application/wasm` source language is OPTIONAL and advertised via
+discovery ({{discovery}}).
 
 # Capability Model {#capabilities}
 

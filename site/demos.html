@@ -47,8 +47,8 @@
         <div class="card fn">
           <span class="verb-kind">Function · GET</span>
           <h3 style="margin-top:10px;">Hello, world</h3>
-          <p>The smallest verb: read the input, return a greeting. Pure and cacheable. See an
-            AssemblyScript snippet become a running <code class="inline">GET /v1/hello:greet</code> in
+          <p>The smallest verb: read the input, return a greeting. Pure and cacheable. See a
+            JavaScript snippet become a running <code class="inline">GET /v1/hello:greet</code> in
             one click.</p>
           <div class="cta" style="margin-top:16px;"><a class="btn primary" href="playground.html#hello">Open hello →</a></div>
         </div>
@@ -95,11 +95,10 @@
 
       <h2 style="margin-top:46px;"><span class="num">↗</span>How a demo flows</h2>
       <p class="section-lede">Every demo is the same four steps you can watch happen in the network tab:</p>
-      <pre><span class="c"># 1 · compile in the browser (AssemblyScript → wasm, no server toolchain)</span>
-<span class="c"># 2 · deploy the wasm</span>
-POST /v1/modules?verb=hello:greet&amp;kind=function&amp;lang=text/x-assemblyscript
-<span class="c"># 3 · the host validates imports (only `restact` allowed), stores, indexes</span>
-<span class="c"># 4 · invoke under the sandbox</span>
+      <pre><span class="c"># 1 · deploy the JavaScript source (no server toolchain, no compile step)</span>
+POST /v1/modules?verb=hello:greet&amp;kind=function&amp;lang=text/javascript
+<span class="c"># 2 · the host stores the script as the verb's source representation</span>
+<span class="c"># 3 · invoke: the shared QuickJS runner interprets it under the sandbox</span>
 GET  /v1/hello:greet            → 200  Hello, world!</pre>
       <p class="section-lede" style="margin-top:28px;">The docs demo shows the other half, a verb
         acting on <em>server-side data</em> instead of just its input:</p>

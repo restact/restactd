@@ -10,16 +10,22 @@ field references this registry.
 - A server MUST be able to produce and execute the **`application/wasm`** representation. Support
   for any other source language is **OPTIONAL** and advertised via discovery; a server that does
   not support a supplied language MUST return `415`.
-- For a non-`application/wasm` language, the server compiles or transpiles the source to a
-  WebAssembly component at upload time and stores both representations. The resulting component MUST
-  target one of the frozen `rest-act:plugin@0.1.0` worlds (`plugin` or `plugin-compose`).
+- A non-`application/wasm` language is handled one of two ways, both keeping the executable a
+  WebAssembly component that targets a frozen `rest-act:plugin@0.1.0` world:
+  - **compiled/transpiled** to a WebAssembly component at upload time, storing both
+    representations (the component MUST target `plugin` / `plugin-compose` / `plugin-object` /
+    `plugin-object-compose`); or
+  - **interpreted by a host-provided runtime** that itself targets a frozen
+    `rest-act:plugin@0.1.0` world — the server stores only the source representation and runs it
+    through a shared interpreter component at invoke time (no per-upload compilation). The reference
+    host interprets `text/javascript` this way ([ADR-0024](../decisions/0024-js-scripting-embed-interpret.md)).
 
 ## Registered languages
 
 | Media type | Handling | Support | Status | Reference |
 |---|---|---|---|---|
 | `application/wasm` | Executed directly; the canonical executable representation. | **REQUIRED** | provisional | draft §Verb code |
-| `text/javascript` | Transpiled/embedded to a component at upload time. | OPTIONAL | provisional | draft §Verb code |
+| `text/javascript` | Stored as the source representation and **interpreted** at invoke time by the host's embedded QuickJS runner — a shared component targeting a frozen `rest-act:plugin@0.1.0` world; no per-upload compilation ([ADR-0024](../decisions/0024-js-scripting-embed-interpret.md)). | OPTIONAL | provisional | draft §Verb code |
 | `text/x-rust` | Compiled to a `wasm32-wasip2` component at upload time (tier-1 guest SDK). | OPTIONAL | provisional | [`../../sdk/`](../../sdk/) |
 
 ## Notes

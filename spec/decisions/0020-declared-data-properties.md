@@ -3,10 +3,18 @@
 - Status: accepted
 - Date: 2026-05-30
 
+> **Note (ADR-0024).** This ADR was written when declared-property reads/writes flowed through a
+> core-module `restact` `attr_*` byte ABI. That core-module execution path has since been **retired**
+> ([ADR-0024](0024-js-scripting-embed-interpret.md)); every verb is now a wasip2 component, and the
+> property model below is reached through the gated `object` capability and the bare-object data
+> plane ([ADR-0023](0023-object-data-capability.md)). The *decision* — the declared-property
+> profile (scope / `final` / ACL) and its `prop_read`/`prop_write_check` enforcement — is unchanged;
+> only the now-retired `attr_*`-ABI descriptions are historical.
+
 ## Context
 
-The reference host stores per-object attribute state that a core (`restact`-ABI) verb reads and
-writes ([ADR-0019] core path; the `attr_*` ABI). That state is keyed by the **concrete** object path,
+The reference host stores per-object attribute state that a verb reads and writes (then via the
+[ADR-0019] core path's `attr_*` ABI; now via the `object` capability, [ADR-0023]). That state is keyed by the **concrete** object path,
 so two entities under one bound-verb definition (`counters/{id}`) have independent values. This is the
 right default, but it cannot express **shared/global** state safely: a site-wide hit counter — one
 value every caller increments — is only *accidentally* expressible (deploy a verb on a literal path),
@@ -39,12 +47,15 @@ feature is backward-compatible — opting into shared/global/restricted state is
 
 **Reference-host realization.** Declarations are submitted through a registered `props` verb property
 (`GET`/`PUT …:verb/props`, JSON), persisted on the verb's `DeploymentRecord`, and resolved with the
-verb (so they ride the same ancestor walk). At invocation the core ABI loads both the concrete
-(`instance`) and the `@shared/<definition-path>` (`shared`) attribute maps; `attr_set`/`attr_read`
-route by the property's declared scope and enforce the ACL/`final` rules; a refused write aborts the
-invocation (nothing persists). A per-storage-key lock serializes writers so a shared counter cannot
-lose updates. The worker (process-isolation backend, [ADR-0019]) carries the full principal so
-`role:`/`scope:`/`claim:` ACLs behave identically across backends.
+verb (so they ride the same ancestor walk). At invocation the host loads both the concrete
+(`instance`) and the `@shared/<definition-path>` (`shared`) attribute maps; reads/writes route by the
+property's declared scope and enforce the ACL/`final` rules (the pure decision logic is
+`prop_read`/`prop_write_check`); a refused write aborts the invocation (nothing persists). A
+per-storage-key lock serializes writers so a shared counter cannot lose updates. The worker
+(process-isolation backend, [ADR-0019]) carries the full principal so `role:`/`scope:`/`claim:` ACLs
+behave identically across backends. (At the time this was reached through the core-module `attr_*`
+byte ABI; that path has since been retired and the same model is now reached through the `object`
+capability + data plane, [ADR-0023]/[ADR-0024].)
 
 ## Rationale
 
@@ -63,8 +74,9 @@ lose updates. The worker (process-isolation backend, [ADR-0019]) carries the ful
 
 - `host/src/policy.rs` gains `Subject` matchers, `PropAcl`, `PropScope`, `PropertyDef`; `auth.rs`
   `Principal` carries scalar JWT claims; `store.rs` `DeploymentRecord` carries `data_properties`;
-  `registry.rs` resolves the definition path; `wasm_exec.rs` enforces at the `attr_*` ABI; `main.rs`
-  exposes `props` and advertises the feature; the `Executor` seam + worker wire carry it.
+  `registry.rs` resolves the definition path; `wasm_exec.rs` enforces the scope/ACL/`final` rules
+  (originally at the core `attr_*` ABI, now via the `object` capability + data plane, [ADR-0023]/[ADR-0024]);
+  `main.rs` exposes `props` and advertises the feature; the `Executor` seam + worker wire carry it.
 - New errors `property-final` (409) and `forbidden` (403, already emitted by auth) are in the draft
   §Errors table; the `x-restact` schema gains `dataProperty`/`subjectMatcher`/`propertyAcl` and the
   `data-properties` feature token; `props` is registered in the Verb Property Names registry.
@@ -77,3 +89,5 @@ lose updates. The worker (process-isolation backend, [ADR-0019]) carries the ful
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0017]: 0017-auth-depth-reference-host.md
 [ADR-0019]: 0019-process-isolation-backend.md
+[ADR-0023]: 0023-object-data-capability.md
+[ADR-0024]: 0024-js-scripting-embed-interpret.md

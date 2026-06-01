@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>REST/ACT · concepts</title>
-  <meta name="description" content="The REST/ACT model: objects, verbs, functions vs actions, addressing and resolution, capabilities, composition, and the two execution forms.">
+  <meta name="description" content="The REST/ACT model: objects, verbs, functions vs actions, addressing and resolution, capabilities, composition, and the WebAssembly-component substrate with an interpreted JavaScript tier.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -160,26 +160,31 @@ let base = object.get-at("themes/dark", "css"); <span class="c"># read another o
 
   <section id="execution">
     <div class="wrap">
-      <h2><span class="num">06</span>Two execution forms, one contract</h2>
-      <p class="section-lede">The native verb form is a <strong>WebAssembly component</strong>
+      <h2><span class="num">06</span>One contract: components, plus an interpreted JS tier</h2>
+      <p class="section-lede">Every verb is a <strong>WebAssembly component</strong>
         (wasip2) implementing the frozen <code class="inline">rest-act:plugin</code> world: that's
         what <code class="inline">cargo-component</code> guests produce, and it's composition-capable.
-        For lightweight, browser-authored verbs, the host also runs a plain
-        <strong>core module</strong> against a tiny byte ABI in the <code class="inline">restact</code>
-        import namespace. Both run under identical limits.</p>
-      <pre><span class="c"># the `restact` core ABI a browser-compiled (AssemblyScript) verb imports</span>
-input_len() · read_input(ptr) · write_output(ptr,len)
-set_error(code,msg) · log(level,msg)
-attr_len(name) · attr_read(name,ptr) · attr_set(name,value)   <span class="c"># object state</span></pre>
-      <p class="section-lede" style="margin-top:6px;">In the <a href="playground.html">playground</a>,
-        the AssemblyScript you write is compiled to that core form <em>in your browser</em> and
-        deployed, no toolchain on the server.</p>
-      <p class="section-lede" style="margin-top:6px;">The object state those <code class="inline">attr</code>
-        calls touch is per-object and private by default. An optional <strong>data-property
-        declaration</strong> can mark a property <code class="inline">shared</code> (one value across
-        all instances, a deliberate global), <code class="inline">final</code> (write-once), or
-        access-controlled per field, so shared or sensitive state is opt-in, never accidental
-        (<a href="uses/code-on-view.html">example</a>).</p>
+        For authors who'd rather not touch a toolchain, you can upload a plain
+        <strong>JavaScript</strong> file, the host stores it as the verb's source and
+        <strong>interprets</strong> it through one trusted, shared QuickJS <strong>runner</strong>
+        component it ships, no per-upload compilation. Both run under identical limits.</p>
+      <pre><span class="c"># a JavaScript verb: define invoke(input); host capabilities are globals</span>
+function invoke(input) {
+  const n = Number(obj.get("count") ?? "0") + 1;  <span class="c">// read this.count (object state)</span>
+  obj.set("count", String(n));                     <span class="c">// write it back</span>
+  log(`count is now ${n}`);                        <span class="c">// host.log</span>
+  return String(n);
+}</pre>
+      <p class="section-lede" style="margin-top:6px;">The runner exposes the same host capabilities a
+        wasm verb gets as JS globals (<code class="inline">log</code>,
+        <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>),
+        so a JS verb has the same behaviors, gating and limits, no compiler runs on the server.</p>
+      <p class="section-lede" style="margin-top:6px;">The object state those
+        <code class="inline">obj</code> calls touch is per-object and private by default. An optional
+        <strong>data-property declaration</strong> can mark a property
+        <code class="inline">shared</code> (one value across all instances, a deliberate global),
+        <code class="inline">final</code> (write-once), or access-controlled per field, so shared or
+        sensitive state is opt-in, never accidental (<a href="uses/code-on-view.html">example</a>).</p>
       <div class="cta" style="margin-top:18px;">
         <a class="btn primary" href="playground.html">Try it →</a>
         <a class="btn ghost" href="../spec/draft-byrd-restact-protocol-00.html">Read the Internet-Draft</a>

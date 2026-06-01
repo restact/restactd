@@ -41,7 +41,7 @@ function setDot(live) {
 // Short label for a source media type, for the discovery table.
 function srcLabel(mt) {
   if (!mt) return "";
-  if (mt === "text/x-assemblyscript") return "AssemblyScript";
+  if (mt === "text/javascript") return "JavaScript";
   if (mt === "application/wasm") return "wasm";
   return mt;
 }

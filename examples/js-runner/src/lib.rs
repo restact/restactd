@@ -1,0 +1,272 @@
+//! `js-runner` — the shared JavaScript interpreter verb (ADR-0024).
+//!
+//! ONE trusted component, built once by the maintainer. The host stores a user's
+//! JavaScript as the verb's *source* representation and, at invoke time, frames
+//! the script together with the request input and runs it through this runner;
+//! the JS is *interpreted* by embedded QuickJS (never compiled on the host),
+//! inside the same wasmtime sandbox and fuel/epoch/memory limits as any verb.
+//!
+//! Frame (host → runner), so the frozen `invoke(payload)` carries both the
+//! script and the request input without a new WIT import:
+//!
+//!   [0x52 0x41]       magic "RA"
+//!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024)
+//!   [u32 LE]          script byte length
+//!   [script bytes]
+//!   [request input bytes]
+//!
+//! The user writes `function invoke(input) { ... }`. The runner exposes the host
+//! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)` — each bridging to the
+//! matching gated WIT import. Per-verb authority (grants, ACLs, call graph) is
+//! still enforced by the host exactly as for a hand-written wasm verb.
+#[allow(warnings)]
+mod bindings;
+
+use bindings::rest_act::plugin::host::{log, LogLevel};
+use bindings::rest_act::plugin::{compose, object};
+use bindings::{Guest, InvocationError, Payload};
+
+use rquickjs::function::Opt;
+use rquickjs::{
+    CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Module, Object, Runtime, Value,
+};
+
+struct Component;
+
+/// Frame prefix: ASCII "RA". Byte 2 is the mode (run vs. compile-only validate).
+const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
+/// Run mode: evaluate the script and call its `invoke(input)`.
+const FRAME_RUN: u8 = 0x01;
+/// Validate mode: compile-only syntax check, no execution (ADR-0024).
+const FRAME_VALIDATE: u8 = 0x02;
+
+fn err(code: &str, message: impl Into<String>) -> InvocationError {
+    InvocationError { code: code.to_string(), message: message.into() }
+}
+
+/// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
+/// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
+/// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
+/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
+/// runner has `parse_frame_*` below).
+fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
+    if payload.len() < 7 || payload[0..2] != FRAME_PREFIX {
+        return Err("missing or unrecognized script frame");
+    }
+    let mode = payload[2];
+    let len = u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]) as usize;
+    let rest = &payload[7..];
+    if len > rest.len() {
+        return Err("frame script length out of bounds");
+    }
+    Ok((mode, &rest[..len], &rest[len..]))
+}
+
+/// Sentinel embedded in a host-capability error's message so an UNCAUGHT host
+/// error is recoverable with its ORIGINAL structured code (e.g. `property-final`
+/// → 409, `forbidden` → 403), while a script-level throw — INCLUDING a host error
+/// the script caught and replaced — is a plain `script-error`. SOH (0x01)
+/// delimiters never appear in QuickJS diagnostics or normal source. Only the
+/// FINAL propagating exception is inspected, so a swallowed host error cannot leak
+/// its code or detail (review H1).
+const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
+
+/// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
+/// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
+/// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
+/// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
+fn new_runtime() -> Result<Runtime, InvocationError> {
+    let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
+    rt.set_memory_limit(24 * 1024 * 1024); // < the host's 32 MiB memory limiter — this one bites.
+    // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
+    // in the wasm build QuickJS's own overflow check does NOT reliably fire before
+    // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
+    // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
+    // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
+    // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
+    // only the error shape is coarser (host-fault `trap`/500, not `script-error`).
+    rt.set_max_stack_size(512 * 1024);
+    Ok(rt)
+}
+
+/// Raise a (catchable) JS exception tagging a host-capability error with its code.
+fn throw(ctx: &Ctx, code: &str, message: &str) -> rquickjs::Error {
+    Exception::throw_message(ctx, &format!("{HOST_ERR_TAG}{code}\u{1}{message}"))
+}
+
+/// Recover `(code, message)` from an uncaught exception carrying the host tag;
+/// `None` for a genuine script-level throw.
+fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
+    let msg = match caught {
+        CaughtError::Exception(e) => e.message()?,
+        _ => return None,
+    };
+    let rest = msg.strip_prefix(HOST_ERR_TAG)?;
+    let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+    Some((code.to_string(), message.to_string()))
+}
+
+/// Install the host-capability globals a script may call.
+fn install_globals(ctx: &Ctx) -> rquickjs::Result<()> {
+    let g = ctx.globals();
+
+    // log(msg) and console.log(msg) → host.log.
+    let log_fn = Function::new(ctx.clone(), |msg: String| log(LogLevel::Info, &msg))?;
+    g.set("log", log_fn.clone())?;
+    let console = Object::new(ctx.clone())?;
+    console.set("log", log_fn)?;
+    g.set("console", console)?;
+
+    // compose(verb, input?) → callee output string; throws on a compose error.
+    let compose_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
+            let body = input.0.unwrap_or_default();
+            match compose::invoke(&verb, body.as_bytes()) {
+                Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        },
+    )?;
+    g.set("compose", compose_fn)?;
+
+    // obj.get / obj.getAt / obj.set → the object-data capability.
+    let obj = Object::new(ctx.clone())?;
+    obj.set("get", Function::new(ctx.clone(), |key: String| object::get(&key))?)?;
+    obj.set(
+        "getAt",
+        Function::new(ctx.clone(), |path: String, key: String| object::get_at(&path, &key))?,
+    )?;
+    obj.set(
+        "set",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
+            object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    g.set("obj", obj)?;
+    Ok(())
+}
+
+/// Coerce a JS return value to response bytes: a string passes through; an
+/// object/array is JSON-stringified; null/undefined is an empty body.
+fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, InvocationError> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Some(s) = v.as_string() {
+        return s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string()));
+    }
+    match ctx.json_stringify(v).map_err(|e| err("script-error", e.to_string()))? {
+        Some(s) => s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string())),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Interpret `script` and call its `invoke(input)` with the request input.
+fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    let rt = new_runtime()?;
+    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    let script = script.to_vec();
+    let input = String::from_utf8_lossy(input).into_owned();
+
+    ctx.with(|ctx| {
+        install_globals(&ctx).map_err(|e| err("script-runtime", e.to_string()))?;
+        // Defining `invoke` does not execute it; only the script's top level runs.
+        ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+        let invoke: Function = ctx
+            .globals()
+            .get("invoke")
+            .map_err(|_| err("invalid-input", "script must define a function `invoke(input)`"))?;
+        match invoke.call::<_, Value>((input,)).catch(&ctx) {
+            Ok(ret) => value_to_bytes(&ctx, ret),
+            // An UNCAUGHT host-capability error surfaces with its original code
+            // (property-final → 409, forbidden → 403); a script-level throw — incl.
+            // a host error the script caught and replaced — is a generic script-error.
+            Err(caught) => match host_error_from(&caught) {
+                Some((code, message)) => Err(InvocationError { code, message }),
+                None => Err(err("script-error", caught.to_string())),
+            },
+        }
+    })
+}
+
+/// Compile-only syntax check (ADR-0024): `Module::declare` parses + bytecode-
+/// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
+/// parsing is a superset of the strict-script syntax the runner uses at invoke,
+/// so this never rejects a valid verb (it only tolerates `import`/`export`, which
+/// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
+/// the host maps to 422.
+fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    let rt = new_runtime()?;
+    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    let script = script.to_vec();
+    ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
+        Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
+        Err(e) => Err(err("syntax-error", e.to_string())),
+    })
+}
+
+impl Guest for Component {
+    fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        match mode {
+            FRAME_RUN => run(script, input),
+            FRAME_VALIDATE => validate(script),
+            _ => Err(err("script-frame", "unknown script frame mode")),
+        }
+    }
+}
+
+bindings::export!(Component with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_frame, FRAME_RUN, FRAME_VALIDATE};
+
+    /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
+    fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(7 + script.len() + input.len());
+        f.extend_from_slice(&[0x52, 0x41, mode]);
+        f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+        f.extend_from_slice(script);
+        f.extend_from_slice(input);
+        f
+    }
+
+    #[test]
+    fn parse_frame_roundtrips_run_and_validate() {
+        let run = frame(FRAME_RUN, b"code", b"in");
+        let (mode, script, input) = parse_frame(&run).unwrap();
+        assert_eq!(mode, FRAME_RUN);
+        assert_eq!(script, b"code");
+        assert_eq!(input, b"in");
+
+        // Validate frames carry no input.
+        let val = frame(FRAME_VALIDATE, b"code", b"");
+        let (mode, script, input) = parse_frame(&val).unwrap();
+        assert_eq!(mode, FRAME_VALIDATE);
+        assert_eq!(script, b"code");
+        assert!(input.is_empty());
+
+        // Empty script and empty input are valid (zero-length script).
+        let empty = frame(FRAME_RUN, b"", b"");
+        let (_, script, input) = parse_frame(&empty).unwrap();
+        assert!(script.is_empty() && input.is_empty());
+    }
+
+    #[test]
+    fn parse_frame_fails_closed_on_bad_input() {
+        // Too short to hold the 7-byte header.
+        assert!(parse_frame(b"").is_err());
+        assert!(parse_frame(b"RA\x01\x00\x00\x00").is_err()); // 6 bytes
+        // Wrong magic.
+        assert!(parse_frame(b"XX\x01\x00\x00\x00\x00").is_err());
+        // Declared script length runs past the buffer → rejected, never an OOB read.
+        let mut oob = vec![0x52, 0x41, FRAME_RUN];
+        oob.extend_from_slice(&100u32.to_le_bytes()); // claims 100 script bytes
+        oob.extend_from_slice(b"short");
+        assert!(parse_frame(&oob).is_err());
+    }
+}

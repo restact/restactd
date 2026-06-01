@@ -13,6 +13,13 @@ captured here together rather than as one ADR each, since they share a theme:
 structure**, against the standing threat model of untrusted, possibly malicious uploads
 ([ADR-0003](0003-untrusted-upload-trust-model.md)).
 
+> **Note (ADR-0024).** Decision 1 below (SEC-C1) hardened the core-module `restact` byte ABI, and
+> decision 8 (PERF-C2) records a `VerbForm` with a `Module` variant for that path. That core-module
+> execution path has since been **retired** ([ADR-0024](0024-js-scripting-embed-interpret.md)) — every
+> verb is now a wasip2 component (the JavaScript tier is *interpreted* by a shared component runner).
+> Those two items are therefore historical for the byte-ABI specifics; the remaining decisions are
+> unaffected.
+
 ## Decisions
 
 1. **Clamp guest-supplied ABI lengths before host allocation (SEC-C1).** The core
@@ -21,7 +28,8 @@ structure**, against the standing threat model of untrusted, possibly malicious 
    host-side buffers — so a guest-chosen `len` (e.g. `i32::MAX`) drove an unbounded host
    allocation / OOM. `read_guest_bytes` now clamps every read to
    `min(len, guest_memory_size, MAX_ABI_BYTES = 64 MiB)`. (`clamp_abi_len` is a pure,
-   unit-tested fn.)
+   unit-tested fn.) *(This guarded the core-module byte ABI, which ADR-0024 has since
+   retired; components have no such guest-supplied host-buffer length.)*
 
 2. **Policy parsing fails closed (SEC-H3).** `Visibility::from_str` mapped any
    unrecognized token to `Public` (fail-open). A typo in a `PUT …/policy` body
@@ -63,7 +71,8 @@ structure**, against the standing threat model of untrusted, possibly malicious 
    (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted dir.
 
 8. **Lazy verb compilation (PERF-C2).** The registry records a `VerbForm`
-   (`Component | Module`) rather than a compiled artifact; the runnable artifact is
+   (then `Component | Module`; `Module` retired with the core-module path in ADR-0024, so a verb is
+   now always a component) rather than a compiled artifact; the runnable artifact is
    compiled on first invocation and cached by content hash. `imports` is persisted on the
    `DeploymentRecord` so a verb can be indexed without compiling (backward compatible: an
    older record without `imports` is recovered by a one-time compile). This makes host

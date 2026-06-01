@@ -29,8 +29,10 @@ language is **Rust** via `cargo-component`.
 
 ## Consequences
 
-- Steeper contribution curve for non-Rust developers; mitigated by clear guest SDK docs and by
-  supporting tier-2 guest languages (TinyGo, C/C++) and a size-capped JS/Javy path.
+- Steeper contribution curve for non-Rust developers; mitigated by clear guest SDK docs, by a
+  server-side **JavaScript** tier the host *interprets* through a shared embedded-QuickJS runner
+  component ([ADR-0024](0024-js-scripting-embed-interpret.md)), and by eventual tier-2 guest
+  languages (TinyGo, C/C++).
 - The runtime (compiler + host) is part of the trusted computing base; we commit to a fast
   patch cadence and keep pooling-allocator settings at their secure defaults.
 - The HTTP/protocol layer is kept independent of the execution backend via the `Executor` seam

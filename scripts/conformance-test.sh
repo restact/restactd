@@ -15,7 +15,7 @@ TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
-COUNTER=examples/as-build/counter.wasm  # core (AssemblyScript) fixture for data-properties
+COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
 LOG="${TMPDIR:-/tmp}/restact-conformance.log"
 HOST=
 SECRET="conf-secret-$$"
@@ -44,12 +44,18 @@ cargo build -p restact-host -p restact-conformance >/dev/null 2>&1 || { echo "na
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
-# The data-properties checks need a core (AssemblyScript) fixture; build it if
-# absent and a Node toolchain is available (otherwise those checks SKIP).
-if [ ! -f "$COUNTER" ] && command -v npx >/dev/null 2>&1; then
-  ./scripts/build-as-examples.sh >/dev/null 2>&1 || true
+# The data-properties checks deploy a JavaScript counter fixture (source), which
+# needs the shared JS runtime registered on the host. Build the runner (the host
+# bootstraps it from the default path); if it can't be built, those checks SKIP.
+RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+[ -f "$RUNNER" ] || ./scripts/build-js-runner.sh >/dev/null 2>&1 || true
+{ [ -f "$RUNNER" ] && [ -f "$COUNTER" ]; } && FIX_COUNTER="$COUNTER" || FIX_COUNTER=""
+# RESTACT_REQUIRE_JS=1 (CI) refuses to "pass with skips" when the untrusted-JS TCB
+# isn't testable: without the runner the source-languages feature isn't advertised
+# and every JS-tier check silently skips. Fail loudly instead.
+if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -z "$FIX_COUNTER" ]; then
+  echo "RESTACT_REQUIRE_JS=1 but the JS runner/counter fixture is unavailable"; exit 2
 fi
-[ -f "$COUNTER" ] && FIX_COUNTER="$COUNTER" || FIX_COUNTER=""
 
 # Run the SAME suite against each Executor backend to prove identical observable
 # behavior (the conformance README's goal).
@@ -60,6 +66,10 @@ run_against() {
   ( "$@" ) >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
+    echo "host ($label) did not start within 8s; log follows:"; cat "$LOG" 2>/dev/null
+    kill "$HOST" 2>/dev/null; exit 2
+  fi
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \

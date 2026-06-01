@@ -15,7 +15,10 @@ The upload **`Content-Type` declares the source language**; the host is responsi
 and for producing/executing WASM:
 
 - `application/wasm` → run directly.
-- `text/javascript` → compile to WASM (Javy/QuickJS) or run in a JS-in-WASM sandbox, at upload.
+- `text/javascript` → compile to WASM or run in a JS-in-WASM sandbox. *(Realized in
+  [ADR-0024](0024-js-scripting-embed-interpret.md) as the sandbox branch: the host stores the script
+  and **interprets** it through a shared embedded-QuickJS runner component — no per-upload
+  compilation.)*
 - `text/x-python`, `text/x-moocode`, … → transpile if the host has a toolchain.
 
 The host stores **both** the original source and the compiled WASM (content-addressed).
@@ -33,6 +36,9 @@ source languages.
 ## Consequences
 
 - The verb resource has a source representation (language-tagged) and an executable representation
-  (WASM); the spec defines both and the negotiation.
-- v1 accepts `application/wasm` only; JS and others are a host capability added later.
-- Compilation/transpilation at upload is a server concern, advertised in discovery, not mandated.
+  (WASM); the spec defines both and the negotiation. The executable need not be a *stored* compiled
+  twin — it MAY be a host-provided runtime component that interprets the source ([ADR-0024](0024-js-scripting-embed-interpret.md)).
+- v1 accepted `application/wasm` only; **`text/javascript` is now implemented** (interpreted, ADR-0024).
+  Other languages remain a host capability added later.
+- Compilation/transpilation **or interpretation** at upload/invoke is a server concern, advertised in
+  discovery (`source-languages` + `acceptedSourceLanguages`), not mandated.

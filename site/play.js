@@ -75,90 +75,32 @@ async function refresh() {
 // Short label for a source media type, for the discovery table.
 function srcLabel(mt) {
   if (!mt) return "";
-  if (mt === "text/x-assemblyscript") return "AssemblyScript";
+  if (mt === "text/javascript") return "JavaScript";
   if (mt === "application/wasm") return "wasm";
   return mt;
 }
 
-// ---- in-browser AssemblyScript compilation -----------------------------------
+// ---- deploy ------------------------------------------------------------------
 
-let _ascPromise = null;
-// Lazily load the AssemblyScript compiler. web.js (in the page head) installed
-// an import map, so the bare specifier `assemblyscript/asc` resolves to the
-// bundled compiler; binaryen loads on demand. ~multi-MB, hence lazy + cached.
-function loadAsc() {
-  if (!_ascPromise) {
-    _ascPromise = import("assemblyscript/asc").then((m) => m.default || m);
-  }
-  return _ascPromise;
-}
-
-let _prelude = null;
-async function preludeSource() {
-  if (_prelude == null) {
-    const r = await fetch(base() + "/examples/act.ts");
-    _prelude = await r.text();
-  }
-  return _prelude;
-}
-
-// Compile an AssemblyScript snippet (which imports "./act") to a wasm module.
-// Returns a Uint8Array, or throws with the compiler diagnostics.
-async function compileAS(userSource, onStage) {
-  if (onStage) onStage("loading compiler…");
-  const asc = await loadAsc();
-  const prelude = await preludeSource();
-  const sources = { "input.ts": userSource, "act.ts": prelude };
-  let wasm = null;
-  if (onStage) onStage("compiling…");
-  const { error, stderr } = await asc.main(
-    // -O3, no-GC stub runtime, drop the `env.abort` import (only `restact` remains).
-    ["input.ts", "--outFile", "output.wasm", "-O3", "--runtime", "stub", "--use", "abort="],
-    {
-      readFile: (name) => {
-        let key = name.startsWith("./") ? name.slice(2) : name;
-        if (sources[key] != null) return sources[key];
-        if (sources[key + ".ts"] != null) return sources[key + ".ts"];
-        return null; // not ours → AS resolves its own stdlib internally
-      },
-      writeFile: (name, contents) => { if (name.endsWith(".wasm")) wasm = contents; },
-      listFiles: () => [],
-    }
-  );
-  if (error) {
-    const msg = (stderr && stderr.toString && stderr.toString()) || String(error);
-    throw new Error(msg);
-  }
-  if (!wasm) throw new Error("compiler produced no wasm output");
-  return wasm;
-}
-
-// Compile the editor's source in the browser, then deploy the wasm to the host.
+// Deploy the editor's JavaScript to the host as the verb's SOURCE. The host
+// stores it and interprets it server-side via the shared QuickJS runner
+// (ADR-0024) — there is no client-side compile step.
 async function authorAndDeploy() {
   const out = $("d-out");
   const status = $("d-status");
   const route = $("d-route").value.trim();
   const kind = $("d-kind").dataset.value;
   out.textContent = "";
-  const setStatus = (t) => { status.textContent = t; };
-  let wasm;
-  try {
-    wasm = await compileAS($("code").value, setStatus);
-  } catch (e) {
-    setStatus("");
-    out.innerHTML = `<span class="bad">compile failed</span>\n` + esc(String(e.message || e));
-    return;
-  }
-  setStatus(`deploying… (${wasm.byteLength.toLocaleString()} bytes of wasm)`);
-  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=text/x-assemblyscript`;
+  status.textContent = "deploying…";
+  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=text/javascript`;
   const r = await api("POST", q, {
-    headers: { "content-type": "application/wasm" },
-    body: wasm,
+    headers: { "content-type": "text/javascript" },
+    body: $("code").value,
   });
   out.innerHTML = fmtResponse(r);
   // If the example declares data properties, set them right after deploy.
   if (r.status === 201 && loadedProps) {
-    setStatus("declaring data properties…");
+    status.textContent = "declaring data properties…";
     const path = "/v1/" + route.replace(/\{/g, "%7B").replace(/\}/g, "%7D") + "/props";
     const pr = await api("PUT", path, {
       headers: { "content-type": "application/json" },
@@ -168,7 +110,7 @@ async function authorAndDeploy() {
     out.innerHTML +=
       `\n<span class="${ok ? "ok" : "bad"}">props ${pr.status}</span> ` + esc(loadedProps);
   }
-  setStatus("");
+  status.textContent = "";
   if (r.status === 201) refresh();
 }
 
@@ -185,12 +127,13 @@ function setSelect(id, value) {
 
 // Example presets: load the source into the editor and wire up route + invoke.
 // `props` (optional) is a data-property declaration (ADR-0020) deployed via a
-// PUT to …/props right after the wasm.
+// PUT to …/props right after the source is POSTed (the host interprets the JS
+// server-side — there is no client-side compile).
 const EXAMPLES = {
-  hello: { file: "hello.ts", route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
-  counter: { file: "counter.ts", route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
+  hello: { file: "hello.js", route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
+  counter: { file: "counter.js", route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
-    file: "counter.ts", route: "pages/{id}:hit", kind: "action",
+    file: "counter.js", route: "pages/{id}:hit", kind: "action",
     invokeRoute: "pages/home:hit", method: "POST", body: "",
     props: '[{"name":"count","scope":"shared"}]',
   },

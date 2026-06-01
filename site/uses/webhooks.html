@@ -60,14 +60,12 @@
       <p class="section-lede">Turn a raw <code class="inline">&lt;event&gt;:&lt;ref&gt;</code> into a
         chat-notification payload, the kind of glue an integration needs:</p>
       <pre><span class="c">// A programmable webhook: reshape an incoming event into a chat payload.</span>
-import { input, reply } from "./act";
-
-export function act_invoke(): void {
-  const e = input().trim();
+function invoke(input) {
+  const e = input.trim();
   const i = e.indexOf(":");
   const kind = i &lt; 0 ? e : e.substring(0, i);
   const ref  = i &lt; 0 ? "" : e.substring(i + 1);
-  reply('{"channel":"#deploys","text":"' + kind + ' → ' + ref + '"}');
+  return { channel: "#deploys", text: `${kind} → ${ref}` };
 }</pre>
     </div>
   </section>
@@ -79,7 +77,7 @@ export function act_invoke(): void {
         <code class="inline">Idempotency-Key</code> makes redelivery safe; add
         <code class="inline">Prefer: respond-async</code> when a handler is slow:</p>
       <pre><span class="c"># deploy the handler</span>
-POST /v1/modules?verb=hooks:onEvent&amp;kind=action&amp;lang=text/x-assemblyscript
+POST /v1/modules?verb=hooks:onEvent&amp;kind=action&amp;lang=text/javascript
 
 <span class="c"># deliver an event, the key dedupes a redelivery to one effect</span>
 POST /v1/hooks:onEvent

@@ -61,13 +61,11 @@
       <pre><span class="c">// Runs when someone views the profile: bump the visit counter and</span>
 <span class="c">// return the owner's greeting. Confined to THIS object's state:</span>
 <span class="c">// no host access, no reach into the viewer or other profiles.</span>
-import { reply, attr, setAttr } from "./act";
-
-export function act_invoke(): void {
-  const views = I32.parseInt(attr("views") || "0") + 1;
-  setAttr("views", views.toString());
-  const who = attr("displayName") || "a netizen";
-  reply("👋 " + who + ", you're visitor #" + views.toString());
+function invoke(input) {
+  const views = Number(obj.get("views") ?? "0") + 1;
+  obj.set("views", String(views));
+  const who = obj.get("displayName") ?? "a netizen";
+  return `👋 ${who}, you're visitor #${views}`;
 }</pre>
     </div>
   </section>
@@ -78,7 +76,7 @@ export function act_invoke(): void {
       <p class="section-lede">Each profile is an object; the owner deploys their own verb on it.
         Viewing the profile invokes it:</p>
       <pre><span class="c"># the owner publishes their on-view code</span>
-POST /v1/modules?verb=profiles/{id}:view&amp;kind=action&amp;lang=text/x-assemblyscript
+POST /v1/modules?verb=profiles/{id}:view&amp;kind=action&amp;lang=text/javascript
 
 <span class="c"># someone views ada's profile</span>
 POST /v1/profiles/ada:view    <span class="p">→</span> 👋 a netizen, you're visitor #1
@@ -114,8 +112,8 @@ POST /v1/pages/home:hit   <span class="p">→</span> {"count":3}</pre>
         counter only an admin may reset. Anything you <em>don't</em> declare stays per-instance and
         owner-written, exactly as before.</p>
       <p class="section-lede" style="margin-top:18px;border-left:3px solid var(--fn);padding-left:14px;">
-        <strong>All of this is implemented.</strong> The <code class="inline">attr</code>/<code class="inline">setAttr</code>
-        shown is the core-module form; the identical scope/<code class="inline">final</code>/ACL model is
+        <strong>All of this is implemented.</strong> The <code class="inline">obj.get</code>/<code class="inline">obj.set</code>
+        shown is the JavaScript form (the host interprets it); the identical scope/<code class="inline">final</code>/ACL model is
         exposed to Rust components through the gated <code class="inline">object</code> capability
         (<code class="inline">get</code>/<code class="inline">set</code>, plus <code class="inline">get-at</code>
         to read another object), and a profile's data is a readable noun at

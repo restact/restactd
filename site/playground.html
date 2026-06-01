@@ -9,11 +9,6 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
-  <!-- The AssemblyScript compiler runs in YOUR browser. web.js installs an
-       import map (assemblyscript/asc → the bundled compiler + binaryen); the
-       heavy bits load lazily on first compile. `process` is a Node-ism it expects. -->
-  <script>window.process = window.process || { env: {}, argv: [], platform: "browser" };</script>
-  <script src="https://cdn.jsdelivr.net/npm/assemblyscript@0.27.36/dist/web.js"></script>
 </head>
 <body>
   <nav>
@@ -39,9 +34,9 @@
     <div class="pg-head reveal">
       <div class="eyebrow">live console</div>
       <h1>Playground</h1>
-      <p class="lede">Write a verb in AssemblyScript, compile it <em>in your browser</em>, deploy it to
-        the running host, and invoke it, watching the sandbox enforce its limits in real time. Served
-        same-origin, so it talks to the API with no CORS.</p>
+      <p class="lede">Write a verb in <em>JavaScript</em>, deploy it to the running host, and invoke it,
+        watching the sandbox enforce its limits in real time. The host interprets your script in a
+        WebAssembly sandbox &mdash; no build step. Served same-origin, so it talks to the API with no CORS.</p>
     </div>
 
     <div class="panel reveal d1" data-n="01 · server">
@@ -63,9 +58,10 @@
 
     <div class="panel reveal d3" data-n="03 · author">
       <h2>Write a verb</h2>
-      <p class="hint">Edit the AssemblyScript below and hit <b>Compile &amp; Deploy</b>. Your snippet plus
-        the <a href="examples/act.ts" target="_blank"><code>act</code></a> prelude compile to a
-        <code>wasm</code> module in the browser, then upload to the host.</p>
+      <p class="hint">Edit the JavaScript below and hit <b>Deploy</b>. Your script is uploaded as the
+        verb's source and <b>interpreted server-side</b> by a shared QuickJS WebAssembly sandbox &mdash; no
+        build step. Define <code>function invoke(input)</code>; host capabilities (<code>log</code>,
+        <code>compose</code>, <code>obj.get/set</code>) are available as globals.</p>
       <div class="quick" style="margin-bottom:14px;">
         <button class="btn ghost" onclick="loadExample('hello')">↻ Hello (function)</button>
         <button class="btn ghost" onclick="loadExample('counter')">↻ Counter (per-object)</button>
@@ -86,10 +82,10 @@
           </div>
         </div>
       </div>
-      <label>source (AssemblyScript)</label>
+      <label>source (JavaScript)</label>
       <textarea id="code" class="code" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
       <div class="row" style="margin-top:14px;">
-        <button class="btn primary narrow" onclick="authorAndDeploy()">Compile &amp; Deploy</button>
+        <button class="btn primary narrow" onclick="authorAndDeploy()">Deploy</button>
         <span id="d-status" class="hint" style="margin:0;align-self:center;flex:1;"></span>
       </div>
       <div id="d-out" class="out"></div>

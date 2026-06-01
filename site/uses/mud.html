@@ -62,12 +62,10 @@
       <pre><span class="c">// A verb on a world object, MOO-style: describe this room. Players</span>
 <span class="c">// author verbs on their own objects; runs-as-caller means a verb</span>
 <span class="c">// acts with the looking player's authority, never more.</span>
-import { reply, attr } from "./act";
-
-export function act_invoke(): void {
-  const desc  = attr("description") || "A featureless void.";
-  const exits = attr("exits") || "nowhere";
-  reply(desc + "\n\nExits: " + exits);
+function invoke(input) {
+  const desc  = obj.get("description") ?? "A featureless void.";
+  const exits = obj.get("exits") ?? "nowhere";
+  return `${desc}\n\nExits: ${exits}`;
 }</pre>
     </div>
   </section>
@@ -79,7 +77,7 @@ export function act_invoke(): void {
         A builder verb sets the room's attributes; players invoke <code class="inline">look</code> to
         explore. Verbs compose, a room's verb can call an item's verb under one budget:</p>
       <pre><span class="c"># define `look` once for every room</span>
-POST /v1/modules?verb=rooms/{id}:look&amp;kind=function&amp;lang=text/x-assemblyscript
+POST /v1/modules?verb=rooms/{id}:look&amp;kind=function&amp;lang=text/javascript
 
 GET  /v1/rooms/tavern:look
 <span class="p">→ 200</span>  A warm tavern, low beams, a crackling fire.
@@ -89,9 +87,9 @@ GET  /v1/rooms/tavern:look
 <span class="c"># composition: the room's verb invokes the item's verb, runs-as-caller</span>
 POST /v1/rooms/tavern:enter   <span class="c"># may call items/torch:ignite under one shared budget</span></pre>
       <p class="section-lede" style="margin-top:20px;border-left:3px solid var(--fn);padding-left:14px;">
-        <strong>This object model is implemented.</strong> The <code class="inline">attr</code> calls
-        above are the AssemblyScript form; the identical reads and writes are available to Rust
-        components through the gated <code class="inline">object</code> capability, and a verb can read
+        <strong>This object model is implemented.</strong> The <code class="inline">obj.get</code> calls
+        above are the JavaScript form (the host interprets it); the identical reads and writes are
+        available to Rust components through the gated <code class="inline">object</code> capability, and a verb can read
         <em>up the inheritance chain</em> with <code class="inline">object.get-at</code> — a
         <code class="inline">tavern</code> inheriting defaults from its <code class="inline">rooms</code>
         parent, or reading shared world state. A room's data is also a plain noun:

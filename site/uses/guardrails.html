@@ -61,16 +61,8 @@
       <pre><span class="c">// A guardrail: mask digit runs before text reaches a model or a log.</span>
 <span class="c">// It declares no network capability, so it physically cannot</span>
 <span class="c">// exfiltrate what it sees, confinement is the whole point.</span>
-import { input, reply } from "./act";
-
-export function act_invoke(): void {
-  const src = input();
-  let out = "";
-  for (let i = 0; i &lt; src.length; i++) {
-    const c = src.charCodeAt(i);
-    out += (c &gt;= 48 &amp;&amp; c &lt;= 57) ? "•" : src.charAt(i);
-  }
-  reply(out);
+function invoke(input) {
+  return input.replace(/[0-9]/g, "•");
 }</pre>
     </div>
   </section>
@@ -78,10 +70,10 @@ export function act_invoke(): void {
   <section>
     <div class="wrap">
       <h2><span class="num">03</span>Over HTTP</h2>
-      <p class="section-lede">Deploy the compiled wasm, then call it like any action, your inference
+      <p class="section-lede">Deploy the script, then call it like any action, your inference
         service makes this request as one step in the pipeline:</p>
-      <pre><span class="c"># deploy (the browser compiled the AssemblyScript first)</span>
-POST /v1/modules?verb=moderation:redact&amp;kind=action&amp;lang=text/x-assemblyscript
+      <pre><span class="c"># deploy the JavaScript source (the host interprets it, no compile step)</span>
+POST /v1/modules?verb=moderation:redact&amp;kind=action&amp;lang=text/javascript
 
 <span class="c"># run it on a piece of text</span>
 POST /v1/moderation:redact

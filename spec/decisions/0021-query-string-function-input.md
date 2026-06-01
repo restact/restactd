@@ -5,9 +5,10 @@
 
 ## Context
 
-A function is invoked with `GET /v1/<obj>:<fn>` and reads its input through the byte ABI
-`read_input` / the component `invoke(input)` argument ([ADR-0001] taxonomy). The reference host
-sources that input from the **request body** — which works for `curl -X GET --data …` but is
+A function is invoked with `GET /v1/<obj>:<fn>` and reads its input through the component
+`invoke(input)` argument ([ADR-0001] taxonomy; at the time a core module could alternatively read it
+through the `read_input` byte ABI, a path since retired in [ADR-0024](0024-js-scripting-embed-interpret.md)).
+The reference host sources that input from the **request body** — which works for `curl -X GET --data …` but is
 unreachable from the one client that matters most for adoption: the browser. The Fetch standard
 forbids a body on a `GET`/`HEAD` request (`fetch()` throws *"Request with GET/HEAD method cannot have
 body"*), and `XMLHttpRequest` silently drops it. So from a browser a function could only ever be
@@ -45,9 +46,9 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
 - **Browsers are first-class clients.** REST/ACT pitches "invoke a verb over plain HTTP"; a function
   that can't take input from a browser breaks that promise. The query string is the only input
   channel a browser can attach to a `GET`.
-- **No contract change.** The frozen WIT world and the `restact` byte ABI are untouched — *how the
-  host sources the `input` bytes* is a host-layer concern, invisible to the guest. `read_input`
-  returns the same bytes whether they came from the body or the query.
+- **No contract change.** The frozen WIT world is untouched — *how the host sources the `input`
+  bytes* is a host-layer concern, invisible to the guest. The guest's `invoke(input)` receives the
+  same bytes whether they came from the body or the query.
 - **Right cache semantics for free.** Encoding input in the URL aligns the function's cacheability
   claim ([ADR-0001]) with HTTP's actual cache-keying, rather than relying on a body that caches
   can't see.

@@ -1,0 +1,104 @@
+# CI for the REST/ACT reference implementation (review 4B-F1/F2/F3, 4B-F7).
+#
+# Gates, in three parallel jobs:
+#   lint-test    — clippy (-D warnings), unit tests (workspace + the js-runner
+#                  TCB), and the OpenAPI x-restact validator.
+#   suites       — builds the JS runner (the untrusted-code TCB) as a REQUIRED
+#                  step, then runs both black-box suites with RESTACT_REQUIRE_JS=1
+#                  so a missing/unbuildable runner FAILS instead of silently
+#                  skipping. conformance runs against both executor backends.
+#   supply-chain — cargo-deny over the workspace AND the (workspace-excluded)
+#                  runner, whose rquickjs/QuickJS tree is the real TCB.
+#
+# NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
+# formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
+# every file). clippy is the enforced style/lint gate. Reformatting is a separate
+# deliberate decision, not a CI gate.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint-test:
+    name: clippy + unit tests + openapi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: clippy (workspace, warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: unit tests (workspace)
+        run: cargo test --workspace
+      # The js-runner is workspace-excluded and wasm-only, but its pure logic
+      # (parse_frame / the frame contract) has host-native unit tests.
+      - name: unit tests (js-runner / frame contract)
+        run: cargo test --manifest-path examples/js-runner/Cargo.toml
+      - name: OpenAPI x-restact validation
+        run: |
+          python -m pip install --quiet pyyaml jsonschema
+          python openapi/scripts/validate.py
+
+  suites:
+    name: spike-smoke + conformance (JS required)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      # cargo-component builds the wasm example guests and the JS runner.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component
+      - name: Python deps (live discovery schema check)
+        run: python -m pip install --quiet pyyaml jsonschema
+      # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
+      # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
+      # would otherwise surface it as a test failure).
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      - name: spike-smoke
+        run: RESTACT_REQUIRE_JS=1 bash scripts/spike-smoke.sh
+      - name: conformance (in-process + process-isolation)
+        run: RESTACT_REQUIRE_JS=1 bash scripts/conformance-test.sh
+
+  supply-chain:
+    name: cargo-deny (advisories / licenses / bans)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # Advisories/bans/sources are robust gates. (RustSec covers the Rust crates
+      # only — the vendored QuickJS C is tracked manually; see DEFERRED.md.)
+      - name: deny — workspace (advisories, bans, sources)
+        run: cargo deny check advisories bans sources
+      # Licenses: advisory until the allow-list is confirmed against the full tree
+      # (a newly-pulled transitive license should be reviewed, not break CI blindly).
+      - name: deny — workspace (licenses)
+        continue-on-error: true
+        run: cargo deny check licenses
+      - name: deny — js-runner TCB (advisories, bans, sources)
+        run: cargo deny --manifest-path examples/js-runner/Cargo.toml --config deny.toml check advisories bans sources

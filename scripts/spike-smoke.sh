@@ -16,10 +16,17 @@ WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 SUM=examples/summarize/target/wasm32-wasip1/release/summarize.wasm
 PASS=0
 FAIL=0
+# RESTACT_REQUIRE_JS=1 (set in CI) turns a missing/unbuildable JS runner from a
+# silent skip into a hard failure, so the untrusted-JS TCB can't ship untested.
+REQUIRE_JS="${RESTACT_REQUIRE_JS:-0}"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+# skip_or_fail <reason>: skip when the JS runner is absent, UNLESS REQUIRE_JS=1.
+skip_or_fail() {
+  if [ "$REQUIRE_JS" = 1 ]; then bad "JS required but unavailable: $1"; else echo "  (skip) $1"; fi
+}
 
 # check_body <desc> <expected-substring> <curl-args...>
 check_body() {
@@ -50,6 +57,18 @@ check_header() {
   esac
 }
 
+# check_code_any <desc> <code1|code2|...> <curl-args...> — passes if the status
+# is ANY of the pipe-separated codes (used where >1 outcome is correct, e.g. a
+# runaway script may trip the fuel cap (429) OR the wall-clock deadline (408)).
+check_code_any() {
+  local desc="$1" want="$2"; shift 2
+  local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
+  case "|$want|" in
+    *"|$code|"*) ok "$desc (HTTP $code)" ;;
+    *)           bad "$desc — wanted one of [$want], got $code" ;;
+  esac
+}
+
 say "Building host + guests"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -59,6 +78,11 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
 ( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
+# The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
+if ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
+  [ "$REQUIRE_JS" = 1 ] && { echo "js-runner build failed and RESTACT_REQUIRE_JS=1"; exit 2; }
+  echo "  (warn) js-runner build failed; JavaScript checks will skip"
+fi
 
 say "Starting host"
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
@@ -66,6 +90,9 @@ LOG="${TMPDIR:-/tmp}/restact-spike.log"
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
 for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
+  echo "host did not start within 8s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
+fi
 
 B=localhost:8080
 say "Core invocation"
@@ -187,29 +214,97 @@ cancel_body="$(curl -gs -X DELETE "$B$CLOC")"
 case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $cancel_body)" ;; *) bad "cancel failed: $cancel_body" ;; esac
 
 say "Declared data properties (ADR-0020: shared / instance / final)"
-COUNTER=examples/as-build/counter.wasm
-if [ ! -f "$COUNTER" ] && command -v npx >/dev/null 2>&1; then
-  ./scripts/build-as-examples.sh >/dev/null 2>&1 || true
-fi
-if [ -f "$COUNTER" ]; then
-  WA='Content-Type: application/wasm'; JA='Content-Type: application/json'
+RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
+  CJS="$(cat site/examples/counter.js)"
+  JS='Content-Type: text/javascript'; JA='Content-Type: application/json'
+  Q='&kind=action&lang=text/javascript'
   # shared: one `count` across all {id} instances.
-  check_code "deploy dp/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dp/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_code "deploy dp/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dp/{id}:bump$Q"
   check_code "declare count shared -> 204"  204 -X PUT -H "$JA" -d '[{"name":"count","scope":"shared"}]' "$B/v1/dp/{id}:bump/props"
   check_body "shared dp/1 -> count 1"       '"count":1' -X POST "$B/v1/dp/1:bump"
   check_body "shared dp/2 -> count 2 (shared across ids)" '"count":2' -X POST "$B/v1/dp/2:bump"
   # instance (undeclared): independent per id (regression).
-  check_code "deploy dpi/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dpi/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_code "deploy dpi/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpi/{id}:bump$Q"
   check_body "instance dpi/1 -> count 1"    '"count":1' -X POST "$B/v1/dpi/1:bump"
   check_body "instance dpi/2 -> count 1 (independent)" '"count":1' -X POST "$B/v1/dpi/2:bump"
   # final: a second write to a write-once property -> 409 property-final.
-  check_code "deploy dpf/{id}:bump (core)" 201 -X POST -H "$WA" --data-binary @"$COUNTER" "$B/v1/modules?verb=dpf/{id}:bump&kind=action&lang=text/x-assemblyscript"
+  check_code "deploy dpf/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpf/{id}:bump$Q"
   check_code "declare count final -> 204"   204 -X PUT -H "$JA" -d '[{"name":"count","final":true}]' "$B/v1/dpf/{id}:bump/props"
   check_code "final 1st bump -> 200"        200 -X POST "$B/v1/dpf/3:bump"
   check_code "final 2nd bump -> 409"        409 -X POST "$B/v1/dpf/3:bump"
   check_body "final 2nd is property-final"  'property-final' -X POST "$B/v1/dpf/3:bump"
 else
-  echo "  (skip) data-properties — examples/as-build/counter.wasm unavailable (run scripts/build-as-examples.sh)"
+  skip_or_fail "data-properties — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
+say "JavaScript scripting tier (ADR-0024)"
+if [ -f "$RUNNER" ]; then
+  JS='Content-Type: text/javascript'
+  check_body "discovery advertises source-languages"       "source-languages" "$B/.well-known/restact"
+  check_body "accepted languages include text/javascript"  "text/javascript"  "$B/.well-known/restact"
+  check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
+  check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript"
+  check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
+  check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
+  check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
+  check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript"
+  check_body "invoke throwing js -> script-error" "script-error" "$B/v1/jst:boom?input=x"
+  check_code "unsupported language -> 415" 415 -X POST -H 'Content-Type: text/x-bogus' --data-binary 'x' "$B/v1/modules?verb=bog:us&kind=function&lang=text/x-bogus"
+  # Compile-only syntax check at upload (ADR-0024): a parse error is rejected at
+  # deploy; a valid-but-buggy script deploys and fails only at invoke.
+  check_code "syntax error rejected at upload -> 422" 422 -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken&kind=function&lang=text/javascript"
+  check_body "syntax error reports invalid-source" "invalid-source" -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken2&kind=function&lang=text/javascript"
+  check_code "runtime-only error still deploys -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(x){ return nope.y; }' "$B/v1/modules?verb=jst:rt&kind=function&lang=text/javascript"
+  check_body "runtime error surfaces at invoke" "script-error" "$B/v1/jst:rt?input=x"
+  # H1 regression: a host error the script CATCHES and replaces must surface as the
+  # script's own throw (script-error), not leak the swallowed capability code.
+  check_code "deploy swallow-then-throw -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("nope:nope", i); } catch(e) {} throw new Error("after-catch"); }' "$B/v1/modules?verb=jst:swallow&kind=action&lang=text/javascript"
+  check_body "swallowed host error not leaked -> script-error" "script-error" -X POST "$B/v1/jst:swallow" --data 'x'
+else
+  skip_or_fail "JavaScript tier — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
+say "JavaScript capability gating + resource bounds (ADR-0024)"
+if [ -f "$RUNNER" ]; then
+  JS='Content-Type: text/javascript'; M="$B/v1/modules"
+  # A JS verb gets the runner's full surface (log/compose/object), but each
+  # capability is contained by the SAME per-verb gates as a hand-written wasm verb
+  # — there is no JS-specific deny-default. These assert the gates actually bite.
+  #
+  # compose is gated by allowed_calls: an UNDECLARED target is denied (not-declared
+  # -> 403) — and the SAME script with the target declared composes fine, proving
+  # it is gated, not blanket-blocked.
+  check_code "deploy jc:nocall (composes; calls= omitted)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:nocall&kind=action&lang=text/javascript"
+  check_code "js undeclared compose -> 403"          403 -X POST --data 'x' "$B/v1/jc:nocall"
+  check_body "js undeclared compose -> not-declared" "not-declared" -X POST --data 'x' "$B/v1/jc:nocall"
+  check_code "deploy jc:cancall (calls=jst:echo)"    201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:cancall&kind=action&calls=jst:echo&lang=text/javascript"
+  check_body "js declared compose runs callee (gated, not blocked)" "js:hey" -X POST --data 'hey' "$B/v1/jc:cancall"
+  # object data is gated by the grant: object=deny withholds it -> forbidden (403).
+  check_code "deploy jo:noobj (object=deny)"         201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("k","v"); return "ok"; }' "$M?verb=jo:noobj&kind=action&object=deny&lang=text/javascript"
+  check_code "js object write denied -> 403"         403 -X POST --data 'x' "$B/v1/jo:noobj"
+  check_body "js object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/jo:noobj"
+
+  # Resource bounds: the host fuel/epoch/stack limits bound a hostile script the
+  # same as any wasm verb (the compile-only upload check does NOT run the script).
+  # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
+  check_code_any "js infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/jb:loop?input=x"
+  # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
+  # request (a wasm StackOverflow trap -> 500, since QuickJS's own stack check does
+  # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
+  # taking down the host. The security property is "bounded + host survives", which
+  # the follow-up liveness check asserts.
+  check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript"
+  check_code_any "js deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
+  BIGJS="${TMPDIR:-/tmp}/restact-big.js"
+  python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
+  check_code "js oversized source -> 422"            422 -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big&kind=function&lang=text/javascript"
+  check_body "js oversized source -> invalid-source" "invalid-source" -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big2&kind=function&lang=text/javascript"
+else
+  skip_or_fail "JS capability/bounds — JS runner unavailable"
 fi
 
 say "Object data plane (the noun; ADR-0023, feature data-plane)"

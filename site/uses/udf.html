@@ -61,16 +61,13 @@
         on the customer object. Each <code class="inline">customers/{id}</code> tracks its own:</p>
       <pre><span class="c">// A user-defined function on a SaaS object: record an order's value</span>
 <span class="c">// (cents) and keep a running count + total ON the customer object.</span>
-import { input, reply, attr, setAttr } from "./act";
-
-export function act_invoke(): void {
-  const cents = I32.parseInt(input().trim());
-  const orders = I32.parseInt(attr("orders") || "0") + 1;
-  const total = I32.parseInt(attr("totalCents") || "0") + cents;
-  setAttr("orders", orders.toString());
-  setAttr("totalCents", total.toString());
-  reply('{"orders":' + orders.toString() +
-        ',"totalCents":' + total.toString() + '}');
+function invoke(input) {
+  const cents = Number(input.trim());
+  const orders = Number(obj.get("orders") ?? "0") + 1;
+  const total = Number(obj.get("totalCents") ?? "0") + cents;
+  obj.set("orders", String(orders));
+  obj.set("totalCents", String(total));
+  return { orders, totalCents: total };
 }</pre>
     </div>
   </section>
@@ -81,17 +78,17 @@ export function act_invoke(): void {
       <p class="section-lede">One definition, deployed on the entity pattern, resolves for every
         customer, and each keeps independent, durable state:</p>
       <pre><span class="c"># deploy once, on the {id} pattern</span>
-POST /v1/modules?verb=customers/{id}:recordOrder&amp;kind=action&amp;lang=text/x-assemblyscript
+POST /v1/modules?verb=customers/{id}:recordOrder&amp;kind=action&amp;lang=text/javascript
 
 POST /v1/customers/42:recordOrder   1999   <span class="p">→</span> {"orders":1,"totalCents":1999}
 POST /v1/customers/42:recordOrder   500    <span class="p">→</span> {"orders":2,"totalCents":2499}
 POST /v1/customers/99:recordOrder   1000   <span class="p">→</span> {"orders":1,"totalCents":1000}
                                            <span class="c"># 99 is independent; both survive a restart</span></pre>
       <p class="section-lede" style="margin-top:20px;border-left:3px solid var(--act);padding-left:14px;">
-        <strong>Implemented and tested.</strong> The <code class="inline">attr</code>/<code class="inline">setAttr</code>
-        above is the AssemblyScript form; the same per-object state is reachable from Rust components
-        through the gated <code class="inline">object</code> capability (with the identical
-        scope/<code class="inline">final</code>/ACL rules), and the customer object is a readable noun —
+        <strong>Implemented and tested.</strong> The <code class="inline">obj.get</code>/<code class="inline">obj.set</code>
+        above is the JavaScript form (the host interprets it); the same per-object state is reachable
+        from Rust components through the gated <code class="inline">object</code> capability (with the
+        identical scope/<code class="inline">final</code>/ACL rules), and the customer object is a readable noun —
         <code class="inline">GET /v1/customers/42</code> returns its data as JSON, filtered to the
         properties the caller may read. See <a href="/spec/decisions/0023-object-data-capability.md">ADR-0023</a>.</p>
     </div>

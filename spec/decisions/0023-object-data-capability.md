@@ -3,6 +3,15 @@
 - Status: accepted
 - Date: 2026-05-31
 
+> **Note (ADR-0024).** This ADR was written while two execution paths coexisted: wasip2 components
+> and core modules (browser-compiled AssemblyScript) over the `restact` `attr_*` byte ABI. The
+> core-module path has since been **retired** ([ADR-0024](0024-js-scripting-embed-interpret.md)) —
+> every verb is now a component, and JavaScript is *interpreted* by a shared component runner that
+> reaches this `object` capability like any component. The decision below — the gated `object`
+> interface and its semantics — is unchanged; the contrasts with the now-gone "core path" are
+> historical (the deadlock-safety reasoning in sub-decision 2 still describes why the component
+> lifecycle is snapshot+merge rather than lock-held).
+
 ## Context
 
 Through ADR-0022 a verb could only `log` and (gated) `compose`. It could not read or write the data
@@ -145,8 +154,8 @@ specific property today.
 `spike-smoke.sh` round-trips `set`→`get` across invocations (persistence), confirms independent
 `instance` state per concrete object, the read/write ACL outcomes, `final` → `409`, and that a
 compose+data verb does not deadlock — green on **both** executor backends. The existing suite (incl.
-all pre-`object` examples, composition, and the core-module data-properties) stays green, confirming
-the additive WIT change preserves back-compat.
+all pre-`object` examples and composition) stays green, confirming the additive WIT change preserves
+back-compat. (The core-module data-property checks were retired with that path in [ADR-0024](0024-js-scripting-embed-interpret.md).)
 
 ## Still deferred
 
