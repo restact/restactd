@@ -56,13 +56,14 @@
         "jsonapi",
         "bare-path-accessor-dispatch",
         "data-properties",
+        "object-data-access",
         "query-input"
       ]
     },
     "world": {
-      "description": "The frozen WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import and is the composition declaration itself.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds both.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose"]
+      "enum": ["plugin", "plugin-compose", "plugin-object", "plugin-object-compose"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST/ACT Verb Property Names registry (e.g. code, policy, meta).",
@@ -251,6 +252,10 @@
         },
         "sourceMediaType": {
           "description": "Media type the verb's code was uploaded as (e.g. `application/wasm`, `text/javascript`). The executable representation is always a WebAssembly component.",
+          "type": "string"
+        },
+        "produces": {
+          "description": "Output media type the verb's invocation response carries (e.g. `text/html`). Absent → the host default (`application/octet-stream`). ADR-0023.",
           "type": "string"
         },
         "description": { "type": "string" }

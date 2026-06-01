@@ -65,6 +65,16 @@ pub struct DeploymentRecord {
     // Capability grant (E-3): whether the host grants compose (⊆ declared).
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
+    // Capability grant: whether the host grants object-data access (⊆ declared;
+    // ADR-0023). Default true so pre-existing manifests that later gain an
+    // `object` import are granted; a verb that never imports `object` is
+    // unaffected (granted_data is AND-ed with declares_data at index time).
+    #[serde(default = "grant_true")]
+    pub granted_data: bool,
+    // Output media type the invocation response carries (e.g. `text/html`);
+    // absent → default `application/octet-stream` (ADR-0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces: Option<String>,
     // Declared data properties on this verb's object (ADR-0020). Empty = none
     // declared → all attributes default to instance-scoped, mutable, public.
     #[serde(default)]
@@ -312,13 +322,19 @@ impl Store for FsStore {
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
         match fs::read(self.state_path(object_path)) {
-            Ok(data) => Ok(serde_json::from_slice(&data).unwrap_or_default()),
+            // Propagate a parse failure rather than defaulting to an empty map: a
+            // corrupt/truncated state file is an error, not "no data" — masking
+            // it lets the next write truncate the object (review H2).
+            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(e),
         }
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        let data = serde_json::to_vec_pretty(attrs).map_err(io::Error::other)?;
+        // Compact (not pretty): per-object attribute state is machine-only and
+        // rewritten on every property write — avoid the pretty-printer's cost and
+        // bytes (review M-perf4). The deployments manifest stays pretty.
+        let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
         write_atomic(&self.state_path(object_path), &data)
     }
 }

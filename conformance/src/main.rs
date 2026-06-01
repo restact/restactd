@@ -140,6 +140,7 @@ fn setup(c: &Client) {
     deploy("conf:loop&calls=conf:loop", &demo);
     deploy("conf:wc&kind=function", &wc);
     deploy("conf:tmp&kind=function", &wc); // throwaway, for the DELETE round-trip
+    deploy("conf:htmlfn&kind=function&produces=text/html", &wc); // declared output media type
     // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
     // unbound verb at the service root.
     deploy("conf:greet", &demo); // resolved from a child path
@@ -213,8 +214,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
 
     // Mandatory core (every conformant server). Draft §Conformance.
-    r.run("CORE/ADDR-01", "§Addressing", Must, |c| {
-        status(&c.send("POST", "/v1/nocolon", &[], Some(b"x"))?, 400)
+    // A path with no `:verb` is not an invocation. On a server advertising the
+    // OPTIONAL data plane (draft §Object data), a bare path is the object noun
+    // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
+    let has_data_plane = r.features.contains("data-plane");
+    r.run("CORE/ADDR-01", "§Addressing", Must, move |c| {
+        let want = if has_data_plane { 405 } else { 400 };
+        status(&c.send("POST", "/v1/nocolon", &[], Some(b"x"))?, want)
     });
     r.run("CORE/ADDR-02", "§Resolution", Must, |c| {
         status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
@@ -272,6 +278,46 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
 
     // Optional features, gated on the advertised set. Draft §Conformance.
+    // Object data plane (the noun; draft §Object data): PUT stores a JSON object,
+    // GET returns it; a non-object body is 400; an object with no data is 404.
+    r.run("OPT/DATAPLANE-01", "§Object data", Optional("data-plane"), |c| {
+        let put = c.send(
+            "PUT",
+            "/v1/conf-things/1",
+            &[("content-type", "application/json")],
+            Some(br#"{"title":"hello"}"#),
+        )?;
+        status(&put, 204)?;
+        let got = c.send("GET", "/v1/conf-things/1", &[], None)?;
+        status(&got, 200).and_then(|_| contains(&got.body, "hello"))
+    });
+    r.run("OPT/DATAPLANE-02", "§Object data", Optional("data-plane"), |c| {
+        status(&c.send("GET", "/v1/conf-things/absent", &[], None)?, 404)
+    });
+    r.run("OPT/DATAPLANE-03", "§Object data", Optional("data-plane"), |c| {
+        let r = c.send(
+            "PUT",
+            "/v1/conf-things/2",
+            &[("content-type", "application/json")],
+            Some(br#""not-an-object""#),
+        )?;
+        status(&r, 400)
+    });
+    // A declared output media type (`produces`; ADR-0023) round-trips as the
+    // response Content-Type, and an HTML response carries the hardening headers.
+    r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {
+        let r = c.send("GET", "/v1/conf:htmlfn", &[], Some(b"a b c"))?;
+        status(&r, 200)?;
+        contains(&r.ctype.clone().unwrap_or_default(), "text/html")?;
+        match r.nosniff.as_deref() {
+            Some(v) if v.contains("nosniff") => Ok(()),
+            _ => Err("text/html response missing X-Content-Type-Options: nosniff".to_string()),
+        }?;
+        match &r.csp {
+            Some(_) => Ok(()),
+            None => Err("text/html response missing Content-Security-Policy".to_string()),
+        }
+    });
     r.run("OPT/COMP-01", "§Composition", Optional("composition"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other echo z"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "z"))
@@ -399,6 +445,31 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 dp_props(c, "dp-acl/%7Bid%7D:bump", r#"[{"name":"count","acl":{"write":["role:editor"]}}]"#)?;
                 let denied = c.send("POST", "/v1/dp-acl/1:bump", &[], None)?;
                 status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
+            });
+            // Data-plane GET applies per-property read ACL: a property the caller
+            // may not read is absent from the representation (ADR-0023).
+            r.run("OPT/DATAPLANE-04", "§Object data", Optional("data-plane"), |c| {
+                dp_deploy(c, "dp-read/%7Bid%7D:bump", &counter)?;
+                dp_props(
+                    c,
+                    "dp-read/%7Bid%7D:bump",
+                    r#"[{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}}]"#,
+                )?;
+                let put = c.send(
+                    "PUT",
+                    "/v1/dp-read/1",
+                    &[("content-type", "application/json")],
+                    Some(br#"{"secret":"hidden","shown":"ok"}"#),
+                )?;
+                status(&put, 204)?;
+                let got = c.send("GET", "/v1/dp-read/1", &[], None)?;
+                status(&got, 200)?;
+                contains(&got.body, "shown")?;
+                // The read-denied property and its value must not appear.
+                if got.body.contains("secret") || got.body.contains("hidden") {
+                    return Err("read-denied property leaked in GET representation".to_string());
+                }
+                Ok(())
             });
         }
     }

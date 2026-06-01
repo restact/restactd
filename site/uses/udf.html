@@ -24,6 +24,7 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -86,6 +87,13 @@ POST /v1/customers/42:recordOrder   1999   <span class="p">→</span> {"orders":
 POST /v1/customers/42:recordOrder   500    <span class="p">→</span> {"orders":2,"totalCents":2499}
 POST /v1/customers/99:recordOrder   1000   <span class="p">→</span> {"orders":1,"totalCents":1000}
                                            <span class="c"># 99 is independent; both survive a restart</span></pre>
+      <p class="section-lede" style="margin-top:20px;border-left:3px solid var(--act);padding-left:14px;">
+        <strong>Implemented and tested.</strong> The <code class="inline">attr</code>/<code class="inline">setAttr</code>
+        above is the AssemblyScript form; the same per-object state is reachable from Rust components
+        through the gated <code class="inline">object</code> capability (with the identical
+        scope/<code class="inline">final</code>/ACL rules), and the customer object is a readable noun —
+        <code class="inline">GET /v1/customers/42</code> returns its data as JSON, filtered to the
+        properties the caller may read. See <a href="/spec/decisions/0023-object-data-capability.md">ADR-0023</a>.</p>
     </div>
   </section>
 

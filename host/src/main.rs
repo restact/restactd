@@ -41,7 +41,10 @@ use policy::{Policy, Visibility};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
 use sync::LockExt;
-use wasm_exec::{DeployError, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+use wasm_exec::{
+    is_addressable_object_path, DeployError, DeployOptions, InvokeError, Limits, VerbKind,
+    WasmtimeExecutor,
+};
 
 /// Version of the x-restact extension this host targets.
 const EXT_VERSION: &str = "0.1.0";
@@ -184,6 +187,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "examples/as-build".to_string());
     bootstrap_examples(&state, &as_dir);
 
+    // Dogfood the object-data capability: render the project's own docs through
+    // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
+    let docs_dir = std::env::var("RESTACT_DOCS_DIR").unwrap_or_else(|_| "docs".to_string());
+    let render_wasm = std::env::var("RESTACT_RENDER_WASM").unwrap_or_else(|_| {
+        "examples/render-html/target/wasm32-wasip1/release/render_html.wasm".to_string()
+    });
+    bootstrap_docs(&state, &docs_dir, &render_wasm);
+
     let app = axum::Router::new()
         .route("/healthz", get(healthz))
         // Static site (Phase 6): served same-origin so the playground can call
@@ -194,13 +205,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/why.html", get(|| site_asset("why.html", "text/html; charset=utf-8")))
         .route("/concepts.html", get(|| site_asset("concepts.html", "text/html; charset=utf-8")))
         .route("/demos.html", get(|| site_asset("demos.html", "text/html; charset=utf-8")))
+        .route("/docs.html", get(|| site_asset("docs.html", "text/html; charset=utf-8")))
         .route("/use-cases.html", get(|| site_asset("use-cases.html", "text/html; charset=utf-8")))
         .route("/history.html", get(|| site_asset("history.html", "text/html; charset=utf-8")))
+        .route("/reference.html", get(|| site_asset("reference.html", "text/html; charset=utf-8")))
         // Use-case detail pages live under site/uses/<name>.html — one handler,
         // name validated to a bare *.html filename (no traversal).
         .route("/uses/{name}", get(use_case_page))
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
+        .route("/reference.js", get(|| site_asset("reference.js", "application/javascript; charset=utf-8")))
         // The example verb sources, served as text so the in-browser compiler
         // (and the editor's "load example") can fetch them — single source of
         // truth with scripts/build-as-examples.sh and the host bootstrap.
@@ -357,22 +371,30 @@ fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     state.exec.deploy(
         "demo:run",
         &bytes,
-        VerbKind::Action,
-        Limits::default(),
-        HashSet::from(["demo:other".to_string()]),
-        "application/wasm",
-        Policy::default_for("anonymous"),
-        true,
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::from(["demo:other".to_string()]),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: true,
+            grant_data: true,
+            produces: None,
+        },
     )?;
     state.exec.deploy(
         "demo:other",
         &bytes,
-        VerbKind::Action,
-        Limits::default(),
-        HashSet::new(),
-        "application/wasm",
-        Policy::default_for("anonymous"),
-        true,
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: true,
+            grant_data: true,
+            produces: None,
+        },
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
     Ok(())
@@ -400,12 +422,16 @@ fn bootstrap_examples(state: &AppState, dir: &str) {
         match state.exec.deploy(
             route,
             &bytes,
-            *kind,
-            Limits::default(),
-            HashSet::new(),
-            "text/x-assemblyscript",
-            Policy::default_for("anonymous"),
-            false,
+            DeployOptions {
+                kind: *kind,
+                limits: Limits::default(),
+                allowed_calls: HashSet::new(),
+                source_media_type: "text/x-assemblyscript".to_string(),
+                policy: Policy::default_for("anonymous"),
+                grant_compose: false,
+                grant_data: true,
+                produces: None,
+            },
         ) {
             Ok(_) => done.push(*route),
             Err(e) => eprintln!("warning: could not bootstrap example '{route}': {e}"),
@@ -413,6 +439,76 @@ fn bootstrap_examples(state: &AppState, dir: &str) {
     }
     if !done.is_empty() {
         println!("bootstrapped AssemblyScript examples: {}", done.join(", "));
+    }
+}
+
+/// Derive a page title from a markdown document's first H1, else the file stem.
+fn doc_title(md: &str, stem: &str) -> String {
+    for line in md.lines() {
+        if let Some(h) = line.trim().strip_prefix("# ") {
+            return format!("{} — REST/ACT", h.trim());
+        }
+    }
+    format!("{stem} — REST/ACT")
+}
+
+/// Dogfood the object-data capability (ADR-0023): load the project's own
+/// `docs/*.md` as object data under `docs/<name>` and deploy the markdown
+/// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
+/// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
+/// sandboxed REST/ACT verb (resolved on `docs` via the inheritance walk).
+/// Skipped gracefully if the renderer wasm or the docs dir is absent (a checkout
+/// that didn't build the example). Honors `RESTACT_DATA_DIR` for persistence.
+fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str) {
+    let wasm = match std::fs::read(render_wasm) {
+        Ok(b) => b,
+        // No renderer built → skip the whole demo (cargo component build it).
+        Err(_) => return,
+    };
+    if let Err(e) = state.exec.deploy(
+        "docs:renderHTML",
+        &wasm,
+        DeployOptions {
+            kind: VerbKind::Function,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: true,
+            produces: Some("text/html".to_string()),
+        },
+    ) {
+        eprintln!("warning: could not deploy docs:renderHTML: {e}");
+        return;
+    }
+    let anon = Principal::anonymous();
+    let entries = match std::fs::read_dir(docs_dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut loaded: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
+        };
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let mut attrs = std::collections::BTreeMap::new();
+        let title = doc_title(&content, &stem);
+        attrs.insert("document".to_string(), content);
+        attrs.insert("title".to_string(), title);
+        match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs) {
+            Ok(()) => loaded.push(stem),
+            Err(e) => eprintln!("warning: could not seed docs/{stem}: {e:?}"),
+        }
+    }
+    if !loaded.is_empty() {
+        loaded.sort();
+        println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "));
     }
 }
 
@@ -464,7 +560,7 @@ async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
 /// safelist of top-level directories, with a canonicalized containment check —
 /// a request can never escape the repo root via `..` or a symlink.
 async fn repo_doc(uri: Uri) -> Response {
-    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit"];
+    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
@@ -631,7 +727,7 @@ async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
-            "features": ["composition", "code-management", "conditional-requests", "async-operations", "data-properties", "query-input"],
+            "features": ["data-plane", "composition", "code-management", "conditional-requests", "async-operations", "data-properties", "object-data-access", "query-input"],
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
         },
         "verbs": verbs,
@@ -659,10 +755,13 @@ fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
         .filter(|i| i.starts_with("rest-act:plugin/"))
         .map(|i| i.split('@').next().unwrap_or(i).to_string())
         .collect();
-    let world = if interfaces.iter().any(|i| i == "rest-act:plugin/compose") {
-        "plugin-compose"
-    } else {
-        "plugin"
+    let has_compose = interfaces.iter().any(|i| i == "rest-act:plugin/compose");
+    let has_object = interfaces.iter().any(|i| i == "rest-act:plugin/object");
+    let world = match (has_object, has_compose) {
+        (true, true) => "plugin-object-compose",
+        (true, false) => "plugin-object",
+        (false, true) => "plugin-compose",
+        (false, false) => "plugin",
     };
     // Declared call graph; resolve each callee's current kind (default action).
     let call_graph: Vec<serde_json::Value> = vi
@@ -681,6 +780,10 @@ fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
+    // Output media type (ADR-0023), if declared.
+    if let Some(produces) = &vi.produces {
+        desc["produces"] = serde_json::Value::String(produces.clone());
+    }
     // Declared data properties (ADR-0020), if any — omitted when none declared.
     if !vi.data_properties.is_empty() {
         let props: Vec<serde_json::Value> = vi
@@ -707,6 +810,12 @@ struct UploadParams {
     /// Capability grant: `deny` withholds the compose capability even if the
     /// component imports it (E-3 attenuation). Default: grant what's declared.
     compose: Option<String>,
+    /// Capability grant: `deny` withholds the object-data capability even if the
+    /// component imports it (ADR-0023). Default: grant what's declared.
+    object: Option<String>,
+    /// Output media type the invocation response should carry (e.g. `text/html`).
+    /// Absent → the default `application/octet-stream` (ADR-0023).
+    produces: Option<String>,
     /// Comma-separated verb ids this module may call (declared call graph).
     calls: Option<String>,
     fuel: Option<u64>,
@@ -770,6 +879,19 @@ async fn upload_module(
         policy.execute = Visibility::Owner;
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
+    let grant_data = p.object.as_deref() != Some("deny");
+    // Validate `produces` at the management plane so a bad value fails visibly
+    // here (201 + silently-dropped header otherwise; review M2).
+    if let Some(pr) = &p.produces {
+        if HeaderValue::from_str(pr).is_err() {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "produces is not a valid media type".into(),
+                &p.verb,
+            );
+        }
+    }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
 
     // The executor runs the whole deploy pipeline: validate → import allow-list
@@ -777,12 +899,16 @@ async fn upload_module(
     match state.exec.deploy(
         &p.verb,
         &bytes,
-        kind,
-        limits,
-        allowed_calls,
-        source_media_type,
-        policy,
-        grant_compose,
+        DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type: source_media_type.to_string(),
+            policy,
+            grant_compose,
+            grant_data,
+            produces: p.produces.clone(),
+        },
     ) {
         Ok(info) => json_response(
             StatusCode::CREATED,
@@ -811,6 +937,7 @@ async fn upload_module(
             format!("could not persist module: {e}"),
             &p.verb,
         ),
+        Err(DeployError::Conflict(m)) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
     }
 }
 
@@ -828,12 +955,31 @@ async fn handle_v1(
     let (obj, rest) = match path.rsplit_once(':') {
         Some(x) => x,
         None => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "missing-verb",
-                format!("no ':verb' in path '/v1/{path}'"),
-                &path,
-            )
+            // No `:verb` → the bare object path is the data plane (the noun;
+            // ADR-0023): GET reads the object's representation, PUT stores it.
+            if method == Method::OPTIONS {
+                return options_data_plane();
+            }
+            let principal = match authenticate_request(&state, &headers) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            // The data plane does synchronous FsStore I/O; run it off the async
+            // runtime thread, like the invoke handlers (review M1).
+            let st = state.clone();
+            let (p2, m2) = (path.clone(), method.clone());
+            return tokio::task::spawn_blocking(move || {
+                data_plane_op(&st, &p2, &m2, &principal, body)
+            })
+            .await
+            .unwrap_or_else(|j| {
+                problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "host-error",
+                    format!("data-plane task failed: {j}"),
+                    &path,
+                )
+            });
         }
     };
     if obj.contains(':') {
@@ -876,7 +1022,8 @@ async fn handle_v1(
                 } else {
                     body
                 };
-                invoke_op(&state, &route, VerbKind::Function, principal, input).await
+                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
+                invoke_op(&state, &route, VerbKind::Function, principal, input, inm).await
             }
             Method::POST => {
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
@@ -905,6 +1052,126 @@ async fn handle_v1(
     }
 }
 
+/// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
+/// returns the object's stored representation as a JSON object (the properties
+/// the caller may read); `PUT` merges a JSON object of string-valued properties,
+/// honoring per-property write ACL and `final`. Values are strings (the v1
+/// property model). Object-level ownership/policy is intentionally minimal in v1
+/// (reads filtered by per-property ACL; undeclared properties are public).
+fn data_plane_op(
+    state: &Arc<AppState>,
+    object_path: &str,
+    method: &Method,
+    principal: &Principal,
+    body: Bytes,
+) -> Response {
+    // The bare-object path must be a client-addressable object — not empty and
+    // not in the reserved `@` namespace (the internal `@shared/<def>` storage
+    // keys). Naming one directly would bypass the declaring property's ACL
+    // (review C1/C2). Defense-in-depth: the executor rejects these too.
+    if !is_addressable_object_path(object_path) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path is empty or uses the reserved '@' namespace".into(),
+            object_path,
+        );
+    }
+    match *method {
+        Method::GET => match state.exec.object_get(object_path, principal) {
+            Some(attrs) => {
+                let map: serde_json::Map<String, serde_json::Value> = attrs
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect();
+                json_response(StatusCode::OK, serde_json::Value::Object(map))
+            }
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no object data at /v1/{object_path}"),
+                object_path,
+            ),
+        },
+        Method::PUT => {
+            let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-input",
+                        format!("body must be a JSON object: {e}"),
+                        object_path,
+                    )
+                }
+            };
+            let Some(obj) = parsed.as_object() else {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "body must be a JSON object of string-valued properties".into(),
+                    object_path,
+                );
+            };
+            let mut incoming = std::collections::BTreeMap::new();
+            for (k, v) in obj {
+                // `$`-prefixed names are reserved system fields (e.g. `$owner`),
+                // host-managed and not client-writable (ADR-0023 / concepts §13).
+                if k.starts_with('$') {
+                    return problem(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-input",
+                        format!("'{k}' is a reserved system field and cannot be set"),
+                        object_path,
+                    );
+                }
+                match v.as_str() {
+                    Some(s) => {
+                        incoming.insert(k.clone(), s.to_string());
+                    }
+                    None => {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            format!("property '{k}' must be a string value"),
+                            object_path,
+                        )
+                    }
+                }
+            }
+            // Meter client data-plane writes against the per-tenant quota so an
+            // unauthenticated caller can't fill the store unbounded (review
+            // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
+            // directly and is intentionally NOT metered here.
+            let tenant = principal.label();
+            if state.exec.quota_exceeded(tenant) {
+                return invoke_error_to_problem(object_path, InvokeError::Quota);
+            }
+            match state.exec.object_put(object_path, principal, incoming) {
+                Ok(()) => {
+                    state.exec.quota_debit(tenant, 0);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Err(e) => invoke_error_to_problem(object_path, e),
+            }
+        }
+        _ => problem(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            "the object data plane supports GET (read) and PUT (write)".into(),
+            object_path,
+        ),
+    }
+}
+
+/// `OPTIONS` for a bare object path: advertise the data-plane methods.
+fn options_data_plane() -> Response {
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    resp.headers_mut()
+        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, PUT, OPTIONS"));
+    resp
+}
+
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
 async fn invoke_op(
@@ -913,6 +1180,7 @@ async fn invoke_op(
     required: VerbKind,
     principal: Principal,
     body: Bytes,
+    if_none_match: Option<String>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -922,7 +1190,26 @@ async fn invoke_op(
     })
     .await;
     match result {
-        Ok(Ok(bytes)) => octet_response(StatusCode::OK, bytes),
+        Ok(Ok(bytes)) => {
+            // A function (GET) is safe + cacheable: emit a weak `ETag` over the
+            // output and honor `If-None-Match` with a `304` (review M-perf3).
+            if required == VerbKind::Function {
+                let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                if if_none_match.as_deref() == Some(etag.as_str()) {
+                    let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        r.headers_mut().insert(ETAG, hv);
+                    }
+                    return r;
+                }
+                let mut resp = produced_response(state, route, bytes);
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert(ETAG, hv);
+                }
+                return resp;
+            }
+            produced_response(state, route, bytes)
+        }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -943,7 +1230,7 @@ async fn invoke_action(
     body: Bytes,
 ) -> Response {
     let Some(key) = idem else {
-        return invoke_op(state, route, VerbKind::Action, principal, body).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, None).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
     // key): a key reused against a *different* route then re-executes instead of
@@ -951,7 +1238,7 @@ async fn invoke_action(
     // replays per the idempotency contract, regardless of body.
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
     if let Some(bytes) = state.idempotency.lock_safe().get(&ck).cloned() {
-        return octet_response(StatusCode::OK, bytes); // replay
+        return produced_response(state, route, bytes); // replay
     }
     let input = body.to_vec();
     let st = state.clone();
@@ -963,7 +1250,7 @@ async fn invoke_action(
     match result {
         Ok(Ok(bytes)) => {
             state.idempotency.lock_safe().insert(ck, bytes.clone());
-            octet_response(StatusCode::OK, bytes)
+            produced_response(state, route, bytes)
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
@@ -1165,6 +1452,9 @@ fn property_op(
                     format!("could not persist module: {e}"),
                     route,
                 ),
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
                 None => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
@@ -1243,6 +1533,9 @@ fn property_op(
             };
             match state.exec.set_properties(route, props) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
                 Some(Err(e)) => problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "store-error",
@@ -1394,6 +1687,7 @@ fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
         Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
+        TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         // A worker process already mapped the failure; honor it verbatim.
         Remote { status, code, detail } => {
             (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
@@ -1463,6 +1757,35 @@ fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp
+}
+
+/// A successful invocation response carrying the resolved verb's declared output
+/// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
+/// when none is declared or the declared value is not a valid header.
+fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Response {
+    let ct = match state.exec.resolve_produces(route).and_then(|c| HeaderValue::from_str(&c).ok()) {
+        Some(hv) => hv,
+        None => return octet_response(StatusCode::OK, bytes),
+    };
+    let is_html = ct.to_str().map(|s| s.starts_with("text/html")).unwrap_or(false);
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, ct);
+    // A verb's output is attacker-controlled (it may render uploaded object
+    // data); never let a browser sniff it into a more dangerous type, and when
+    // it is HTML lock it down so injected markup/links can't execute or escape
+    // (review H-sec2 — defense in depth alongside the verb's own escaping).
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    if is_html {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
+            ),
+        );
+    }
     resp
 }
 

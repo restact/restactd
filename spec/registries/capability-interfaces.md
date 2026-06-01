@@ -18,8 +18,9 @@ interfaces; on upload a server MUST reject a component importing an interface it
 | Interface | World | Authority granted | Status | Reference |
 |---|---|---|---|---|
 | `rest-act:plugin/host` | `plugin`, `plugin-compose` | Structured logging (`log`) only. The minimal ambient capability granted to every verb. | provisional | `wit/world.wit`; draft §Capability Model |
-| `rest-act:plugin/compose` | `plugin-compose` | Invoke another verb (`invoke`). **Gated**: linked only for components targeting `plugin-compose`, and enforced at runtime against the declared call graph, shared budget, depth/fan-out/cycle bounds, and authority attenuation (draft §Composition). | provisional | `wit/world.wit`; draft §Composition |
-| `rest-act:plugin/types` | both | No functions; shared type definitions (`payload`, `invocation-error`, `log-level`). Not authority-granting. | provisional | `wit/world.wit` |
+| `rest-act:plugin/compose` | `plugin-compose`, `plugin-object-compose` | Invoke another verb (`invoke`). **Gated**: linked only for components targeting a compose world, and enforced at runtime against the declared call graph, shared budget, depth/fan-out/cycle bounds, and authority attenuation (draft §Composition). | provisional | `wit/world.wit`; draft §Composition |
+| `rest-act:plugin/object` | `plugin-object`, `plugin-object-compose` | Object-graph data access: read (`get`) / write (`set`) the bound object's declared data properties, and read another object's by path (`get-at`) — ACL- and scope-aware (`instance`/`shared`, `final`). **Gated**: linked only for components targeting an object world, enforced at runtime against the per-property ACL (vs. the runs-as-caller principal) and capability attenuation (ADR-0023). | provisional | `wit/object.wit`; draft §Object Data Access |
+| `rest-act:plugin/types` | all | No functions; shared type definitions (`payload`, `invocation-error`, `log-level`). Not authority-granting. | provisional | `wit/world.wit` |
 
 ## Reserved / planned
 
@@ -29,7 +30,7 @@ manifest. They are **not** part of `rest-act:plugin@0.1.0`.
 
 | Interface (planned) | Intended authority | Status |
 |---|---|---|
-| `rest-act:plugin/world` (or `object`) | Object-graph access: read/write the bound object's data, traverse ancestors, list children — environment-grade use. | reserved |
+| `rest-act:plugin/object` — *writes beyond `this` + listing* | Beyond `this` read/write and `get-at` reads (all provisional, above): `set-at` (arbitrary-path writes; cross-object write-policy intersection) and `list` (enumerate children/properties) remain reserved (ADR-0023). | reserved |
 | `rest-act:plugin/event` | Read the visitor/event payload for triggered invocations; publish events to a topic. | reserved |
 | `rest-act:plugin/kv` | Scoped key-value storage. | reserved |
 | `rest-act:plugin/egress` | Allow-listed outbound HTTP. | reserved |

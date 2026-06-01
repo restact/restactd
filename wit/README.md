@@ -13,13 +13,25 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 |---|---|---|---|
 | `plugin` | `host` | `invoke` | the minimal, deny-by-default verb: structured logging only |
 | `plugin-compose` | `host`, `compose` | `invoke` | a verb that composes other verbs (`plugin` ⊕ gated `compose`) |
+| `plugin-object` | `host`, `object` | `invoke` | a verb that reads/writes its object's data (`plugin` ⊕ gated `object`; ADR-0023) |
+| `plugin-object-compose` | `host`, `compose`, `object` | `invoke` | data access **and** composition |
+
+The `object` interface and the two `*-object*` worlds are defined additively in
+[`object.wit`](object.wit) **within the same `rest-act:plugin@0.1.0` package** — `world.wit` (the
+`host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is byte-unchanged, so
+already-compiled components keep linking. See
+[ADR-0023](../spec/decisions/0023-object-data-capability.md) for why this is a same-package addition
+rather than a version bump or a sibling package.
 
 - **`invoke(payload) -> result<payload, invocation-error>`** — the verb entry point (both worlds).
 - **`host`** — structured `log`; the only ambient capability in v1.
 - **`compose`** — `invoke` another verb; **gated**. A host links it *only* for components built
-  against `plugin-compose`, and MUST refuse to link `compose` to a bare-`plugin` verb. Because
+  against a compose world, and MUST refuse to link `compose` to a verb without it. Because
   Wasmtime wires only the imports a component declares, deny-by-default falls out for free: a
-  `plugin` verb that never imports `compose` can never reach it.
+  verb that never imports `compose` can never reach it.
+- **`object`** — `get`/`set` the bound object's declared data properties; **gated** the same way
+  (ADR-0023). ACL-, scope- (`instance`/`shared`), and `final`-aware, evaluated against the
+  runs-as-caller principal. The first member of the "world"/object-graph capability tier.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition and ADR-0009).

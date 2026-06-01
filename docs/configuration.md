@@ -1,0 +1,116 @@
+# Configuration
+
+The reference host is configured entirely through **environment variables**. This document lists
+every variable, explains the security posture, and gives a production checklist.
+
+## Environment variables
+
+### Core
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. Set `0.0.0.0:8080` to expose beyond localhost — **only with auth enabled** (see [Security](#security)). |
+| `RESTACT_SITE_DIR` | `site` | Directory served as the static website + playground. |
+| `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart). |
+
+### Authentication & authorization
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). |
+
+### Isolation
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. **Requires `RESTACT_DATA_DIR`.** ([ADR-0019](../spec/decisions/0019-process-isolation-backend.md)) |
+| `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Kill deadline for a process-isolation worker. |
+
+### Quotas & rate limiting
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative fuel cap. Enforced on **both** backends — fuel is debited under process isolation too ([ADR-0022](../spec/decisions/0022-review-hardening-decisions.md)). |
+| `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
+| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. |
+| `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
+
+### Bootstrap / examples
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component to bootstrap on startup. |
+| `RESTACT_AS_EXAMPLES_DIR` | `examples/as-build` | If present, the AssemblyScript example verbs are bootstrapped from here. |
+| `RESTACT_DOCS_DIR` | `docs` | Directory of `*.md` seeded as object data at startup (ADR-0023). |
+| `RESTACT_RENDER_WASM` | *(built `render-html` path)* | The markdown renderer deployed on `docs:renderHTML`; if absent, `bootstrap_docs` is skipped. |
+
+## Security
+
+> ⚠️ **The default configuration is OPEN — no access control.**
+>
+> With **no `RESTACT_JWT_SECRET`** set, the host runs **anonymous-only**: every request is the
+> `anonymous` principal, every anonymously-uploaded verb is owned by `anonymous`, and any caller
+> is therefore its owner. That means **anyone can upload, replace the code of, re-policy, or
+> delete any verb** via the management plane (`PUT`/`DELETE` on `:verb/code|policy|props`).
+>
+> This is intentional for the local spike/demo, which binds `127.0.0.1` only. **Do not expose a
+> host beyond localhost without setting `RESTACT_JWT_SECRET`.**
+
+The threat model is **untrusted, possibly malicious uploads from day one**
+([ADR-0003](../spec/decisions/0003-untrusted-upload-trust-model.md)). The defenses, layered:
+
+- **Sandbox.** WASI 0.2 components with no ambient authority; a verb reaches only what its WIT
+  world imports. No `wasi:filesystem`, no `wasi:sockets`. Disallowed imports are rejected at
+  upload (`403`).
+- **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
+  invocation, on both executor backends.
+- **Authorization.** HS256 bearer auth + the MOO `owner`/`public` policy, runs-as-caller — a verb
+  can never exceed the caller's authority ([ADR-0008](../spec/decisions/0008-execution-identity-runs-as-caller.md)).
+- **Quotas.** Per-tenant cumulative fuel/call caps, fail-closed.
+- **Composition safety.** Declared call graph, single shared budget, depth/fan-out/cycle bounds,
+  attenuation.
+- **Process isolation.** `RESTACT_ISOLATION=process` runs each request in a worker subprocess for
+  cross-tenant memory isolation.
+
+> ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
+> owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under
+> the anonymous-open default **every caller is `anonymous`**, so they all share ownership — treat an
+> exposed, unauthenticated host's undeclared object data as world-writable, and **enable auth**.
+> Declared properties follow their `acl`/`final`; the reserved `@`/`$` namespaces are unaddressable;
+> shared properties aren't writable via the data plane; per-object size + `RESTACT_QUOTA_CALLS` bound
+> growth. Verbs that emit `text/html` (e.g. `render-html`) render
+> attacker-controlled data: the host sends `nosniff` + a strict CSP, but don't serve such output
+> same-origin with privileged cookies.
+
+## Production checklist
+
+Before exposing a host beyond localhost:
+
+- [ ] **`RESTACT_JWT_SECRET`** set (auth on; no longer anonymous-only).
+- [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
+      (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
+- [ ] **`RESTACT_DATA_DIR`** set (durable store; required for process isolation).
+- [ ] **`RESTACT_ISOLATION=process`** for cross-tenant memory isolation.
+- [ ] **`RESTACT_QUOTA_FUEL`** / **`RESTACT_QUOTA_CALLS`** set (denial-of-wallet defense).
+- [ ] **`RESTACT_REQUEST_TIMEOUT_MS`** / **`RESTACT_MAX_INFLIGHT`** / **`RESTACT_WORKER_TIMEOUT_MS`**
+      reviewed for your load.
+- [ ] **`RESTACT_BIND`** set deliberately, behind TLS termination.
+- [ ] The management plane is reachable only by trusted principals (policy review).
+
+## Examples
+
+```sh
+# Local demo (default): open, ephemeral, localhost only.
+cargo run -p restact-host
+
+# Durable + authenticated, still localhost.
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restact-host
+
+# Hardened, exposed.
+RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_JWT_SECRET="$SECRET" \
+RESTACT_DATA_DIR=/var/lib/restact \
+RESTACT_ISOLATION=process \
+RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+  cargo run -p restact-host --release
+```

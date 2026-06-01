@@ -1,0 +1,32 @@
+[package]
+name = "render-html"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+# Pure-Rust CommonMark + GFM (tables, task lists, strikethrough, footnotes).
+# Compiles cleanly to wasm32-wasip2; no filesystem/network use.
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.component]
+package = "rest-act:render-html"
+
+[package.metadata.component.target]
+path = "../../wit"
+# `plugin-object`: minimal world + the gated object-data capability (ADR-0023).
+# This verb reads `this`'s `document` property; it does not compose.
+world = "plugin-object"
+
+# Keep the component small (it is uploaded under the 10 MiB cap and shipped to
+# the browser playground narrative).
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

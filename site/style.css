@@ -182,6 +182,9 @@ pre {
 }
 pre .c { color: var(--ink-faint); }
 pre .p { color: var(--fn); }
+pre .k { color: var(--act); }            /* WIT keyword */
+pre .t { color: var(--fn); }             /* WIT builtin type */
+pre code { font: inherit; color: inherit; background: none; padding: 0; border: none; }
 
 /* status pills */
 .pills { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 22px; }

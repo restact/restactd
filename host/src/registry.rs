@@ -58,9 +58,14 @@ pub struct DeployedVerb {
     pub policy: Policy,
     /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
     pub granted_compose: bool,
+    /// Whether the host GRANTS the object-data capability (⊆ declared; ADR-0023).
+    pub granted_data: bool,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/x-assemblyscript`. Surfaced in discovery.
     pub source_media_type: String,
+    /// Output media type the invocation response carries (e.g. `text/html`).
+    /// `None` → the default `application/octet-stream` (ADR-0023).
+    pub produces: Option<String>,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
     pub data_properties: Vec<PropertyDef>,
 }
@@ -95,6 +100,9 @@ pub struct VerbInfo {
     pub allowed_calls: Vec<String>,
     pub limits: Limits,
     pub source_media_type: String,
+    /// Output media type the invocation response carries (ADR-0023); `None` →
+    /// the default `application/octet-stream`.
+    pub produces: Option<String>,
     pub data_properties: Vec<PropertyDef>,
 }
 
@@ -114,6 +122,31 @@ pub struct Registry {
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Find a data-property `name` in `names` that is already declared by a
+    /// DIFFERENT verb on the same object (same definition pattern as `route`'s
+    /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
+    /// reject ambiguous declarations so property resolution (hence the ACL it
+    /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
+    pub fn property_conflict(
+        &self,
+        object_path: &str,
+        verb: &str,
+        names: &[String],
+    ) -> Option<(String, String)> {
+        let pattern = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        for e in r.iter() {
+            if e.path == pattern && e.verb != verb {
+                for p in &e.dv.data_properties {
+                    if names.iter().any(|n| n == &p.name) {
+                        return Some((p.name.clone(), e.verb.clone()));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Deploy `verb` defined on object-path `object_path` (e.g. `docs/{id}`,
@@ -162,6 +195,35 @@ impl Registry {
         None
     }
 
+    /// Find the declaration of data property `name` on the object at
+    /// `object_path`, walking up the ancestry (a property is declared on a verb
+    /// deployed on the object or an ancestor; ADR-0020). Returns the
+    /// `PropertyDef`, the declaring verb's policy owner (for the `owner` subject
+    /// matcher), and the DEFINITION path it was declared on (where a `shared`
+    /// value is stored). Used by the bare-object data plane and `object.get-at`
+    /// to apply per-property ACLs without running the declaring verb (ADR-0023).
+    /// `None` → undeclared (the caller applies the instance-scoped, public-read
+    /// default).
+    pub fn resolve_property(
+        &self,
+        object_path: &str,
+        name: &str,
+    ) -> Option<(PropertyDef, String, String)> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            for e in r.iter() {
+                if pattern_matches(&e.path, anc) {
+                    if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
+                        return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern).
@@ -192,6 +254,7 @@ impl Registry {
                         allowed_calls: calls,
                         limits: e.dv.limits,
                         source_media_type: e.dv.source_media_type.clone(),
+                        produces: e.dv.produces.clone(),
                         data_properties: e.dv.data_properties.clone(),
                     });
                 }
@@ -218,6 +281,7 @@ impl Registry {
                     allowed_calls: calls,
                     limits: e.dv.limits,
                     source_media_type: e.dv.source_media_type.clone(),
+                    produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                 }
             })
@@ -292,7 +356,9 @@ mod tests {
             allowed_calls: HashSet::new(),
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
+            granted_data: false,
             source_media_type: "application/wasm".into(),
+            produces: None,
             data_properties: vec![],
         }
     }

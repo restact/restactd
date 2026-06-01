@@ -24,6 +24,8 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/docs.html">docs</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -32,7 +34,7 @@
   <header class="hero">
     <div class="wrap">
       <div class="eyebrow reveal">Demos</div>
-      <h1 class="reveal d1">Four things<br>to try.</h1>
+      <h1 class="reveal d1">Five things<br>to try.</h1>
       <p class="lede reveal d2">Each opens in the playground, prefilled and ready. Start the reference
         host (<code class="inline">cargo run -p restact-host</code>), then run them against it, the
         page talks to the live API same-origin.</p>
@@ -77,6 +79,18 @@
             authority. Browse the example sources and the call-graph rules.</p>
           <div class="cta" style="margin-top:16px;"><a class="btn ghost" href="../examples/">Browse examples →</a></div>
         </div>
+
+        <div class="card fn">
+          <span class="verb-kind">Function · GET · reads object data</span>
+          <h3 style="margin-top:10px;">Docs rendered by a verb</h3>
+          <p>The flagship dogfood: the <a href="../examples/render-html/"><code class="inline">render-html</code></a>
+            verb reads its object's <code class="inline">document</code> (Markdown) through the gated
+            <code class="inline">object</code> capability and returns
+            <code class="inline">text/html</code>. One verb on <code class="inline">docs</code>
+            renders every page via inheritance, this project's docs are served by it.</p>
+          <div class="cta" style="margin-top:16px;"><a class="btn primary" href="docs.html">Open live docs →</a>
+            <a class="btn ghost" href="../examples/render-html/">Browse the verb →</a></div>
+        </div>
       </div>
 
       <h2 style="margin-top:46px;"><span class="num">↗</span>How a demo flows</h2>
@@ -87,7 +101,14 @@ POST /v1/modules?verb=hello:greet&amp;kind=function&amp;lang=text/x-assemblyscri
 <span class="c"># 3 · the host validates imports (only `restact` allowed), stores, indexes</span>
 <span class="c"># 4 · invoke under the sandbox</span>
 GET  /v1/hello:greet            → 200  Hello, world!</pre>
-      <div class="cta" style="margin-top:18px;"><a class="btn primary" href="playground.html">Open the playground →</a></div>
+      <p class="section-lede" style="margin-top:28px;">The docs demo shows the other half, a verb
+        acting on <em>server-side data</em> instead of just its input:</p>
+      <pre><span class="c"># store the markdown as the object's data (the noun)</span>
+PUT  /v1/docs/architecture            <span class="c"># {"document":"# Architecture…"}</span>
+<span class="c"># one verb on `docs` renders any child (resolves up the path)</span>
+GET  /v1/docs/architecture:renderHTML → 200  text/html   <span class="c"># reads this.document via the object capability</span></pre>
+      <div class="cta" style="margin-top:18px;"><a class="btn primary" href="playground.html">Open the playground →</a>
+        <a class="btn ghost" href="docs.html">Read the live docs →</a></div>
     </div>
   </section>
 

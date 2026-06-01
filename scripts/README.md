@@ -9,7 +9,9 @@ running instance first (`pkill -f target/debug/restact-host`).
 | Script | What it does |
 |---|---|
 | `bootstrap.sh` | Idempotent dev setup: installs the Rust toolchain + `wasm32-wasip2` target, `cargo-component`, and the RFC tooling. Run once. |
+| `build-examples.sh` | Builds the Rust example verbs (`render-html`, `obj-probe`, `word-count`, `summarize`) to WASI 0.2 components with `cargo-component` → `examples/<name>/target/wasm32-wasip1/release/*.wasm` (gitignored). The host's `bootstrap_docs`/`bootstrap_demo` read these paths. |
 | `build-as-examples.sh` | Compiles the AssemblyScript example verbs (`site/examples/*.ts`) to core wasm with `npx assemblyscript` → `examples/as-build/` (gitignored). Same sources the playground compiles in-browser and the host bootstraps. Needs Node. |
+| `seed-docs.sh` | Seeds a **running** host over the REST API (the dogfooding path; ADR-0023): `PUT`s each `docs/*.md` as object data at `/v1/docs/<name>` and uploads the markdown renderer on `docs:renderHTML` (`produces=text/html`). Builds `render-html` first if needed. |
 | `render-draft.sh` | Renders the Internet-Draft (`spec/…-00.md` → `.xml` → `.txt` + `.html`) via `kramdown-rfc` and `xml2rfc`. Output is gitignored. |
 
 ## Tests (black-box, exit non-zero on failure)

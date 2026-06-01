@@ -24,6 +24,7 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -112,6 +113,14 @@ POST /v1/pages/home:hit   <span class="p">→</span> {"count":3}</pre>
         who may read or write each field, <code class="inline">{ "write": ["role:admin"] }</code> for a
         counter only an admin may reset. Anything you <em>don't</em> declare stays per-instance and
         owner-written, exactly as before.</p>
+      <p class="section-lede" style="margin-top:18px;border-left:3px solid var(--fn);padding-left:14px;">
+        <strong>All of this is implemented.</strong> The <code class="inline">attr</code>/<code class="inline">setAttr</code>
+        shown is the core-module form; the identical scope/<code class="inline">final</code>/ACL model is
+        exposed to Rust components through the gated <code class="inline">object</code> capability
+        (<code class="inline">get</code>/<code class="inline">set</code>, plus <code class="inline">get-at</code>
+        to read another object), and a profile's data is a readable noun at
+        <code class="inline">GET /v1/profiles/ada</code>. The <a href="/docs.html">live docs</a> are
+        rendered exactly this way (<a href="/spec/decisions/0023-object-data-capability.md">ADR-0023</a>).</p>
     </div>
   </section>
 

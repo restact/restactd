@@ -1,0 +1,232 @@
+# HTTP API
+
+The wire surface of the reference host. This is a practical reference; the normative definitions
+are in the [Internet-Draft](../spec/draft-byrd-restact-protocol-00.md) and the conceptual model in
+[`spec/concepts.md`](../spec/concepts.md).
+
+All API routes are under `/v1`. The host also serves `/healthz`, the discovery document, the
+static site, and curated in-repo documentation.
+
+> **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
+> `-g` (globoff) or URL-encode them as `%7Bid%7D`, or curl mangles the path.
+
+## Addressing
+
+REST/ACT defines exactly three addressing forms (the grammar is recursive — a verb is itself an
+object with properties):
+
+```
+/v1/<obj>                     the object's data (the "noun")
+/v1/<obj>:<verb>              the verb (bare form = invoke)
+/v1/<obj>:<verb>/<property>   a property of the verb (code, policy, meta, …)
+```
+
+A verb's binding determines what `<obj>` looks like:
+
+| Binding | Route example | Matches |
+|---|---|---|
+| **Entity** | `docs/{id}:wordCount` | `docs/42:wordCount`, `docs/anything:wordCount` |
+| **Collection** | `docs:bulkImport` | `docs:bulkImport` |
+| **Unbound** (service root) | `:bulkImport` | `/v1/:bulkImport` |
+
+Invocation **resolves up the path hierarchy**: `:ping` on `docs/42` searches `docs/42`, then
+`docs`, then the root, and runs the first match — bound to the original target.
+
+## Verb taxonomy
+
+| | Pure (no side effects) | Side-effecting |
+|---|---|---|
+| **Name** | Function | Action |
+| **HTTP method** | `GET` (safe, cacheable) | `POST` |
+| **Composition** | chains freely | chains only when declared |
+
+The host enforces the method: a `POST` to a function, or a `GET` to an action, returns **`405`**.
+
+## Invocation plane
+
+### Run a function
+
+```sh
+GET /v1/<obj>:<fn>
+```
+
+Input may come from the request body or the `?input=` query string (the body wins if both are
+present — [ADR-0021](../spec/decisions/0021-query-string-function-input.md)):
+
+```sh
+curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # body
+curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # query string
+```
+
+### Run an action
+
+```sh
+POST /v1/<obj>:<action>
+curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
+```
+
+The response body is the verb's output payload (`200`), or — for long-running work — `202` with a
+`Location` header (see [Async operations](#async-operations)).
+
+## Data plane (the noun)
+
+Besides verbs, an object has **data** — its representation. With the `data-plane` feature
+(ADR-0023), a bare object path (no `:verb`) is that representation:
+
+```sh
+PUT /v1/docs/architecture        # store a JSON object of string-valued properties
+GET /v1/docs/architecture        # -> {"document": "# Architecture…", "title": "…"}
+```
+
+```sh
+curl -X PUT -H 'Content-Type: application/json' \
+     --data-binary '{"document":"# Hello\n\nbody"}' localhost:8080/v1/docs/page
+curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
+```
+
+`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`; `POST`/`DELETE`
+are `405`. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
+read and write via the `object` interface.
+
+Boundaries (ADR-0023):
+
+- **First-writer-owns; undeclared properties are public-read.** The first writer of an object becomes
+  its owner (`$owner`, a host-managed reserved field); an *undeclared* property is then writable only
+  by that owner (transparent under the anonymous-open default, where everyone is `anonymous`) and
+  readable by anyone. Declare a property with an `acl`/`final` to restrict reads or open writes.
+  `$`-prefixed names are reserved system fields — not client-writable or returned. **Do not expose a
+  host beyond localhost without auth** (see [Configuration → Security](configuration.md#security)).
+- **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
+  definition object; write them through a verb's `object.set`. They're also excluded from `GET`
+  (they aren't part of a concrete object's representation).
+- **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
+  read or written through the data plane or `get-at`.
+- **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
+  data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
+
+## Management plane
+
+### Deploy a verb
+
+```
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&object=deny][&compose=deny]
+Content-Type: application/wasm        (or another advertised source language)
+<component or module bytes>
+```
+
+`produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
+response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` withhold a
+gated capability the component declares (a grant can only withhold, never add).
+
+> ⚠️ **`produces: text/html` is attacker-controlled output.** A verb that renders object data to
+> HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens such
+> responses with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy`, but the
+> **verb must still** escape raw HTML *and* allow-list URL schemes (reject `javascript:`/`data:` in
+> links/images) — see [`render-html`](../examples/render-html/) for the reference. Don't serve such
+> output same-origin with privileged cookies.
+
+The host validates the upload, checks the import allow-list (rejecting disallowed imports with
+`403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
+`201 Created`.
+
+```sh
+curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount'
+```
+
+### Verb properties
+
+A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
+methods. The conventional (RECOMMENDED, not required) names:
+
+| Property | `GET` | `PUT` | `DELETE` | Notes |
+|---|---|---|---|---|
+| `…/code` | read effective code (`Accept` negotiates source vs. wasm) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
+| `…/policy` | read the authorization policy | replace (fail-closed validation → `400`) | — | MOO `public`/`owner` profile |
+| `…/meta` | owner, kind, limits, signature, declared caps + call graph | — | — | read-only |
+| `…/props` | declared data properties | — | — | the data-property profile |
+
+```sh
+curl localhost:8080/v1/docs:summarize/meta
+curl -i -X OPTIONS localhost:8080/v1/docs:summarize/code     # the Allow set for this property
+curl -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"owner"}' \
+     localhost:8080/v1/docs:summarize/policy                  # -> 204
+curl -X DELETE localhost:8080/v1/docs:summarize/code          # -> 204
+```
+
+Writing follows the prototype model: `PUT /docs/42:noise/code` defines `noise` *on that entity* (an
+override); `GET` returns the effective code, resolving up the chain.
+
+Which properties exist, and which methods each accepts, is host-defined and discoverable — clients
+learn it from `OPTIONS` and the discovery manifest, never by guessing.
+
+## Discovery
+
+Clients never assume a feature; they ask.
+
+```sh
+GET /.well-known/restact          # the discovery manifest
+OPTIONS /v1/<obj>:<verb>          # methods + accepted source languages for a resource
+OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
+```
+
+The discovery document advertises the service `version`, `consistency` level, the optional
+`features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
+declared capabilities, and call graph.
+
+## Cross-cutting semantics
+
+### Errors — RFC 9457 Problem Details
+
+Errors use `application/problem+json` with REST/ACT extension members (`restact_code`,
+`restact_verb`). Status codes reuse standard HTTP:
+
+| Code | Meaning |
+|---|---|
+| `200` / `202` | success / accepted (async) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy) |
+| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, undeclared call edge) |
+| `404` | no such verb/property/resolution |
+| `405` | method/taxonomy mismatch (GET on action, POST on function) |
+| `408` | wall-clock timeout (epoch) |
+| `409` | idempotency conflict |
+| `412` | precondition (`If-Match` ETag) failed |
+| `413` | oversized module or input |
+| `415` | unsupported source language |
+| `429` | quota / rate / fuel budget exhausted |
+| `501` | unsupported feature (host can't satisfy a verb's requirement) |
+| `507` | memory limit exceeded |
+| `508` | composition cycle / depth / fan-out exceeded |
+
+### Conditional requests
+
+`ETag` + `If-None-Match` / `If-Match` (RFC 7232) for caching and optimistic concurrency:
+
+```sh
+curl -i -X GET -H 'If-None-Match: *' localhost:8080/v1/docs:summarize/code   # -> 304
+```
+
+A failed `If-Match` precondition returns `412`.
+
+### Idempotency
+
+For retry-safe actions, send an `Idempotency-Key` header; a replay with the same key returns the
+original result (a conflicting reuse → `409`).
+
+### Async operations
+
+A long-running invocation returns `202 Accepted` with `Location: /operations/{id}`. Poll the
+operation resource; `DELETE` cancels it:
+
+```sh
+GET    /operations/{id}      # AIP-151 fields: done, result, error, metadata
+DELETE /operations/{id}      # cancel
+```
+
+## Other endpoints
+
+| Route | Purpose |
+|---|---|
+| `GET /healthz` | Liveness probe (`ok`). |
+| `GET /` and the site pages | The static website + in-browser playground. |
+| In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types. |

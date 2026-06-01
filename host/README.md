@@ -1,9 +1,12 @@
 # Reference host
 
 `restact-host` — the Rust reference server (axum + Wasmtime). It implements the REST/ACT protocol:
-a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resources, discovery) and an
+a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resources, discovery), an
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
-composition and runs-as-caller). It also serves the static [site](../site/) same-origin.
+composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
+noun). Verbs can read and write that object data through the gated `object` capability
+([ADR-0023]). It also serves the static [site](../site/) same-origin — including the project's docs,
+rendered live by the `docs:renderHTML` verb.
 
 ## Run
 
@@ -20,6 +23,7 @@ Configuration is by environment variable (all optional):
 | `RESTACT_JWT_SECRET` | Enable HS256 bearer auth. Absent → anonymous-only. |
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
 | `RESTACT_DEMO_WASM`, `RESTACT_AS_EXAMPLES_DIR` | Paths to bootstrap the demo / AssemblyScript example verbs on startup. |
+| `RESTACT_DOCS_DIR`, `RESTACT_RENDER_WASM` | `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm is present (ADR-0023); else skipped. |
 | `RESTACT_SITE_DIR` | Static-site root (default `site`). |
 | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |
 
@@ -28,8 +32,8 @@ Configuration is by environment variable (all optional):
 | Module | Responsibility |
 |---|---|
 | `main.rs` | HTTP layer: routing/dispatch (`handle_v1`), discovery, the verb-property management plane, async operations, RFC 9457 error mapping, static-site + in-repo doc serving, verb bootstrap. |
-| `wasm_exec.rs` | `WasmtimeExecutor`. **Two execution paths under one set of limits:** wasip2 **components** (`bindgen!` on the frozen `plugin`/`plugin-compose` WIT world) and core **modules** via the tiny `restact` byte ABI (browser-compiled AssemblyScript). Fuel/epoch/memory limits, composition, and data-property enforcement. |
-| `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound; `VerbCode` Component\|Module; carries `PropertyDef` declarations. |
+| `wasm_exec.rs` | `WasmtimeExecutor`. **Two execution paths under one set of limits:** wasip2 **components** (`bindgen!` on the superset `plugin-object-compose` WIT world) and core **modules** via the tiny `restact` byte ABI (browser-compiled AssemblyScript). Fuel/epoch/memory limits, composition, the gated `object` data capability (`get`/`set`/`get-at`, deadlock-safe), and data-property enforcement shared with the core ABI. |
+| `registry.rs` | Verb resolution — keyed on `(object-path-pattern, verb)` with an ancestor walk; `Binding` Entity/Collection/Unbound; `VerbCode` Component\|Module; carries `PropertyDef` declarations + capability grants; `resolve_property` (declaration + owner + def-path) backs the data plane and `get-at`. |
 | `store.rs` | The `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (blobs, deployment records, per-object attribute state incl. `@shared/` keys). |
 | `policy.rs` | Authorization: the MOO `public`/`owner` verb policy + canonical subject matchers (`role:`/`scope:`/`claim:`…) for per-property ACLs. |
 | `auth.rs` | HS256 bearer-JWT verification → `Principal`. |

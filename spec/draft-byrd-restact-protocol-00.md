@@ -380,6 +380,34 @@ and the policy for granting them are implementation-defined; this document defin
 declaration-and-granting mechanism and reserves a registry for standard capability interfaces
 ({{iana}}).
 
+## Object Data Access {#object-data}
+
+The "world" tier above is an OPTIONAL feature (token `object-data-access`). Its first increment lets
+a verb read and write the **declared data properties** ({{data-properties}}) of the object it is
+bound to, through a gated `object` capability interface the verb imports:
+
+* `get(name) -> option<string>` reads a property of the bound object. A property the caller is not
+  permitted to read (per its ACL, {{data-properties}}) is indistinguishable from an absent one
+  (both return none).
+* `set(name, value) -> result<_, error>` writes a property of the bound object. A write the caller
+  is not permitted to make returns `forbidden`; a write to an already-set write-once (`final`)
+  property returns `property-final`.
+* `get-at(path, name) -> option<string>` reads a property of another object (an ancestor on the
+  inheritance chain, or any other path), gated by that object's per-property read ACL. As with
+  `get`, a read-denied property is indistinguishable from an absent one.
+
+Access is evaluated against the **runs-as-caller** principal ({{authz}}): a verb can read or write a
+property only where the caller could, intersected with the property's ACL. The capability is gated
+exactly like composition — a server MUST link it only for components that import it, and a server
+that does not support the feature MUST refuse to deploy such a component (`501`). Property storage
+semantics (scope `instance`/`shared`, `final`, ACL) are those of {{data-properties}}; the value
+encoding in this increment is a UTF-8 string.
+
+Whether mutations are durable, and their consistency across a composition tree, follow the server's
+advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
+verb's writes as last-writer-wins per property rather than as one atomic invocation. Arbitrary-path
+writes (`set-at`) and child enumeration are reserved increments of the same interface.
+
 # Resource Limits {#limits}
 
 A server MUST enforce, per invocation, at minimum: a wall-clock time limit, a CPU/compute limit,

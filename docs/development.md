@@ -1,0 +1,108 @@
+# Development
+
+How to build, run, test, and extend the project. New to the codebase? Read
+[Architecture](architecture.md) first.
+
+## Toolchain
+
+The pinned toolchain is in [`rust-toolchain.toml`](../rust-toolchain.toml): stable Rust + the
+`wasm32-wasip2` target + `rustfmt`/`clippy`. The one-time setup:
+
+```sh
+./scripts/bootstrap.sh
+```
+
+This installs (idempotently): the Rust toolchain and wasm target, the WebAssembly component tooling
+(`wasm-tools`, `cargo-component`, `wac`, `wkg`), and the RFC authoring tooling (`kramdown-rfc`,
+`xml2rfc`).
+
+### Gotchas (read these first)
+
+- **The host binds `127.0.0.1:8080`.** Only one instance at a time — `pkill -f
+  target/debug/restact-host` before restarting. Run it in the background when it must persist
+  across steps.
+- **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
+  build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
+- **AssemblyScript examples** compile with `npx assemblyscript` (no global install) via
+  `scripts/build-as-examples.sh`; output lands in `examples/as-build/` (gitignored).
+- **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (Ruby gem) and `xml2rfc` in a
+  venv built from Homebrew Python (the pyenv Python here lacks `blake2`). The rendered
+  `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
+- **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
+  `%7Bid%7D`, or curl's glob expansion mangles the path.
+
+## Build / run
+
+```sh
+cargo build -p restact-host
+cargo run   -p restact-host          # serves the site + API on :8080
+```
+
+Build an example verb (from its own directory, since it's outside the workspace):
+
+```sh
+cd examples/word-count && cargo component build --release
+```
+
+## Test
+
+Tests are the source of truth. Most black-box scripts start their own copy of the host, so stop any
+running instance first.
+
+| Command | Covers |
+|---|---|
+| `./scripts/spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, data properties. Fast, local. |
+| `./scripts/conformance-test.sh` | The full [conformance suite](../conformance/), run against **both** the in-process and process-isolation backends. |
+| `./scripts/auth-test.sh` | HS256 bearer auth, MOO `public`/`owner` policy, runs-as-caller. |
+| `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
+| `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
+| `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
+| `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
+| `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
+
+The conformance suite is the executable definition of "compliant"; the others target the reference
+host specifically. **Both must stay green on both executor backends.**
+
+### Against an arbitrary server
+
+```sh
+RESTACT_BASE_URL=https://your-host ./scripts/conformance-test.sh
+# optional: RESTACT_CONFORMANCE_TOKEN=<bearer>, RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures)
+```
+
+## Conventions & constraints
+
+- **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) is frozen — don't
+  break it. New capabilities arrive as new, individually-gated worlds/interfaces.
+- **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
+  `additionalProperties: false`; extend via new `$defs`, then run the validator.
+- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0022). When you make a
+  non-obvious design decision, add or extend an ADR. Deferred work goes in
+  [`DEFERRED.md`](../DEFERRED.md).
+- **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to
+  stdout — all diagnostics use `eprintln!` (stderr). Never `println!` on that path.
+- **Optional features are discovery-gated.** Advertise them in `service.features`; a verb may
+  require a feature and the host returns `501` if unsupported. Keep new features optional +
+  advertised.
+- **Update the tests.** Extend `scripts/spike-smoke.sh` (fast, local) and the conformance suite
+  whenever observable behavior changes.
+
+## Extending the host
+
+| You want to… | Start in… |
+|---|---|
+| Add or change a route | `host/src/main.rs` (the axum router + `handle_v1` dispatch). |
+| Change how verbs resolve/bind | `host/src/registry.rs`. |
+| Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
+| Add an executor backend (e.g. a cloud sandbox) | implement the `Executor` trait in `host/src/executors.rs`. |
+| Change storage | `host/src/store.rs` (the `Store` trait). |
+| Change auth/policy/quota | `host/src/auth.rs` / `policy.rs` / `quota.rs`. |
+| Add a conformance check | `conformance/src/` (gate it on the discovery document). |
+
+## Where things live
+
+- **Concepts / the why** → [`spec/concepts.md`](../spec/concepts.md)
+- **Normative wire format** → [`spec/draft-byrd-restact-protocol-00.md`](../spec/draft-byrd-restact-protocol-00.md)
+- **Design decisions** → [`spec/decisions/`](../spec/decisions/)
+- **Deferred work** → [`DEFERRED.md`](../DEFERRED.md)
+- **Repo working notes** → [`CLAUDE.md`](../CLAUDE.md)

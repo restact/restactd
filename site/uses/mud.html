@@ -24,6 +24,7 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -87,6 +88,16 @@ GET  /v1/rooms/tavern:look
 
 <span class="c"># composition: the room's verb invokes the item's verb, runs-as-caller</span>
 POST /v1/rooms/tavern:enter   <span class="c"># may call items/torch:ignite under one shared budget</span></pre>
+      <p class="section-lede" style="margin-top:20px;border-left:3px solid var(--fn);padding-left:14px;">
+        <strong>This object model is implemented.</strong> The <code class="inline">attr</code> calls
+        above are the AssemblyScript form; the identical reads and writes are available to Rust
+        components through the gated <code class="inline">object</code> capability, and a verb can read
+        <em>up the inheritance chain</em> with <code class="inline">object.get-at</code> — a
+        <code class="inline">tavern</code> inheriting defaults from its <code class="inline">rooms</code>
+        parent, or reading shared world state. A room's data is also a plain noun:
+        <code class="inline">GET /v1/rooms/tavern</code> returns it as JSON. The
+        <a href="/docs.html">live docs</a> are served exactly this way
+        (<a href="/spec/decisions/0023-object-data-capability.md">ADR-0023</a>).</p>
     </div>
   </section>
 

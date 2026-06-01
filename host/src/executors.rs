@@ -8,13 +8,11 @@
 //! Azure Hyperlight-Wasm) can implement it later without touching the protocol
 //! layer. See `spec/concepts.md` §10.
 
-use std::collections::HashSet;
-
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::registry::VerbInfo;
 use crate::store::PropertyDefRecord;
-use crate::wasm_exec::{DeployError, DeployInfo, InvokeError, Limits, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
@@ -22,17 +20,11 @@ use crate::wasm_exec::{DeployError, DeployInfo, InvokeError, Limits, VerbKind};
 pub trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
     /// the import allow-list, persist (content-addressed), and index it.
-    #[allow(clippy::too_many_arguments)]
     fn deploy(
         &self,
         route: &str,
         wasm: &[u8],
-        kind: VerbKind,
-        limits: Limits,
-        allowed_calls: HashSet<String>,
-        source_media_type: &str,
-        policy: Policy,
-        grant_compose: bool,
+        opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
     /// Invoke a verb as a request root for `principal` (enforces method/kind,
@@ -50,6 +42,9 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's kind (function/action), for OPTIONS / method checks.
     fn resolve_kind(&self, route: &str) -> Option<VerbKind>;
+
+    /// The resolved verb's declared output media type (`produces`; ADR-0023).
+    fn resolve_produces(&self, route: &str) -> Option<String>;
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
@@ -78,4 +73,28 @@ pub trait Executor: Send + Sync {
 
     /// Remove a verb. Returns true if it existed.
     fn remove(&self, route: &str) -> bool;
+
+    /// Read a bare object's instance data (the noun), filtered to what
+    /// `principal` may read. `None` → the object has no stored data (ADR-0023).
+    fn object_get(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<std::collections::BTreeMap<String, String>>;
+
+    /// Merge a JSON object's fields into a bare object's instance data, honoring
+    /// per-property write ACL and `final` (ADR-0023).
+    fn object_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), InvokeError>;
+
+    /// Whether `tenant` is over its per-tenant quota (for metering data-plane
+    /// writes at the HTTP layer; invocation metering is internal to `invoke`).
+    fn quota_exceeded(&self, tenant: &str) -> bool;
+
+    /// Record one metered operation (e.g. a data-plane write) against `tenant`.
+    fn quota_debit(&self, tenant: &str, fuel: u64);
 }

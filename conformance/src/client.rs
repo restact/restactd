@@ -16,6 +16,10 @@ pub struct Resp {
     pub allow: Option<String>,
     pub location: Option<String>,
     pub ctype: Option<String>,
+    /// `X-Content-Type-Options` (e.g. `nosniff`) and `Content-Security-Policy`,
+    /// for verifying hardening on attacker-controlled `produces` output.
+    pub nosniff: Option<String>,
+    pub csp: Option<String>,
     pub body: String,
 }
 
@@ -62,7 +66,9 @@ impl Client {
         let allow = resp.header("allow").map(String::from);
         let location = resp.header("location").map(String::from);
         let ctype = resp.header("content-type").map(String::from);
+        let nosniff = resp.header("x-content-type-options").map(String::from);
+        let csp = resp.header("content-security-policy").map(String::from);
         let body = resp.into_string().unwrap_or_default();
-        Ok(Resp { status, etag, allow, location, ctype, body })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, body })
     }
 }

@@ -56,6 +56,8 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
+( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
 
 say "Starting host"
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
@@ -77,7 +79,11 @@ check_code "memory bomb denied"     507    -X POST --data-binary 'grow 100'  "$B
 check_code "infinite loop (fuel)"   429    -X POST --data-binary 'loop'      "$B/v1/demo:run"
 
 say "URL grammar / routing"
-check_code "missing :verb"          400    -X POST --data-binary x "$B/v1/nocolon"
+# A bare path (no `:verb`) is the object data plane (the noun; ADR-0023): it
+# supports GET (read) / PUT (write), so POST -> 405, and reading an object with
+# no stored data -> 404.
+check_code "bare path POST -> 405"  405    -X POST --data-binary x "$B/v1/nocolon"
+check_code "bare path GET (no data) -> 404" 404 -X GET "$B/v1/nocolon"
 check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
 
 say "Upload pipeline (untrusted code)"
@@ -88,6 +94,10 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1
 say "Routing & method taxonomy (function=GET, action=POST)"
 check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function"
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/v1/text:wc2"
+# GET functions are cacheable: carry an ETag, and a matching If-None-Match -> 304 (M-perf3).
+check_header "GET function carries ETag" "etag" -X GET --data-binary 'count a b c' "$B/v1/text:wc2"
+ETAG="$(curl -gs -o /dev/null -D - -X GET --data-binary 'count a b c' "$B/v1/text:wc2" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+check_code "If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $ETAG" --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "POST a function -> 405"  405    -X POST --data-binary 'count a b c' "$B/v1/text:wc2"
 check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' "$B/v1/text:wc"
 # Query-string function input (ADR-0021): browsers can't put a body on a GET, so
@@ -199,6 +209,80 @@ if [ -f "$COUNTER" ]; then
   check_body "final 2nd is property-final"  'property-final' -X POST "$B/v1/dpf/3:bump"
 else
   echo "  (skip) data-properties — examples/as-build/counter.wasm unavailable (run scripts/build-as-examples.sh)"
+fi
+
+say "Object data plane (the noun; ADR-0023, feature data-plane)"
+check_code "PUT object data -> 204"        204 -X PUT -H "$JA" -d '{"document":"# Title\n\nbody"}' "$B/v1/things/1"
+check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
+check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
+check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
+check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
+check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
+check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
+
+say "Object-data capability (component object interface; ADR-0023)"
+OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action"
+check_body "component set this -> ok"       "ok"     -X POST --data-binary 'set greeting hello' "$B/v1/op/1:probe"
+check_body "component get this (persists)"  "hello"  -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
+check_body "instance isolation (op/2)"      "<none>" -X POST --data-binary 'get greeting' "$B/v1/op/2:probe"
+check_body "get-at reads another object"    "hello"  -X POST --data-binary 'getat op/1 greeting' "$B/v1/op/2:probe"
+check_body "get-at absent -> <none>"        "<none>" -X POST --data-binary 'getat op/9 greeting' "$B/v1/op/1:probe"
+# Per-property ACL (anonymous is not sub:nobody, so it is denied even as owner).
+check_code "declare ACL/final props -> 204" 204 -X PUT -H "$JA" -d '[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]' "$B/v1/op/{id}:probe/props"
+check_code "write-ACL denied -> 403"        403 -X POST --data-binary 'set locked x' "$B/v1/op/1:probe"
+check_body "write-ACL denied is forbidden"  'forbidden' -X POST --data-binary 'set locked x' "$B/v1/op/1:probe"
+check_body "write secret (public) -> ok"    "ok"     -X POST --data-binary 'set secret hush' "$B/v1/op/1:probe"
+check_body "read-ACL denied -> <none>"      "<none>" -X POST --data-binary 'get secret' "$B/v1/op/1:probe"
+check_body "final 1st set -> ok"            "ok"     -X POST --data-binary 'set once a' "$B/v1/op/1:probe"
+check_code "final 2nd set -> 409"           409 -X POST --data-binary 'set once b' "$B/v1/op/1:probe"
+# Review C1/C2: the reserved @shared/ namespace is not client-addressable — no
+# direct data-plane read/write and no get-at into it (would bypass the ACL).
+check_code "data-plane PUT @shared -> 400"  400 -gX PUT -H "$JA" -d '{"x":"pwn"}' "$B/v1/@shared/op%2F%7Bid%7D"
+check_code "data-plane GET @shared -> 400"  400 -gX GET "$B/v1/@shared/op%2F%7Bid%7D"
+check_body "get-at into @shared -> <none>"  "<none>" -X POST --data-binary 'getat @shared/op secret' "$B/v1/op/1:probe"
+# Review H-sec1: a shared-scoped property may not be written via the data plane,
+# but a VERB may write it (object::set) and it is visible across instances.
+check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action"
+check_code "declare shared prop glob -> 204" 204 -X PUT -H "$JA" -d '[{"name":"glob","scope":"shared"}]' "$B/v1/sh/{id}:probe/props"
+check_code "data-plane PUT shared prop -> 403" 403 -gX PUT -H "$JA" -d '{"glob":"x"}' "$B/v1/sh/1"
+check_body "verb writes shared glob -> ok"   "ok" -gX POST --data-binary 'set glob G' "$B/v1/sh/1:probe"
+check_body "shared visible on other instance" "G" -gX POST --data-binary 'get glob' "$B/v1/sh/2:probe"
+# Review: data-plane GET applies per-property read ACL (greeting public, secret hidden).
+check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1"
+# Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
+python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big.json"
+check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big.json" "$B/v1/things/big"
+# Review H4: object capability is deny-by-default — `?object=deny` withholds it.
+check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny"
+check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
+# Review M-sec1: a property name declared by one verb cannot be re-declared by a
+# different verb on the same object (deterministic ACL resolution).
+check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action"
+check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action"
+check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:a/props"
+check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:b/props"
+# Review M-sec2: reserved $-prefixed property names are not client-writable.
+check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$owner":"me"}' "$B/v1/things/1"
+# compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
+check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:a&kind=action&calls=dlk:b"
+check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:b&kind=action"
+check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
+check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
+check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
+
+say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
+if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then
+  check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/architecture:renderHTML"
+  check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/architecture:renderHTML"
+  # Review H-sec2: hardening headers + URL-scheme sanitization on rendered HTML.
+  check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/architecture:renderHTML"
+  check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/architecture:renderHTML"
+  check_code "seed XSS doc -> 204"             204 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
+  check_body "dangerous URL schemes neutralized to #" 'href="#"' -X GET "$B/v1/docs/xss:renderHTML"
+  check_body "no live javascript: scheme in output" 'src="#"' -X GET "$B/v1/docs/xss:renderHTML"
+else
+  echo "  (skip) docs not seeded — render-html wasm or docs/ unavailable"
 fi
 
 say "Discovery & OPTIONS"

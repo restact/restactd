@@ -1,0 +1,57 @@
+package rest-act:plugin@0.1.0;
+
+// REST/ACT object-data access capability (ADR-0023).
+//
+// A verb reads and writes the declared data properties of the object it is
+// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
+// of the "world"/object-graph capability tier (concepts.md §6, ADR-0009),
+// previously reserved (spec/registries/capability-interfaces.md) and now
+// specified.
+//
+// Added as a NEW, separately-gated interface in the SAME package: the frozen
+// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
+// in world.wit are unchanged, so already-compiled components keep linking (their
+// imports are untouched). Deny-by-default falls out for free: only a verb whose
+// world IMPORTS `object` can reach it, exactly as for `compose`.
+
+/// Object-graph data access: read/write the bound object's declared data
+/// properties. The host enforces per-property scope (`instance`/`shared`),
+/// write-once (`final`), and read/write ACLs (ADR-0020) against the
+/// runs-as-caller principal — a verb can never read or write what the caller
+/// could not.
+interface object {
+    use types.{invocation-error};
+
+    /// Read a declared data property of the bound object `this`. Returns none
+    /// when the property is absent OR the caller is not permitted to read it
+    /// (a read-denied property is indistinguishable from an absent one). Values
+    /// are UTF-8 strings (the property/JSON model; binary may come later).
+    get: func(name: string) -> option<string>;
+
+    /// Write a declared data property of `this`. Returns an error on a write-ACL
+    /// denial (`forbidden`) or a `final` (write-once) property that is already
+    /// set (`property-final`). The host persists the write only if the whole
+    /// invocation succeeds.
+    set: func(name: string, value: string) -> result<_, invocation-error>;
+
+    /// Read a declared data property of ANOTHER object by path (an ancestor on
+    /// the inheritance chain, or any other object), ACL-gated against the
+    /// runs-as-caller principal. Returns none if absent or read-denied — a verb
+    /// can never read what the caller could not. Read-only: arbitrary-path
+    /// writes (`set-at`) are deferred (the confused-deputy case; ADR-0023).
+    get-at: func(path: string, name: string) -> option<string>;
+}
+
+/// The minimal `plugin` world plus object-data access. A leaf verb that acts on
+/// its object's data (no composition).
+world plugin-object {
+    include plugin;
+    import object;
+}
+
+/// Object-data access plus the gated `compose` capability — a verb that both
+/// acts on data and invokes other verbs.
+world plugin-object-compose {
+    include plugin-compose;
+    import object;
+}

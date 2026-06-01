@@ -153,8 +153,20 @@ authority*. Capabilities are **layered interfaces** an implementation grants per
 
 - **minimal** — `log` only (most business verbs).
 - **world** — the object-graph API for environment-grade use: read/write `this`'s data, read up
-  the parent chain, list children, and `invoke` sibling/child/parent verbs.
+  the parent chain, list children, and `invoke` sibling/child/parent verbs. The first slice of this
+  tier is **specified and implemented** as the gated `object` interface **[ADR-0023]** — a verb
+  reads (`get`) and writes (`set`) the bound object's declared data properties, and reads another
+  object's by path (`get-at`, up the parent chain or any ACL-permitted path), ACL- and scope-aware
+  (`instance`/`shared`, `final`; ADR-0020), evaluated against the runs-as-caller principal.
+  Arbitrary-path writes (`set-at`) and listing children are the next increments. `invoke` is the
+  separate `compose` interface (§8).
 - **domain-specific** — additional host interfaces (key-value, allow-listed egress, …).
+
+This is what makes a verb more than a pure input→output function: a verb **acts on server-side
+data** — its own object, and (as the tier grows) its ancestors and other ACL-permitted paths —
+which is the foundation for environment-grade, LambdaMOO-style worlds. Data access is *gated* and
+*attenuated* exactly like composition: only a verb whose WIT world imports `object` can reach it,
+and never beyond what the caller and the property's ACL allow.
 
 A verb that doesn't import an interface provably cannot reach it. Reference runtime: **Wasmtime**
 (Cranelift). Resource control: **epoch interruption** (wall-clock) + optional **fuel**

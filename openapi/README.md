@@ -30,7 +30,9 @@ python3 openapi/scripts/validate.py        # requires pyyaml + jsonschema
   (`application` | `accessor` | `lifecycle-hook`), `kind` (`function` | `action`), `binding`
   (`entity` | `collection` | `unbound`), `idempotent`, `async`
   (`unsupported` | `optional` | `required`), `capabilities`, `callGraph`, `consistency`,
-  `requiresFeatures`, `properties`, `sourceMediaType`.
+  `requiresFeatures`, `properties`, `sourceMediaType`, `produces` (output media type the invocation
+  response carries, e.g. `text/html`; ADR-0023). A verb that reads/writes object data declares the
+  `rest-act:plugin/object` interface in `capabilities.interfaces` and targets a `plugin-object*` world.
 - **`components.x-restact-verbs`** — a map of reusable verb definitions referenced from operations.
 
 The extension also defines reusable response schemas: `asyncAccepted` (the `202` body —

@@ -24,6 +24,7 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -137,6 +138,13 @@ POST /v1/support:triage    "my refund never arrived"
           <h3>Metered &amp; auditable</h3>
           <p>Every tool runs under a hard budget (<code class="inline">429</code>/<code class="inline">507</code>
             on excess), per-tenant quotas apply, and code is content-addressed, auditable by hash.</p>
+        </div>
+        <div class="card">
+          <h3>Reads your data, ACL-gated</h3>
+          <p>Through the gated <code class="inline">object</code> capability a tool reads and writes the
+            object it runs on, and reads others by path (<code class="inline">get-at</code>), every
+            access checked against the caller's per-property ACL. A read it isn't permitted reads as
+            absent. <a href="/spec/decisions/0023-object-data-capability.md">ADR-0023</a>.</p>
         </div>
       </div>
     </div>

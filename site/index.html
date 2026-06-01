@@ -24,6 +24,8 @@
         <a href="/use-cases.html">use cases</a>
         <a href="/history.html">history</a>
         <a href="/demos.html">demos</a>
+        <a href="/docs.html">docs</a>
+        <a href="/reference.html">reference</a>
         <a href="/playground.html">playground →</a>
       </div>
     </div>
@@ -101,6 +103,13 @@
           <p>A verb executes with the caller's own authority and a per-verb policy: it can do
             nothing the caller couldn't, and nothing it didn't declare.</p>
         </div>
+        <div class="card">
+          <h3>Acts on data</h3>
+          <p>With the gated <code class="inline">object</code> capability a verb reads and writes its
+            object's data, <code class="inline">get</code>/<code class="inline">set</code> on itself
+            and <code class="inline">get-at</code> up the tree, ACL- and scope-aware. That's what
+            makes it more than a function. <a href="docs.html">See it rendering these docs →</a></p>
+        </div>
       </div>
     </div>
   </section>
@@ -118,6 +127,12 @@ cargo run -p restact-host
 <span class="p">http://localhost:8080/</span></pre>
       <div class="cta" style="margin-top:18px;"><a class="btn primary" href="playground.html">Open the playground →</a>
         <a class="btn ghost" href="why.html">Why REST/ACT?</a></div>
+      <p class="section-lede" style="margin-top:26px;">Or see the protocol dogfood itself: this
+        project's documentation is stored as object data and rendered to HTML on request by a
+        sandboxed verb (<code class="inline">docs/architecture:renderHTML</code>) that reads each
+        object's <code class="inline">document</code> property. The docs about REST/ACT are served
+        <em>by</em> REST/ACT.</p>
+      <div class="cta" style="margin-top:14px;"><a class="btn primary" href="docs.html">Read the live docs →</a></div>
     </div>
   </section>
 

@@ -48,15 +48,17 @@ use crate::sync::LockExt;
 #[derive(Clone, Copy, Debug)]
 pub struct CapSet {
     pub compose: bool,
+    /// Object-graph data access (the `object` interface; ADR-0023).
+    pub data: bool,
 }
 
 impl CapSet {
     /// The full host grant (the ceiling for a request root).
     pub fn all() -> Self {
-        Self { compose: true }
+        Self { compose: true, data: true }
     }
     pub fn intersect(self, other: CapSet) -> Self {
-        Self { compose: self.compose && other.compose }
+        Self { compose: self.compose && other.compose, data: self.data && other.data }
     }
 }
 
@@ -65,13 +67,33 @@ fn declares_compose(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/compose"))
 }
 
-// Host-side bindings for the `plugin-compose` world (host/.. -> ../wit). The
-// reference host supports composition, so it binds the superset world (host +
-// compose). It can still instantiate bare-`plugin` verbs: Wasmtime only wires
-// the imports a component actually declares, so a verb that does not import
-// `compose` simply never has it linked — deny-by-default falls out for free.
+/// Does this import set declare the (gated) object-data capability (ADR-0023)?
+fn declares_data(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
+}
+
+/// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
+/// data plane can hold so an (anonymous) caller can't fill the store unbounded.
+const MAX_OBJECT_KEYS: usize = 1024;
+const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
+
+/// Is `path` a client-addressable object path? Rejects the empty path, any path
+/// in the reserved `@`-namespace (the internal `@shared/<def>` storage keys), and
+/// any path with an empty segment. This is the confinement boundary for the data
+/// plane and `object.get-at`: a client/verb must never name an internal storage
+/// key directly and thereby bypass the declaring property's ACL (review C1/C2).
+pub fn is_addressable_object_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('@')
+        && !path.split('/').any(|seg| seg.is_empty())
+}
+// The host binds the SUPERSET world (host + compose + object), so it can
+// instantiate verbs built against any of `plugin`, `plugin-compose`,
+// `plugin-object`, or `plugin-object-compose`: Wasmtime only wires the imports a
+// component actually declares, so a verb that imports neither `compose` nor
+// `object` simply never has them linked — deny-by-default falls out for free.
 wasmtime::component::bindgen!({
-    world: "plugin-compose",
+    world: "plugin-object-compose",
     path: "../wit",
 });
 
@@ -80,7 +102,7 @@ wasmtime::component::bindgen!({
 use rest_act::plugin::types::LogLevel;
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
-type VerbPre = Arc<PluginComposePre<HostState>>;
+type VerbPre = Arc<PluginObjectComposePre<HostState>>;
 
 /// A freshly compiled verb artifact. Internal to the deploy/validation path; the
 /// registry stores only the [`VerbForm`] and the runnable artifact is compiled
@@ -150,7 +172,7 @@ impl ExecCtx {
             .linker
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let pre = Arc::new(PluginComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
+        let pre = Arc::new(PluginObjectComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
         cache.insert(dv.sha256.clone(), pre.clone());
         Ok(pre)
     }
@@ -221,6 +243,9 @@ pub enum DeployError {
     DisallowedImport(String),
     /// The durable store could not persist the module or record.
     Io(String),
+    /// A property declaration conflicts with another verb's on the same object
+    /// (ADR-0023 / review M-sec1) → 409.
+    Conflict(String),
 }
 
 impl std::fmt::Display for DeployError {
@@ -229,6 +254,7 @@ impl std::fmt::Display for DeployError {
             DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
             DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
             DeployError::Io(m) => write!(f, "store error: {m}"),
+            DeployError::Conflict(m) => write!(f, "conflict: {m}"),
         }
     }
 }
@@ -239,6 +265,29 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+}
+
+/// Inputs to [`deploy`](WasmtimeExecutor::deploy), bundled into one struct so the
+/// `Executor` seam stays stable as new deploy-time knobs are added (capability
+/// grants, output media type, …) — a positional-arg signature would otherwise
+/// grow without bound across the trait, both backends, and every call site.
+#[derive(Clone)]
+pub struct DeployOptions {
+    pub kind: VerbKind,
+    pub limits: Limits,
+    pub allowed_calls: HashSet<String>,
+    /// Source language the code was authored in (MIME; ADR-0010).
+    pub source_media_type: String,
+    pub policy: Policy,
+    /// Grant the (gated) compose capability if the component declares it (a
+    /// grant can only WITHHOLD a declared capability, never add one).
+    pub grant_compose: bool,
+    /// Grant the (gated) object-data capability if the component declares it
+    /// (ADR-0023). Same rule: a grant only ever withholds, never adds.
+    pub grant_data: bool,
+    /// Output media type the verb's invocation response carries (e.g.
+    /// `text/html`). `None` → the default `application/octet-stream`.
+    pub produces: Option<String>,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
@@ -361,6 +410,8 @@ pub enum InvokeError {
     PropertyFinal(String),
     /// The caller's per-tenant quota is exhausted → 429.
     Quota,
+    /// An object-data write exceeds a per-object size/key cap → 413 (ADR-0023).
+    TooLarge(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
     /// status + restact_code + detail the worker already computed).
     Remote { status: u16, code: String, detail: String },
@@ -391,6 +442,71 @@ struct HostState {
     effective: CapSet,
     /// Sub-invocations this instance has started.
     fan_out: u32,
+    /// Object-data working state (ADR-0023), present only when this verb is
+    /// granted the `object` capability. The snapshot is loaded once before the
+    /// guest runs; writes are buffered and merged back on success — no store
+    /// lock is held across `call_invoke` or a nested compose, so a
+    /// composition-capable data verb cannot deadlock against its own tree.
+    data: Option<ObjData>,
+}
+
+/// Loaded object-data state for one component invocation (ADR-0023).
+struct ObjData {
+    /// The concrete bound object (`this`) — the instance-attr storage key.
+    object_path: String,
+    /// The resolution-definition object — the `@shared/<def>` storage key.
+    def_path: String,
+    /// The verb's policy owner, for the `owner` subject matcher.
+    owner: String,
+    /// Declared data properties on this object, by name (ADR-0020).
+    props: HashMap<String, PropertyDef>,
+    /// `instance`-scoped snapshot, overlaid with this invocation's writes.
+    instance_attrs: BTreeMap<String, String>,
+    /// `shared`-scoped snapshot, overlaid with this invocation's writes.
+    shared_attrs: BTreeMap<String, String>,
+    /// Names written this invocation (per scope), merged back on success.
+    wrote_instance: HashSet<String>,
+    wrote_shared: HashSet<String>,
+}
+
+/// Persist an object-data verb's buffered writes (called only on a successful
+/// invocation). Each storage key is locked *briefly* — reload, apply just the
+/// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
+/// object is not clobbered), write back. Locks are never held across guest
+/// execution or a nested invocation, so this cannot deadlock. Consistency is
+/// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
+fn persist_object_data(ctx: &ExecCtx, d: &ObjData) {
+    // Merge one scope's written keys onto a FRESH reload, under a brief lock.
+    // A reload I/O error must NOT default to an empty map — that would make the
+    // write-back erase every other key on the object (review M-int1). Bail and
+    // log instead; a `put_attrs` failure after a successful invocation is logged
+    // (stderr; worker-stdout is sacred) rather than silently dropped.
+    let merge = |key: &str, written: &HashSet<String>, src: &BTreeMap<String, String>| {
+        let _g = ctx.lock_for(key);
+        let _held = _g.lock_safe();
+        let mut fresh = match ctx.store.get_attrs(key) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("warning: object-data persist skipped for '{key}' (reload failed: {e})");
+                return;
+            }
+        };
+        for name in written {
+            if let Some(v) = src.get(name) {
+                fresh.insert(name.clone(), v.clone());
+            }
+        }
+        if let Err(e) = ctx.store.put_attrs(key, &fresh) {
+            eprintln!("warning: object-data persist failed for '{key}': {e}");
+        }
+    };
+    if !d.wrote_instance.is_empty() {
+        merge(&d.object_path, &d.wrote_instance, &d.instance_attrs);
+    }
+    if !d.wrote_shared.is_empty() {
+        let key = format!("@shared/{}", d.def_path);
+        merge(&key, &d.wrote_shared, &d.shared_attrs);
+    }
 }
 
 impl WasiView for HostState {
@@ -473,6 +589,87 @@ impl rest_act::plugin::compose::Host for HostState {
     }
 }
 
+// object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
+// The interface is only linked for verbs whose world imports `object`, and is
+// additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
+// `compose`. Reads/writes operate on the bound object `this`; the per-property
+// scope (`instance`/`shared`), `final`, and read/write ACLs are enforced by the
+// shared `prop_read`/`prop_write_check` decision logic against the runs-as-caller
+// principal.
+impl rest_act::plugin::object::Host for HostState {
+    fn get(&mut self, name: String) -> Option<String> {
+        // Attenuation: only reachable if `object` is in the effective set.
+        if !self.effective.data {
+            return None;
+        }
+        let principal = &self.principal;
+        let d = self.data.as_ref()?;
+        prop_read(&d.props, principal, &d.owner, &d.instance_attrs, &d.shared_attrs, &name)
+    }
+
+    fn set(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        let principal = &self.principal;
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        match prop_write_check(&d.props, principal, &d.owner, &d.instance_attrs, &d.shared_attrs, &name)
+        {
+            Ok(true) => {
+                d.shared_attrs.insert(name.clone(), value);
+                d.wrote_shared.insert(name);
+                Ok(())
+            }
+            Ok(false) => {
+                d.instance_attrs.insert(name.clone(), value);
+                d.wrote_instance.insert(name);
+                Ok(())
+            }
+            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
+            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+        }
+    }
+
+    fn get_at(&mut self, path: String, name: String) -> Option<String> {
+        // Attenuation + deny-by-default, same as get/set.
+        if !self.effective.data {
+            return None;
+        }
+        // A verb may not name an internal storage key (e.g. `@shared/<def>`)
+        // directly and read it ACL-free — that would bypass the declaring
+        // property's read ACL (review C1/C2). Shared properties are reachable
+        // only by their declared name on an addressable object (handled below).
+        if !is_addressable_object_path(&path) || is_reserved_property(&name) {
+            return None;
+        }
+        let principal = &self.principal;
+        // Resolve the property's declaration at the TARGET path (which may be an
+        // ancestor or any other object), apply its read ACL against the
+        // runs-as-caller principal, and read the value from the right scope.
+        match self.ctx.registry.resolve_property(&path, &name) {
+            Some((p, owner, def_path)) => {
+                if !p.acl.allows_read(principal, &owner) {
+                    return None;
+                }
+                let key = if p.scope == PropScope::Shared {
+                    format!("@shared/{def_path}")
+                } else {
+                    path
+                };
+                self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned()
+            }
+            // Undeclared → instance-scoped, public-read (same default as `get`).
+            None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),
+        }
+    }
+}
+
 fn ie(code: &str, message: String) -> InvocationError {
     InvocationError { code: code.to_string(), message }
 }
@@ -495,6 +692,7 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
         InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
+        InvokeError::TooLarge(m) => ie("object-too-large", m),
         // A worker only runs a single request tree in its own process; a remote
         // error never appears on an in-process sub-invocation, but the match
         // must be exhaustive.
@@ -526,7 +724,7 @@ fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-    PluginCompose::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
+    PluginObjectCompose::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
     Ok(linker)
 }
 
@@ -547,6 +745,87 @@ enum Deny {
     Forbidden(String),
     /// A write to an already-set `final` (write-once) property → 409.
     PropertyFinal(String),
+}
+
+// ---- Shared property-access decision logic (ADR-0020 / ADR-0023) -----------
+// Pure functions over the loaded attribute maps, used by BOTH the core-module
+// `attr_*` ABI (CoreState) and the component `object` interface (HostState), so
+// scope/ACL/`final` semantics are defined once. The I/O lifecycle (load, lock,
+// persist) is NOT shared — each execution path owns its own (the core path
+// holds a lock across the whole invocation; the composition-capable component
+// path must not, to avoid deadlock — see ObjData / persist_object_data).
+
+/// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).
+/// The host manages them; they are never readable or writable by a guest verb or
+/// a data-plane client, and never appear in an object's representation.
+pub fn is_reserved_property(name: &str) -> bool {
+    name.starts_with('$')
+}
+
+/// The value of property `name` honoring its scope and read ACL, or `None` if
+/// absent or read-denied. Undeclared properties default to instance-scoped,
+/// public-read (backward compatible). Reserved (`$`-prefixed) names read as None.
+fn prop_read(
+    props: &HashMap<String, PropertyDef>,
+    principal: &Principal,
+    owner: &str,
+    instance: &BTreeMap<String, String>,
+    shared: &BTreeMap<String, String>,
+    name: &str,
+) -> Option<String> {
+    if is_reserved_property(name) {
+        return None;
+    }
+    match props.get(name) {
+        Some(p) => {
+            if !p.acl.allows_read(principal, owner) {
+                return None;
+            }
+            let map = if p.scope == PropScope::Shared { shared } else { instance };
+            map.get(name).cloned()
+        }
+        None => instance.get(name).cloned(),
+    }
+}
+
+/// Decide whether a write to property `name` is permitted. On success returns
+/// whether the property is `shared`-scoped (so the caller routes the value to
+/// the right map); on refusal returns the `Deny`. Undeclared properties default
+/// to instance-scoped, mutable, write-allowed.
+fn prop_write_check(
+    props: &HashMap<String, PropertyDef>,
+    principal: &Principal,
+    owner: &str,
+    instance: &BTreeMap<String, String>,
+    shared: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<bool, Deny> {
+    if is_reserved_property(name) {
+        return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
+    }
+    match props.get(name) {
+        Some(p) => {
+            if !p.acl.allows_write(principal, owner) {
+                return Err(Deny::Forbidden(format!(
+                    "'{}' may not write property '{name}'",
+                    principal.label()
+                )));
+            }
+            let is_shared = p.scope == PropScope::Shared;
+            let present = if is_shared {
+                shared.contains_key(name)
+            } else {
+                instance.contains_key(name)
+            };
+            if p.final_ && present {
+                return Err(Deny::PropertyFinal(format!(
+                    "property '{name}' is final (write-once) and already set"
+                )));
+            }
+            Ok(is_shared)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Per-`Store` state for a core-module invocation.
@@ -581,60 +860,36 @@ impl CoreState {
     /// Read an attribute, honoring its scope and read ACL. `None` if absent or
     /// read-denied. Undeclared properties default to instance-scoped, public.
     fn get_attr(&self, name: &str) -> Option<String> {
-        match self.props.get(name) {
-            Some(p) => {
-                if !p.acl.allows_read(&self.principal, &self.owner) {
-                    return None;
-                }
-                let map = if p.scope == PropScope::Shared {
-                    &self.shared_attrs
-                } else {
-                    &self.instance_attrs
-                };
-                map.get(name).cloned()
-            }
-            None => self.instance_attrs.get(name).cloned(),
-        }
+        prop_read(
+            &self.props,
+            &self.principal,
+            &self.owner,
+            &self.instance_attrs,
+            &self.shared_attrs,
+            name,
+        )
     }
 
     /// Write an attribute, honoring scope + write ACL + `final`. On refusal it
     /// records `deny` and does not mutate (the invocation aborts on return).
     fn set_attr(&mut self, name: String, value: String) {
-        match self.props.get(&name).cloned() {
-            Some(p) => {
-                if !p.acl.allows_write(&self.principal, &self.owner) {
-                    self.deny = Some(Deny::Forbidden(format!(
-                        "'{}' may not write property '{name}'",
-                        self.principal.label()
-                    )));
-                    return;
-                }
-                let shared = p.scope == PropScope::Shared;
-                let present = if shared {
-                    self.shared_attrs.contains_key(&name)
-                } else {
-                    self.instance_attrs.contains_key(&name)
-                };
-                if p.final_ && present {
-                    self.deny = Some(Deny::PropertyFinal(format!(
-                        "property '{name}' is final (write-once) and already set"
-                    )));
-                    return;
-                }
-                if shared {
-                    self.shared_attrs.insert(name, value);
-                    self.shared_dirty = true;
-                } else {
-                    self.instance_attrs.insert(name, value);
-                    self.instance_dirty = true;
-                }
+        match prop_write_check(
+            &self.props,
+            &self.principal,
+            &self.owner,
+            &self.instance_attrs,
+            &self.shared_attrs,
+            &name,
+        ) {
+            Ok(true) => {
+                self.shared_attrs.insert(name, value);
+                self.shared_dirty = true;
             }
-            None => {
-                // Undeclared property: instance-scoped, mutable, write allowed
-                // (backward-compatible default).
+            Ok(false) => {
                 self.instance_attrs.insert(name, value);
                 self.instance_dirty = true;
             }
+            Err(d) => self.deny = Some(d),
         }
     }
 }
@@ -917,7 +1172,8 @@ fn invoke_core(
     // Effective authority = caller's effective set ∩ this verb's GRANTED
     // capabilities (E-3). Flows down the tree; a descendant never exceeds an
     // ancestor.
-    let effective = caller_caps.intersect(CapSet { compose: dv.granted_compose });
+    let effective =
+        caller_caps.intersect(CapSet { compose: dv.granted_compose, data: dv.granted_data });
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
@@ -961,6 +1217,49 @@ fn invoke_core(
         VerbForm::Component => match ctx.verb_pre(&dv) {
             Err(e) => (Err(e), 0),
             Ok(pre) => {
+                // Load the object-data snapshot ONLY for a verb granted `object`
+                // (ADR-0023). Lock both keys briefly to read a consistent
+                // snapshot, then release — no lock is held across the guest run
+                // or a nested compose (deadlock-safe).
+                let data = if effective.data {
+                    let instance_key = object_path.to_string();
+                    // Only touch the `@shared/<def>` key when this verb actually
+                    // declares a shared property — otherwise the second read +
+                    // parse is pure waste (review M-perf2; e.g. render-html).
+                    let needs_shared =
+                        dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+                    let shared_key = format!("@shared/{def_path}");
+                    let mut keys = vec![instance_key.clone()];
+                    if needs_shared && shared_key != instance_key {
+                        keys.push(shared_key.clone());
+                    }
+                    keys.sort();
+                    let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
+                    let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
+                    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+                    let shared_attrs = if needs_shared {
+                        ctx.store.get_attrs(&shared_key).unwrap_or_default()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    drop(guards);
+                    Some(ObjData {
+                        object_path: instance_key,
+                        def_path: def_path.clone(),
+                        owner: dv.policy.owner.clone(),
+                        props: dv
+                            .data_properties
+                            .iter()
+                            .map(|p| (p.name.clone(), p.clone()))
+                            .collect(),
+                        instance_attrs,
+                        shared_attrs,
+                        wrote_instance: HashSet::new(),
+                        wrote_shared: HashSet::new(),
+                    })
+                } else {
+                    None
+                };
                 let state = HostState {
                     wasi: WasiCtxBuilder::new().build(),
                     table: ResourceTable::new(),
@@ -974,6 +1273,7 @@ fn invoke_core(
                     principal: principal.clone(),
                     effective,
                     fan_out: 0,
+                    data,
                 };
                 let mut store = Store::new(&ctx.engine, state);
                 store.limiter(|s| s);
@@ -990,6 +1290,12 @@ fn invoke_core(
                             Err(e) => Err(classify_trap(&store, e)),
                         }
                     })();
+                    // Persist buffered object-data writes only on success.
+                    if r.is_ok() {
+                        if let Some(d) = store.data().data.as_ref() {
+                            persist_object_data(ctx, d);
+                        }
+                    }
                     let consumed = sub_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
                     (r, consumed)
                 }
@@ -1150,6 +1456,7 @@ impl WasmtimeExecutor {
             write: Visibility::from_str(&rec.write),
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
+        let granted_data = rec.granted_data && declares_data(&imports);
         let data_properties: Vec<PropertyDef> =
             rec.data_properties.iter().map(|p| p.to_def()).collect();
         let (object_path, verb) = split_route(&rec.route);
@@ -1165,7 +1472,9 @@ impl WasmtimeExecutor {
                 allowed_calls,
                 policy,
                 granted_compose,
+                granted_data,
                 source_media_type: rec.source_media_type.clone(),
+                produces: rec.produces.clone(),
                 data_properties,
             },
         );
@@ -1240,12 +1549,16 @@ impl WasmtimeExecutor {
         Some(self.deploy(
             route,
             wasm,
-            dv.kind,
-            dv.limits,
-            dv.allowed_calls.clone(),
-            &dv.source_media_type,
-            dv.policy.clone(),
-            dv.granted_compose,
+            DeployOptions {
+                kind: dv.kind,
+                limits: dv.limits,
+                allowed_calls: dv.allowed_calls.clone(),
+                source_media_type: dv.source_media_type.clone(),
+                policy: dv.policy.clone(),
+                grant_compose: dv.granted_compose,
+                grant_data: dv.granted_data,
+                produces: dv.produces.clone(),
+            },
         ))
     }
 
@@ -1266,12 +1579,16 @@ impl WasmtimeExecutor {
             self.deploy(
                 route,
                 &bytes,
-                dv.kind,
-                dv.limits,
-                dv.allowed_calls.clone(),
-                &dv.source_media_type,
-                policy,
-                dv.granted_compose,
+                DeployOptions {
+                    kind: dv.kind,
+                    limits: dv.limits,
+                    allowed_calls: dv.allowed_calls.clone(),
+                    source_media_type: dv.source_media_type.clone(),
+                    policy,
+                    grant_compose: dv.granted_compose,
+                    grant_data: dv.granted_data,
+                    produces: dv.produces.clone(),
+                },
             )
             .map(|_| ()),
         )
@@ -1288,21 +1605,168 @@ impl WasmtimeExecutor {
         removed
     }
 
+    // ---- Object data plane (the noun; ADR-0023) ----------------------------
+
+    /// Read the instance-scoped data of a bare object as a name→value map,
+    /// filtered to the properties `principal` may read (per-property ACL; an
+    /// undeclared property defaults to public-read). `None` if the object has no
+    /// stored data, or its path is not client-addressable. `shared`-scoped
+    /// declared properties live under a separate `@shared/<def>` key and are NOT
+    /// part of a concrete object's representation, so they are excluded here.
+    pub fn object_get(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<BTreeMap<String, String>> {
+        // Reserved internal keys (e.g. `@shared/<def>`) are not addressable
+        // objects; reading one directly would bypass the declaring property's
+        // ACL (ADR-0023 / review C1+C2).
+        if !is_addressable_object_path(object_path) {
+            return None;
+        }
+        let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+        if attrs.is_empty() {
+            return None;
+        }
+        let readable: BTreeMap<String, String> = attrs
+            .into_iter()
+            // Reserved system fields (e.g. `$owner`) are never part of the
+            // representation (concepts §13 / ADR-0023).
+            .filter(|(name, _)| !is_reserved_property(name))
+            .filter(|(name, _)| match self.ctx.registry.resolve_property(object_path, name) {
+                // Read-permitted, and not a shared property (those aren't part of
+                // this concrete object's representation).
+                Some((p, owner, _def)) => {
+                    p.scope != PropScope::Shared && p.acl.allows_read(principal, &owner)
+                }
+                None => true, // undeclared → instance-scoped, public read
+            })
+            .collect();
+        Some(readable)
+    }
+
+    /// Merge `incoming` into a bare object's instance-scoped data, honoring each
+    /// property's write ACL, `final`, and scope, plus per-object size caps and
+    /// the caller's quota. Held under the object's per-key lock so the
+    /// read-modify-write is atomic.
+    pub fn object_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+    ) -> std::result::Result<(), InvokeError> {
+        // Reserved internal keys are not writable through the data plane
+        // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
+        // shared state, bypassing the declaring property's ACL/`final`).
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        // NOTE: per-tenant quota metering for client data-plane writes is applied
+        // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
+        // (`bootstrap_docs`) calls this method directly and must not consume a
+        // tenant's quota (review H-sec3 + the bootstrap-quota regression).
+        let lock = self.ctx.lock_for(object_path);
+        let _held = lock.lock_safe();
+        // A reload error must NOT default to empty — the write-back below would
+        // then erase every other key on the object (review H1 / M-int1). Fail.
+        let mut fresh = match self.ctx.store.get_attrs(object_path) {
+            Ok(m) => m,
+            Err(e) => return Err(InvokeError::Trap(format!("object reload failed: {e}"))),
+        };
+        // Object-level ownership (review M-sec2): the first writer owns the object
+        // (`$owner`, a host-managed reserved field). An *undeclared* property may
+        // be written only by the owner — so undeclared object data is no longer
+        // world-writable once owned. (Under the anonymous-open default every
+        // principal is `anonymous`, so this is transparent; it bites under auth.)
+        // A *declared* property follows its own write ACL, which is authoritative.
+        let caller = principal.label();
+        let object_owner = fresh.get("$owner").cloned();
+        for (name, _) in incoming.iter() {
+            match self.ctx.registry.resolve_property(object_path, name) {
+                Some((p, owner, _def)) => {
+                    // `shared` state is single-valued on the definition object and
+                    // not part of a concrete object's representation; it must be
+                    // written through a verb's `object::set`, not the data plane
+                    // (review H-sec1 — otherwise it misroutes to the instance key).
+                    if p.scope == PropScope::Shared {
+                        return Err(InvokeError::Forbidden(format!(
+                            "property '{name}' is shared-scoped; write it through a verb"
+                        )));
+                    }
+                    if !p.acl.allows_write(principal, &owner) {
+                        return Err(InvokeError::Forbidden(format!(
+                            "'{caller}' may not write property '{name}'"
+                        )));
+                    }
+                    if p.final_ && fresh.contains_key(name) {
+                        return Err(InvokeError::PropertyFinal(format!(
+                            "property '{name}' is final (write-once) and already set"
+                        )));
+                    }
+                }
+                None => {
+                    if is_reserved_property(name) {
+                        return Err(InvokeError::Forbidden(format!(
+                            "'{name}' is a reserved system field"
+                        )));
+                    }
+                    if let Some(o) = &object_owner {
+                        if o != caller {
+                            return Err(InvokeError::Forbidden(format!(
+                                "object is owned by '{o}'; '{caller}' may not write '{name}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for (name, value) in incoming {
+            fresh.insert(name, value);
+        }
+        // Record the owner on first write (never overwritten; client `$` writes
+        // are rejected above, so this is the only writer of `$owner`).
+        fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string());
+        // Per-object caps: bound key count and total serialized size so a single
+        // object can't grow without limit (review H-sec3).
+        if fresh.len() > MAX_OBJECT_KEYS {
+            return Err(InvokeError::TooLarge(format!(
+                "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
+                fresh.len()
+            )));
+        }
+        let bytes: usize = fresh.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if bytes > MAX_OBJECT_BYTES {
+            return Err(InvokeError::TooLarge(format!(
+                "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
+            )));
+        }
+        self.ctx
+            .store
+            .put_attrs(object_path, &fresh)
+            .map_err(|e| InvokeError::Trap(e.to_string()))
+    }
+
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
     /// allow-list, persist (content-addressed blob + record), and index it.
-    #[allow(clippy::too_many_arguments)]
     pub fn deploy(
         &self,
         route: &str,
         wasm: &[u8],
-        kind: VerbKind,
-        limits: Limits,
-        allowed_calls: HashSet<String>,
-        source_media_type: &str,
-        policy: Policy,
-        grant_compose: bool,
+        opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
+        let DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type,
+            policy,
+            grant_compose,
+            grant_data,
+            produces,
+        } = opts;
         // Validate + introspect (component or core module).
         let (code, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list (form-appropriate).
@@ -1316,6 +1780,7 @@ impl WasmtimeExecutor {
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
+        let granted_data = declares_data(&imports) && grant_data;
 
         // Preserve any data-property declarations already set for THIS exact
         // route, so re-deploys via replace_code / set_policy don't wipe them
@@ -1346,6 +1811,8 @@ impl WasmtimeExecutor {
             execute: policy.execute.as_str().to_string(),
             write: policy.write.as_str().to_string(),
             granted_compose,
+            granted_data,
+            produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
         };
@@ -1358,7 +1825,7 @@ impl WasmtimeExecutor {
         let form = match code {
             VerbCode::Component(component) => {
                 if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-                    if let Ok(pre) = PluginComposePre::new(ip) {
+                    if let Ok(pre) = PluginObjectComposePre::new(ip) {
                         self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
                     }
                 }
@@ -1384,7 +1851,9 @@ impl WasmtimeExecutor {
                 allowed_calls,
                 policy,
                 granted_compose,
+                granted_data,
                 source_media_type: source_media_type.to_string(),
+                produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
             },
         );
@@ -1410,6 +1879,16 @@ impl WasmtimeExecutor {
     ) -> Option<std::result::Result<(), DeployError>> {
         let recs = self.store.deployments().ok()?;
         let mut rec = recs.into_iter().find(|r| r.route == route)?;
+        // Reject a property name already declared by a DIFFERENT verb on the same
+        // object — otherwise resolution (and the ACL it drives) would depend on
+        // registry order (review M-sec1).
+        let (op, v) = split_route(route);
+        let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
+        if let Some((name, other)) = self.ctx.registry.property_conflict(op, v, &names) {
+            return Some(Err(DeployError::Conflict(format!(
+                "property '{name}' is already declared by verb '{other}' on this object"
+            ))));
+        }
         rec.data_properties = props;
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
@@ -1430,6 +1909,14 @@ impl WasmtimeExecutor {
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
+    }
+
+    /// The resolved verb's declared output media type (`produces`; ADR-0023).
+    /// A cheap resolve (no descriptor clone), for the per-invocation response
+    /// content type — most verbs have none (review H-perf1).
+    pub fn resolve_produces(&self, route: &str) -> Option<String> {
+        let (object_path, verb) = split_route(route);
+        self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
     }
 
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,
@@ -1524,21 +2011,13 @@ fn run_tree(
 /// in-process implementation without touching the HTTP layer. Each method
 /// delegates to the inherent implementation above.
 impl Executor for WasmtimeExecutor {
-    #[allow(clippy::too_many_arguments)]
     fn deploy(
         &self,
         route: &str,
         wasm: &[u8],
-        kind: VerbKind,
-        limits: Limits,
-        allowed_calls: HashSet<String>,
-        source_media_type: &str,
-        policy: Policy,
-        grant_compose: bool,
+        opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        WasmtimeExecutor::deploy(
-            self, route, wasm, kind, limits, allowed_calls, source_media_type, policy, grant_compose,
-        )
+        WasmtimeExecutor::deploy(self, route, wasm, opts)
     }
     fn invoke(
         &self,
@@ -1554,6 +2033,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
+    }
+    fn resolve_produces(&self, route: &str) -> Option<String> {
+        WasmtimeExecutor::resolve_produces(self, route)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         WasmtimeExecutor::verb_policy(self, route)
@@ -1591,11 +2073,33 @@ impl Executor for WasmtimeExecutor {
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)
     }
+    fn object_get(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<BTreeMap<String, String>> {
+        WasmtimeExecutor::object_get(self, object_path, principal)
+    }
+    fn object_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+    ) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::object_put(self, object_path, principal, incoming)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> bool {
+        WasmtimeExecutor::quota_exceeded(self, tenant)
+    }
+    fn quota_debit(&self, tenant: &str, fuel: u64) {
+        WasmtimeExecutor::quota_debit(self, tenant, fuel)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{PropAcl, Subject};
 
     #[test]
     fn clamp_abi_len_bounds_host_allocation() {
@@ -1636,7 +2140,96 @@ mod tests {
     #[test]
     fn capset_intersection_narrows() {
         assert!(CapSet::all().compose);
-        assert!(!CapSet::all().intersect(CapSet { compose: false }).compose);
+        assert!(CapSet::all().data);
+        let denied = CapSet::all().intersect(CapSet { compose: false, data: false });
+        assert!(!denied.compose);
+        assert!(!denied.data);
         assert!(CapSet::all().intersect(CapSet::all()).compose);
+        assert!(CapSet::all().intersect(CapSet::all()).data);
+    }
+
+    #[test]
+    fn declares_data_detects_object_import() {
+        assert!(declares_data(&["rest-act:plugin/object@0.1.0".to_string()]));
+        assert!(!declares_data(&["rest-act:plugin/host@0.1.0".to_string()]));
+        assert!(!declares_data(&[]));
+    }
+
+    #[test]
+    fn addressable_object_path_rejects_reserved_and_malformed() {
+        // Addressable object nouns.
+        assert!(is_addressable_object_path("things/1"));
+        assert!(is_addressable_object_path("a/b/c"));
+        assert!(is_addressable_object_path("docs"));
+        // Reserved internal namespace + malformed paths (review C1/C2).
+        assert!(!is_addressable_object_path(""));
+        assert!(!is_addressable_object_path("@shared/vault"));
+        assert!(!is_addressable_object_path("@"));
+        assert!(!is_addressable_object_path("a//b"));
+        assert!(!is_addressable_object_path("a/"));
+        assert!(!is_addressable_object_path("/a"));
+    }
+
+    fn pdef(name: &str, scope: PropScope, final_: bool, read: Subject, write: Subject) -> PropertyDef {
+        PropertyDef {
+            name: name.to_string(),
+            scope,
+            final_,
+            ty: None,
+            default: None,
+            acl: PropAcl { read: vec![read], write: vec![write] },
+        }
+    }
+    fn pmap(p: PropertyDef) -> HashMap<String, PropertyDef> {
+        let mut m = HashMap::new();
+        m.insert(p.name.clone(), p);
+        m
+    }
+
+    #[test]
+    fn prop_read_honors_reserved_scope_and_acl() {
+        let mut instance = BTreeMap::new();
+        instance.insert("doc".to_string(), "hi".to_string());
+        instance.insert("$owner".to_string(), "alice".to_string());
+        let mut shared = BTreeMap::new();
+        shared.insert("count".to_string(), "5".to_string());
+        let anon = Principal::anonymous();
+        let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+        let empty: HashMap<String, PropertyDef> = HashMap::new();
+
+        // Undeclared instance property → public read.
+        assert_eq!(prop_read(&empty, &anon, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        // Reserved system field → never readable.
+        assert_eq!(prop_read(&empty, &alice, "alice", &instance, &shared, "$owner"), None);
+        // Declared shared, public-read → reads the shared map.
+        let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Owner));
+        assert_eq!(prop_read(&sp, &anon, "alice", &instance, &shared, "count").as_deref(), Some("5"));
+        // Declared read:owner → owner sees it, non-owner does not.
+        let op = pmap(pdef("doc", PropScope::Instance, false, Subject::Owner, Subject::Owner));
+        assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
+        assert_eq!(prop_read(&op, &anon, "alice", &instance, &shared, "doc"), None);
+    }
+
+    #[test]
+    fn prop_write_check_enforces_reserved_scope_acl_final() {
+        let instance: BTreeMap<String, String> = BTreeMap::new();
+        let mut shared: BTreeMap<String, String> = BTreeMap::new();
+        let anon = Principal::anonymous();
+        let empty: HashMap<String, PropertyDef> = HashMap::new();
+
+        // Undeclared → allowed, instance-scoped.
+        assert!(matches!(prop_write_check(&empty, &anon, "anonymous", &instance, &shared, "x"), Ok(false)));
+        // Reserved system field → forbidden.
+        assert!(matches!(prop_write_check(&empty, &anon, "anonymous", &instance, &shared, "$owner"), Err(Deny::Forbidden(_))));
+        // Declared shared, public-write → Ok(true) (routes to shared).
+        let sp = pmap(pdef("count", PropScope::Shared, false, Subject::Public, Subject::Public));
+        assert!(matches!(prop_write_check(&sp, &anon, "anonymous", &instance, &shared, "count"), Ok(true)));
+        // write:owner, caller is not the owner → forbidden.
+        let op = pmap(pdef("k", PropScope::Instance, false, Subject::Public, Subject::Owner));
+        assert!(matches!(prop_write_check(&op, &anon, "alice", &instance, &shared, "k"), Err(Deny::Forbidden(_))));
+        // final + already present → property-final.
+        let fp = pmap(pdef("once", PropScope::Shared, true, Subject::Public, Subject::Public));
+        shared.insert("once".to_string(), "set".to_string());
+        assert!(matches!(prop_write_check(&fp, &anon, "anonymous", &instance, &shared, "once"), Err(Deny::PropertyFinal(_))));
     }
 }

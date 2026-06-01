@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST/ACT · docs</title>
+  <meta name="description" content="The REST/ACT project documentation — rendered live by a sandboxed REST/ACT verb reading each object's stored markdown.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav>
+    <div class="wrap">
+      <a class="brand" href="/">REST<b>/</b>ACT</a>
+      <span class="spacer"></span>
+      <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu">
+      <label for="nav-toggle" class="nav-burger" aria-hidden="true"><span></span><span></span><span></span></label>
+      <div class="nav-links">
+        <a href="/why.html">why</a>
+        <a href="/concepts.html">concepts</a>
+        <a href="/use-cases.html">use cases</a>
+        <a href="/history.html">history</a>
+        <a href="/demos.html">demos</a>
+        <a href="/docs.html">docs</a>
+        <a href="/reference.html">reference</a>
+        <a href="/playground.html">playground →</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="wrap">
+      <div class="eyebrow reveal">Documentation</div>
+      <h1 class="reveal d1">Docs that run<br>on REST/ACT.</h1>
+      <p class="lede reveal d2">Each page below is stored as a REST/ACT object — its markdown lives
+        in the <code class="inline">document</code> property — and rendered to HTML on request by a
+        sandboxed <code class="inline">:renderHTML</code> verb that reads that property through the
+        gated <code class="inline">object</code> capability. The documentation about REST/ACT is
+        served <em>by</em> REST/ACT.</p>
+    </div>
+  </header>
+
+  <section>
+    <div class="wrap">
+      <div class="grid" id="docs-grid"></div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2><span class="num">01</span>How this page works</h2>
+      <p class="section-lede">No HTML was generated at build time. For each document the host stores
+        the markdown as object data, and a single verb registered on <code class="inline">docs</code>
+        renders any of them via the inheritance walk:</p>
+      <pre><span class="c"># the markdown lives as object data (the noun)</span>
+GET  /v1/docs/architecture              <span class="c"># {"document":"# Architecture…","title":"…"}</span>
+
+<span class="c"># one verb on `docs` renders every child (resolves up the path)</span>
+GET  /v1/docs/architecture:renderHTML   <span class="c"># text/html, rendered by a sandboxed verb</span>
+GET  /v1/docs/getting-started:renderHTML
+
+<span class="c"># the verb reads `this.document` through the gated object capability (ADR-0023)</span>
+<span class="c"># and never receives the markdown as input — it acts on the server-side data.</span></pre>
+      <p class="section-lede">The raw markdown is also browsable as the object's representation, and
+        the rendered page is a complete, self-contained HTML document produced entirely inside the
+        wasm sandbox (raw HTML in a document is escaped, never executed).</p>
+    </div>
+  </section>
+
+  <footer>
+    <div class="wrap">
+      <p>REST/ACT — a protocol for invoking sandboxed functionality over HTTP.
+        See the <a href="/reference.html">reference</a> and the
+        <a href="/playground.html">playground</a>.</p>
+    </div>
+  </footer>
+
+  <script>
+    // The documents seeded under /v1/docs/<name> (see scripts/seed-docs.sh and
+    // the host's bootstrap_docs). Each links to its live-rendered verb output.
+    const DOCS = [
+      ["getting-started", "Getting Started", "Install, run, and invoke your first verb."],
+      ["architecture",    "Architecture",    "Components, host internals, execution & capability model."],
+      ["authoring-verbs", "Authoring Verbs",  "Write a verb in Rust or AssemblyScript; composition & data."],
+      ["http-api",        "HTTP API",         "The wire surface: invocation, management, data plane, errors."],
+      ["configuration",   "Configuration",    "Every environment variable, the security posture, prod checklist."],
+      ["development",     "Development",      "Build, run, test; conventions; how to extend the host."],
+      ["README",          "Docs Index",       "The documentation overview and pointers."],
+    ];
+    const grid = document.getElementById("docs-grid");
+    grid.innerHTML = DOCS.map(([name, title, desc]) => `
+      <a class="card fn" href="/v1/docs/${name}:renderHTML">
+        <div class="card-head"><span class="tag fn">GET</span> <code>docs/${name}:renderHTML</code></div>
+        <h3>${title}</h3>
+        <p>${desc}</p>
+      </a>`).join("");
+  </script>
+</body>
+</html>

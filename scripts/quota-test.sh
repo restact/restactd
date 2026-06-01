@@ -44,6 +44,10 @@ code "call 4 -> 429 (quota)" 429 -X POST --data-binary 'echo d' "$B/v1/demo:run"
 body4="$(curl -gs -X POST --data-binary 'echo e' "$B/v1/demo:run")"
 case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact_code=quota" ;; *) bad "expected quota code, got: $body4" ;; esac
 
+# Data-plane writes are metered too (ADR-0023 / review H-sec3): once the call
+# cap is hit, PUT /v1/<obj> is refused, bounding an unauthenticated disk-fill.
+code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/v1/qobj/1"
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

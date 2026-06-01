@@ -8,7 +8,6 @@
 //! reach the host or another request's worker. Requires a durable data dir
 //! (`RESTACT_DATA_DIR`), since the worker reaches the verbs through the store.
 
-use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -22,7 +21,7 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::policy::Policy;
 use crate::registry::VerbInfo;
-use crate::wasm_exec::{DeployError, DeployInfo, InvokeError, Limits, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
 /// The request a parent sends a worker over stdin (small: the worker reaches the
 /// verb components through the shared store, not over IPC).
@@ -223,26 +222,22 @@ fn host_err(detail: String) -> InvokeError {
 
 impl Executor for ProcessExecutor {
     // State + management plane stay in the parent process.
-    #[allow(clippy::too_many_arguments)]
     fn deploy(
         &self,
         route: &str,
         wasm: &[u8],
-        kind: VerbKind,
-        limits: Limits,
-        allowed_calls: HashSet<String>,
-        source_media_type: &str,
-        policy: Policy,
-        grant_compose: bool,
+        opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError> {
-        self.inner
-            .deploy(route, wasm, kind, limits, allowed_calls, source_media_type, policy, grant_compose)
+        self.inner.deploy(route, wasm, opts)
     }
     fn descriptors(&self) -> Vec<VerbInfo> {
         self.inner.descriptors()
     }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
+    }
+    fn resolve_produces(&self, route: &str) -> Option<String> {
+        self.inner.resolve_produces(route)
     }
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
@@ -271,6 +266,29 @@ impl Executor for ProcessExecutor {
     }
     fn remove(&self, route: &str) -> bool {
         self.inner.remove(route)
+    }
+    // The object data plane is parent-side state (the registry + store live in
+    // the parent), so it delegates to `inner` rather than a worker.
+    fn object_get(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        self.inner.object_get(object_path, principal)
+    }
+    fn object_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), InvokeError> {
+        self.inner.object_put(object_path, principal, incoming)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> bool {
+        self.inner.quota_exceeded(tenant)
+    }
+    fn quota_debit(&self, tenant: &str, fuel: u64) {
+        self.inner.quota_debit(tenant, fuel)
     }
 
     // Execution is delegated to an isolated worker process.
