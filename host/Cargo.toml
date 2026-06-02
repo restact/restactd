@@ -36,4 +36,9 @@ hmac = "0.12"
 base64 = "0.22"
 
 [dev-dependencies]
-# Phase 1 adversarial exit-criteria tests land here.
+# In-crate HTTP integration tests drive the axum router via `tower`'s
+# `ServiceExt::oneshot` (the `util` feature), so handlers are exercised end to
+# end without binding a socket. `tempfile` backs the durable-store (FsStore)
+# tests with throwaway directories.
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

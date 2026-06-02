@@ -90,6 +90,20 @@ impl ProcessExecutor {
         Ok(Self { inner, data_dir, exe: std::env::current_exe()?, worker_timeout_ms })
     }
 
+    /// Point the worker-spawn at a specific executable. Test-only: a test cannot
+    /// use `current_exe()` (that is the libtest harness, which would re-run the
+    /// suite), so it redirects the spawn at the real built `restact-host` binary.
+    #[cfg(test)]
+    pub(crate) fn set_exe(&mut self, exe: PathBuf) {
+        self.exe = exe;
+    }
+
+    /// Override the worker kill deadline (test-only), so a timeout can be forced.
+    #[cfg(test)]
+    pub(crate) fn set_worker_timeout_ms(&mut self, ms: u64) {
+        self.worker_timeout_ms = ms;
+    }
+
     /// Spawn a worker, run the verb tree in it, and return `(result, fuel
     /// consumed)`. The worker is killed if it outlives `worker_timeout_ms`.
     fn run_in_worker(
@@ -335,5 +349,234 @@ impl Executor for ProcessExecutor {
         let (result, consumed_fuel) = self.run_in_worker(route, required, principal, input);
         self.inner.quota_debit(&label, consumed_fuel);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::FsStore;
+    use crate::wasm_exec::Limits;
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+
+    fn demo_bytes() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
+        std::fs::read(p).ok()
+    }
+
+    fn opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: true,
+            grant_data: true,
+            produces: Some("text/plain".to_string()),
+        }
+    }
+
+    #[test]
+    fn b64_round_trips_and_unb64_tolerates_garbage() {
+        assert_eq!(unb64(&b64(b"hello\x00\xff")), b"hello\x00\xff");
+        assert_eq!(unb64(""), Vec::<u8>::new());
+        // Invalid base64 decodes to empty rather than erroring (worker IPC).
+        assert_eq!(unb64("!!!not base64!!!"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn host_err_is_a_500_remote() {
+        match host_err("boom".to_string()) {
+            InvokeError::Remote { status, code, detail } => {
+                assert_eq!(status, 500);
+                assert_eq!(code, "host-error");
+                assert_eq!(detail, "boom");
+            }
+            other => unreachable!("expected Remote, got {other:?}"),
+        }
+    }
+
+    /// Build a process executor over a durable temp store. Returns `None` (skip)
+    /// when the demo component isn't built.
+    fn process_executor() -> Option<(ProcessExecutor, tempfile::TempDir)> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe =
+            ProcessExecutor::new(inner, dir.path().to_str().unwrap().to_string()).unwrap();
+        Some((pe, dir))
+    }
+
+    #[test]
+    fn management_and_data_planes_delegate_to_inner() {
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = process_executor().unwrap();
+
+        // Deploy delegates and indexes the verb.
+        let info = pe.deploy("pe:op", &demo, opts()).expect("deploy");
+        assert!(!info.sha256.is_empty());
+
+        // Read-side delegations.
+        assert_eq!(pe.resolve_kind("pe:op"), Some(VerbKind::Action));
+        assert_eq!(pe.resolve_produces("pe:op").as_deref(), Some("text/plain"));
+        assert!(pe.verb_policy("pe:op").is_some());
+        assert!(pe.verb_code("pe:op").is_some());
+        assert!(pe.verb_source("pe:op").is_none()); // wasm verb has no source repr
+        assert!(pe.verb_info("pe:op").is_some());
+        assert!(pe.verb_props("pe:op").is_some());
+        assert!(pe.descriptors().iter().any(|d| d.route == "pe:op"));
+        assert!(pe.script_languages().is_empty());
+
+        // Property + policy mutation delegations.
+        assert!(matches!(pe.set_properties("pe:op", vec![]), Some(Ok(()))));
+        assert!(matches!(
+            pe.set_policy("pe:op", Policy::default_for("anonymous")),
+            Some(Ok(()))
+        ));
+        // replace_code on the existing verb succeeds; replace on a missing verb is None.
+        assert!(matches!(pe.replace_code("pe:op", &demo), Some(Ok(_))));
+        assert!(pe.replace_code("nope:nope", &demo).is_none());
+        assert!(pe.replace_source("nope:nope", b"x", "text/javascript").is_none());
+
+        // Data plane delegations.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("greeting".to_string(), "hi".to_string());
+        let anon = Principal::anonymous();
+        pe.object_put("peobj/1", &anon, attrs).expect("object_put");
+        let got = pe.object_get("peobj/1", &anon).expect("object_get");
+        assert_eq!(got.get("greeting").map(String::as_str), Some("hi"));
+
+        // Quota delegations (no caps configured → never exceeded).
+        assert!(!pe.quota_exceeded("anonymous"));
+        pe.quota_debit("anonymous", 10);
+
+        // register_script_runtime delegates (a non-component is rejected).
+        assert!(pe.register_script_runtime("text/javascript", b"not wasm").is_err());
+
+        // deploy_source with no registered runtime → UnsupportedLanguage.
+        assert!(matches!(
+            pe.deploy_source("pe:js", b"x", opts()),
+            Err(DeployError::UnsupportedLanguage(_))
+        ));
+
+        // remove returns true once, then false.
+        assert!(pe.remove("pe:op"));
+        assert!(!pe.remove("pe:op"));
+    }
+
+    /// Locate the standalone `restact-host` binary to act as the worker. The
+    /// parent-side `run_in_worker`/`invoke` code we want to exercise lives in this
+    /// (instrumented) test binary, so the spawned worker only has to be a working
+    /// host — including the non-instrumented `target/debug/restact-host`, which
+    /// `cargo llvm-cov` does not rebuild under its own target dir. Checks, in
+    /// order: the test harness's sibling, then the plain debug/release builds.
+    /// `None` (skip) if none are built, so a fresh checkout never hangs.
+    fn host_binary() -> Option<std::path::PathBuf> {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(Into::into)) {
+            let dir: std::path::PathBuf = dir;
+            candidates.push(dir.join("restact-host"));
+        }
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf());
+        if let Some(repo) = repo {
+            candidates.push(repo.join("target/debug/restact-host"));
+            candidates.push(repo.join("target/release/restact-host"));
+        }
+        candidates.into_iter().find(|p| p.exists())
+    }
+
+    fn process_executor_with_host() -> Option<(ProcessExecutor, tempfile::TempDir)> {
+        let host = host_binary()?;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe = ProcessExecutor::new(inner, dir.path().to_str().unwrap().to_string()).unwrap();
+        pe.set_exe(host);
+        Some((pe, dir))
+    }
+
+    #[test]
+    fn worker_invocation_round_trips_through_real_host_binary() {
+        // Exercise the actual process-isolation path: deploy in-parent (shared
+        // durable store), then `invoke` spawns the real host in `RESTACT_WORKER`
+        // mode to run the verb tree and report back. Skips unless both the demo
+        // component and the built host binary are present.
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.deploy("pw:echo", &demo, opts()).expect("deploy");
+        let anon = Principal::anonymous();
+
+        // Happy path: the worker runs the verb and returns its output.
+        let out = pe
+            .invoke("pw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec())
+            .expect("worker invoke");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
+
+        // A verb error is mapped by the worker and surfaced as a Remote error
+        // (the parent honors the worker's pre-mapped status verbatim).
+        let err = pe
+            .invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec())
+            .expect_err("memory bomb");
+        assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
+
+        // A method mismatch (function required on an action) → Remote 405.
+        let err = pe
+            .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
+            .expect_err("method mismatch");
+        assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+
+        // An unknown route → Remote 404.
+        let err = pe
+            .invoke("no:such", None, &anon, Vec::new())
+            .expect_err("unknown route");
+        assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn worker_that_outlives_the_deadline_is_killed_as_timeout() {
+        // A near-zero worker deadline makes the parent kill the subprocess before
+        // it can answer → InvokeError::Timeout (the outer kill path, PERF-C1).
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.deploy("pw:slow", &demo, opts()).expect("deploy");
+        pe.set_worker_timeout_ms(1); // 1 ms: the worker cannot finish in time
+        let err = pe
+            .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+            .expect_err("deadline");
+        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
     }
 }

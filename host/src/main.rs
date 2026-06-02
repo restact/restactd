@@ -21,6 +21,9 @@ mod store;
 mod sync;
 mod wasm_exec;
 
+#[cfg(test)]
+mod http_tests;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,7 +232,44 @@ async fn main() -> anyhow::Result<()> {
     });
     bootstrap_docs(&state, &docs_dir, &render_wasm, &pdf_wasm);
 
-    let app = axum::Router::new()
+    let app = build_router(state);
+
+    // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
+    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // bounds total client-visible request time (the in-process backend otherwise
+    // relies solely on the per-verb epoch deadline). BP-M1.
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
+    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
+    let app = if request_timeout_ms > 0 {
+        app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_millis(request_timeout_ms),
+        ))
+    } else {
+        app
+    };
+    let app = if max_inflight > 0 {
+        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+    } else {
+        app
+    };
+
+    // Bind address is configurable (default localhost-only, preserving the safe
+    // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
+    let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("REST/ACT host (spike) on http://{addr}");
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    println!("shutdown complete");
+    Ok(())
+}
+
+/// Build the application router and bind the shared state. Extracted from `main`
+/// so the in-crate HTTP tests can drive the exact same route table + dispatch
+/// via `ServiceExt::oneshot` without binding a socket. The outer hardening layers
+/// (request timeout, global concurrency cap) wrap the value `main` gets back.
+fn build_router(state: Arc<AppState>) -> axum::Router {
+    axum::Router::new()
         .route("/healthz", get(healthz))
         // Static site (Phase 6): served same-origin so the playground can call
         // the API without CORS. Fixed filenames only — no path traversal.
@@ -276,36 +316,7 @@ async fn main() -> anyhow::Result<()> {
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_MODULE_BYTES + 2 * 1024 * 1024))
-        .with_state(state);
-
-    // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
-    // bounds total client-visible request time (the in-process backend otherwise
-    // relies solely on the per-verb epoch deadline). BP-M1.
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
-    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
-    let app = if request_timeout_ms > 0 {
-        app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_millis(request_timeout_ms),
-        ))
-    } else {
-        app
-    };
-    let app = if max_inflight > 0 {
-        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
-    } else {
-        app
-    };
-
-    // Bind address is configurable (default localhost-only, preserving the safe
-    // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
-    let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("REST/ACT host (spike) on http://{addr}");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
-    println!("shutdown complete");
-    Ok(())
+        .with_state(state)
 }
 
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.

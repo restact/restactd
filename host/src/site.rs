@@ -195,7 +195,87 @@ pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use axum::extract::Path as AxumPath;
     use std::path::Path as FsPath;
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok() {
+        assert_eq!(healthz().await, "ok\n");
+    }
+
+    #[tokio::test]
+    async fn site_asset_and_use_case_page_from_site_dir() {
+        // A throwaway site dir; this is the only test that reads RESTACT_SITE_DIR.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"<h1>home</h1>").unwrap();
+        std::fs::create_dir_all(dir.path().join("uses")).unwrap();
+        std::fs::write(dir.path().join("uses/case-1.html"), b"<h1>case</h1>").unwrap();
+        std::env::set_var("RESTACT_SITE_DIR", dir.path());
+
+        // A known asset is served with the declared content type.
+        let resp = site_asset("index.html", "text/html; charset=utf-8").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        assert!(body_string(resp).await.contains("home"));
+
+        // A missing asset → 404 problem.
+        let resp = site_asset("nope.html", "text/html").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // A valid use-case page name → served.
+        let resp = use_case_page(AxumPath("case-1.html".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_string(resp).await.contains("case"));
+
+        // Invalid names (traversal, non-html, bad chars) → 404, never read.
+        for bad in ["../secret.html", "nothtml.txt", "bad name.html", "a/b.html"] {
+            let resp = use_case_page(AxumPath(bad.to_string())).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "name {bad}");
+        }
+        // A validly-named but absent page → 404.
+        let resp = use_case_page(AxumPath("absent.html".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        std::env::remove_var("RESTACT_SITE_DIR");
+    }
+
+    #[tokio::test]
+    async fn repo_doc_serves_safelisted_files_and_listings_rejects_escapes() {
+        // repo_doc resolves relative to the process CWD; the host runs from the
+        // repository root, so point CWD there (other tests use absolute paths).
+        let repo_root = FsPath::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        std::env::set_current_dir(&repo_root).unwrap();
+
+        // A real safelisted source file is served inline as text.
+        let resp = repo_doc("/wit/world.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/plain"));
+        assert!(!body_string(resp).await.is_empty());
+
+        // A safelisted directory renders an HTML listing.
+        let resp = repo_doc("/openapi".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        let listing = body_string(resp).await;
+        assert!(listing.contains("directory listing"));
+
+        // Escapes and unknowns are refused.
+        for (path, why) in [
+            ("/", "empty first segment"),
+            ("/src/main.rs", "non-safelisted dir"),
+            ("/spec/../Cargo.toml", "traversal segment"),
+            ("/spec/does-not-exist.md", "missing file"),
+        ] {
+            let resp = repo_doc(path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{why}");
+        }
+    }
 
     #[test]
     fn content_type_for_maps_by_extension() {

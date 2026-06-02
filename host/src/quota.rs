@@ -62,3 +62,55 @@ impl Quotas {
         e.calls = e.calls.saturating_add(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quotas(max_fuel: Option<u64>, max_calls: Option<u64>) -> Quotas {
+        Quotas { max_fuel, max_calls, usage: Mutex::new(HashMap::new()) }
+    }
+
+    #[test]
+    fn disabled_quotas_never_enforce() {
+        let q = quotas(None, None);
+        assert!(!q.enabled());
+        assert!(!q.is_exceeded("alice"));
+        // Debiting a disabled quota is a no-op (no entry is created).
+        q.debit("alice", 1_000_000);
+        assert!(!q.is_exceeded("alice"));
+        assert!(q.usage.lock_safe().is_empty());
+    }
+
+    #[test]
+    fn fuel_cap_trips_at_or_over_limit() {
+        let q = quotas(Some(100), None);
+        assert!(q.enabled());
+        assert!(!q.is_exceeded("alice"));
+        q.debit("alice", 60);
+        assert!(!q.is_exceeded("alice")); // 60 < 100
+        q.debit("alice", 40);
+        assert!(q.is_exceeded("alice")); // 100 >= 100 → fail-closed
+        // A different principal has independent accounting.
+        assert!(!q.is_exceeded("bob"));
+    }
+
+    #[test]
+    fn call_cap_trips_independently_and_saturates() {
+        let q = quotas(None, Some(2));
+        q.debit("p", 0);
+        assert!(!q.is_exceeded("p")); // 1 call
+        q.debit("p", u64::MAX);
+        q.debit("p", u64::MAX); // saturating_add must not panic/overflow
+        assert!(q.is_exceeded("p")); // >= 2 calls
+    }
+
+    #[test]
+    fn from_env_unset_is_disabled() {
+        // With neither RESTACT_QUOTA_* set (the default in the test process), the
+        // circuit breaker is open. We do not mutate the env here to avoid racing
+        // other tests that construct executors.
+        let q = Quotas::from_env();
+        assert!(!q.is_exceeded("anyone"));
+    }
+}

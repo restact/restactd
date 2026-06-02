@@ -390,4 +390,115 @@ mod tests {
         // distinct object path keeps independent state
         assert!(s.get_attrs("counters/2").unwrap().is_empty());
     }
+
+    fn rec(route: &str, sha: &str) -> DeploymentRecord {
+        DeploymentRecord {
+            route: route.to_string(),
+            kind: "action".to_string(),
+            sha256: sha.to_string(),
+            fuel: 1,
+            memory_bytes: 2,
+            wall_clock_ms: 3,
+            allowed_calls: vec!["x:y".to_string()],
+            imports: vec!["rest-act:plugin/host".to_string()],
+            source_media_type: "application/wasm".to_string(),
+            created_at_unix: 42,
+            owner: "anonymous".to_string(),
+            read: "public".to_string(),
+            execute: "public".to_string(),
+            write: "owner".to_string(),
+            granted_compose: true,
+            granted_data: true,
+            produces: Some("text/html".to_string()),
+            source_sha256: None,
+            data_properties: vec![],
+        }
+    }
+
+    #[test]
+    fn fsstore_blob_round_trip_and_write_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        assert_eq!(s.label(), "filesystem (durable)");
+        assert!(s.get_blob("nope").unwrap().is_none());
+        s.put_blob("aa", b"first").unwrap();
+        assert_eq!(s.get_blob("aa").unwrap().as_deref(), Some(&b"first"[..]));
+        // content-addressed: a second put under the same key is a no-op.
+        s.put_blob("aa", b"second").unwrap();
+        assert_eq!(s.get_blob("aa").unwrap().as_deref(), Some(&b"first"[..]));
+        // The blob lives at blobs/<sha>.wasm.
+        assert!(dir.path().join("blobs/aa.wasm").exists());
+    }
+
+    #[test]
+    fn fsstore_deployments_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_deployment(&rec("a:b", "h1")).unwrap();
+            s.put_deployment(&rec("c:d", "h2")).unwrap();
+            assert_eq!(s.deployments().unwrap().len(), 2);
+            s.delete_deployment("a:b").unwrap();
+            // Deleting a missing route is a silent no-op.
+            s.delete_deployment("missing:route").unwrap();
+            assert_eq!(s.deployments().unwrap().len(), 1);
+        }
+        // Reopen: the manifest is reloaded from deployments.json.
+        let s2 = FsStore::open(dir.path()).unwrap();
+        let recs = s2.deployments().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].route, "c:d");
+        assert_eq!(recs[0].produces.as_deref(), Some("text/html"));
+    }
+
+    #[test]
+    fn fsstore_attrs_round_trip_and_corrupt_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        assert!(s.get_attrs("docs/1").unwrap().is_empty());
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        s.put_attrs("docs/1", &a).unwrap();
+        assert_eq!(s.get_attrs("docs/1").unwrap().get("k").map(String::as_str), Some("v"));
+        // A corrupt/truncated state file is an error, not silently "no data".
+        let state_file = dir.path().join("state").join(format!("{}.json", sha256_hex(b"docs/1")));
+        fs::write(&state_file, b"{ this is not json").unwrap();
+        assert!(s.get_attrs("docs/1").is_err());
+    }
+
+    #[test]
+    fn property_def_record_round_trips_through_def() {
+        // A record with explicit ACLs survives to_def → from_def unchanged.
+        let r = PropertyDefRecord {
+            name: "tag".to_string(),
+            scope: "shared".to_string(),
+            final_: true,
+            ty: Some("string".to_string()),
+            default: Some("d".to_string()),
+            acl: AclRecord {
+                read: vec!["public".to_string()],
+                write: vec!["owner".to_string(), "role:admin".to_string()],
+            },
+        };
+        let def = r.to_def();
+        assert_eq!(def.name, "tag");
+        assert!(def.final_);
+        let back = PropertyDefRecord::from_def(&def);
+        assert_eq!(back.scope, "shared");
+        assert_eq!(back.acl.write, vec!["owner".to_string(), "role:admin".to_string()]);
+
+        // An omitted ACL falls back to the world-read / owner-write defaults.
+        let bare = PropertyDefRecord {
+            name: "n".to_string(),
+            scope: "instance".to_string(),
+            final_: false,
+            ty: None,
+            default: None,
+            acl: AclRecord::default(),
+        };
+        let bdef = bare.to_def();
+        let bdefaults = PropAcl::default_acl();
+        assert_eq!(bdef.acl.read.len(), bdefaults.read.len());
+        assert_eq!(bdef.acl.write.len(), bdefaults.write.len());
+    }
 }

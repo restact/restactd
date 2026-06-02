@@ -1,0 +1,1420 @@
+//! In-crate HTTP integration tests.
+//!
+//! These drive the real axum router (`build_router`) over a real in-process
+//! `WasmtimeExecutor` + `MemStore`, using `tower`'s `ServiceExt::oneshot` so no
+//! socket is bound. They exercise the protocol layer (`main.rs`) end to end —
+//! discovery, the upload/management plane, invocation (function/action),
+//! composition, the object data plane, idempotency, async operations, and
+//! authorization — which in turn drives the executor (`wasm_exec.rs`) against the
+//! project's own example verbs. Tests that need a built artifact (the wasm
+//! examples / the JS·Python runners) SKIP gracefully when it is absent, so a
+//! fresh checkout still passes `cargo test`; on a built tree they run for real.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, Response, StatusCode};
+use tower::ServiceExt;
+
+use crate::store::MemStore;
+use crate::wasm_exec::WasmtimeExecutor;
+use crate::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+
+// ---- artifact locations -------------------------------------------------
+
+/// Repository root (the host crate's manifest dir is `<root>/host`).
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn artifact(rel: &str) -> PathBuf {
+    repo_root().join(rel)
+}
+
+fn read_artifact(rel: &str) -> Option<Vec<u8>> {
+    std::fs::read(artifact(rel)).ok()
+}
+
+const DEMO: &str = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
+const WC: &str = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
+const SUM: &str = "examples/summarize/target/wasm32-wasip1/release/summarize.wasm";
+const OBJ: &str = "examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
+const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
+const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
+
+/// Skip a test when its required artifact is absent (fresh checkout). Prints a
+/// note so a skipped run is visible, then short-circuits the caller.
+macro_rules! require {
+    ($opt:expr, $what:expr) => {
+        match $opt {
+            Some(v) => v,
+            None => {
+                eprintln!("  (skip) {} unavailable", $what);
+                return;
+            }
+        }
+    };
+}
+
+// ---- state construction -------------------------------------------------
+
+/// A fresh ephemeral app state (in-memory store, anonymous-only auth).
+fn fresh_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    mk_state(Arc::new(exec), None)
+}
+
+fn mk_state(exec: Arc<dyn crate::executors::Executor>, jwt: Option<Vec<u8>>) -> Arc<AppState> {
+    Arc::new(AppState {
+        exec,
+        jwt_secret: jwt,
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+        op_counter: AtomicU64::new(0),
+    })
+}
+
+// ---- request/response helpers -------------------------------------------
+
+fn router(state: &Arc<AppState>) -> axum::Router {
+    crate::build_router(state.clone())
+}
+
+async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let resp: Response<Body> = router(state).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+/// GET, body returned as a String.
+async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, String) {
+    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// POST with a raw body.
+async fn post(state: &Arc<AppState>, uri: &str, body: &[u8]) -> (StatusCode, String) {
+    let req = Request::builder().method("POST").uri(uri).body(Body::from(body.to_vec())).unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Upload a module (component or source) under `query` (the part after
+/// `/v1/modules?`), with an optional Content-Type. Returns (status, body).
+async fn upload(
+    state: &Arc<AppState>,
+    query: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut rb = Request::builder().method("POST").uri(format!("/v1/modules?{query}"));
+    if let Some(ct) = content_type {
+        rb = rb.header(header::CONTENT_TYPE, ct);
+    }
+    let req = rb.body(Body::from(body.to_vec())).unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Deploy a wasm component under `verb` (+ optional extra query like
+/// `&calls=…&kind=…`), asserting a 201.
+async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
+    let (s, body) = upload(state, verb_query, Some("application/wasm"), bytes).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
+}
+
+// =========================================================================
+// Discovery
+// =========================================================================
+
+#[tokio::test]
+async fn healthz_ok() {
+    let st = fresh_state();
+    let (s, body) = get(&st, "/healthz").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, "ok\n");
+}
+
+#[tokio::test]
+async fn discovery_advertises_features_and_default_caps() {
+    let st = fresh_state();
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["version"], crate::EXT_VERSION);
+    let feats = v["service"]["features"].as_array().unwrap();
+    for want in ["data-plane", "composition", "code-management", "object-data-access"] {
+        assert!(feats.iter().any(|f| f == want), "missing feature {want}");
+    }
+    // No script runner registered → no source-languages feature, wasm only.
+    assert!(!feats.iter().any(|f| f == "source-languages"));
+    let accepted = v["service"]["acceptedSourceLanguages"].as_array().unwrap();
+    assert!(accepted.iter().any(|a| a == "application/wasm"));
+    assert!(v["verbs"].is_array());
+}
+
+#[tokio::test]
+async fn discovery_lists_deployed_verb_descriptor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=disc:run&calls=disc:other", &demo).await;
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let verbs = v["verbs"].as_array().unwrap();
+    let entry = verbs.iter().find(|e| e["route"] == "disc:run").expect("disc:run in discovery");
+    assert_eq!(entry["verb"]["kind"], "action");
+    assert_eq!(entry["verb"]["sourceMediaType"], "application/wasm");
+    // The declared call graph is surfaced with each callee's resolved kind.
+    let cg = entry["verb"]["callGraph"].as_array().unwrap();
+    assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
+}
+
+// =========================================================================
+// Core invocation (the demo multiplexer)
+// =========================================================================
+
+#[tokio::test]
+async fn demo_action_count_echo_and_limits() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run&calls=demo:other", &demo).await;
+
+    let (s, b) = post(&st, "/v1/demo:run", b"count w x y z").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains('4'), "word count body: {b}");
+
+    let (s, b) = post(&st, "/v1/demo:run", b"echo ok").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("ok"));
+
+    // Resource limits: a memory bomb → 507, an infinite loop → 429 (fuel).
+    let (s, _) = post(&st, "/v1/demo:run", b"grow 100").await;
+    assert_eq!(s, StatusCode::INSUFFICIENT_STORAGE);
+    let (s, _) = post(&st, "/v1/demo:run", b"loop").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn function_get_etag_and_conditional_304_and_query_input() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=text:wc&kind=function", &demo).await;
+
+    // GET a function reading its input from the body.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/text:wc")
+        .body(Body::from(&b"count a b c"[..]))
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains('3'));
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    // If-None-Match with the matching ETag → 304.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/text:wc")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::from(&b"count a b c"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+
+    // Query `?input=` carries the body for a browser GET; a present body wins.
+    let (s, b) = get(&st, "/v1/text:wc?input=count%20a%20b%20c").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains('3'));
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/text:wc?input=count%20a%20b%20c")
+        .body(Body::from(&b"count a b"[..]))
+        .unwrap();
+    let (_, _, b) = send(&st, req).await;
+    assert!(String::from_utf8_lossy(&b).contains('2'), "body should beat query");
+}
+
+#[tokio::test]
+async fn method_taxonomy_405s() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=t:action", &demo).await; // default action
+    deploy_demo(&st, "verb=t:fn&kind=function", &demo).await;
+
+    // POST a function → 405; GET an action → 405.
+    let (s, _) = post(&st, "/v1/t:fn", b"count a b c").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    let (s, _) = get(&st, "/v1/t:action").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn bound_verb_ancestor_and_unbound_resolution() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // {id} pattern, ancestor (defined on `docs`), and unbound (root) verbs.
+    deploy_demo(&st, "verb=docs/{id}:wc&kind=function", &demo).await;
+    deploy_demo(&st, "verb=docs:ping&kind=function", &demo).await;
+    deploy_demo(&st, "verb=:bulkPing", &demo).await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/docs/42:wc")
+        .body(Body::from(&b"echo bound-ok"[..]))
+        .unwrap();
+    let (_, _, b) = send(&st, req).await;
+    assert!(String::from_utf8_lossy(&b).contains("bound-ok"));
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/docs/42:ping")
+        .body(Body::from(&b"echo ok"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("ok"));
+
+    let (s, b) = post(&st, "/v1/:bulkPing", b"echo hey").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("hey"));
+}
+
+#[tokio::test]
+async fn unknown_routes_and_nested_addressing() {
+    let st = fresh_state();
+    // Unknown verb → 404.
+    let (s, _) = post(&st, "/v1/no:such", b"x").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Nested verb-property addressing (obj contains another colon) → 501.
+    let (s, body) = get(&st, "/v1/a:b:c/code").await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
+    assert!(body.contains("nested"));
+}
+
+// =========================================================================
+// Upload pipeline
+// =========================================================================
+
+#[tokio::test]
+async fn upload_rejects_non_component_and_disallowed_imports() {
+    let st = fresh_state();
+    // Not a component at all → 400 invalid-component.
+    let (s, body) = upload(&st, "verb=bad:mod", Some("application/wasm"), b"not wasm").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid-component"), "{body}");
+
+    // A component importing wasi:sockets is rejected with 403 disallowed-import.
+    if let Some(net) = read_artifact(NET) {
+        let (s, body) = upload(&st, "verb=evil:net", Some("application/wasm"), &net).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("disallowed-import"));
+    }
+}
+
+#[tokio::test]
+async fn upload_invalid_produces_is_rejected() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // A `produces` that is not a valid header value → 400 invalid-input.
+    let (s, body) =
+        upload(&st, "verb=bad:prod&produces=not%20a%20media%0Atype", Some("application/wasm"), &demo)
+            .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body.contains("invalid-input"), "{body}");
+}
+
+#[tokio::test]
+async fn upload_unsupported_source_language_is_415() {
+    let st = fresh_state();
+    let (s, body) =
+        upload(&st, "verb=bog:us&kind=function&lang=text/x-bogus", Some("text/x-bogus"), b"x").await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(body.contains("unsupported-language"), "{body}");
+}
+
+// =========================================================================
+// Verb-property management plane
+// =========================================================================
+
+#[tokio::test]
+async fn management_plane_code_policy_meta_lifecycle() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=mgmt:op&kind=function", &demo).await;
+
+    // GET :code → 200 + ETag.
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.contains_key(header::ETAG));
+
+    // Conditional GET (If-None-Match: *) → 304.
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/mgmt:op/code")
+            .header(header::IF_NONE_MATCH, "*")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+
+    // meta / policy reads.
+    let (_, b) = get(&st, "/v1/mgmt:op/meta").await;
+    assert!(b.contains("\"kind\":\"function\""), "{b}");
+    let (_, b) = get(&st, "/v1/mgmt:op/policy").await;
+    assert!(b.contains("\"execute\":\"public\""), "{b}");
+
+    // OPTIONS advertises the property's methods.
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
+
+    // PUT code with a non-wasm content type → 415 (no runtime for text/plain).
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/mgmt:op/code")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(&b"x"[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // PUT code with a fresh component → 204.
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/mgmt:op/code")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(demo.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // PUT policy: a valid visibility applies (204); an unknown token fails closed (400).
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/mgmt:op/policy")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(&br#"{"execute":"owner"}"#[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/mgmt:op/policy")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(&br#"{"execute":"Owner"}"#[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // DELETE code → 204; the verb is then gone (GET :code → 404).
+    let (s, _) = send_method(&st, "DELETE", "/v1/mgmt:op/code").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = get(&st, "/v1/mgmt:op/code").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn management_props_get_put_and_errors() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:op&kind=function", &demo).await;
+
+    // Default: no declared properties.
+    let (s, b) = get(&st, "/v1/propz:op/props").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("dataProperties"), "{b}");
+
+    // PUT a declaration array → 204; read it back.
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/propz:op/props")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(&br#"[{"name":"count","scope":"shared"}]"#[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, b) = get(&st, "/v1/propz:op/props").await;
+    assert!(b.contains("\"count\""), "{b}");
+
+    // Malformed props body → 400.
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/propz:op/props")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(&b"not json"[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Unknown property name → 404; disallowed method on a known property → 405.
+    let (s, _) = get(&st, "/v1/propz:op/bogus").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = send_method(&st, "DELETE", "/v1/propz:op/policy").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn management_on_missing_verb_is_404() {
+    let st = fresh_state();
+    let (s, _) = get(&st, "/v1/nope:nope/code").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// =========================================================================
+// Clean examples + composition
+// =========================================================================
+
+#[tokio::test]
+async fn word_count_and_summarize_composition() {
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let sum = require!(read_artifact(SUM), "summarize.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=docs:wordCount&kind=function", &wc).await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/docs:wordCount")
+        .body(Body::from(&b"the quick brown fox jumps"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains('5'));
+
+    deploy_demo(&st, "verb=docs:summarize&calls=docs:wordCount", &sum).await;
+    let (s, b) = post(&st, "/v1/docs:summarize", b"the quick brown fox jumps").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("summary (5 words)"), "{b}");
+}
+
+#[tokio::test]
+async fn composition_errors_surface_frozen_codes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run&calls=demo:other", &demo).await;
+    deploy_demo(&st, "verb=demo:other", &demo).await;
+
+    // 1-level compose works.
+    let (s, b) = post(&st, "/v1/demo:run", b"call demo:other echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("via demo:other: hi"), "{b}");
+
+    // Undeclared call → 403 not-declared.
+    let (s, b) = post(&st, "/v1/demo:other", b"call demo:run x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("not-declared"), "{b}");
+
+    // A self-cycle → 508 composition-cycle.
+    deploy_demo(&st, "verb=loopy:a&calls=loopy:a", &demo).await;
+    let (s, b) = post(&st, "/v1/loopy:a", b"call loopy:a echo hi").await;
+    assert_eq!(s, StatusCode::LOOP_DETECTED);
+    assert!(b.contains("composition-cycle"), "{b}");
+
+    // A sub-verb's CPU exhaustion → 429 cpu-budget.
+    let (s, b) = post(&st, "/v1/demo:run", b"call demo:other loop").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(b.contains("cpu-budget"), "{b}");
+
+    // Compose attenuation: compose=deny withholds the capability → 403 forbidden.
+    deploy_demo(&st, "verb=noco:run&calls=demo:other&compose=deny", &demo).await;
+    let (s, b) = post(&st, "/v1/noco:run", b"call demo:other echo hi").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("forbidden"), "{b}");
+}
+
+// =========================================================================
+// Idempotency + async operations
+// =========================================================================
+
+#[tokio::test]
+async fn idempotency_key_replays_per_route() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run", &demo).await;
+    deploy_demo(&st, "verb=demo:other", &demo).await;
+
+    let post_key = |uri: &'static str, key: &'static str, body: &'static [u8]| {
+        let st = st.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("idempotency-key", key)
+                .body(Body::from(body))
+                .unwrap();
+            let (_, _, b) = send(&st, req).await;
+            String::from_utf8_lossy(&b).to_string()
+        }
+    };
+
+    assert!(post_key("/v1/demo:run", "K1", b"echo alpha").await.contains("alpha"));
+    // Same key, different body → replays the original (alpha), not beta.
+    assert!(post_key("/v1/demo:run", "K1", b"echo beta").await.contains("alpha"));
+    // The same key on a DIFFERENT route re-executes (scoped to the route).
+    assert!(post_key("/v1/demo:other", "K1", b"echo delta").await.contains("delta"));
+}
+
+#[tokio::test]
+async fn async_operation_lifecycle_and_cancel() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=demo:run", &demo).await;
+
+    // Prefer: respond-async → 202 + Location.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/demo:run")
+        .header("prefer", "respond-async")
+        .body(Body::from(&b"echo polled"[..]))
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["statusUrl"].as_str().unwrap(), loc);
+
+    // Poll until done.
+    let mut done_body = String::new();
+    for _ in 0..100 {
+        let (s, body) = get(&st, &loc).await;
+        assert_eq!(s, StatusCode::OK);
+        if body.contains("\"done\":true") {
+            done_body = body;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(done_body.contains("polled"), "operation result: {done_body}");
+
+    // Unknown operation → 404.
+    let (s, _) = get(&st, "/operations/op-nope").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Cancel a long-running operation.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/demo:run")
+        .header("prefer", "respond-async")
+        .body(Body::from(&b"loop"[..]))
+        .unwrap();
+    let (_, h, _) = send(&st, req).await;
+    let cloc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    let (s, body) = send_method(&st, "DELETE", &cloc).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("cancel"), "{body}");
+    // Cancelling an unknown operation → 404.
+    let (s, _) = send_method(&st, "DELETE", "/operations/op-nope").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// =========================================================================
+// Object data plane (the noun)
+// =========================================================================
+
+#[tokio::test]
+async fn data_plane_put_get_and_validation() {
+    let st = fresh_state();
+    // PUT object data → 204; GET → JSON.
+    let (s, _, _) =
+        send(&st, put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, b) = get(&st, "/v1/things/1").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("document") && b.contains("body"), "{b}");
+
+    // Validation: non-string value, non-object body, reserved $ field → 400.
+    let (s, _, _) = send(&st, put_json("/v1/things/2", br#"{"document":123}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = send(&st, put_json("/v1/things/1", br#"{"$owner":"me"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // GET an object with no data → 404; POST a bare path → 405.
+    let (s, _) = get(&st, "/v1/things/missing").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = post(&st, "/v1/nocolon", b"x").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+
+    // OPTIONS on a bare object advertises GET/PUT.
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/things/1").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
+
+    // The reserved @ namespace is not client-addressable → 400.
+    let (s, _, _) = send(&st, put_json("/v1/@shared/x", br#"{"x":"pwn"}"#)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = get(&st, "/v1/@shared/x").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn object_capability_via_component() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=oc/{id}:probe&kind=action", &obj).await;
+
+    // set/get persist per concrete instance.
+    let (_, b) = post(&st, "/v1/oc/1:probe", b"set greeting hello").await;
+    assert!(b.contains("ok"), "{b}");
+    let (_, b) = post(&st, "/v1/oc/1:probe", b"get greeting").await;
+    assert!(b.contains("hello"), "{b}");
+    // A different instance is isolated.
+    let (_, b) = post(&st, "/v1/oc/2:probe", b"get greeting").await;
+    assert!(b.contains("<none>"), "{b}");
+    // get-at reads another object's data.
+    let (_, b) = post(&st, "/v1/oc/2:probe", b"getat oc/1 greeting").await;
+    assert!(b.contains("hello"), "{b}");
+
+    // object=deny withholds the capability → forbidden.
+    deploy_demo(&st, "verb=ocdeny:probe&kind=action&object=deny", &obj).await;
+    let (s, b) = post(&st, "/v1/ocdeny:probe", b"set k v").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("forbidden"), "{b}");
+}
+
+#[tokio::test]
+async fn object_property_acl_and_final() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=acl/{id}:probe&kind=action", &obj).await;
+    // Declare write-denied, read-denied, and write-once properties.
+    let (s, _, _) = send(
+        &st,
+        put_json(
+            "/v1/acl/{id}:probe/props",
+            br#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"secret","acl":{"read":["sub:nobody"],"write":["public"]}},{"name":"once","final":true}]"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // Write-ACL denies anonymous → 403 forbidden.
+    let (s, b) = post(&st, "/v1/acl/1:probe", b"set locked x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("forbidden"), "{b}");
+    // secret is publicly writable but not readable → reads back <none>.
+    let (_, b) = post(&st, "/v1/acl/1:probe", b"set secret hush").await;
+    assert!(b.contains("ok"), "{b}");
+    let (_, b) = post(&st, "/v1/acl/1:probe", b"get secret").await;
+    assert!(b.contains("<none>"), "{b}");
+    // final: a second write → 409 property-final.
+    let (_, b) = post(&st, "/v1/acl/1:probe", b"set once a").await;
+    assert!(b.contains("ok"), "{b}");
+    let (s, _) = post(&st, "/v1/acl/1:probe", b"set once b").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn property_conflict_across_verbs_is_409() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=cfl:a&kind=action", &obj).await;
+    deploy_demo(&st, "verb=cfl:b&kind=action", &obj).await;
+    let (s, _, _) = send(&st, put_json("/v1/cfl:a/props", br#"[{"name":"tag"}]"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // A different verb on the same object cannot re-declare the same property.
+    let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"[{"name":"tag"}]"#)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn verb_descriptor_renders_world_produces_and_props() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+
+    // obj-probe imports object + compose → world "plugin-object-compose"; deploy
+    // it with a declared output media type, then declare a data property.
+    deploy_demo(&st, "verb=desc/{id}:probe&kind=action&produces=text/html", &obj).await;
+    let (s, _, _) =
+        send(&st, put_json("/v1/desc/{id}:probe/props", br#"[{"name":"tag","scope":"shared"}]"#))
+            .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, body) = get(&st, "/v1/desc/{id}:probe/meta").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin-object-compose");
+    assert_eq!(v["verb"]["produces"], "text/html");
+    let props = v["verb"]["dataProperties"].as_array().expect("dataProperties array");
+    assert!(props.iter().any(|p| p["name"] == "tag"));
+
+    // word-count imports neither object nor compose → world "plugin".
+    deploy_demo(&st, "verb=wc:only&kind=function", &wc).await;
+    let (_, body) = get(&st, "/v1/wc:only/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin");
+}
+
+#[tokio::test]
+async fn bare_verb_rejects_non_get_post_methods() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=br:run", &demo).await;
+    // A bare verb path (no /property) supports GET (function) / POST (action);
+    // PUT and DELETE on it → 405.
+    let (s, body) = send_method(&st, "PUT", "/v1/br:run").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body.contains("method-not-allowed"), "{body}");
+    let (s, _) = send_method(&st, "DELETE", "/v1/br:run").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn data_plane_rejects_malformed_json_and_oversize_payload() {
+    let st = fresh_state();
+    // A body that is not even valid JSON → 400 (the parse-error branch).
+    let (s, _, body) = send(&st, put_json("/v1/dj/1", b"this is not json")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("body must be a JSON object"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // A single property value over the per-object byte cap → 413 object-too-large.
+    let big = "x".repeat(1_100_000);
+    let payload = serde_json::json!({ "big": big });
+    let (s, _, body) =
+        send(&st, put_json("/v1/dj/2", serde_json::to_vec(&payload).unwrap().as_slice())).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(String::from_utf8_lossy(&body).contains("object-too-large"));
+}
+
+#[tokio::test]
+async fn put_code_preconditions_and_validation() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=pcv:op&kind=function", &demo).await;
+
+    let put_code = |ct: &'static str, im: Option<&'static str>, body: Vec<u8>| {
+        let st = st.clone();
+        async move {
+            let mut rb = Request::builder()
+                .method("PUT")
+                .uri("/v1/pcv:op/code")
+                .header(header::CONTENT_TYPE, ct);
+            if let Some(im) = im {
+                rb = rb.header(header::IF_MATCH, im);
+            }
+            send(&st, rb.body(Body::from(body)).unwrap()).await
+        }
+    };
+
+    // If-Match against a non-matching ETag → 412 precondition failed.
+    let (s, _, _) = put_code("application/wasm", Some("\"deadbeef\""), demo.clone()).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED);
+
+    // Invalid component bytes → 400 invalid-component.
+    let (s, _, body) = put_code("application/wasm", None, b"not a component".to_vec()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("invalid-component"));
+
+    // A component importing a forbidden interface → 403 disallowed-import.
+    if let Some(net) = read_artifact(NET) {
+        let (s, _, body) = put_code("application/wasm", None, net).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("disallowed-import"));
+    }
+}
+
+#[tokio::test]
+async fn async_operation_surfaces_verb_error() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=ae:run", &demo).await;
+
+    // An async action whose verb fails records the mapped problem as the
+    // operation's `error` field (the Ok(Err(e)) background branch).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/ae:run")
+        .header("prefer", "respond-async")
+        .body(Body::from(&b"grow 100"[..]))
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+
+    let mut body = String::new();
+    for _ in 0..100 {
+        let (_, b) = get(&st, &loc).await;
+        if b.contains("\"done\":true") {
+            body = b;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(body.contains("\"error\""), "operation should carry an error: {body}");
+    assert!(body.contains("memory-limit"), "{body}");
+}
+
+#[tokio::test]
+async fn js_meta_compose_interface_and_source_replace() {
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    // A JS verb granted compose (calls=…) advertises the compose interface in its
+    // descriptor (the source-verb capability-manifest branch).
+    let (s, _) = upload_src(
+        &st,
+        "verb=jm:op&kind=action&calls=hello:greet&lang=text/javascript",
+        "text/javascript",
+        "function invoke(i){ return compose(\"hello:greet\", i); }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, body) = get(&st, "/v1/jm:op/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ifaces = v["verb"]["capabilities"]["interfaces"].as_array().unwrap();
+    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/compose"), "{body}");
+
+    // PUT :code with new JS source replaces it (source-replace branch → 204).
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/jm:op/code")
+            .header(header::CONTENT_TYPE, "text/javascript")
+            .body(Body::from(&b"function invoke(i){ return \"v2:\"+i; }"[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, b) = post(&st, "/v1/jm:op", b"x").await;
+    assert!(b.contains("v2:x"), "{b}");
+
+    // PUT :code with broken JS source → 422 invalid-source.
+    let (s, _, body) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/jm:op/code")
+            .header(header::CONTENT_TYPE, "text/javascript")
+            .body(Body::from(&b"function invoke(i){ return "[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(String::from_utf8_lossy(&body).contains("invalid-source"));
+}
+
+// ---- small helpers used above -------------------------------------------
+
+fn put_json(uri: &str, body: &[u8]) -> Request<Body> {
+    Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap()
+}
+
+async fn send_method(state: &Arc<AppState>, method: &str, uri: &str) -> (StatusCode, String) {
+    let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+// =========================================================================
+// Pure helpers in the crate root (directly unit-tested)
+// =========================================================================
+
+#[test]
+fn env_u64_falls_back_to_default() {
+    // An unset key → the default; we don't mutate the env (other tests race).
+    assert_eq!(crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242), 4242);
+}
+
+#[test]
+fn parse_kind_defaults_to_action() {
+    use crate::wasm_exec::VerbKind;
+    assert_eq!(crate::parse_kind(Some("function")), VerbKind::Function);
+    assert_eq!(crate::parse_kind(Some("action")), VerbKind::Action);
+    assert_eq!(crate::parse_kind(None), VerbKind::Action);
+    assert_eq!(crate::parse_kind(Some("bogus")), VerbKind::Action);
+}
+
+#[test]
+fn operation_json_renders_done_result_and_error() {
+    // Pending operation.
+    let op = crate::Operation::default();
+    let v = crate::operation_json("op-1", &op);
+    assert_eq!(v["name"], "operations/op-1");
+    assert_eq!(v["done"], false);
+    assert!(v.get("result").is_none() && v.get("error").is_none());
+
+    // Completed with a result.
+    let op = crate::Operation { done: true, result: Some(b"hi".to_vec()), ..Default::default() };
+    let v = crate::operation_json("op-2", &op);
+    assert_eq!(v["done"], true);
+    assert_eq!(v["result"], "hi");
+
+    // Completed with an error.
+    let op = crate::Operation {
+        done: true,
+        error: Some(serde_json::json!({"restact_code": "trap"})),
+        ..Default::default()
+    };
+    let v = crate::operation_json("op-3", &op);
+    assert_eq!(v["error"]["restact_code"], "trap");
+}
+
+/// POST a source script under `query` with the language's media type.
+async fn upload_src(
+    state: &Arc<AppState>,
+    query: &str,
+    media: &str,
+    src: &str,
+) -> (StatusCode, String) {
+    upload(state, query, Some(media), src.as_bytes()).await
+}
+
+// =========================================================================
+// Bootstrap wiring (covers bootstrap.rs end to end)
+// =========================================================================
+
+#[tokio::test]
+async fn bootstrap_demo_and_docs_seed_and_render() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // bootstrap_demo deploys demo:run (-> demo:other) and demo:other.
+    let demo_path = artifact(DEMO);
+    crate::bootstrap::bootstrap_demo(&st, demo_path.to_str().unwrap()).expect("bootstrap demo");
+    let (s, _) = post(&st, "/v1/demo:run", b"echo seeded").await;
+    assert_eq!(s, StatusCode::OK);
+    let _ = demo; // keep artifact gate above
+
+    // bootstrap_docs seeds docs/*.md as object data and deploys docs:renderHTML.
+    let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
+    let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
+    let docs = artifact("docs");
+    if render.exists() {
+        crate::bootstrap::bootstrap_docs(
+            &st,
+            docs.to_str().unwrap(),
+            render.to_str().unwrap(),
+            pdf.to_str().unwrap(),
+        );
+        // A seeded doc is readable as the noun and renderable through the verb.
+        let (s, b) = get(&st, "/v1/docs/architecture").await;
+        if s == StatusCode::OK {
+            assert!(b.contains("document"), "{b}");
+            let (s, h, body) = send(
+                &st,
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/docs/architecture:renderHTML")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            let ct = h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            assert!(ct.starts_with("text/html"), "content-type {ct}");
+            // Hardening headers on attacker-influenced rendered HTML.
+            assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+            assert!(h.contains_key("content-security-policy"));
+            assert!(String::from_utf8_lossy(&body).contains("<h1"));
+        }
+    }
+}
+
+// =========================================================================
+// JavaScript scripting tier (ADR-0024)
+// =========================================================================
+
+/// A fresh state with the JS runner registered + the JS examples bootstrapped.
+/// Returns `None` (skip) when the runner artifact is absent.
+fn js_state() -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let site_examples = artifact("site/examples");
+    crate::bootstrap::bootstrap_js_examples(&st, site_examples.to_str().unwrap());
+    Some(st)
+}
+
+#[tokio::test]
+async fn js_tier_discovery_and_invocation() {
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    // Discovery advertises the source-languages feature + text/javascript.
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    assert!(body.contains("source-languages"), "{body}");
+    assert!(body.contains("text/javascript"));
+
+    // The bootstrapped hello greets.
+    let (s, b) = get(&st, "/v1/hello:greet?input=Ada").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("Hello, Ada!"), "{b}");
+
+    // Deploy + invoke a JS function.
+    let (s, _) = upload_src(
+        &st,
+        "verb=jst:echo&kind=function&lang=text/javascript",
+        "text/javascript",
+        "function invoke(i){return \"js:\"+i;}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = get(&st, "/v1/jst:echo?input=hey").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("js:hey"), "{b}");
+
+    // GET :code negotiates: default is the JS source; Accept: application/wasm
+    // returns the shared runner component.
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/jst:echo/code").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/javascript"));
+    let (_, h, _) = send(
+        &st,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/jst:echo/code")
+            .header(header::ACCEPT, "application/wasm")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("application/wasm"));
+}
+
+#[tokio::test]
+async fn js_tier_errors_and_bounds() {
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    // A throwing script deploys (compile-only check) then fails at invoke.
+    let (s, _) = upload_src(
+        &st,
+        "verb=jst:boom&kind=function&lang=text/javascript",
+        "text/javascript",
+        "function invoke(){throw new Error(\"boom\");}",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, b) = get(&st, "/v1/jst:boom?input=x").await;
+    assert!(b.contains("script-error"), "{b}");
+
+    // A syntax error is rejected at upload → 422 invalid-source.
+    let (s, b) = upload_src(
+        &st,
+        "verb=jst:broken&kind=function&lang=text/javascript",
+        "text/javascript",
+        "function invoke(x){ return ",
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(b.contains("invalid-source"), "{b}");
+
+    // Capability gating: an undeclared compose target → 403 not-declared.
+    let (s, _) = upload_src(
+        &st,
+        "verb=jc:nocall&kind=action&lang=text/javascript",
+        "text/javascript",
+        "function invoke(i){ return compose(\"jst:echo\", i); }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = post(&st, "/v1/jc:nocall", b"x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("not-declared"), "{b}");
+
+    // object=deny withholds the data capability → 403 forbidden.
+    let (s, _) = upload_src(
+        &st,
+        "verb=jo:noobj&kind=action&object=deny&lang=text/javascript",
+        "text/javascript",
+        "function invoke(i){ obj.set(\"k\",\"v\"); return \"ok\"; }",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = post(&st, "/v1/jo:noobj", b"x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("forbidden"), "{b}");
+}
+
+#[tokio::test]
+async fn js_data_properties_shared_instance_final() {
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let counter = match std::fs::read_to_string(artifact("site/examples/counter.js")) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let q = "kind=action&lang=text/javascript";
+
+    // shared: one count across all {id} instances.
+    let (s, _) = upload_src(&st, &format!("verb=dp/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _, _) =
+        send(&st, put_json("/v1/dp/{id}:bump/props", br#"[{"name":"count","scope":"shared"}]"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, b) = post(&st, "/v1/dp/1:bump", b"").await;
+    assert!(b.contains("\"count\":1"), "{b}");
+    let (_, b) = post(&st, "/v1/dp/2:bump", b"").await;
+    assert!(b.contains("\"count\":2"), "shared across ids: {b}");
+
+    // instance (undeclared): independent per id.
+    let (s, _) =
+        upload_src(&st, &format!("verb=dpi/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, b) = post(&st, "/v1/dpi/1:bump", b"").await;
+    assert!(b.contains("\"count\":1"), "{b}");
+    let (_, b) = post(&st, "/v1/dpi/2:bump", b"").await;
+    assert!(b.contains("\"count\":1"), "independent: {b}");
+
+    // final: a second write to a write-once property → 409.
+    let (s, _) =
+        upload_src(&st, &format!("verb=dpf/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _, _) =
+        send(&st, put_json("/v1/dpf/{id}:bump/props", br#"[{"name":"count","final":true}]"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = post(&st, "/v1/dpf/3:bump", b"").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = post(&st, "/v1/dpf/3:bump", b"").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+// =========================================================================
+// Python scripting tier (ADR-0025)
+// =========================================================================
+
+fn py_state() -> Option<Arc<AppState>> {
+    if !artifact(PY_RUNNER).exists() {
+        eprintln!("  (skip) py-runner unavailable");
+        return None;
+    }
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    let site_examples = artifact("site/examples");
+    crate::bootstrap::bootstrap_py_examples(&st, site_examples.to_str().unwrap());
+    Some(st)
+}
+
+#[tokio::test]
+async fn py_tier_discovery_invoke_and_errors() {
+    let st = match py_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    assert!(body.contains("text/x-python"), "{body}");
+
+    let (s, b) = get(&st, "/v1/hello-py:greet?input=Ada").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("Hello, Ada!"), "{b}");
+
+    // Deploy + invoke.
+    let (s, _) = upload_src(
+        &st,
+        "verb=pyt:echo&kind=function&lang=text/x-python",
+        "text/x-python",
+        "def invoke(i): return \"py:\"+i",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = get(&st, "/v1/pyt:echo?input=hey").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("py:hey"), "{b}");
+
+    // A raising script → script-error at invoke.
+    let (s, _) = upload_src(
+        &st,
+        "verb=pyt:boom&kind=function&lang=text/x-python",
+        "text/x-python",
+        "def invoke(i): raise Exception(\"boom\")",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, b) = get(&st, "/v1/pyt:boom?input=x").await;
+    assert!(b.contains("script-error"), "{b}");
+
+    // A parse error is rejected at upload → 422 invalid-source.
+    let (s, b) = upload_src(
+        &st,
+        "verb=pyt:broken&kind=function&lang=text/x-python",
+        "text/x-python",
+        "def invoke(i:",
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(b.contains("invalid-source"), "{b}");
+}
+
+// =========================================================================
+// Authentication + authorization (HS256 bearer; ADR-0017)
+// =========================================================================
+
+const TEST_SECRET: &[u8] = b"http-tests-secret";
+
+/// Mint an HS256 token over `payload_json` with the test secret.
+fn mint(payload_json: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(payload_json);
+    let mut mac = <Hmac<Sha256>>::new_from_slice(TEST_SECRET).unwrap();
+    mac.update(format!("{h}.{p}").as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{h}.{p}.{sig}")
+}
+
+fn auth_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()))
+}
+
+#[tokio::test]
+async fn auth_invalid_token_is_401() {
+    let st = auth_state();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=x:y")
+        .header(header::AUTHORIZATION, "Bearer not.a.jwt")
+        .body(Body::from(&b"x"[..]))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8_lossy(&body).contains("unauthorized"));
+}
+
+#[tokio::test]
+async fn auth_owner_execute_policy_enforced() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Alice uploads an owner-execute verb (she becomes the owner).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=secret:op&exec=owner")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Bob (authenticated, not owner) is forbidden.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/secret:op")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Anonymous (no token) is unauthorized.
+    let (s, _) = post(&st, "/v1/secret:op", b"echo hi").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // The owner herself may invoke.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/secret:op")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("hi"));
+}
+
+// =========================================================================
+// OPTIONS on verbs + repo-doc fallback
+// =========================================================================
+
+#[tokio::test]
+async fn options_on_verbs_and_unknown() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=opt:fn&kind=function", &demo).await;
+    deploy_demo(&st, "verb=opt:act", &demo).await;
+
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/opt:fn").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("GET"));
+
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/opt:act").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("POST"));
+
+    // OPTIONS on an unknown verb → 404.
+    let (s, _, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/no:such").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
