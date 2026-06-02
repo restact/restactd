@@ -1,0 +1,46 @@
+# Keep the build context small. The Dockerfile rebuilds every artifact inside
+# the image, so local build outputs and scratch dirs must not be shipped in.
+
+# Build outputs (rebuilt in-image)
+target/
+**/target/
+*.cwasm
+host/.module-store/
+.cargo-home/
+
+# VCS + CI (not needed to build the image)
+.git/
+.gitignore
+.github/
+
+# Runtime data + review/scratch dirs
+.data/
+.full-review/
+.full-review.archive-*/
+.claude/
+.playwright-mcp/
+
+# Node / generated site bundles
+node_modules/
+site/dist/
+site/.cache/
+
+# Rendered Internet-Draft output (regenerated; not needed at runtime).
+# NB: spec/concepts.md and spec/.refcache/ are tracked source and ARE kept.
+spec/*.xml
+spec/*.txt
+spec/*.html
+spec/*.err
+
+# Screenshots / images at the repo root (design verification artifacts)
+/*.png
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Docker itself
+Dockerfile
+.dockerignore

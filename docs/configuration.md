@@ -130,3 +130,23 @@ RESTACT_ISOLATION=process \
 RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
   cargo run -p restact-host --release
 ```
+
+### Container
+
+The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080` and
+`RESTACT_DATA_DIR=/data`; pass any other variable with `-e` and persist `/data` with a volume. See
+[Development → Docker](development.md#docker) for building the image.
+
+```sh
+# Durable + authenticated + process isolation, mapped to host port 8080.
+docker run -d -p 8080:8080 \
+  -e RESTACT_JWT_SECRET="$SECRET" \
+  -e RESTACT_ISOLATION=process \
+  -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 \
+  -v restact-data:/data \
+  ghcr.io/cognitivegears/restact:latest
+```
+
+> A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
+> (uid 10001), or the durable store silently falls back to in-memory. A **named volume**
+> (`-v restact-data:/data`, as above) inherits the right ownership automatically.

@@ -35,6 +35,10 @@ cargo build -p restact-host
 cargo run   -p restact-host          # serves the site + API on http://127.0.0.1:8080
 ```
 
+> Shortcuts: `make build && make run` does the same, and `make docker-run` (after `make
+> docker-build`) runs it in a container with no local toolchain. See
+> [Development → Make targets](development.md#make-targets) and [→ Docker](development.md#docker).
+
 In another terminal, confirm it's up:
 
 ```sh

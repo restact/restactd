@@ -39,6 +39,14 @@ curl localhost:8080/healthz     # -> ok
 curl -X POST --data-binary 'count w x y z' localhost:8080/v1/demo:run   # -> 4
 ```
 
+A [`Makefile`](Makefile) wraps the common commands — `make help` lists them (`make build-all`,
+`make run`, `make ci`, `make smoke`, …). Or run it in a container, no toolchain needed:
+
+```sh
+make docker-build && make docker-run    # docker build -t restact:dev . &&
+                                        # docker run --rm -p 8080:8080 -v restact-data:/data restact:dev
+```
+
 > ⚠️ **The default configuration is OPEN — no access control.** It binds `127.0.0.1` only and is
 > meant for local use. **Do not expose a host beyond localhost** without reading
 > [docs/configuration.md → Security](docs/configuration.md#security).
@@ -73,6 +81,8 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
 | [`site/`](site/) | Website + interactive verb playground (served by the host). |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
+| [`Makefile`](Makefile) | Consolidated commands (`make help`) — build, run, test, CI gates, Docker. |
+| [`Dockerfile`](Dockerfile) | Multi-stage build of a slim, non-root container image of the host. |
 
 ## Status
 

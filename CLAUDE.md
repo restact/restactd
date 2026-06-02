@@ -43,9 +43,14 @@ one.
 
 ## Build / run / test
 
+A top-level **`Makefile`** wraps everything below — `make help` prints the grouped target list.
+Handy aggregates: `make build-all` (host + example verbs + both runners), `make ci` (the full CI
+gate set), `make suites` (the CI `suites` job), `make docker-build` / `make docker-run`. The raw
+commands still work:
+
 ```sh
-cargo build -p restact-host
-cargo run   -p restact-host                              # serves :8080 (site + API)
+cargo build -p restact-host                              # make build
+cargo run   -p restact-host                              # serves :8080 (site + API) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~77 black-box assertions; builds+starts its own host
@@ -57,6 +62,13 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
 ```
+
+**Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
+runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
+(`make docker-build && make docker-run`). The scripting tiers are on by default
+(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds it on every PR and
+publishes to the private GHCR package `ghcr.io/cognitivegears/restact` on `main` / `v*` tags
+(`linux/amd64`).
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
 `RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only), `RESTACT_ISOLATION=process`

@@ -1,0 +1,187 @@
+# REST/ACT — consolidated developer commands.
+#
+# Wraps the canonical cargo invocations, the scripts/ black-box suites, the
+# OpenAPI/supply-chain gates, and the Docker image build/run. `make` with no
+# target prints the grouped help below.
+#
+# The host binds 127.0.0.1:8080 and only one instance runs at a time — use
+# `make kill` before restarting. Guest verbs + the JS/Python runners are built
+# with cargo-component (separate from the workspace); `make build-all` does the
+# lot, after which `make run` has the demo / docs / JS / Python tiers available.
+
+# ---- Overridable variables (e.g. `make docker-run PORT=9090 TAG=v0.1.0`) -----
+IMAGE      ?= ghcr.io/cognitivegears/restact
+TAG        ?= dev
+PORT       ?= 8080
+DATA_VOL   ?= restact-data
+CONTAINER  ?= restact
+JS_MANIFEST := examples/js-runner/Cargo.toml
+PY_MANIFEST := examples/py-runner/Cargo.toml
+
+.DEFAULT_GOAL := help
+SHELL := /usr/bin/env bash
+
+##@ Setup
+.PHONY: bootstrap
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, RFC tooling
+	./scripts/bootstrap.sh
+
+##@ Build
+.PHONY: build
+build: ## Build the host binary (debug)
+	cargo build -p restact-host
+
+.PHONY: build-release
+build-release: ## Build the host binary (release)
+	cargo build -p restact-host --release
+
+.PHONY: build-examples
+build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize)
+	./scripts/build-examples.sh
+
+.PHONY: build-js-runner
+build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-0024)
+	./scripts/build-js-runner.sh
+
+.PHONY: build-py-runner
+build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
+	./scripts/build-py-runner.sh
+
+.PHONY: build-runners
+build-runners: build-js-runner build-py-runner ## Build both scripting-tier runners
+
+.PHONY: build-all
+build-all: build build-examples build-runners ## Build host + example verbs + both runners
+
+##@ Run
+.PHONY: run
+run: ## Run the host (debug) on :8080 — build-all first for the demo/docs/JS/Python tiers
+	cargo run -p restact-host
+
+.PHONY: run-release
+run-release: ## Run the host (release) on :8080
+	cargo run -p restact-host --release
+
+.PHONY: kill
+kill: ## Stop any locally-running host instance (debug or release)
+	-pkill -f target/debug/restact-host
+	-pkill -f target/release/restact-host
+
+##@ Test / lint / CI gates
+.PHONY: test
+test: ## Unit tests (workspace)
+	cargo test --workspace
+
+.PHONY: test-runners
+test-runners: ## Unit tests for the workspace-excluded JS + Python runners
+	cargo test --manifest-path $(JS_MANIFEST)
+	cargo test --manifest-path $(PY_MANIFEST)
+
+.PHONY: clippy
+clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
+	cargo clippy --workspace --all-targets -- -D warnings
+
+.PHONY: openapi-validate
+openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
+	python3 openapi/scripts/validate.py
+
+.PHONY: deny
+deny: ## cargo-deny over the workspace + both runner TCBs (advisories/licenses/bans/sources)
+	cargo deny check
+	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
+
+.PHONY: ci
+ci: clippy test test-runners openapi-validate deny ## Run the full CI gate set (lint-test + supply-chain) locally
+
+##@ Black-box suites (each starts its own host; exit non-zero on failure)
+.PHONY: smoke
+smoke: ## spike-smoke: ~77-assertion security spine (set RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 to require the tiers)
+	./scripts/spike-smoke.sh
+
+.PHONY: conformance
+conformance: ## Full conformance suite, both executor backends (in-process + process-isolation)
+	./scripts/conformance-test.sh
+
+.PHONY: auth-test
+auth-test: ## Auth + authorization (HS256 bearer, MOO public/owner, runs-as-caller)
+	./scripts/auth-test.sh
+
+.PHONY: persistence-test
+persistence-test: ## Durable store: an uploaded verb survives a host restart
+	./scripts/persistence-test.sh
+
+.PHONY: quota-test
+quota-test: ## Per-tenant invocation/compute quotas, fail-closed
+	./scripts/quota-test.sh
+
+.PHONY: isolation-test
+isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
+	./scripts/isolation-test.sh
+
+.PHONY: bench
+bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
+	./scripts/bench-invoke.sh
+
+.PHONY: suites
+suites: build-runners ## CI 'suites' job: smoke + conformance with the JS + Python tiers required
+	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
+	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
+
+##@ Docs / spec
+.PHONY: seed-docs
+seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
+	./scripts/seed-docs.sh
+
+.PHONY: render-draft
+render-draft: ## Regenerate the Internet-Draft (.txt/.html) via kramdown-rfc + xml2rfc
+	./scripts/render-draft.sh
+
+##@ Docker
+.PHONY: docker-build
+docker-build: ## Build the image $(IMAGE):$(TAG) (both JS + Python tiers)
+	docker build -t $(IMAGE):$(TAG) .
+
+.PHONY: docker-build-core
+docker-build-core: ## Build a lighter image with no scripting tiers (fast iteration)
+	docker build --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
+
+.PHONY: docker-run
+docker-run: ## Run the image in the foreground, :$(PORT) -> 8080, persisting to volume $(DATA_VOL)
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data --name $(CONTAINER) $(IMAGE):$(TAG)
+
+.PHONY: docker-run-d
+docker-run-d: ## Run the image detached
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data --name $(CONTAINER) $(IMAGE):$(TAG)
+
+.PHONY: docker-logs
+docker-logs: ## Tail logs of the running container
+	docker logs -f $(CONTAINER)
+
+.PHONY: docker-shell
+docker-shell: ## Open a shell in a throwaway container (debug the image contents)
+	docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)
+
+.PHONY: docker-stop
+docker-stop: ## Stop + remove the running container
+	-docker rm -f $(CONTAINER)
+
+.PHONY: docker-push
+docker-push: ## Push $(IMAGE):$(TAG) (login first: echo $$CR_PAT | docker login ghcr.io -u <user> --password-stdin)
+	docker push $(IMAGE):$(TAG)
+
+.PHONY: docker-clean
+docker-clean: docker-stop ## Stop the container and remove the local image
+	-docker rmi $(IMAGE):$(TAG)
+
+##@ Housekeeping
+.PHONY: clean
+clean: ## cargo clean the workspace (host build artifacts; leaves example/runner targets)
+	cargo clean
+
+.PHONY: help
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"; printf "\nREST/ACT — make targets\n  usage: make \033[36m<target>\033[0m\n"} \
+		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
+		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
+	@printf "\nvars: IMAGE=%s TAG=%s PORT=%s DATA_VOL=%s\n" "$(IMAGE)" "$(TAG)" "$(PORT)" "$(DATA_VOL)"

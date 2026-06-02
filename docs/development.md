@@ -34,11 +34,30 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, or curl's glob expansion mangles the path.
 
+## Make targets
+
+A top-level [`Makefile`](../Makefile) wraps every command on this page — the cargo invocations, the
+`scripts/` suites, the CI gates, and the Docker build/run. Run `make` (or `make help`) for the
+grouped, self-documenting list. The raw commands below still work; the targets are just shortcuts.
+
+| Target | Runs |
+|---|---|
+| `make build` / `make build-release` | `cargo build -p restact-host` (debug / release) |
+| `make build-all` | host + the example verbs + both scripting-tier runners |
+| `make run` | `cargo run -p restact-host` (`make kill` stops a running instance) |
+| `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
+| `make ci` | the full CI gate set locally (clippy + tests + OpenAPI + cargo-deny) |
+| `make smoke` / `make conformance` | the headline black-box suites |
+| `make suites` | the CI `suites` job: builds the runners, then smoke + conformance with the JS/Python tiers **required** |
+| `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
+
+Variables are overridable, e.g. `make docker-run PORT=9090 TAG=v0.1.0`.
+
 ## Build / run
 
 ```sh
-cargo build -p restact-host
-cargo run   -p restact-host          # serves the site + API on :8080
+cargo build -p restact-host          # or: make build
+cargo run   -p restact-host          # serves the site + API on :8080  (make run)
 ```
 
 Build an example verb (from its own directory, since it's outside the workspace):
@@ -46,6 +65,9 @@ Build an example verb (from its own directory, since it's outside the workspace)
 ```sh
 cd examples/word-count && cargo component build --release
 ```
+
+`make build-all` builds the host, the example verbs, and the JS/Python runners in one step — after
+which `make run` has the demo, docs, and both scripting tiers available.
 
 ## Test
 
@@ -72,6 +94,32 @@ host specifically. **Both must stay green on both executor backends.**
 RESTACT_BASE_URL=https://your-host ./scripts/conformance-test.sh
 # optional: RESTACT_CONFORMANCE_TOKEN=<bearer>, RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures)
 ```
+
+## Docker
+
+The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
+host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
+**non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume.
+
+```sh
+make docker-build                    # docker build -t ghcr.io/cognitivegears/restact:dev .
+make docker-run                      # -p 8080:8080, persisting to the `restact-data` volume
+# raw equivalents:
+docker build -t restact:dev .
+docker run --rm -p 8080:8080 -v restact-data:/data restact:dev
+curl localhost:8080/healthz          # -> ok
+```
+
+- The two scripting tiers are **on by default**. For a faster, lighter build that omits them, use
+  `make docker-build-core` (`--build-arg WITH_JS=false --build-arg WITH_PY=false`); the host then
+  starts without the JS/Python tiers (`PUT text/javascript` / `text/x-python` → `415`).
+- The first (cold) build is slow — the JS runner downloads a WASI SDK and compiles QuickJS from C.
+- Configure the container with the same environment variables as a native run; see
+  [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
+- CI builds the image on every PR and publishes it to the private GHCR package
+  `ghcr.io/cognitivegears/restact` on pushes to `main` and on `v*` tags
+  ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)). The image targets
+  `linux/amd64`.
 
 ## Conventions & constraints
 

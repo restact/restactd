@@ -1,0 +1,147 @@
+# syntax=docker/dockerfile:1.7
+#
+# REST/ACT host image. Multi-stage:
+#   builder  — rust:1-bookworm: native host binary + the wasm verb guests / the
+#              shared JS & Python runner components (cargo-component).
+#   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with
+#              the repo layout reproduced under /app so the host's relative
+#              default paths (RESTACT_*_WASM, site/, docs/) and the same-origin
+#              repo_doc routes resolve.
+#
+# The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
+# ON by default; `--build-arg WITH_JS=false` / `--build-arg WITH_PY=false`
+# produce a lighter image whose host simply starts without that tier (bootstrap
+# is best-effort — a missing runner wasm is skipped, not fatal).
+
+# ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
+FROM rust:1-bookworm AS builder
+ARG WITH_JS=true
+ARG WITH_PY=true
+
+# clang/llvm + curl/xz: the JS runner's rquickjs `bundled` build downloads a
+# WASI SDK and compiles QuickJS from C. git: the Python runner fetches the
+# pinned `monty` git dependency at build time.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang \
+        llvm \
+        curl \
+        xz-utils \
+        pkg-config \
+        git \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# The toolchain pins wasm32-wasip2; the Rust example verbs + demo emit
+# wasm32-wasip1. Add both explicitly so a clean image never races on an
+# implicit target-std fetch.
+RUN rustup target add wasm32-wasip2 wasm32-wasip1
+
+# cargo-component builds every wasm component (verbs + the two runners). Left
+# unpinned to match CI (taiki-e/install-action installs the latest); pin a
+# --version here and in ci.yml together if drift ever bites.
+RUN cargo install cargo-component --locked
+
+WORKDIR /src
+COPY . .
+
+# Each step copies its artifact OUT of the BuildKit cache mount before the mount
+# is unmounted — cache-mount contents do not persist into the image layer.
+
+# 1) Native host binary (the shipped artifact).
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build -p restact-host --release && \
+    cp target/release/restact-host /restact-host
+
+# 2) demo guest — gates demo:run / demo:other (NOT built by build-examples.sh).
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    (cd examples/demo && cargo component build --release) && \
+    mkdir -p /out/examples/demo/target/wasm32-wasip1/release && \
+    cp examples/demo/target/wasm32-wasip1/release/demo.wasm \
+       /out/examples/demo/target/wasm32-wasip1/release/
+
+# 3) Rust example verbs. render-html gates the docs bootstrap; the rest are
+#    demo verbs. cargo-component emits underscore-named wasm (render-html ->
+#    render_html.wasm) which is exactly what the host's defaults expect.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    bash scripts/build-examples.sh && \
+    for ex in render-html render-pdf obj-probe word-count summarize; do \
+      wasm="$(echo "$ex" | tr '-' '_')" && \
+      mkdir -p /out/examples/$ex/target/wasm32-wasip1/release && \
+      cp examples/$ex/target/wasm32-wasip1/release/$wasm.wasm \
+         /out/examples/$ex/target/wasm32-wasip1/release/ ; \
+    done
+
+# 4) JS runner (heavy: WASI SDK download + QuickJS C compile). ADR-0024.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    if [ "$WITH_JS" = "true" ]; then \
+      bash scripts/build-js-runner.sh && \
+      mkdir -p /out/examples/js-runner/target/wasm32-wasip2/release && \
+      cp examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
+         /out/examples/js-runner/target/wasm32-wasip2/release/ ; \
+    fi
+
+# 5) Python runner (pure Rust; fetches the pinned monty git dep). ADR-0025.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    if [ "$WITH_PY" = "true" ]; then \
+      bash scripts/build-py-runner.sh && \
+      mkdir -p /out/examples/py-runner/target/wasm32-wasip2/release && \
+      cp examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm \
+         /out/examples/py-runner/target/wasm32-wasip2/release/ ; \
+    fi
+
+# ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
+FROM debian:bookworm-slim AS runtime
+
+# ca-certificates for outbound TLS; curl only for the HEALTHCHECK below.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root runtime user. /data (the durable store) is chowned to it; the
+# process-isolation worker re-exec inherits the same uid.
+RUN useradd --system --uid 10001 --create-home --home-dir /home/restact restact
+
+WORKDIR /app
+
+COPY --from=builder /restact-host        /usr/local/bin/restact-host
+
+# wasm artifacts at their natural relative paths so the host's default
+# RESTACT_*_WASM paths resolve with cwd=/app.
+COPY --from=builder /out/examples        /app/examples
+
+# Static site + the read-only repo docs the host serves same-origin (repo_doc
+# SAFE list: spec, openapi, examples, conformance, wit, docs).
+COPY --from=builder /src/site            /app/site
+COPY --from=builder /src/docs            /app/docs
+COPY --from=builder /src/spec            /app/spec
+COPY --from=builder /src/openapi         /app/openapi
+COPY --from=builder /src/wit             /app/wit
+COPY --from=builder /src/conformance     /app/conformance
+
+# Make the copied tree world-readable: cargo-component emits some wasip1
+# component artifacts mode 0600, which the non-root runtime user can't read
+# (and an unreadable render_html.wasm silently skips the docs bootstrap).
+RUN chmod -R a+rX /app && \
+    mkdir -p /data && chown restact:restact /data
+VOLUME ["/data"]
+
+USER restact
+
+# Expose beyond localhost (the host defaults to 127.0.0.1, unreachable from
+# outside the container) and persist to the /data volume by default.
+ENV RESTACT_BIND=0.0.0.0:8080 \
+    RESTACT_DATA_DIR=/data \
+    RUST_BACKTRACE=1
+# Process isolation (ADR-0019) is OFF by default. Enable per-request worker
+# isolation with: docker run -e RESTACT_ISOLATION=process ...
+# (RESTACT_DATA_DIR is already set; it re-execs /usr/local/bin/restact-host).
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+
+# cwd stays /app (WORKDIR) so relative default paths + repo_doc resolve.
+ENTRYPOINT ["restact-host"]
