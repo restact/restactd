@@ -1,0 +1,223 @@
+//! HTTP response and error builders — pure, `AppState`-free helpers.
+//!
+//! RFC 9457 Problem Details, the `InvokeError` → (status, code, detail) mapping,
+//! the reserved-`restact_code` → HTTP status table, and the small typed response
+//! constructors the handlers share. Kept side-effect-free so the error mapping is
+//! unit-testable in isolation; the one response builder that needs `AppState`
+//! (`produced_response`, which resolves a verb's `produces`) stays in `main.rs`.
+
+use axum::{
+    body::Body,
+    http::{
+        header::{ALLOW, CONTENT_TYPE, ETAG},
+        HeaderValue, StatusCode,
+    },
+    response::Response,
+};
+
+use crate::wasm_exec::InvokeError;
+
+pub(crate) fn options_response(methods: &[&str]) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp.headers_mut().insert(
+        ALLOW,
+        HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")),
+    );
+    resp
+}
+
+pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
+    let (status, code, detail) = invoke_error_parts(e);
+    problem(status, &code, detail, verb)
+}
+
+/// Map an invocation failure to (HTTP status, restact_code, detail). Shared by
+/// the synchronous responder and the async operation's error field.
+pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
+    use InvokeError::*;
+    match e {
+        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
+        OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
+        OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
+        // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
+        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
+        // Cycle, depth, and fan-out are all composition-bound violations → 508.
+        Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
+        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "no verb deployed".into()),
+        // A guest-returned error: when the guest faithfully propagates a
+        // sub-invocation's host failure, its code is reserved — honor the
+        // matching status; application codes fall back to 422.
+        Guest { code, message } => (restact_status(&code), code, message),
+        MethodMismatch(k) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed".into(),
+            format!("verb is a {k:?}; invoke it with {}", k.method()),
+        ),
+        Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
+        Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
+        PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
+        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
+        TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
+        // A worker process already mapped the failure; honor it verbatim.
+        Remote { status, code, detail } => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
+        }
+        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+    }
+}
+
+/// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
+/// codes (guest application errors) fall back to 422 (invalid-input).
+fn restact_status(code: &str) -> StatusCode {
+    match code {
+        "timeout" => StatusCode::REQUEST_TIMEOUT,                       // 408
+        "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
+        "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
+        "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
+        "disallowed-import" | "not-declared" | "forbidden" => StatusCode::FORBIDDEN, // 403
+        "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
+        "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
+        "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
+        "not-found" => StatusCode::NOT_FOUND,                          // 404
+        // A broken runner/frame is a host fault, not a client error (ADR-0024).
+        "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
+        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
+    }
+}
+
+/// The `restact_verb` field is "the path from the colon onward" (draft §Errors),
+/// e.g. the route `docs/1:summarize` reports `:summarize`.
+fn colon_verb(route: &str) -> String {
+    match route.rsplit_once(':') {
+        Some((_, v)) => format!(":{v}"),
+        None => route.to_string(),
+    }
+}
+
+/// An RFC 9457 Problem Details JSON value (also used as an operation's `error`).
+pub(crate) fn problem_value(status: StatusCode, code: &str, detail: String, verb: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "about:blank",
+        "title": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "detail": detail,
+        "restact_code": code,
+        "restact_verb": colon_verb(verb),
+    })
+}
+
+/// RFC 9457 Problem Details response with a `restact_code`.
+pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
+    let body = problem_value(status, code, detail, verb);
+    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    resp
+}
+
+pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+pub(crate) fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    resp
+}
+
+/// A response carrying a content type + an `ETag` (for conditional requests).
+pub(crate) fn etag_response(status: StatusCode, etag: &str, content_type: &str, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        h.insert(CONTENT_TYPE, ct);
+    }
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        h.insert(ETAG, v);
+    }
+    resp
+}
+
+pub(crate) fn empty_response(status: StatusCode) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm_exec::VerbKind;
+
+    #[test]
+    fn colon_verb_reports_path_from_colon_onward() {
+        assert_eq!(colon_verb("docs/1:summarize"), ":summarize");
+        assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
+        // Splits on the LAST colon, like the route grammar.
+        assert_eq!(colon_verb("a:b:c"), ":c");
+        // No colon (e.g. a bare site-asset name) → echoed verbatim.
+        assert_eq!(colon_verb("index.html"), "index.html");
+    }
+
+    #[test]
+    fn restact_status_maps_reserved_codes_and_defaults_to_422() {
+        assert_eq!(restact_status("timeout"), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(restact_status("cpu-budget"), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(restact_status("quota"), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(restact_status("forbidden"), StatusCode::FORBIDDEN);
+        assert_eq!(restact_status("unauthorized"), StatusCode::UNAUTHORIZED);
+        assert_eq!(restact_status("composition-cycle"), StatusCode::LOOP_DETECTED);
+        assert_eq!(restact_status("property-final"), StatusCode::CONFLICT);
+        assert_eq!(restact_status("not-found"), StatusCode::NOT_FOUND);
+        // Host-fault codes are 500, not client errors (ADR-0024).
+        assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);
+        // An unknown / application code falls back to 422 invalid-input.
+        assert_eq!(restact_status("script-error"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("totally-made-up"), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn invoke_error_parts_maps_each_variant() {
+        let (s, c, _) = invoke_error_parts(InvokeError::Quota);
+        assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
+
+        let (s, c, _) = invoke_error_parts(InvokeError::NotFound);
+        assert_eq!((s, c.as_str()), (StatusCode::NOT_FOUND, "not-found"));
+
+        let (s, c, _) = invoke_error_parts(InvokeError::MethodMismatch(VerbKind::Function));
+        assert_eq!((s, c.as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"));
+
+        // A guest error whose code is reserved adopts that code's status.
+        let (s, c, d) =
+            invoke_error_parts(InvokeError::Guest { code: "forbidden".into(), message: "no".into() });
+        assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden", "no"));
+
+        // A worker-mapped remote failure is honored verbatim.
+        let (s, c, d) = invoke_error_parts(InvokeError::Remote {
+            status: 409,
+            code: "conflict".into(),
+            detail: "clash".into(),
+        });
+        assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::CONFLICT, "conflict", "clash"));
+    }
+
+    #[test]
+    fn problem_value_carries_restact_fields() {
+        let v = problem_value(StatusCode::NOT_FOUND, "not-found", "gone".into(), "docs/1:summarize");
+        assert_eq!(v["status"], 404);
+        assert_eq!(v["restact_code"], "not-found");
+        assert_eq!(v["restact_verb"], ":summarize");
+        assert_eq!(v["detail"], "gone");
+        assert_eq!(v["type"], "about:blank");
+    }
+}

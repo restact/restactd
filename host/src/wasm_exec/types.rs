@@ -1,0 +1,397 @@
+//! Pure types and helpers for the executor — no Wasmtime/`bindgen!` coupling.
+//!
+//! Everything here is side-effect-free and unit-testable in isolation: the
+//! capability set, the verb taxonomy, deploy/invoke error taxonomies, resource
+//! limits, the deploy-options bundle, and the route/import/path validators. The
+//! Wasmtime-coupled execution core lives in the parent module
+//! ([`crate::wasm_exec`]); these are re-exported from there so existing
+//! `crate::wasm_exec::{InvokeError, VerbKind, …}` paths keep resolving.
+
+use std::collections::HashSet;
+
+use crate::policy::Policy;
+
+/// The attenuable capability set for an invocation (Milestone E-3). `host`
+/// (logging) is always present; `compose` is the gated capability. The
+/// effective set flows DOWN a composition tree as the intersection of each
+/// node's GRANTED capabilities, so a descendant never exceeds an ancestor.
+/// (With only `compose` today the intersection reduces to the per-node grant;
+/// it generalizes to future capabilities — egress/kv — where a parent's lack
+/// genuinely narrows a child.)
+#[derive(Clone, Copy, Debug)]
+pub struct CapSet {
+    pub compose: bool,
+    /// Object-graph data access (the `object` interface; ADR-0023).
+    pub data: bool,
+}
+
+impl CapSet {
+    /// The full host grant (the ceiling for a request root).
+    pub fn all() -> Self {
+        Self { compose: true, data: true }
+    }
+    pub fn intersect(self, other: CapSet) -> Self {
+        Self { compose: self.compose && other.compose, data: self.data && other.data }
+    }
+}
+
+/// Does this import set declare the (gated) compose capability?
+pub(crate) fn declares_compose(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/compose"))
+}
+
+/// Does this import set declare the (gated) object-data capability (ADR-0023)?
+pub(crate) fn declares_data(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
+}
+
+/// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
+/// data plane can hold so an (anonymous) caller can't fill the store unbounded.
+pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
+pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
+
+/// Is `path` a client-addressable object path? Rejects the empty path, any path
+/// in the reserved `@`-namespace (the internal `@shared/<def>` storage keys), and
+/// any path with an empty segment. This is the confinement boundary for the data
+/// plane and `object.get-at`: a client/verb must never name an internal storage
+/// key directly and thereby bypass the declaring property's ACL (review C1/C2).
+pub fn is_addressable_object_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('@')
+        && !path.split('/').any(|seg| seg.is_empty())
+}
+
+/// A verb's invocation taxonomy (draft §HTTP Method Semantics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerbKind {
+    /// No observable side effects — invoked with `GET`, cacheable.
+    Function,
+    /// Possible side effects — invoked with `POST`.
+    Action,
+}
+
+impl VerbKind {
+    /// The HTTP method a verb of this kind is invoked with.
+    pub fn method(self) -> &'static str {
+        match self {
+            VerbKind::Function => "GET",
+            VerbKind::Action => "POST",
+        }
+    }
+
+    /// The lower-case token used on the wire and in persisted records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerbKind::Function => "function",
+            VerbKind::Action => "action",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s == "function" {
+            VerbKind::Function
+        } else {
+            VerbKind::Action
+        }
+    }
+}
+
+/// Why a deploy was rejected. Mapped to HTTP by the management plane.
+#[derive(Debug)]
+pub enum DeployError {
+    /// The bytes are not a valid WebAssembly component.
+    InvalidComponent(String),
+    /// The component imports an interface outside the allow-list.
+    DisallowedImport(String),
+    /// The durable store could not persist the module or record.
+    Io(String),
+    /// A property declaration conflicts with another verb's on the same object
+    /// (ADR-0023 / review M-sec1) → 409.
+    Conflict(String),
+    /// The supplied source language has no registered runtime on this host
+    /// (ADR-0010 / ADR-0024) → 415.
+    UnsupportedLanguage(String),
+    /// The uploaded source failed the compile-only validation at deploy (e.g. a
+    /// JavaScript syntax error; ADR-0024) → 422. Carries the engine's message.
+    InvalidSource(String),
+}
+
+impl std::fmt::Display for DeployError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
+            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
+            DeployError::Io(m) => write!(f, "store error: {m}"),
+            DeployError::Conflict(m) => write!(f, "conflict: {m}"),
+            DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
+            DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DeployError {}
+
+/// Result of a successful deploy.
+pub struct DeployInfo {
+    pub sha256: String,
+    pub imports: Vec<String>,
+}
+
+/// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into
+/// one struct so the `Executor` seam stays stable as new deploy-time knobs are
+/// added (capability grants, output media type, …) — a positional-arg signature
+/// would otherwise grow without bound across the trait, both backends, and every
+/// call site.
+#[derive(Clone)]
+pub struct DeployOptions {
+    pub kind: VerbKind,
+    pub limits: Limits,
+    pub allowed_calls: HashSet<String>,
+    /// Source language the code was authored in (MIME; ADR-0010).
+    pub source_media_type: String,
+    pub policy: Policy,
+    /// Grant the (gated) compose capability if the component declares it (a
+    /// grant can only WITHHOLD a declared capability, never add one).
+    pub grant_compose: bool,
+    /// Grant the (gated) object-data capability if the component declares it
+    /// (ADR-0023). Same rule: a grant only ever withholds, never adds.
+    pub grant_data: bool,
+    /// Output media type the verb's invocation response carries (e.g.
+    /// `text/html`). `None` → the default `application/octet-stream`.
+    pub produces: Option<String>,
+}
+
+/// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
+/// `("demo", "run")`; `docs/1:wordCount` → `("docs/1", "wordCount")`;
+/// `:bulkImport` → `("", "bulkImport")` (unbound, service root).
+pub fn split_route(route: &str) -> (&str, &str) {
+    match route.rsplit_once(':') {
+        Some((path, verb)) => (path, verb),
+        None => ("", route),
+    }
+}
+
+/// Interface-id prefixes a verb may import: our own interfaces, plus the WASI
+/// interfaces Rust std pulls in (linked but populated empty -> no authority).
+/// Authority-granting interfaces (`wasi:sockets`, `wasi:http`, ...) are absent,
+/// so a module importing them is rejected at upload.
+pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
+    "rest-act:plugin/",
+    "wasi:cli/",
+    "wasi:io/",
+    "wasi:clocks/",
+    "wasi:filesystem/",
+    "wasi:random/",
+];
+
+/// Reject a module that imports any interface outside the allow-list. Returns
+/// the offending interface id on rejection.
+pub fn check_imports(names: &[String]) -> std::result::Result<(), String> {
+    for name in names {
+        let iface = name.split('@').next().unwrap_or(name); // strip @version
+        if !ALLOWED_IMPORT_PREFIXES.iter().any(|p| iface.starts_with(p)) {
+            return Err(name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Resource limits for a single invocation (executor-native units).
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// CPU budget in Wasmtime fuel units.
+    pub fuel: u64,
+    /// Max linear memory in bytes.
+    pub memory_bytes: usize,
+    /// Wall-clock budget in milliseconds (enforced via epoch interruption).
+    pub wall_clock_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+    }
+}
+
+/// Why an invocation ended without a normal value.
+#[derive(Debug)]
+pub enum InvokeError {
+    /// Wall-clock (epoch) deadline exceeded.
+    Timeout,
+    /// Linear-memory cap exceeded (the limiter denied growth).
+    OutOfMemory,
+    /// This invocation's fuel was exhausted.
+    OutOfFuel,
+    /// The shared request budget (across the composition tree) was exhausted.
+    BudgetExhausted,
+    /// A composition rule was violated (undeclared edge, cycle, depth/fan-out).
+    Composition(String),
+    /// The requested verb is not deployed.
+    NotFound,
+    /// The guest returned a structured error.
+    Guest { code: String, message: String },
+    /// The HTTP method does not match the resolved verb's kind (function/action).
+    MethodMismatch(VerbKind),
+    /// The (anonymous) caller lacks credentials for a protected verb → 401.
+    Unauthorized,
+    /// The authenticated caller lacks permission for the verb → 403.
+    Forbidden(String),
+    /// A write to a `final` (write-once) data property that is already set → 409.
+    PropertyFinal(String),
+    /// The caller's per-tenant quota is exhausted → 429.
+    Quota,
+    /// An object-data write exceeds a per-object size/key cap → 413 (ADR-0023).
+    TooLarge(String),
+    /// A pre-mapped failure from an isolated worker process (carries the HTTP
+    /// status + restact_code + detail the worker already computed).
+    Remote { status: u16, code: String, detail: String },
+    /// The guest trapped, or instantiation failed.
+    Trap(String),
+}
+
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvokeError::Timeout => write!(f, "wall-clock deadline exceeded"),
+            InvokeError::OutOfMemory => write!(f, "memory limit exceeded"),
+            InvokeError::OutOfFuel => write!(f, "CPU budget exhausted"),
+            InvokeError::BudgetExhausted => write!(f, "shared request compute budget exhausted"),
+            InvokeError::Composition(m) => write!(f, "composition error: {m}"),
+            InvokeError::NotFound => write!(f, "no verb deployed"),
+            InvokeError::Guest { code, message } => write!(f, "{code}: {message}"),
+            InvokeError::MethodMismatch(k) => write!(f, "method does not match verb kind {k:?}"),
+            InvokeError::Unauthorized => write!(f, "authentication required"),
+            InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
+            InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
+            InvokeError::Quota => write!(f, "per-tenant quota exhausted"),
+            InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
+            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Trap(m) => write!(f, "trap: {m}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declares_compose_detects_capability() {
+        assert!(declares_compose(&["rest-act:plugin/compose@0.1.0".to_string()]));
+        assert!(declares_compose(&[
+            "rest-act:plugin/host".to_string(),
+            "rest-act:plugin/compose".to_string(),
+        ]));
+        assert!(!declares_compose(&["rest-act:plugin/host".to_string()]));
+        assert!(!declares_compose(&[]));
+    }
+
+    #[test]
+    fn capset_intersection_narrows() {
+        assert!(CapSet::all().compose);
+        assert!(CapSet::all().data);
+        let denied = CapSet::all().intersect(CapSet { compose: false, data: false });
+        assert!(!denied.compose);
+        assert!(!denied.data);
+        assert!(CapSet::all().intersect(CapSet::all()).compose);
+        assert!(CapSet::all().intersect(CapSet::all()).data);
+    }
+
+    #[test]
+    fn declares_data_detects_object_import() {
+        assert!(declares_data(&["rest-act:plugin/object@0.1.0".to_string()]));
+        assert!(!declares_data(&["rest-act:plugin/host@0.1.0".to_string()]));
+        assert!(!declares_data(&[]));
+    }
+
+    #[test]
+    fn addressable_object_path_rejects_reserved_and_malformed() {
+        // Addressable object nouns.
+        assert!(is_addressable_object_path("things/1"));
+        assert!(is_addressable_object_path("a/b/c"));
+        assert!(is_addressable_object_path("docs"));
+        // Reserved internal namespace + malformed paths (review C1/C2).
+        assert!(!is_addressable_object_path(""));
+        assert!(!is_addressable_object_path("@shared/vault"));
+        assert!(!is_addressable_object_path("@"));
+        assert!(!is_addressable_object_path("a//b"));
+        assert!(!is_addressable_object_path("a/"));
+        assert!(!is_addressable_object_path("/a"));
+    }
+
+    #[test]
+    fn split_route_splits_on_last_colon() {
+        assert_eq!(split_route("demo:run"), ("demo", "run"));
+        assert_eq!(split_route("docs/1:wordCount"), ("docs/1", "wordCount"));
+        // Unbound (service-root) verb: empty object path.
+        assert_eq!(split_route(":bulkImport"), ("", "bulkImport"));
+        // No colon → the whole string is the verb on the empty object path.
+        assert_eq!(split_route("noColon"), ("", "noColon"));
+        // Splits on the LAST colon, so a colon in the object path is preserved.
+        assert_eq!(split_route("a:b:c"), ("a:b", "c"));
+    }
+
+    #[test]
+    fn check_imports_allows_listed_and_rejects_others() {
+        // Allow-listed interfaces (our own + the WASI std pulls in), version stripped.
+        assert!(check_imports(&[
+            "rest-act:plugin/host@0.1.0".to_string(),
+            "rest-act:plugin/object@0.1.0".to_string(),
+            "wasi:io/streams@0.2.6".to_string(),
+            "wasi:cli/environment@0.2.6".to_string(),
+        ])
+        .is_ok());
+        // Authority-granting interfaces are absent from the list → rejected,
+        // and the offending id is returned verbatim.
+        assert_eq!(
+            check_imports(&["wasi:sockets/tcp@0.2.6".to_string()]),
+            Err("wasi:sockets/tcp@0.2.6".to_string())
+        );
+        assert_eq!(
+            check_imports(&["wasi:http/outgoing-handler@0.2.6".to_string()]),
+            Err("wasi:http/outgoing-handler@0.2.6".to_string())
+        );
+        assert!(check_imports(&[]).is_ok());
+    }
+
+    #[test]
+    fn verb_kind_method_token_and_roundtrip() {
+        assert_eq!(VerbKind::Function.method(), "GET");
+        assert_eq!(VerbKind::Action.method(), "POST");
+        assert_eq!(VerbKind::Function.as_str(), "function");
+        assert_eq!(VerbKind::Action.as_str(), "action");
+        // Token roundtrips through the persisted-record form.
+        assert_eq!(VerbKind::from_str(VerbKind::Function.as_str()), VerbKind::Function);
+        assert_eq!(VerbKind::from_str(VerbKind::Action.as_str()), VerbKind::Action);
+        // Any non-"function" token (incl. garbage) maps to Action — the
+        // side-effecting default, so an unknown record never becomes cacheable.
+        assert_eq!(VerbKind::from_str("action"), VerbKind::Action);
+        assert_eq!(VerbKind::from_str("whatever"), VerbKind::Action);
+    }
+
+    #[test]
+    fn limits_default_matches_published_budget() {
+        // Pins the default invocation budget; a change here is a deliberate
+        // protocol/quota decision, not an accident.
+        let d = Limits::default();
+        assert_eq!(d.fuel, 200_000_000);
+        assert_eq!(d.memory_bytes, 32 * 1024 * 1024);
+        assert_eq!(d.wall_clock_ms, 2_000);
+    }
+
+    #[test]
+    fn error_displays_carry_their_detail() {
+        // Display impls feed log lines / error chains, so pin that the payloads
+        // surface rather than being swallowed.
+        assert!(InvokeError::Forbidden("nope".into()).to_string().contains("nope"));
+        assert!(InvokeError::Guest { code: "bad".into(), message: "boom".into() }
+            .to_string()
+            .contains("boom"));
+        assert!(DeployError::DisallowedImport("wasi:sockets/tcp".into())
+            .to_string()
+            .contains("wasi:sockets/tcp"));
+        assert!(DeployError::UnsupportedLanguage("text/x-ruby".into())
+            .to_string()
+            .contains("text/x-ruby"));
+    }
+}

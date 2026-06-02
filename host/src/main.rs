@@ -9,11 +9,14 @@
 //! composition (`compose.invoke`) with a shared budget.
 
 mod auth;
+mod bootstrap;
 mod executors;
+mod http_util;
 mod policy;
 mod process_exec;
 mod quota;
 mod registry;
+mod site;
 mod store;
 mod sync;
 mod wasm_exec;
@@ -27,7 +30,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         header::{ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
-        HeaderMap, HeaderValue, Method, StatusCode, Uri,
+        HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::Response,
     routing::{get, post},
@@ -46,16 +49,18 @@ use wasm_exec::{
     WasmtimeExecutor,
 };
 
+use bootstrap::{
+    bootstrap_demo, bootstrap_docs, bootstrap_js_examples, bootstrap_js_runner,
+    bootstrap_py_examples, bootstrap_py_runner,
+};
+use http_util::{
+    empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
+    octet_response, options_response, problem, problem_value,
+};
+use site::{healthz, repo_doc, site_asset, use_case_page};
+
 /// Version of the x-restact extension this host targets.
 const EXT_VERSION: &str = "0.1.0";
-
-/// Source-language media types for the interpreted scripting tiers (ADR-0010).
-/// The executable representation is always `application/wasm`; these name the
-/// non-wasm *source* languages a shared interpreter runtime is registered for:
-/// JavaScript via the QuickJS runner (ADR-0024) and Python via the monty runner
-/// (ADR-0025).
-const MEDIA_JS: &str = "text/javascript";
-const MEDIA_PY: &str = "text/x-python";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -393,267 +398,6 @@ fn run_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
-    let bytes = std::fs::read(path)?;
-    // Deploy is idempotent (content-addressed + write-through), so re-running
-    // bootstrap over a durable store just refreshes the same records. The demo
-    // verbs are anonymous-owned with the default public-execute policy.
-    state.exec.deploy(
-        "demo:run",
-        &bytes,
-        DeployOptions {
-            kind: VerbKind::Action,
-            limits: Limits::default(),
-            allowed_calls: HashSet::from(["demo:other".to_string()]),
-            source_media_type: "application/wasm".to_string(),
-            policy: Policy::default_for("anonymous"),
-            grant_compose: true,
-            grant_data: true,
-            produces: None,
-        },
-    )?;
-    state.exec.deploy(
-        "demo:other",
-        &bytes,
-        DeployOptions {
-            kind: VerbKind::Action,
-            limits: Limits::default(),
-            allowed_calls: HashSet::new(),
-            source_media_type: "application/wasm".to_string(),
-            policy: Policy::default_for("anonymous"),
-            grant_compose: true,
-            grant_data: true,
-            produces: None,
-        },
-    )?;
-    println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
-    Ok(())
-}
-
-/// Register the shared embedded-QuickJS JavaScript runtime (ADR-0024) if its
-/// component is present (built by `scripts/build-js-runner.sh`). Absent is fine:
-/// the host then starts without the JavaScript tier (PUT `text/javascript` →
-/// 415; discovery omits the language).
-fn bootstrap_js_runner(state: &AppState, path: &str) {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    // Integrity gate (review 4B-F3 / security-S1): this runner is the untrusted-JS
-    // TCB. If RESTACT_JS_RUNNER_SHA is set it is a pin — the file's sha256 MUST
-    // match before we register it, so a swapped/rebuilt artifact (the WASI-SDK
-    // build is not yet bit-reproducible) cannot silently become the interpreter.
-    // On mismatch we refuse and leave the JS tier OFF rather than run unverified
-    // bytes. Unset → register whatever is at `path` (dev default); the printed
-    // sha is what an operator pins.
-    let actual = store::sha256_hex(&bytes);
-    if let Ok(expected) = std::env::var("RESTACT_JS_RUNNER_SHA") {
-        let expected = expected.trim();
-        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            eprintln!(
-                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA \
-                 pins {expected}; refusing to register (JavaScript tier disabled)"
-            );
-            return;
-        }
-    }
-    match state.exec.register_script_runtime(MEDIA_JS, &bytes) {
-        Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => eprintln!("warning: could not register JS runtime from {path}: {e}"),
-    }
-}
-
-/// Register the shared embedded-monty Python runtime (ADR-0025) if its component
-/// is present (built by `scripts/build-py-runner.sh`). Absent is fine: the host
-/// then starts without the Python tier (PUT `text/x-python` → 415; discovery
-/// omits the language). Mirrors `bootstrap_js_runner` — same TCB integrity gate.
-fn bootstrap_py_runner(state: &AppState, path: &str) {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    // Integrity gate (security-S1): this runner is the untrusted-Python TCB. If
-    // RESTACT_PY_RUNNER_SHA is set it is a pin — the file's sha256 MUST match
-    // before we register it, so a swapped/rebuilt artifact cannot silently become
-    // the interpreter. On mismatch we refuse and leave the Python tier OFF.
-    let actual = store::sha256_hex(&bytes);
-    if let Ok(expected) = std::env::var("RESTACT_PY_RUNNER_SHA") {
-        let expected = expected.trim();
-        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            eprintln!(
-                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA \
-                 pins {expected}; refusing to register (Python tier disabled)"
-            );
-            return;
-        }
-    }
-    match state.exec.register_script_runtime(MEDIA_PY, &bytes) {
-        Ok(sha) => println!("registered Python runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => eprintln!("warning: could not register Python runtime from {path}: {e}"),
-    }
-}
-
-/// Pre-deploy the JavaScript example verbs (`hello:greet`, the counter on
-/// `counters/{id}`) from `dir` — the same `site/examples/*.js` the playground
-/// offers — so discovery and the demos page are non-empty on first load. Skipped
-/// per-example if the file is absent or the JS runtime isn't registered.
-fn bootstrap_js_examples(state: &AppState, dir: &str) {
-    let examples: &[(&str, &str, VerbKind)] = &[
-        ("hello.js", "hello:greet", VerbKind::Function),
-        ("counter.js", "counters/{id}:increment", VerbKind::Action),
-    ];
-    let mut done = Vec::new();
-    for (file, route, kind) in examples {
-        let path = format!("{dir}/{file}");
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        match state.exec.deploy_source(
-            route,
-            &bytes,
-            DeployOptions {
-                kind: *kind,
-                limits: Limits::default(),
-                allowed_calls: HashSet::new(),
-                source_media_type: MEDIA_JS.to_string(),
-                policy: Policy::default_for("anonymous"),
-                grant_compose: false,
-                grant_data: true,
-                produces: None,
-            },
-        ) {
-            Ok(_) => done.push(*route),
-            Err(e) => eprintln!("warning: could not bootstrap JS example '{route}': {e}"),
-        }
-    }
-    if !done.is_empty() {
-        println!("bootstrapped JavaScript examples: {}", done.join(", "));
-    }
-}
-
-/// Pre-deploy the Python example verbs (`hello-py:greet`, the counter on
-/// `counters-py/{id}`) from `dir` — the same `site/examples/*.py` the playground
-/// offers — so discovery is non-empty for the Python tier too. Distinct routes
-/// from the JS examples so both tiers coexist in discovery. Skipped per-example
-/// if the file is absent or the Python runtime isn't registered.
-fn bootstrap_py_examples(state: &AppState, dir: &str) {
-    let examples: &[(&str, &str, VerbKind)] = &[
-        ("hello.py", "hello-py:greet", VerbKind::Function),
-        ("counter.py", "counters-py/{id}:increment", VerbKind::Action),
-    ];
-    let mut done = Vec::new();
-    for (file, route, kind) in examples {
-        let path = format!("{dir}/{file}");
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        match state.exec.deploy_source(
-            route,
-            &bytes,
-            DeployOptions {
-                kind: *kind,
-                limits: Limits::default(),
-                allowed_calls: HashSet::new(),
-                source_media_type: MEDIA_PY.to_string(),
-                policy: Policy::default_for("anonymous"),
-                grant_compose: false,
-                grant_data: true,
-                produces: None,
-            },
-        ) {
-            Ok(_) => done.push(*route),
-            Err(e) => eprintln!("warning: could not bootstrap Python example '{route}': {e}"),
-        }
-    }
-    if !done.is_empty() {
-        println!("bootstrapped Python examples: {}", done.join(", "));
-    }
-}
-
-/// Derive a page title from a markdown document's first H1, else the file stem.
-fn doc_title(md: &str, stem: &str) -> String {
-    for line in md.lines() {
-        if let Some(h) = line.trim().strip_prefix("# ") {
-            return format!("{} — REST/ACT", h.trim());
-        }
-    }
-    format!("{stem} — REST/ACT")
-}
-
-/// Dogfood the object-data capability (ADR-0023): load the project's own
-/// `docs/*.md` as object data under `docs/<name>` and deploy the markdown
-/// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
-/// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
-/// sandboxed REST/ACT verb (resolved on `docs` via the inheritance walk).
-/// Skipped gracefully if the renderer wasm or the docs dir is absent (a checkout
-/// that didn't build the example). Honors `RESTACT_DATA_DIR` for persistence.
-fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str, pdf_wasm: &str) {
-    // Deploy a renderer verb on `docs` with a declared output media type. Each is
-    // optional: if its wasm isn't built, we just skip that one.
-    let deploy_renderer = |route: &str, path: &str, produces: &str| -> bool {
-        let wasm = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-        match state.exec.deploy(
-            route,
-            &wasm,
-            DeployOptions {
-                kind: VerbKind::Function,
-                limits: Limits::default(),
-                allowed_calls: HashSet::new(),
-                source_media_type: "application/wasm".to_string(),
-                policy: Policy::default_for("anonymous"),
-                grant_compose: false,
-                grant_data: true,
-                produces: Some(produces.to_string()),
-            },
-        ) {
-            Ok(_) => true,
-            Err(e) => {
-                eprintln!("warning: could not deploy {route}: {e}");
-                false
-            }
-        }
-    };
-    // The HTML renderer gates the demo (no renderer → nothing to show); the PDF
-    // renderer is a bonus deployed alongside it when present.
-    if !deploy_renderer("docs:renderHTML", render_wasm, "text/html") {
-        return;
-    }
-    deploy_renderer("docs:renderPDF", pdf_wasm, "application/pdf");
-    let anon = Principal::anonymous();
-    let entries = match std::fs::read_dir(docs_dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    let mut loaded: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
-            continue;
-        };
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
-        let mut attrs = std::collections::BTreeMap::new();
-        let title = doc_title(&content, &stem);
-        attrs.insert("document".to_string(), content);
-        attrs.insert("title".to_string(), title);
-        match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs) {
-            Ok(()) => loaded.push(stem),
-            Err(e) => eprintln!("warning: could not seed docs/{stem}: {e:?}"),
-        }
-    }
-    if !loaded.is_empty() {
-        loaded.sort();
-        println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "));
-    }
-}
-
 /// Authenticate a request from its `Authorization: Bearer` header, returning the
 /// caller principal or a 401 response.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
@@ -670,183 +414,6 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Princip
             format!("invalid bearer token: {m}"),
             "",
         )),
-    }
-}
-
-async fn healthz() -> &'static str {
-    "ok\n"
-}
-
-/// Serve a fixed static-site asset from `RESTACT_SITE_DIR` (default `site`).
-/// Only the four known filenames are served, so there is no path traversal.
-async fn site_asset(name: &'static str, ctype: &'static str) -> Response {
-    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
-    match std::fs::read(format!("{dir}/{name}")) {
-        Ok(bytes) => {
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ctype));
-            resp
-        }
-        Err(_) => problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("site asset '{name}' not found (set RESTACT_SITE_DIR)"),
-            name,
-        ),
-    }
-}
-
-/// Serve a curated repository document so the static site's in-repo links
-/// resolve same-origin (the rendered Internet-Draft, the OpenAPI extension, the
-/// ADRs, the examples and conformance sources). Read-only and confined to a
-/// safelist of top-level directories, with a canonicalized containment check —
-/// a request can never escape the repo root via `..` or a symlink.
-async fn repo_doc(uri: Uri) -> Response {
-    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
-    let req_path = uri.path();
-    let rel = req_path.trim_start_matches('/');
-    let first = rel.split('/').next().unwrap_or("");
-    let nope = || {
-        problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no resource at {req_path}"),
-            req_path,
-        )
-    };
-    // Must name a safelisted directory and contain no traversal segments.
-    if first.is_empty()
-        || !SAFE.contains(&first)
-        || rel.split('/').any(|s| s == ".." || s == ".")
-    {
-        return nope();
-    }
-    let canon = match std::fs::canonicalize(rel.trim_end_matches('/')) {
-        Ok(c) => c,
-        Err(_) => return nope(),
-    };
-    // The resolved path must stay inside the repo root (current working dir).
-    match std::env::current_dir() {
-        Ok(cwd) if canon.starts_with(&cwd) => {}
-        _ => return nope(),
-    }
-    if canon.is_dir() {
-        return directory_listing(&canon, req_path);
-    }
-    // Serve only intended documentation types. Even inside a safelisted dir, a
-    // hostile-threat-model host should not hand out lockfiles or build scripts
-    // (Cargo.lock, *.sh, *.py); restrict to docs/markup/example-source (SEC-H4).
-    const DOC_EXTS: &[&str] = &[
-        "md", "txt", "html", "htm", "css", "js", "json", "xml", "yaml", "yml", "svg", "png", "wit",
-        "rs", "toml", "wasm",
-    ];
-    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if !DOC_EXTS.contains(&ext) {
-        return nope();
-    }
-    match std::fs::read(&canon) {
-        Ok(bytes) => {
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type_for(&canon)));
-            resp
-        }
-        Err(_) => nope(),
-    }
-}
-
-/// Content type for a repo document, by extension. Source/markup files render
-/// inline as text rather than prompting a download.
-fn content_type_for(path: &std::path::Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "json" => "application/json",
-        "xml" => "application/xml; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "wasm" => "application/wasm",
-        "md" | "txt" | "wit" | "toml" | "rs" | "yaml" | "yml" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-/// A minimal dark-themed listing for a safelisted repository directory (the site
-/// links to a few directory roots, e.g. /openapi/ and /spec/decisions/).
-fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
-    let esc = |s: &str| {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-    };
-    let base = if req_path.ends_with('/') {
-        req_path.to_string()
-    } else {
-        format!("{req_path}/")
-    };
-    let mut entries: Vec<(String, bool)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
-        .collect();
-    // Directories first, then files; each group alphabetical.
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let rows: String = entries
-        .iter()
-        .map(|(name, is_dir)| {
-            let slash = if *is_dir { "/" } else { "" };
-            let icon = if *is_dir { "▸" } else { "·" };
-            let n = esc(name);
-            format!("<li><a href=\"{base}{n}{slash}\">{icon} {n}{slash}</a></li>")
-        })
-        .collect();
-    let title = esc(req_path.trim_matches('/'));
-    let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<title>/{title} — REST/ACT repo</title><style>\
-:root{{color-scheme:dark}}\
-body{{margin:0;background:#0a0b0d;color:#e9ebef;font:15px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;padding:48px 28px}}\
-.wrap{{max-width:760px;margin:0 auto}}\
-h1{{font-size:18px;letter-spacing:.02em;margin:0 0 4px}}h1 b{{color:#4fd1c5}}\
-.crumb{{color:#636b78;font-size:13px;margin:0 0 22px}}\
-ul{{list-style:none;margin:0;padding:0;border:1px solid #23272f;border-radius:12px;overflow:hidden}}\
-li+li{{border-top:1px solid #1a1d23}}\
-li a{{display:block;padding:11px 16px;color:#cdd3dc;text-decoration:none}}\
-li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
-.back{{display:inline-block;margin-top:20px;color:#9aa1ad;text-decoration:none;font-size:13px}}\
-.back:hover{{color:#4fd1c5}}\
-</style></head><body><div class=\"wrap\">\
-<h1>REST<b>/</b>ACT · /{title}</h1>\
-<div class=\"crumb\">repository directory listing</div>\
-<ul>{rows}</ul><a class=\"back\" href=\"/\">← home</a>\
-</div></body></html>"
-    );
-    let mut resp = Response::new(Body::from(html));
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    resp
-}
-
-/// Serve a use-case detail page from `RESTACT_SITE_DIR/uses/<name>`. `name` is
-/// validated to a bare `*.html` filename (alnum/dash/dot only), so there is no
-/// path traversal.
-async fn use_case_page(Path(name): Path<String>) -> Response {
-    let valid = name.ends_with(".html")
-        && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    if !valid {
-        return problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name);
-    }
-    let dir = std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".to_string());
-    match std::fs::read(format!("{dir}/uses/{name}")) {
-        Ok(bytes) => {
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-            resp
-        }
-        Err(_) => problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name),
     }
 }
 
@@ -1904,122 +1471,6 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))
 }
 
-fn options_response(methods: &[&str]) -> Response {
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = StatusCode::NO_CONTENT;
-    resp.headers_mut().insert(
-        axum::http::header::ALLOW,
-        HeaderValue::from_str(&methods.join(", ")).unwrap_or(HeaderValue::from_static("OPTIONS")),
-    );
-    resp
-}
-
-fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
-    let (status, code, detail) = invoke_error_parts(e);
-    problem(status, &code, detail, verb)
-}
-
-/// Map an invocation failure to (HTTP status, restact_code, detail). Shared by
-/// the synchronous responder and the async operation's error field.
-fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
-    use InvokeError::*;
-    match e {
-        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
-        OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
-        OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
-        // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
-        BudgetExhausted => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "shared request compute budget exhausted".into()),
-        // Cycle, depth, and fan-out are all composition-bound violations → 508.
-        Composition(m) => (StatusCode::LOOP_DETECTED, "composition-cycle".into(), m),
-        NotFound => (StatusCode::NOT_FOUND, "not-found".into(), "no verb deployed".into()),
-        // A guest-returned error: when the guest faithfully propagates a
-        // sub-invocation's host failure, its code is reserved — honor the
-        // matching status; application codes fall back to 422.
-        Guest { code, message } => (restact_status(&code), code, message),
-        MethodMismatch(k) => (
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed".into(),
-            format!("verb is a {k:?}; invoke it with {}", k.method()),
-        ),
-        Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
-        Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
-        PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
-        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
-        TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
-        // A worker process already mapped the failure; honor it verbatim.
-        Remote { status, code, detail } => {
-            (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
-        }
-        Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
-    }
-}
-
-/// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
-/// codes (guest application errors) fall back to 422 (invalid-input).
-fn restact_status(code: &str) -> StatusCode {
-    match code {
-        "timeout" => StatusCode::REQUEST_TIMEOUT,                       // 408
-        "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
-        "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
-        "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
-        "disallowed-import" | "not-declared" | "forbidden" => StatusCode::FORBIDDEN, // 403
-        "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
-        "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
-        "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
-        "not-found" => StatusCode::NOT_FOUND,                          // 404
-        // A broken runner/frame is a host fault, not a client error (ADR-0024).
-        "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
-        _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
-    }
-}
-
-/// The `restact_verb` field is "the path from the colon onward" (draft §Errors),
-/// e.g. the route `docs/1:summarize` reports `:summarize`.
-fn colon_verb(route: &str) -> String {
-    match route.rsplit_once(':') {
-        Some((_, v)) => format!(":{v}"),
-        None => route.to_string(),
-    }
-}
-
-/// An RFC 9457 Problem Details JSON value (also used as an operation's `error`).
-fn problem_value(status: StatusCode, code: &str, detail: String, verb: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": "about:blank",
-        "title": status.canonical_reason().unwrap_or("Error"),
-        "status": status.as_u16(),
-        "detail": detail,
-        "restact_code": code,
-        "restact_verb": colon_verb(verb),
-    })
-}
-
-/// RFC 9457 Problem Details response with a `restact_code`.
-fn problem(status: StatusCode, code: &str, detail: String, verb: &str) -> Response {
-    let body = problem_value(status, code, detail, verb);
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
-    resp
-}
-
-fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
-}
-
-fn octet_response(status: StatusCode, bytes: Vec<u8>) -> Response {
-    let mut resp = Response::new(Body::from(bytes));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    resp
-}
-
 /// A successful invocation response carrying the resolved verb's declared output
 /// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
@@ -2046,26 +1497,6 @@ fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Resp
             ),
         );
     }
-    resp
-}
-
-/// A response carrying a content type + an `ETag` (for conditional requests).
-fn etag_response(status: StatusCode, etag: &str, content_type: &str, body: Vec<u8>) -> Response {
-    let mut resp = Response::new(Body::from(body));
-    *resp.status_mut() = status;
-    let h = resp.headers_mut();
-    if let Ok(ct) = HeaderValue::from_str(content_type) {
-        h.insert(CONTENT_TYPE, ct);
-    }
-    if let Ok(v) = HeaderValue::from_str(etag) {
-        h.insert(ETAG, v);
-    }
-    resp
-}
-
-fn empty_response(status: StatusCode) -> Response {
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = status;
     resp
 }
 
