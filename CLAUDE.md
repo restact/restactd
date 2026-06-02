@@ -81,20 +81,28 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
 
 ## Architecture (`host/src/`)
 
-- **`main.rs`** — axum HTTP layer: routing/dispatch (`handle_v1`), discovery (`/.well-known/restact`),
-  the `:verb/{code,policy,meta,props}` management plane, the bare-object **data plane** (`GET`/`PUT
-  /v1/<obj>` — the noun, ADR-0023), per-verb `produces` response content-type, async operations,
-  RFC 9457 error mapping, the static site + curated in-repo doc serving, and verb bootstrap
-  (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`).
-- **`wasm_exec.rs`** — `WasmtimeExecutor`. **One execution path:** every verb is a wasip2
-  **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
+- **`main.rs`** — binary entry + axum wiring: `main`/`run_worker`, the `build_router` route table,
+  and the `handle_v1` dispatcher. The HTTP handlers are split into per-concern sibling modules over
+  the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
+  (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
+  `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
+  idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT /v1/<obj>` — the noun, ADR-0023).
+  RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
+  and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
+- **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023:
   `get`/`set`/`get-at`, deadlock-safe snapshot+merge), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
   *interpreted* under the same limits/capabilities as any component (no per-upload compilation; the
-  retired core-module `restact` byte ABI is gone).
+  retired core-module `restact` byte ABI is gone). `wasm_exec.rs` itself retains the execution
+  **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
+  `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
+  `wasm_exec/{lifecycle,deploy,manage,data}.rs` with the `Executor` trait impl in
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`.
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and

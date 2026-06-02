@@ -1,0 +1,120 @@
+//! Shared application state and the bounded caches behind it.
+//!
+//! `AppState` is the axum shared state: the execution backend (behind the
+//! `Executor` seam), the optional JWT secret, and the size-bounded idempotency
+//! cache + async-operations table. `BoundedMap` is the FIFO-evicting map that
+//! keeps those two attacker-influenced tables from growing without bound
+//! (SEC-M1). Fields/methods are `pub(crate)` so the sibling HTTP handler modules
+//! (`discovery`, `management`, `invoke`, `data_plane`) and the dispatcher can
+//! reach them.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use crate::executors::Executor;
+
+/// Caps on the in-memory idempotency cache and operations table. Both hold
+/// attacker-influenced entries (distinct Idempotency-Keys / async POSTs), so
+/// without a bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past
+/// the cap keeps them best-effort and ephemeral.
+pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+pub(crate) const MAX_OPERATIONS: usize = 1024;
+
+/// A size-bounded map with FIFO eviction: inserting a new key past `cap` evicts
+/// the oldest. Keeps the idempotency cache and operations table from growing
+/// without limit. Updating an existing key does not change its eviction order.
+pub(crate) struct BoundedMap<V> {
+    cap: usize,
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
+    }
+    pub(crate) fn get(&self, k: &str) -> Option<&V> {
+        self.map.get(k)
+    }
+    pub(crate) fn get_mut(&mut self, k: &str) -> Option<&mut V> {
+        self.map.get_mut(k)
+    }
+    pub(crate) fn insert(&mut self, k: String, v: V) {
+        if !self.map.contains_key(&k) {
+            self.order.push_back(k.clone());
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+        self.map.insert(k, v);
+    }
+}
+
+pub(crate) struct AppState {
+    /// The execution backend, behind the `Executor` seam (G-1).
+    pub(crate) exec: Arc<dyn Executor>,
+    /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
+    pub(crate) jwt_secret: Option<Vec<u8>>,
+    /// Idempotency-Key cache: "principal\0route\0key" → cached successful result
+    /// (F-3). Size-bounded, and scoped to the route so a key reused on a
+    /// different route re-executes rather than replaying an unrelated result
+    /// (SEC-M1).
+    pub(crate) idempotency: Mutex<BoundedMap<Vec<u8>>>,
+    /// Asynchronous operation resources, by id (F-4, AIP-151).
+    pub(crate) operations: Mutex<BoundedMap<Operation>>,
+    pub(crate) op_counter: AtomicU64,
+}
+
+/// An asynchronous operation resource (AIP-151).
+#[derive(Default)]
+pub(crate) struct Operation {
+    pub(crate) done: bool,
+    pub(crate) result: Option<Vec<u8>>,
+    pub(crate) error: Option<serde_json::Value>,
+    pub(crate) cancelled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_map_evicts_oldest_at_cap() {
+        // SEC-M1/PERF-H1: the cache is bounded; past `cap` the oldest entry is
+        // evicted so an attacker can't grow it without limit.
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("c".into(), 3); // evicts "a" (first inserted)
+        assert!(m.get("a").is_none());
+        assert_eq!(m.get("b"), Some(&2));
+        assert_eq!(m.get("c"), Some(&3));
+    }
+
+    #[test]
+    fn bounded_map_updates_in_place_without_growing() {
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("a".into(), 10); // update existing key: no new slot consumed
+        assert_eq!(m.get("a"), Some(&10));
+        assert_eq!(m.get("b"), Some(&2));
+        // get_mut mutates in place (the operations table path)
+        *m.get_mut("b").unwrap() = 20;
+        assert_eq!(m.get("b"), Some(&20));
+    }
+
+    #[test]
+    fn bounded_map_eviction_is_by_first_insertion_order() {
+        let mut m: BoundedMap<i32> = BoundedMap::new(2);
+        m.insert("a".into(), 1);
+        m.insert("b".into(), 2);
+        m.insert("a".into(), 10); // update does not refresh insertion order
+        m.insert("c".into(), 3); // evicts "a" (oldest by first insertion)
+        assert!(m.get("a").is_none());
+        assert_eq!(m.get("c"), Some(&3));
+    }
+}

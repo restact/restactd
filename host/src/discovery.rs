@@ -1,0 +1,136 @@
+//! The discovery document and verb descriptors (`/.well-known/restact`).
+//!
+//! Renders the service config plus every verb's x-restact-verb descriptor
+//! (capabilities, call graph, declared data properties), reflecting *effective*
+//! (granted) capabilities for source-language verbs (ADR-0024).
+//! `verb_descriptor_json` is also reused by the `meta` management-plane property.
+
+use super::*;
+
+/// The discovery document (draft §Discovery), served at /.well-known/restact.
+/// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
+/// — directly composing the two definitions in the companion OpenAPI extension.
+pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let d = Limits::default();
+    // Each entry pairs the verb's route (which identifies it across objects)
+    // with its x-restact-verb descriptor.
+    let verbs: Vec<serde_json::Value> = state
+        .exec
+        .descriptors()
+        .iter()
+        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_json(&state, vi) }))
+        .collect();
+    // Accepted source languages (ADR-0010): the executable `application/wasm`
+    // plus any source language with a registered interpreter runtime (ADR-0024).
+    // The `source-languages` feature is advertised only when a non-wasm language
+    // is actually available, so a checkout without the runner built does not
+    // claim it.
+    let langs = state.exec.script_languages();
+    let mut features = vec![
+        "data-plane",
+        "composition",
+        "code-management",
+        "conditional-requests",
+        "async-operations",
+        "data-properties",
+        "object-data-access",
+        "query-input",
+    ];
+    if !langs.is_empty() {
+        features.push("source-languages");
+    }
+    let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
+    accepted.extend(langs);
+    Json(serde_json::json!({
+        "service": {
+            "version": EXT_VERSION,
+            // Single-resource (verb-property) ops are immediately consistent and
+            // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
+            "consistency": "conditional",
+            "features": features,
+            "acceptedSourceLanguages": accepted,
+            "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+        },
+        "verbs": verbs,
+    }))
+}
+
+/// Render a verb's capability/resource envelope as an x-restact `capabilities`.
+fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
+    serde_json::json!({
+        "world": world,
+        "interfaces": interfaces,
+        "networkAccess": "none",
+        "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
+        "maxComputeUnits": limits.fuel,
+        "maxMemoryBytes": limits.memory_bytes,
+    })
+}
+
+/// Render a deployed verb as an x-restact-verb descriptor.
+pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
+    // Capability manifest. For a hand-written wasm verb the component's imports
+    // ARE its per-verb manifest. A source-language verb instead shares the runner
+    // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
+    // otherwise every JS verb would over-report plugin-object-compose (ADR-0024 F3).
+    let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
+        let mut ifaces = vec!["rest-act:plugin/host".to_string()];
+        if vi.granted_compose {
+            ifaces.push("rest-act:plugin/compose".to_string());
+        }
+        if vi.granted_data {
+            ifaces.push("rest-act:plugin/object".to_string());
+        }
+        (ifaces, vi.granted_compose, vi.granted_data)
+    } else {
+        let ifaces: Vec<String> = vi
+            .imports
+            .iter()
+            .filter(|i| i.starts_with("rest-act:plugin/"))
+            .map(|i| i.split('@').next().unwrap_or(i).to_string())
+            .collect();
+        let hc = ifaces.iter().any(|i| i == "rest-act:plugin/compose");
+        let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
+        (ifaces, hc, ho)
+    };
+    let world = match (has_object, has_compose) {
+        (true, true) => "plugin-object-compose",
+        (true, false) => "plugin-object",
+        (false, true) => "plugin-compose",
+        (false, false) => "plugin",
+    };
+    // Declared call graph; resolve each callee's current kind (default action).
+    let call_graph: Vec<serde_json::Value> = vi
+        .allowed_calls
+        .iter()
+        .map(|c| {
+            let kind = state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action");
+            serde_json::json!({ "verb": c, "kind": kind })
+        })
+        .collect();
+    let mut desc = serde_json::json!({
+        "name": vi.name,
+        "kind": vi.kind.as_str(),
+        "binding": vi.binding.as_str(),
+        "capabilities": capabilities_json(world, &interfaces, &vi.limits),
+        "callGraph": call_graph,
+        "sourceMediaType": vi.source_media_type,
+    });
+    // Output media type (ADR-0023), if declared.
+    if let Some(produces) = &vi.produces {
+        desc["produces"] = serde_json::Value::String(produces.clone());
+    }
+    // Declared data properties (ADR-0020), if any — omitted when none declared.
+    if !vi.data_properties.is_empty() {
+        let props: Vec<serde_json::Value> = vi
+            .data_properties
+            .iter()
+            .map(|p| {
+                serde_json::to_value(store::PropertyDefRecord::from_def(p))
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        desc["dataProperties"] = serde_json::Value::Array(props);
+    }
+    desc
+}

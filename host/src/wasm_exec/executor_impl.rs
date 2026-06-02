@@ -1,0 +1,126 @@
+//! The `Executor` trait impl for [`WasmtimeExecutor`].
+//!
+//! Pure delegation: the protocol layer holds `Arc<dyn Executor>`, so a
+//! process/microVM-isolated (ADR-0018) or cloud backend can replace the
+//! in-process implementation without touching the HTTP layer. Each method
+//! forwards to the inherent implementation in the sibling modules.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::executors::Executor;
+
+impl Executor for WasmtimeExecutor {
+    fn deploy(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::deploy(self, route, wasm, opts)
+    }
+    fn deploy_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::deploy_source(self, route, source, opts)
+    }
+    fn register_script_runtime(
+        &self,
+        media_type: &str,
+        wasm: &[u8],
+    ) -> std::result::Result<String, DeployError> {
+        WasmtimeExecutor::register_script_runtime(self, media_type, wasm)
+    }
+    fn invoke(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, InvokeError> {
+        WasmtimeExecutor::invoke(self, route, required, principal, input)
+    }
+    fn descriptors(&self) -> Vec<VerbInfo> {
+        WasmtimeExecutor::descriptors(self)
+    }
+    fn script_languages(&self) -> Vec<String> {
+        WasmtimeExecutor::script_languages(self)
+    }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
+        WasmtimeExecutor::resolve_kind(self, route)
+    }
+    fn resolve_produces(&self, route: &str) -> Option<String> {
+        WasmtimeExecutor::resolve_produces(self, route)
+    }
+    fn verb_policy(&self, route: &str) -> Option<Policy> {
+        WasmtimeExecutor::verb_policy(self, route)
+    }
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        WasmtimeExecutor::verb_code(self, route)
+    }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        WasmtimeExecutor::verb_source(self, route)
+    }
+    fn verb_info(&self, route: &str) -> Option<VerbInfo> {
+        WasmtimeExecutor::verb_info(self, route)
+    }
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        WasmtimeExecutor::replace_code(self, route, wasm)
+    }
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        media_type: &str,
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        WasmtimeExecutor::replace_source(self, route, source, media_type)
+    }
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: Policy,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_policy(self, route, policy)
+    }
+    fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
+        WasmtimeExecutor::verb_props(self, route)
+    }
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<PropertyDefRecord>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        WasmtimeExecutor::set_properties(self, route, props)
+    }
+    fn remove(&self, route: &str) -> bool {
+        WasmtimeExecutor::remove(self, route)
+    }
+    fn object_get(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<BTreeMap<String, String>> {
+        WasmtimeExecutor::object_get(self, object_path, principal)
+    }
+    fn object_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+    ) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::object_put(self, object_path, principal, incoming)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> bool {
+        WasmtimeExecutor::quota_exceeded(self, tenant)
+    }
+    fn quota_debit(&self, tenant: &str, fuel: u64) {
+        WasmtimeExecutor::quota_debit(self, tenant, fuel)
+    }
+}
