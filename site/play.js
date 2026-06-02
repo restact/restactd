@@ -64,6 +64,7 @@ async function refresh() {
         `<td class="dim">${esc(srcLabel(d.sourceMediaType))}</td></tr>`;
     }).join("");
     $("verbs").innerHTML = rows || `<tr><td colspan="4" class="dim">no verbs deployed yet</td></tr>`;
+    applyLangs(s.acceptedSourceLanguages);
     setDot(true);
     $("conn").innerHTML = `<span class="ok">connected</span>`;
   } catch (e) {
@@ -76,8 +77,43 @@ async function refresh() {
 function srcLabel(mt) {
   if (!mt) return "";
   if (mt === "text/javascript") return "JavaScript";
+  if (mt === "text/x-python") return "Python";
   if (mt === "application/wasm") return "wasm";
   return mt;
+}
+
+// Reflect the host's advertised source languages in the playground's language
+// picker: show only the non-wasm languages the host can actually accept (so a
+// host built without the Python runner won't offer Python), and hide the whole
+// control if there's nothing to choose. Driven by discovery's
+// `acceptedSourceLanguages` (ADR-0010); a brand-new language needs an <li> in
+// playground.html.
+function applyLangs(langs) {
+  const sel = $("d-lang");
+  if (!sel) return;
+  const usable = new Set((langs || []).filter((l) => l !== "application/wasm"));
+  let firstVisible = null;
+  sel.querySelectorAll("li").forEach((li) => {
+    const ok = usable.has(li.dataset.value);
+    li.style.display = ok ? "" : "none";
+    if (ok && !firstVisible) firstVisible = li.dataset.value;
+  });
+  // If the selected language is no longer offered, fall back to the first shown.
+  if (!usable.has(sel.dataset.value) && firstVisible) {
+    setSelect("d-lang", firstVisible);
+    onLangChange();
+  }
+  const wrap = sel.closest(".lang-wrap");
+  if (wrap) wrap.style.display = usable.size > 1 ? "" : "none";
+}
+
+// Re-load the current example in the freshly-picked language and update the
+// source label, so switching JavaScript ⇄ Python swaps the starter code too.
+function onLangChange() {
+  const lang = ($("d-lang") && $("d-lang").dataset.value) || "text/javascript";
+  const lbl = $("src-label");
+  if (lbl) lbl.textContent = "source (" + srcLabel(lang) + ")";
+  loadExample(currentExample);
 }
 
 // ---- deploy ------------------------------------------------------------------
@@ -92,9 +128,10 @@ async function authorAndDeploy() {
   const kind = $("d-kind").dataset.value;
   out.textContent = "";
   status.textContent = "deploying…";
-  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=text/javascript`;
+  const lang = ($("d-lang") && $("d-lang").dataset.value) || "text/javascript";
+  const q = `/v1/modules?verb=${encodeURIComponent(route)}&kind=${kind}&lang=${encodeURIComponent(lang)}`;
   const r = await api("POST", q, {
-    headers: { "content-type": "text/javascript" },
+    headers: { "content-type": lang },
     body: $("code").value,
   });
   out.innerHTML = fmtResponse(r);
@@ -129,11 +166,13 @@ function setSelect(id, value) {
 // `props` (optional) is a data-property declaration (ADR-0020) deployed via a
 // PUT to …/props right after the source is POSTed (the host interprets the JS
 // server-side — there is no client-side compile).
+// Each example has a source file per language; `loadExample` picks the file for
+// the currently-selected language so the starter code matches the picker.
 const EXAMPLES = {
-  hello: { file: "hello.js", route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
-  counter: { file: "counter.js", route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
+  hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
+  counter: { files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
-    file: "counter.js", route: "pages/{id}:hit", kind: "action",
+    files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
     invokeRoute: "pages/home:hit", method: "POST", body: "",
     props: '[{"name":"count","scope":"shared"}]',
   },
@@ -141,12 +180,17 @@ const EXAMPLES = {
 
 // The data-property declaration for the currently-loaded example (or null).
 let loadedProps = null;
+// Which example is loaded, so a language switch can reload it in the new language.
+let currentExample = "hello";
 
 async function loadExample(name) {
   const ex = EXAMPLES[name];
   if (!ex) return;
+  currentExample = name;
+  const lang = ($("d-lang") && $("d-lang").dataset.value) || "text/javascript";
+  const file = ex.files[lang] || ex.files["text/javascript"];
   $("code").value = "loading…";
-  const r = await fetch(base() + "/examples/" + ex.file);
+  const r = await fetch(base() + "/examples/" + file);
   $("code").value = await r.text();
   $("d-route").value = ex.route;
   setSelect("d-kind", ex.kind);
@@ -154,6 +198,8 @@ async function loadExample(name) {
   setSelect("i-method", ex.method);
   $("i-body").value = ex.body;
   loadedProps = ex.props || null;
+  const lbl = $("src-label");
+  if (lbl) lbl.textContent = "source (" + srcLabel(lang) + ")";
   $("d-out").textContent = "";
   $("d-status").textContent = loadedProps
     ? "this example declares count as a shared (global) property"
@@ -198,6 +244,8 @@ function initSelects() {
       sel.dataset.value = li.dataset.value;
       label.textContent = li.textContent;
       opts.forEach((o) => o.setAttribute("aria-selected", String(o === li)));
+      // Switching the language picker reloads the starter example in that language.
+      if (sel.id === "d-lang") onLangChange();
     };
     const close = () => { sel.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
     const open = () => {

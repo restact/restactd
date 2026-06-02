@@ -165,9 +165,10 @@ let base = object.get-at("themes/dark", "css"); <span class="c"># read another o
         (wasip2) implementing the frozen <code class="inline">rest-act:plugin</code> world: that's
         what <code class="inline">cargo-component</code> guests produce, and it's composition-capable.
         For authors who'd rather not touch a toolchain, you can upload a plain
-        <strong>JavaScript</strong> file, the host stores it as the verb's source and
-        <strong>interprets</strong> it through one trusted, shared QuickJS <strong>runner</strong>
+        <strong>JavaScript or Python</strong> file, the host stores it as the verb's source and
+        <strong>interprets</strong> it through one trusted, shared <strong>runner</strong>
         component it ships, no per-upload compilation. Both run under identical limits.</p>
+      <p class="codelang">JavaScript</p>
       <pre><span class="c"># a JavaScript verb: define invoke(input); host capabilities are globals</span>
 function invoke(input) {
   const n = Number(obj.get("count") ?? "0") + 1;  <span class="c">// read this.count (object state)</span>
@@ -175,6 +176,13 @@ function invoke(input) {
   log(`count is now ${n}`);                        <span class="c">// host.log</span>
   return String(n);
 }</pre>
+      <p class="codelang">Python</p>
+      <pre><span class="c"># a Python verb: define invoke(input); host capabilities are globals</span>
+def invoke(input):
+    n = int(obj.get("count") or 0) + 1   <span class="c"># read this.count (object state)</span>
+    obj.set("count", str(n))             <span class="c"># write it back</span>
+    log(f"count is now {n}")             <span class="c"># host.log</span>
+    return str(n)</pre>
       <p class="section-lede" style="margin-top:6px;">The runner exposes the same host capabilities a
         wasm verb gets as JS globals (<code class="inline">log</code>,
         <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>),

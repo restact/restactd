@@ -34,9 +34,9 @@
     <div class="pg-head reveal">
       <div class="eyebrow">live console</div>
       <h1>Playground</h1>
-      <p class="lede">Write a verb in <em>JavaScript</em>, deploy it to the running host, and invoke it,
-        watching the sandbox enforce its limits in real time. The host interprets your script in a
-        WebAssembly sandbox &mdash; no build step. Served same-origin, so it talks to the API with no CORS.</p>
+      <p class="lede">Write a verb in <em>JavaScript</em> or <em>Python</em>, deploy it to the running host,
+        and invoke it, watching the sandbox enforce its limits in real time. The host interprets your script
+        in a WebAssembly sandbox &mdash; no build step. Served same-origin, so it talks to the API with no CORS.</p>
     </div>
 
     <div class="panel reveal d1" data-n="01 · server">
@@ -58,10 +58,11 @@
 
     <div class="panel reveal d3" data-n="03 · author">
       <h2>Write a verb</h2>
-      <p class="hint">Edit the JavaScript below and hit <b>Deploy</b>. Your script is uploaded as the
-        verb's source and <b>interpreted server-side</b> by a shared QuickJS WebAssembly sandbox &mdash; no
-        build step. Define <code>function invoke(input)</code>; host capabilities (<code>log</code>,
-        <code>compose</code>, <code>obj.get/set</code>) are available as globals.</p>
+      <p class="hint">Pick a language, edit the code below, and hit <b>Deploy</b>. Your script is uploaded
+        as the verb's source and <b>interpreted server-side</b> in a shared WebAssembly sandbox &mdash; no
+        build step. Define <code>function invoke(input)</code> (JavaScript) or <code>def invoke(input)</code>
+        (Python); host capabilities (<code>log</code>, <code>compose</code>, <code>obj.get/set</code>) are
+        available either way.</p>
       <div class="quick" style="margin-bottom:14px;">
         <button class="btn ghost" onclick="loadExample('hello')">↻ Hello (function)</button>
         <button class="btn ghost" onclick="loadExample('counter')">↻ Counter (per-object)</button>
@@ -81,8 +82,22 @@
             </ul>
           </div>
         </div>
+        <!-- Language picker. Options are filtered to the host's advertised
+             acceptedSourceLanguages by play.js; a new language needs an <li>. -->
+        <div class="narrow lang-wrap"><label>language</label>
+          <div class="select" id="d-lang" data-value="text/javascript">
+            <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+              <span class="select-label">JavaScript</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <ul class="select-menu" role="listbox">
+              <li role="option" data-value="text/javascript" aria-selected="true">JavaScript</li>
+              <li role="option" data-value="text/x-python" aria-selected="false">Python</li>
+            </ul>
+          </div>
+        </div>
       </div>
-      <label>source (JavaScript)</label>
+      <label id="src-label">source (JavaScript)</label>
       <textarea id="code" class="code" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
       <div class="row" style="margin-top:14px;">
         <button class="btn primary narrow" onclick="authorAndDeploy()">Deploy</button>

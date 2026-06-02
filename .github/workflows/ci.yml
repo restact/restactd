@@ -48,13 +48,17 @@ jobs:
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
         run: cargo test --manifest-path examples/js-runner/Cargo.toml
+      # The py-runner (monty TCB) is likewise workspace-excluded; its frame-contract
+      # logic has host-native unit tests (ADR-0025).
+      - name: unit tests (py-runner / frame contract)
+        run: cargo test --manifest-path examples/py-runner/Cargo.toml
       - name: OpenAPI x-restact validation
         run: |
           python -m pip install --quiet pyyaml jsonschema
           python openapi/scripts/validate.py
 
   suites:
-    name: spike-smoke + conformance (JS required)
+    name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -77,10 +81,14 @@ jobs:
       # would otherwise surface it as a test failure).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
+      # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
+      # monty git dep), so a broken pin fails here with a clear message.
+      - name: Build Python runner (TCB) — required
+        run: bash scripts/build-py-runner.sh
       - name: spike-smoke
-        run: RESTACT_REQUIRE_JS=1 bash scripts/spike-smoke.sh
+        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/spike-smoke.sh
       - name: conformance (in-process + process-isolation)
-        run: RESTACT_REQUIRE_JS=1 bash scripts/conformance-test.sh
+        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/conformance-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
@@ -101,3 +109,7 @@ jobs:
       # (the TCB) separately against the same config.
       - name: deny — js-runner TCB
         run: cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml
+      # Likewise the py-runner (monty TCB). Its deny config allows the pinned monty
+      # git source (ADR-0025); see deny.toml [sources.allow-git].
+      - name: deny — py-runner TCB
+        run: cargo deny --manifest-path examples/py-runner/Cargo.toml check --config deny.toml

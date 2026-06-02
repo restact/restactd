@@ -26,6 +26,7 @@ field references this registry.
 |---|---|---|---|---|
 | `application/wasm` | Executed directly; the canonical executable representation. | **REQUIRED** | provisional | draft §Verb code |
 | `text/javascript` | Stored as the source representation and **interpreted** at invoke time by the host's embedded QuickJS runner — a shared component targeting a frozen `rest-act:plugin@0.1.0` world; no per-upload compilation ([ADR-0024](../decisions/0024-js-scripting-embed-interpret.md)). | OPTIONAL | provisional | draft §Verb code |
+| `text/x-python` | Stored as the source representation and **interpreted** at invoke time by the host's embedded monty runner — a shared component targeting a frozen `rest-act:plugin@0.1.0` world; no per-upload compilation ([ADR-0025](../decisions/0025-python-scripting-tier-monty.md)). | OPTIONAL | provisional | draft §Verb code |
 | `text/x-rust` | Compiled to a `wasm32-wasip2` component at upload time (tier-1 guest SDK). | OPTIONAL | provisional | [`../../sdk/`](../../sdk/) |
 
 ## Notes
@@ -34,3 +35,5 @@ field references this registry.
   resource limits apply identically regardless of source language.
 - Memory-unsafe source languages (e.g. C/C++ compiled to WebAssembly) do not gain memory safety
   within the verb's own linear memory; see draft §Security Considerations.
+- There is no IANA-registered `text/python`; `text/x-python` follows the same `x-` convention as the
+  registry's `text/x-rust` entry.

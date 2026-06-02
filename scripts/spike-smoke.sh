@@ -19,6 +19,8 @@ FAIL=0
 # RESTACT_REQUIRE_JS=1 (set in CI) turns a missing/unbuildable JS runner from a
 # silent skip into a hard failure, so the untrusted-JS TCB can't ship untested.
 REQUIRE_JS="${RESTACT_REQUIRE_JS:-0}"
+# RESTACT_REQUIRE_PY=1 (set in CI) does the same for the Python (monty) runner.
+REQUIRE_PY="${RESTACT_REQUIRE_PY:-0}"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -26,6 +28,10 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # skip_or_fail <reason>: skip when the JS runner is absent, UNLESS REQUIRE_JS=1.
 skip_or_fail() {
   if [ "$REQUIRE_JS" = 1 ]; then bad "JS required but unavailable: $1"; else echo "  (skip) $1"; fi
+}
+# skip_or_fail_py <reason>: same, for the Python runner / REQUIRE_PY=1.
+skip_or_fail_py() {
+  if [ "$REQUIRE_PY" = 1 ]; then bad "Python required but unavailable: $1"; else echo "  (skip) $1"; fi
 }
 
 # check_body <desc> <expected-substring> <curl-args...>
@@ -82,6 +88,11 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 if ! ./scripts/build-js-runner.sh >/dev/null 2>&1; then
   [ "$REQUIRE_JS" = 1 ] && { echo "js-runner build failed and RESTACT_REQUIRE_JS=1"; exit 2; }
   echo "  (warn) js-runner build failed; JavaScript checks will skip"
+fi
+# The shared Python runtime (ADR-0025); if it can't build, the Python checks SKIP.
+if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
+  [ "$REQUIRE_PY" = 1 ] && { echo "py-runner build failed and RESTACT_REQUIRE_PY=1"; exit 2; }
+  echo "  (warn) py-runner build failed; Python checks will skip"
 fi
 
 say "Starting host"
@@ -218,6 +229,7 @@ case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $can
 
 say "Declared data properties (ADR-0020: shared / instance / final)"
 RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
   CJS="$(cat site/examples/counter.js)"
   JS='Content-Type: text/javascript'; JA='Content-Type: application/json'
@@ -308,6 +320,76 @@ if [ -f "$RUNNER" ]; then
   check_body "js oversized source -> invalid-source" "invalid-source" -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big2&kind=function&lang=text/javascript"
 else
   skip_or_fail "JS capability/bounds — JS runner unavailable"
+fi
+
+say "Python scripting tier (ADR-0025)"
+if [ -f "$PYRUNNER" ]; then
+  PY='Content-Type: text/x-python'
+  check_body "accepted languages include text/x-python"   "text/x-python"  "$B/.well-known/restact"
+  check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
+  check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python"
+  check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
+  check_header "GET :code default is Python source"  "text/x-python"    "$B/v1/pyt:echo/code"
+  check_header "GET :code Accept wasm is component"  "application/wasm" -H 'Accept: application/wasm' "$B/v1/pyt:echo/code"
+  check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python"
+  check_body "invoke raising py -> script-error" "script-error" "$B/v1/pyt:boom?input=x"
+  # Parse-only syntax check at upload (ADR-0025): a parse error is rejected at
+  # deploy; a valid-but-buggy script deploys and fails only at invoke.
+  check_code "py syntax error rejected at upload -> 422" 422 -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken&kind=function&lang=text/x-python"
+  check_body "py syntax error reports invalid-source" "invalid-source" -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken2&kind=function&lang=text/x-python"
+  check_code "py runtime-only error still deploys -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return nope.y' "$B/v1/modules?verb=pyt:rt&kind=function&lang=text/x-python"
+  check_body "py runtime error surfaces at invoke" "script-error" "$B/v1/pyt:rt?input=x"
+  # H1 regression: a host error the script CATCHES and replaces must surface as the
+  # script's own raise (script-error), not leak the swallowed capability code.
+  check_code "deploy py swallow-then-raise -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    try:
+        compose("nope:nope", i)
+    except Exception:
+        pass
+    raise Exception("after-catch")' "$B/v1/modules?verb=pyt:swallow&kind=action&lang=text/x-python"
+  check_body "py swallowed host error not leaked -> script-error" "script-error" -X POST "$B/v1/pyt:swallow" --data 'x'
+else
+  skip_or_fail_py "Python tier — Python runner unavailable (run scripts/build-py-runner.sh)"
+fi
+
+say "Python capability gating + resource bounds (ADR-0025)"
+if [ -f "$PYRUNNER" ]; then
+  PY='Content-Type: text/x-python'; M="$B/v1/modules"
+  # Same per-verb gates as a wasm/JS verb — no Python-specific deny-default.
+  check_code "deploy pc:nocall (composes; calls= omitted)" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:nocall&kind=action&lang=text/x-python"
+  check_code "py undeclared compose -> 403"          403 -X POST --data 'x' "$B/v1/pc:nocall"
+  check_body "py undeclared compose -> not-declared" "not-declared" -X POST --data 'x' "$B/v1/pc:nocall"
+  check_code "deploy pc:cancall (calls=pyt:echo)"    201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:cancall&kind=action&calls=pyt:echo&lang=text/x-python"
+  check_body "py declared compose runs callee (gated, not blocked)" "py:hey" -X POST --data 'hey' "$B/v1/pc:cancall"
+  # object data is gated by the grant: object=deny withholds it -> forbidden (403).
+  check_code "deploy po:noobj (object=deny)"         201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set("k", "v")
+    return "ok"' "$M?verb=po:noobj&kind=action&object=deny&lang=text/x-python"
+  check_code "py object write denied -> 403"         403 -X POST --data 'x' "$B/v1/po:noobj"
+  check_body "py object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/po:noobj"
+
+  # Resource bounds: the host fuel/epoch limits bound a hostile script. A tight
+  # infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  check_code "deploy pb:loop (while True)"           201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    while True:
+        pass' "$M?verb=pb:loop&kind=function&lang=text/x-python"
+  check_code_any "py infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/pb:loop?input=x"
+  # Unbounded recursion is bounded and CONTAINED. Unlike the JS runner (a wasm
+  # StackOverflow trap -> 500), monty's own recursion limit raises a catchable
+  # RecursionError first, so this surfaces as script-error (422) — still 422|500.
+  check_code "deploy pr:rec (unbounded recursion)"   201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    def r(n):
+        return r(n+1)+1
+    return r(0)' "$M?verb=pr:rec&kind=function&lang=text/x-python"
+  check_code_any "py deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/pr:rec?input=x"
+  check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
+  # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
+  BIGPY="${TMPDIR:-/tmp}/restact-big.py"
+  python3 -c "print('def invoke(i): return i  #' + 'x'*270000)" > "$BIGPY"
+  check_code "py oversized source -> 422"            422 -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big&kind=function&lang=text/x-python"
+  check_body "py oversized source -> invalid-source" "invalid-source" -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big2&kind=function&lang=text/x-python"
+else
+  skip_or_fail_py "Python capability/bounds — Python runner unavailable"
 fi
 
 say "Object data plane (the noun; ADR-0023, feature data-plane)"

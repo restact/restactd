@@ -1,0 +1,43 @@
+[package]
+name = "py-runner"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+# Embedded Python interpreter (ADR-0025). pydantic/monty is a pure-Rust Python
+# interpreter — no CPython, no C — so unlike the JS runner's QuickStarts there is
+# no WASI-SDK / C cross-compile step.
+#
+# monty is NOT published on crates.io (the crates.io `monty` is a placeholder
+# stub), so it is pinned to an exact git commit. This is the untrusted-Python
+# TCB: the dep tree must be reproducible (the runner's content hash is its
+# identity — see the committed Cargo.lock) and the commit is SHA-pinnable by the
+# host via RESTACT_PY_RUNNER_SHA. Bumping the rev is a deliberate TCB change.
+monty = { git = "https://github.com/pydantic/monty", rev = "4cae0789864668b6b642a02c1b06d352f5a67313" }
+# Renders a returned dict/list/number to JSON via monty's `JsonMontyObject`
+# serialize wrapper (monty has no built-in json.dumps over `MontyObject`).
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.component]
+package = "rest-act:py-runner"
+
+[package.metadata.component.target]
+path = "../../wit"
+# Superset world: the runner bridges host.log, compose.invoke, and object.* so an
+# interpreted Python script can reach every capability a hand-written wasm verb
+# can. Per-verb authority is still gated by allowed_calls + ACLs (same as JS).
+world = "plugin-object-compose"
+
+[profile.release]
+# Size-first: the monty VM + Ruff parser is heavier than QuickJS (~5.5 MB unopt).
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1

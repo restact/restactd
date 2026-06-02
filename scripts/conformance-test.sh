@@ -56,6 +56,13 @@ RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ -z "$FIX_COUNTER" ]; then
   echo "RESTACT_REQUIRE_JS=1 but the JS runner/counter fixture is unavailable"; exit 2
 fi
+# The Python (monty) runtime (ADR-0025): build it so the host registers the
+# text/x-python tier and the PY-* conformance checks run; absent → they SKIP.
+PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+[ -f "$PYRUNNER" ] || ./scripts/build-py-runner.sh >/dev/null 2>&1 || true
+if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && [ ! -f "$PYRUNNER" ]; then
+  echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable"; exit 2
+fi
 
 # Run the SAME suite against each Executor backend to prove identical observable
 # behavior (the conformance README's goal).

@@ -30,6 +30,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0022](0022-review-hardening-decisions.md) | Security & robustness hardening from the first full review | accepted |
 | [0023](0023-object-data-capability.md) | Object-data access capability (the gated `object` interface: `get`/`set`/`get-at`) | accepted |
 | [0024](0024-js-scripting-embed-interpret.md) | JavaScript scripting tier: embed-and-interpret (shared QuickJS runner); retire AssemblyScript + the core-module byte ABI | accepted |
+| [0025](0025-python-scripting-tier-monty.md) | Python scripting tier: a second embed-and-interpret runner (monty) | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

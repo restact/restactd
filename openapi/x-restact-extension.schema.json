@@ -434,7 +434,7 @@
           "uniqueItems": true
         },
         "acceptedSourceLanguages": {
-          "description": "Source media types accepted on PUT/POST of verb code (draft §Verb code, ADR-0010). Always includes application/wasm; other entries are languages the server compiles or interprets to a frozen-world component (e.g. text/javascript via an embedded interpreter, ADR-0024). Advertised together with the source-languages feature; an unsupported language returns 415.",
+          "description": "Source media types accepted on PUT/POST of verb code (draft §Verb code, ADR-0010). Always includes application/wasm; other entries are languages the server compiles or interprets to a frozen-world component (e.g. text/javascript via an embedded QuickJS interpreter, ADR-0024; text/x-python via an embedded monty interpreter, ADR-0025). Advertised together with the source-languages feature; an unsupported language returns 415.",
           "type": "array",
           "items": { "type": "string" },
           "uniqueItems": true

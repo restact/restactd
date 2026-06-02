@@ -257,6 +257,77 @@ a few properties follow from that design:
   content hash is only reproducible once the build is pinned (the runner's `Cargo.lock` is now
   committed and `rquickjs` is pinned to `=0.12.0`).
 
+## Python (server-side, no toolchain)
+
+You can author a verb in plain Python and upload it as **source** — no `cargo-component`, no build
+step. The host does **not** compile it; it stores the script and **interprets** it at invoke time
+through one trusted, shared **monty** runner component it ships
+([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)). The script runs inside the same
+wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
+capabilities — so a Python verb has the same behaviors (path inheritance, object data, composition,
+ACLs, runs-as-caller) as a wasm one, gated identically.
+
+Write a single file defining `def invoke(input)`:
+
+```python
+def invoke(input):
+    n = int(obj.get("count") or 0) + 1   # read this.count
+    obj.set("count", str(n))             # write it back
+    return {"count": n}                  # dict body; JSON-serialized
+```
+
+The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
+still gated by `allowed_calls` + the property ACLs + grants + policy):
+
+| Capability | Maps to | Notes |
+|---|---|---|
+| `log(msg)` | `host.log` | structured logging |
+| `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
+| `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
+| `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
+| `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
+
+Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
+
+```sh
+# As a new route (POST /v1/modules), declaring the source language:
+curl -X POST -H 'Content-Type: text/x-python' --data-binary @view.py \
+  'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
+
+# Or replace an existing verb's code in place (Content-Type selects the language):
+curl -X PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
+  'localhost:8080/v1/profiles/{id}:view/code'                                          # -> 204
+```
+
+`GET …:verb/code` with `Accept: text/x-python` returns the stored source (the source representation
+of the verb; there is no compiled twin — the executable is the shared runner). The Python tier is
+**optional**: it is present only when the host was started with the runner
+(`scripts/build-py-runner.sh`; `RESTACT_PY_RUNNER_WASM`). When it's absent, discovery omits
+`text/x-python` and a `text/x-python` upload returns `415`. Check `acceptedSourceLanguages` in the
+[discovery document](http-api.md) (`/.well-known/restact`).
+
+A source upload is syntax-checked at deploy by a parse-only validation (like the JS tier — **not**
+type-checking); a script that does not parse is rejected up front with `422`
+(`restact_code: invalid-source`), carrying the engine's message, rather than a `201` that only fails
+at first invoke. Runtime errors still surface at invoke as `script-error`.
+
+### Caveats and operational notes
+
+The Python tier is interpreted ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md));
+the same properties as the JS tier follow from that design:
+
+- **Text in, text out.** A script's `invoke(input)` receives the request input as a string, and its
+  return value is coerced to a text body: a `str` passes through, a `dict`/`list`/number is
+  JSON-serialized, and `None` is an empty body. For binary payloads, author the verb in Rust.
+- **A raised error's message reaches the caller.** An uncaught exception surfaces as a `script-error`
+  whose **message text** is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
+  and treat a script's diagnostics as caller-visible.
+- **The source is parsed on every invoke.** There is no persistent per-invoke cache yet; each
+  invocation re-evaluates the stored script. Keep hot scripts small.
+- **The runner is trusted (TCB).** Every Python verb shares the one monty runner component, so a
+  script's capability surface is enforced by the host's runtime gates (`allowed_calls`, property
+  ACLs, grants, policy), not by a per-verb WIT world.
+
 ## Language-agnostic uploads
 
 WASM is the substrate, but the upload `Content-Type` declares the *source language* and the host
@@ -266,6 +337,9 @@ decides how to store and run it — either compiling the source to a component, 
 - `application/wasm` → run directly.
 - `text/javascript` → stored as source and **interpreted** by the embedded QuickJS runner
   ([above](#javascript-server-side-no-toolchain)); no per-upload compilation.
+- `text/x-python` → stored as source and **interpreted** by the embedded monty runner
+  ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md),
+  [above](#python-server-side-no-toolchain)); no per-upload compilation.
 - other source types (e.g. `text/x-rust`) → compiled/transpiled to a component *if* the host has a
   sandboxed toolchain — still aspirational; server-side Rust compilation is deferred.
 

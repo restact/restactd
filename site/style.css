@@ -180,6 +180,7 @@ pre {
   padding: 20px 22px; overflow-x: auto; font-family: var(--mono); font-size: 13.5px; line-height: 1.7;
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.02);
 }
+.codelang { font-family: var(--mono); font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-faint); margin: 14px 0 4px; }
 pre .c { color: var(--ink-faint); }
 pre .p { color: var(--fn); }
 pre .k { color: var(--act); }            /* WIT keyword */

@@ -49,6 +49,14 @@ use wasm_exec::{
 /// Version of the x-restact extension this host targets.
 const EXT_VERSION: &str = "0.1.0";
 
+/// Source-language media types for the interpreted scripting tiers (ADR-0010).
+/// The executable representation is always `application/wasm`; these name the
+/// non-wasm *source* languages a shared interpreter runtime is registered for:
+/// JavaScript via the QuickJS runner (ADR-0024) and Python via the monty runner
+/// (ADR-0025).
+const MEDIA_JS: &str = "text/javascript";
+const MEDIA_PY: &str = "text/x-python";
+
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Representative fuel cost debited to a tenant per accepted source deploy, so the
@@ -197,6 +205,14 @@ async fn main() -> anyhow::Result<()> {
         format!("{}/examples", std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".into()));
     bootstrap_js_examples(&state, &site_examples);
 
+    // Register the embedded-monty Python runtime (ADR-0025), if built, and
+    // pre-deploy the Python example verbs (the same sources the playground offers).
+    let py_runner = std::env::var("RESTACT_PY_RUNNER_WASM").unwrap_or_else(|_| {
+        "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm".to_string()
+    });
+    bootstrap_py_runner(&state, &py_runner);
+    bootstrap_py_examples(&state, &site_examples);
+
     // Dogfood the object-data capability: render the project's own docs through
     // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
     let docs_dir = std::env::var("RESTACT_DOCS_DIR").unwrap_or_else(|_| "docs".to_string());
@@ -233,6 +249,8 @@ async fn main() -> anyhow::Result<()> {
         // example verbs (ADR-0024).
         .route("/examples/hello.js", get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")))
         .route("/examples/counter.js", get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")))
+        .route("/examples/hello.py", get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")))
+        .route("/examples/counter.py", get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
@@ -439,9 +457,39 @@ fn bootstrap_js_runner(state: &AppState, path: &str) {
             return;
         }
     }
-    match state.exec.register_script_runtime("text/javascript", &bytes) {
+    match state.exec.register_script_runtime(MEDIA_JS, &bytes) {
         Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
         Err(e) => eprintln!("warning: could not register JS runtime from {path}: {e}"),
+    }
+}
+
+/// Register the shared embedded-monty Python runtime (ADR-0025) if its component
+/// is present (built by `scripts/build-py-runner.sh`). Absent is fine: the host
+/// then starts without the Python tier (PUT `text/x-python` → 415; discovery
+/// omits the language). Mirrors `bootstrap_js_runner` — same TCB integrity gate.
+fn bootstrap_py_runner(state: &AppState, path: &str) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    // Integrity gate (security-S1): this runner is the untrusted-Python TCB. If
+    // RESTACT_PY_RUNNER_SHA is set it is a pin — the file's sha256 MUST match
+    // before we register it, so a swapped/rebuilt artifact cannot silently become
+    // the interpreter. On mismatch we refuse and leave the Python tier OFF.
+    let actual = store::sha256_hex(&bytes);
+    if let Ok(expected) = std::env::var("RESTACT_PY_RUNNER_SHA") {
+        let expected = expected.trim();
+        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
+            eprintln!(
+                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA \
+                 pins {expected}; refusing to register (Python tier disabled)"
+            );
+            return;
+        }
+    }
+    match state.exec.register_script_runtime(MEDIA_PY, &bytes) {
+        Ok(sha) => println!("registered Python runtime: {}…", &sha[..12.min(sha.len())]),
+        Err(e) => eprintln!("warning: could not register Python runtime from {path}: {e}"),
     }
 }
 
@@ -468,7 +516,7 @@ fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 kind: *kind,
                 limits: Limits::default(),
                 allowed_calls: HashSet::new(),
-                source_media_type: "text/javascript".to_string(),
+                source_media_type: MEDIA_JS.to_string(),
                 policy: Policy::default_for("anonymous"),
                 grant_compose: false,
                 grant_data: true,
@@ -481,6 +529,46 @@ fn bootstrap_js_examples(state: &AppState, dir: &str) {
     }
     if !done.is_empty() {
         println!("bootstrapped JavaScript examples: {}", done.join(", "));
+    }
+}
+
+/// Pre-deploy the Python example verbs (`hello-py:greet`, the counter on
+/// `counters-py/{id}`) from `dir` — the same `site/examples/*.py` the playground
+/// offers — so discovery is non-empty for the Python tier too. Distinct routes
+/// from the JS examples so both tiers coexist in discovery. Skipped per-example
+/// if the file is absent or the Python runtime isn't registered.
+fn bootstrap_py_examples(state: &AppState, dir: &str) {
+    let examples: &[(&str, &str, VerbKind)] = &[
+        ("hello.py", "hello-py:greet", VerbKind::Function),
+        ("counter.py", "counters-py/{id}:increment", VerbKind::Action),
+    ];
+    let mut done = Vec::new();
+    for (file, route, kind) in examples {
+        let path = format!("{dir}/{file}");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        match state.exec.deploy_source(
+            route,
+            &bytes,
+            DeployOptions {
+                kind: *kind,
+                limits: Limits::default(),
+                allowed_calls: HashSet::new(),
+                source_media_type: MEDIA_PY.to_string(),
+                policy: Policy::default_for("anonymous"),
+                grant_compose: false,
+                grant_data: true,
+                produces: None,
+            },
+        ) {
+            Ok(_) => done.push(*route),
+            Err(e) => eprintln!("warning: could not bootstrap Python example '{route}': {e}"),
+        }
+    }
+    if !done.is_empty() {
+        println!("bootstrapped Python examples: {}", done.join(", "));
     }
 }
 

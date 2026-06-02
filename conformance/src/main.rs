@@ -216,6 +216,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Mandatory core (every conformant server). Draft §Conformance.
     // A path with no `:verb` is not an invocation. On a server advertising the
+    // Whether the host advertises the Python source language. `source-languages`
+    // is advertised when EITHER scripting runtime is registered, so the Python
+    // checks below gate on this finer signal to skip cleanly on a JS-only host.
+    let has_py = disc.body.contains("text/x-python");
+
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
     let has_data_plane = r.features.contains("data-plane");
@@ -500,6 +505,31 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
     });
 
+    // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
+    // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
+    // only the JS runtime registered (where `source-languages` is still advertised).
+    if has_py {
+        r.run("OPT/PY-COMPOSE-DENY", "§Composition", Optional("source-languages"), |c| {
+            let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
+            let h = [("content-type", "text/x-python")];
+            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python", &h, Some(src))?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
+        });
+        r.run("OPT/PY-OBJECT-DENY", "§Object data", Optional("source-languages"), |c| {
+            let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
+            let h = [("content-type", "text/x-python")];
+            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python", &h, Some(src))?;
+            status(&dep, 201)?;
+            let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
+            status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+        });
+    } else {
+        r.skip("OPT/PY-COMPOSE-DENY", "§Composition", "text/x-python not advertised");
+        r.skip("OPT/PY-OBJECT-DENY", "§Object data", "text/x-python not advertised");
+    }
+
     // Discovery shape + consistency level. Draft §Discovery, §Consistency.
     r.run("CORE/DISC-03", "§Discovery", Must, |_c| {
         let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
@@ -630,7 +660,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok();
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok();
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b),
+        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py),
         _ => {
             for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
@@ -641,7 +671,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -693,6 +723,31 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str) {
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
+    // runs-as-caller holds for a Python (source) verb too, and propagates through
+    // compose — identical to the JS cases above. Gated on `text/x-python`.
+    if has_py {
+        r.run("AUTHZ/PY-OTHER-403", "§Execution identity", Level::Optional("source-languages"), |c| {
+            let py = b"def invoke(i): return \"secret\"";
+            let h = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
+            let dep =
+                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python", &h, Some(py))?;
+            status(&dep, 201)?;
+            status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
+            status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
+        });
+        r.run("AUTHZ/PY-COMPOSE-CALLER", "§Execution identity", Level::Optional("source-languages"), |c| {
+            let callee = b"def invoke(i): return \"inner\"";
+            let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
+            status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python", &ha, Some(callee))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
+            status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
+        });
+    } else {
+        r.skip("AUTHZ/PY-OTHER-403", "§Execution identity", "text/x-python not advertised");
+        r.skip("AUTHZ/PY-COMPOSE-CALLER", "§Execution identity", "text/x-python not advertised");
+    }
 }
 
 // ---- reporting ------------------------------------------------------------

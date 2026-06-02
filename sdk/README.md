@@ -60,6 +60,11 @@ Build: `cargo component build --release`, then upload via the management plane
   component — no toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm
   verb ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md); see
   [docs/authoring-verbs.md](../docs/authoring-verbs.md#javascript-server-side-no-toolchain)).
+- **Python (first-class, host-interpreted):** upload a `def invoke(input): …` file as `text/x-python`
+  and the reference host *interprets* it through a shared embedded monty runner component — no
+  toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm verb
+  ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md); see
+  [docs/authoring-verbs.md](../docs/authoring-verbs.md#python-server-side-no-toolchain)).
 - **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
   compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
   [source-languages registry](../spec/registries/source-languages.md)).

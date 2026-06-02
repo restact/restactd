@@ -298,6 +298,11 @@ host-provided runtime that is itself a component:
   capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals. There is **no per-upload
   compilation** (so no compiler attack surface), and a JS verb has the same behaviors as a wasm verb
   **[ADR-0024]**.
+- `text/x-python` → stored as source and **interpreted** at invoke time by an embedded monty
+  runner — one trusted `wasm32-wasip2` component the host ships, which evaluates the uploaded
+  `def invoke(input)` inside the same sandbox/limits as any verb and exposes the same host
+  capabilities (`log`, `compose`, `obj.get`/`set`/`get_at`). There is likewise **no per-upload
+  compilation**, and a Python verb has the same behaviors as a wasm verb **[ADR-0025]**.
 - `text/x-rust`, `text/x-moocode`, … → compiled/transpiled to a component, *if* the host has a
   (sandboxed) toolchain — still aspirational; server-side Rust compilation is deferred.
 

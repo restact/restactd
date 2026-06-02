@@ -148,6 +148,14 @@ curl -X POST -H 'Content-Type: text/javascript' --data-binary @verb.js \
      'localhost:8080/v1/modules?verb=docs:summarize&kind=function&lang=text/javascript'   # -> 201
 ```
 
+The host likewise accepts `text/x-python` when its monty runner is present (ADR-0025); the same
+deploy shape applies with a `def invoke(input)` script:
+
+```sh
+curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
+     'localhost:8080/v1/modules?verb=docs:summarize&kind=function&lang=text/x-python'   # -> 201
+```
+
 ### Verb properties
 
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP

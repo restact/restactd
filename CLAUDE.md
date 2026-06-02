@@ -12,8 +12,9 @@ compose under one shared budget, run-as-caller, and — via the gated `object` c
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`, ACL- and
 scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
-runner component (no per-upload compilation). The threat model is **untrusted, possibly malicious
-uploads** from day one.
+runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
+no per-upload compilation). The threat model is **untrusted, possibly malicious uploads** from day
+one.
 
 ## Toolchain gotchas (read first)
 
@@ -27,6 +28,13 @@ uploads** from day one.
   (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
   fresh checkout that skips it just starts without the JS tier (discovery omits it; `PUT
   text/javascript` → 415).
+- **The Python tier** (ADR-0025) is the same shape: the trusted **monty** runner component
+  (`examples/py-runner/`) is built once with `scripts/build-py-runner.sh` (needs `cargo-component`;
+  pure Rust — no WASI SDK / C — but fetches the pinned `monty` git dep). monty is **git-only** (pinned
+  by exact `rev` in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; the crates.io `monty` is
+  a stub). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
+  415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj` is
+  a host dataclass whose `get`/`set`/`get_at` methods bridge to the `object` capability.
 - **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (a Ruby gem) and `xml2rfc` in a
   venv built from Homebrew python (the pyenv python here lacks `blake2`). The rendered
   `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
@@ -45,6 +53,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
+./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
 ```
@@ -56,6 +65,10 @@ Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, 
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →
 refuse to register, JS tier stays off; unset → register + print the sha to pin),
+`RESTACT_PY_RUNNER_WASM` (default `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`;
+the shared monty runner for the `text/x-python` tier — absent → no Python tier, ADR-0024's twin ADR-0025)
+/ `RESTACT_PY_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-Python TCB; same
+refuse-on-mismatch behavior as the JS pin),
 `RESTACT_DOCS_DIR` (default `docs`) / `RESTACT_RENDER_WASM` (default the built `render-html` path) —
 `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm
 is present (ADR-0023), else skips,
