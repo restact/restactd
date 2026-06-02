@@ -40,7 +40,7 @@ say "Start host with process isolation (data dir $DATA)"
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
   ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
-for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request worker isolation" || bad "isolation not enabled (see $LOG)"
 
 say "Invocation + composition run in the worker subprocess"
@@ -63,7 +63,7 @@ kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_QUOTA_FUEL=1 \
   ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
-for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 code "1st call under fuel cap=1 -> 200"             200 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "worker-reported fuel debited; 2nd call -> 429" 429 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 

@@ -34,7 +34,7 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
-for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 
 say "Anonymous tenant: 3 calls allowed, then fail-closed"
 code "call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/v1/demo:run"

@@ -26,7 +26,7 @@ cargo build --release -p restact-host >/dev/null 2>&1 || { echo "host build fail
 ./target/release/restact-host >/dev/null 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
-for _ in $(seq 1 80); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 
 B=localhost:8080
 curl -gs -o /dev/null -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bench:run"

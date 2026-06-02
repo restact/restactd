@@ -100,12 +100,13 @@ LOG="${TMPDIR:-/tmp}/restact-spike.log"
 ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
-# Generous window: a cold CI runner AOT-compiles the JS runner (+ examples +
-# docs renderer) at bootstrap before binding, which is sub-second locally but
-# can take tens of seconds cold. The poll breaks the instant healthz responds.
-for _ in $(seq 1 600); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+# Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
+# (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
+# binding — sub-second locally but minutes cold on a debug host. The poll breaks
+# the instant healthz responds, so the ceiling only bounds a genuinely stuck host.
+for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
-  echo "host did not start within 60s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
+  echo "host did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
 fi
 
 B=localhost:8080
