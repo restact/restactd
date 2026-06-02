@@ -58,6 +58,10 @@ pub(crate) struct AppState {
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
     pub(crate) jwt_secret: Option<Vec<u8>>,
+    /// Names of the trusted forwarded-identity headers a perimeter proxy sets;
+    /// consulted ahead of the bearer path. Off unless `subject_header` is set
+    /// (ADR-0026).
+    pub(crate) trusted_headers: crate::auth::TrustedHeaders,
     /// Idempotency-Key cache: "principal\0route\0key" → cached successful result
     /// (F-3). Size-bounded, and scoped to the route so a key reused on a
     /// different route re-executes rather than replaying an unrelated result

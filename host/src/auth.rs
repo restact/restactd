@@ -1,13 +1,19 @@
-//! Authentication: bearer-JWT → principal (ADR-0017).
+//! Authentication: forwarded-identity / bearer-JWT → principal (ADR-0017, ADR-0026).
 //!
-//! Validates an `Authorization: Bearer <jwt>` token as HS256 against a
-//! configured shared secret. The verifier ALWAYS checks HS256 and never trusts
-//! the token header's `alg` (no alg-confusion / `none` bypass). With no secret
-//! configured the host is anonymous-only. RS256/JWKS is a later extension
-//! behind this same `authenticate()` seam.
+//! An ordered identity chain produces the `Principal`: first a **trusted
+//! forwarded-identity header** set by a perimeter proxy (Phase 1, no crypto —
+//! `principal_from_trusted_headers`, ADR-0026), then an `Authorization: Bearer
+//! <jwt>` token validated as HS256 against a configured shared secret
+//! (`authenticate`). The HS256 verifier ALWAYS checks HS256 and never trusts the
+//! token header's `alg` (no alg-confusion / `none` bypass). With neither source
+//! the host is anonymous-only. The forwarded header is trusted at face value
+//! *because the deployment guarantees restact is only reachable through that
+//! proxy*; cryptographic JWT/JWKS verification (RS256/ES256) is a later extension
+//! behind this same seam.
 
 use std::collections::BTreeMap;
 
+use axum::http::HeaderMap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -39,6 +45,63 @@ impl Principal {
     pub fn label(&self) -> &str {
         self.subject.as_deref().unwrap_or("anonymous")
     }
+}
+
+/// Names of the request headers a trusted perimeter proxy uses to forward an
+/// already-authenticated identity (Phase 1, no crypto; ADR-0026). Presence of
+/// `subject_header` is the enable switch — with it unset the feature is off and
+/// `principal_from_trusted_headers` always yields `None`.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedHeaders {
+    /// Header carrying the subject (e.g. an email or user id) → `Principal.subject`.
+    pub subject_header: Option<String>,
+    /// Optional header with comma/whitespace-separated roles → `Principal.roles`.
+    pub roles_header: Option<String>,
+    /// Optional header with whitespace-separated scopes → `Principal.scopes`.
+    pub scopes_header: Option<String>,
+}
+
+/// Build a `Principal` from a trusted proxy's forwarded-identity headers, taking
+/// the values at face value (Phase 1, no signature; ADR-0026). Returns `None` —
+/// so the caller falls through to the bearer path — when the feature is off, or
+/// when the configured subject header is absent or empty on this request (e.g. a
+/// service-token request that should authenticate via bearer instead). This NEVER
+/// returns an anonymous principal: a `Some` always carries a subject.
+pub fn principal_from_trusted_headers(
+    headers: &HeaderMap,
+    cfg: &TrustedHeaders,
+) -> Option<Principal> {
+    // Off unless the operator configured a subject header.
+    let subject_header = cfg.subject_header.as_deref()?;
+    // Absent / non-UTF-8 / empty → fall through to the bearer path.
+    let subject = headers
+        .get(subject_header)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    // Roles: comma- and/or whitespace-separated (proxies differ); drop empties.
+    let roles = cfg
+        .roles_header
+        .as_deref()
+        .and_then(|name| headers.get(name))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Scopes: whitespace-separated, mirroring the `scope` claim split below.
+    let scopes = cfg
+        .scopes_header
+        .as_deref()
+        .and_then(|name| headers.get(name))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    Some(Principal { subject: Some(subject), scopes, roles, claims: BTreeMap::new() })
 }
 
 #[derive(Debug)]
@@ -231,5 +294,116 @@ mod tests {
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
+    }
+
+    // ---- trusted forwarded-identity headers (Phase 1, ADR-0026) -------------
+
+    /// A config that trusts the given subject header (roles/scopes optional).
+    fn trusted(subject: &str) -> TrustedHeaders {
+        TrustedHeaders { subject_header: Some(subject.into()), ..Default::default() }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn trusted_header_present_yields_principal() {
+        let cfg = trusted("X-Forwarded-User");
+        let h = headers(&[("X-Forwarded-User", "alice@example.com")]);
+        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
+        assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
+        assert!(!p.is_anonymous());
+        assert!(p.roles.is_empty() && p.scopes.is_empty() && p.claims.is_empty());
+    }
+
+    #[test]
+    fn trusted_header_absent_falls_through() {
+        // Configured but not sent on this request → None (caller tries bearer).
+        let cfg = trusted("X-Forwarded-User");
+        assert!(principal_from_trusted_headers(&headers(&[]), &cfg).is_none());
+    }
+
+    #[test]
+    fn trusted_header_empty_falls_through() {
+        // Present but blank / whitespace-only → None, not an empty subject.
+        let cfg = trusted("X-Forwarded-User");
+        assert!(principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "")]), &cfg).is_none());
+        assert!(principal_from_trusted_headers(&headers(&[("X-Forwarded-User", "   ")]), &cfg).is_none());
+    }
+
+    #[test]
+    fn trusted_feature_off_returns_none() {
+        // No subject header configured → off, even if some identity header is sent.
+        let cfg = TrustedHeaders::default();
+        assert!(cfg.subject_header.is_none());
+        let h = headers(&[("X-Forwarded-User", "alice")]);
+        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
+    }
+
+    #[test]
+    fn trusted_roles_and_scopes_parsed() {
+        let cfg = TrustedHeaders {
+            subject_header: Some("X-User".into()),
+            roles_header: Some("X-Roles".into()),
+            scopes_header: Some("X-Scopes".into()),
+        };
+        let h = headers(&[
+            ("X-User", "bob"),
+            // mixed comma + whitespace separators, with empties to drop
+            ("X-Roles", "editor, admin  viewer,"),
+            ("X-Scopes", "read write"),
+        ]);
+        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
+        assert_eq!(p.subject.as_deref(), Some("bob"));
+        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string(), "viewer".to_string()]);
+        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+    }
+
+    #[test]
+    fn trusted_header_surrounding_whitespace_is_trimmed() {
+        // A non-empty subject with surrounding whitespace is trimmed to the value
+        // (the trim branch in the *non-empty* direction).
+        let cfg = trusted("X-Forwarded-User");
+        let h = headers(&[("X-Forwarded-User", "  alice  ")]);
+        let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
+        assert_eq!(p.subject.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn trusted_header_non_utf8_falls_through() {
+        // A non-UTF-8 subject header value can't decode → None (fall through to
+        // bearer/anonymous), never a panic or a garbage principal. Built via
+        // `from_bytes` because the `headers()` helper goes through `from_str`,
+        // which would reject non-UTF-8.
+        let cfg = trusted("X-Forwarded-User");
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::HeaderName::from_static("x-forwarded-user"),
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe, 0x80]).unwrap(),
+        );
+        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
+    }
+
+    #[test]
+    fn trusted_partial_config_without_subject_stays_off() {
+        // Roles/scopes headers configured but NO subject header → feature off:
+        // the subject header is the sole enable switch, so this yields None even
+        // when role/scope headers are present on the request (it must never
+        // fabricate a subject-less principal from roles alone).
+        let cfg = TrustedHeaders {
+            subject_header: None,
+            roles_header: Some("X-Roles".into()),
+            scopes_header: Some("X-Scopes".into()),
+        };
+        let h = headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]);
+        assert!(principal_from_trusted_headers(&h, &cfg).is_none());
     }
 }

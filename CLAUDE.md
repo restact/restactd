@@ -71,7 +71,12 @@ publishes to the private GHCR package `ghcr.io/cognitivegears/restact` on `main`
 (`linux/amd64`).
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
-`RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only), `RESTACT_ISOLATION=process`
+`RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only),
+`RESTACT_TRUSTED_IDENTITY_HEADER` (ADR-0026 Phase 1: trust a perimeter proxy's forwarded-identity
+header as `Principal.subject`, consulted *before* the bearer path; no signature, so only safe when
+restact is reachable solely via that proxy; absent → off) /
+`RESTACT_TRUSTED_ROLES_HEADER` (optional → `Principal.roles`) /
+`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR`), `RESTACT_DEMO_WASM` (demo bootstrap path),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),

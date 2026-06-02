@@ -67,13 +67,18 @@ macro_rules! require {
 fn fresh_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    mk_state(Arc::new(exec), None)
+    mk_state(Arc::new(exec), None, Default::default())
 }
 
-fn mk_state(exec: Arc<dyn crate::executors::Executor>, jwt: Option<Vec<u8>>) -> Arc<AppState> {
+fn mk_state(
+    exec: Arc<dyn crate::executors::Executor>,
+    jwt: Option<Vec<u8>>,
+    trusted_headers: crate::auth::TrustedHeaders,
+) -> Arc<AppState> {
     Arc::new(AppState {
         exec,
         jwt_secret: jwt,
+        trusted_headers,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
@@ -1322,7 +1327,19 @@ fn mint(payload_json: &str) -> String {
 fn auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()))
+    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default())
+}
+
+/// Auth state with both HS256 bearer and a trusted forwarded-identity header
+/// (`X-Forwarded-User`) enabled, for the ADR-0026 precedence tests.
+fn trusted_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let trusted = crate::auth::TrustedHeaders {
+        subject_header: Some("X-Forwarded-User".into()),
+        ..Default::default()
+    };
+    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), trusted)
 }
 
 #[tokio::test]
@@ -1381,6 +1398,96 @@ async fn auth_owner_execute_policy_enforced() {
     let (s, _, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK);
     assert!(String::from_utf8_lossy(&b).contains("hi"));
+}
+
+#[tokio::test]
+async fn trusted_header_establishes_principal() {
+    // ADR-0026: a trusted forwarded-identity header (here `X-Forwarded-User`,
+    // configured in `trusted_state`) establishes the principal with no token.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = trusted_state();
+
+    // Alice — forwarded by the proxy — uploads an owner-execute verb (she owns it).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=fwd:op&exec=owner")
+        .header("X-Forwarded-User", "alice")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // The same forwarded identity may invoke.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/fwd:op")
+        .header("X-Forwarded-User", "alice")
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("hi"));
+
+    // A different forwarded identity is authenticated but not the owner → 403.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/fwd:op")
+        .header("X-Forwarded-User", "bob")
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // No identity header at all → falls through to anonymous → 401 on the owner verb.
+    let (s, _) = post(&st, "/v1/fwd:op", b"echo hi").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn trusted_header_wins_over_bearer() {
+    // ADR-0026 precedence: the trusted forwarded header is consulted before the
+    // bearer path, so it wins even when a valid (different-subject) token is sent.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = trusted_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Alice (forwarded header) uploads + owns an owner-execute verb.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=pref:op&exec=owner")
+        .header("X-Forwarded-User", "alice")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Forwarded 'alice' + bearer 'bob' → trusted header wins → owner → 200.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/pref:op")
+        .header("X-Forwarded-User", "alice")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("hi"));
+
+    // Forwarded 'bob' + a valid bearer for the owner 'alice' → trusted header
+    // still wins → caller is bob → not owner → 403 (the valid alice token is
+    // never consulted).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/pref:op")
+        .header("X-Forwarded-User", "bob")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 // =========================================================================

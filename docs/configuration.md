@@ -15,9 +15,29 @@ every variable, explains the security posture, and gives a production checklist.
 
 ### Authentication & authorization
 
+restact resolves the caller's identity through an **ordered chain** (ADR-0026): a trusted
+forwarded-identity header (if configured) is consulted first, then an `Authorization: Bearer` HS256
+token, then the anonymous fallback. The first source that yields a non-anonymous principal wins.
+
 | Variable | Default | Effect |
 |---|---|---|
+| `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | **Enable switch** for trusted forwarded-identity (ADR-0026, Phase 1 — no signature check). Name of the request header carrying the subject (an email or user id) → `Principal.subject`. Trusted **at face value**; see the caveat below. Absent → feature off. |
+| `RESTACT_TRUSTED_ROLES_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated roles → `Principal.roles`. |
+| `RESTACT_TRUSTED_SCOPES_HEADER` | *(unset)* | Optional. Header with whitespace-separated scopes → `Principal.scopes`. |
 | `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). |
+
+> ⚠️ **Trusted-header mode trusts the header at face value — only enable it when restact is
+> *exclusively* reachable through a trusted proxy that sets this header and strips any client-supplied
+> copy.** With it on, restact performs **no** signature check (that is Phase 2): if a client can reach
+> restact directly, it can spoof any identity by sending the header. The proxy authenticates the user
+> (Cloudflare Access, oauth2-proxy, Authelia, Keycloak, Tailscale Serve, Traefik forward-auth, …) and
+> forwards the result; restact stays vendor-neutral. When both a trusted header and a bearer token are
+> present, **the trusted header wins** (precedence above); an absent/empty header falls through to the
+> bearer path, so service tokens still authenticate there. On startup the host logs which header is
+> trusted (`auth: trusted identity header '<name>' enabled …`) so the mode is never a silent surprise.
+>
+> An operator plugs in whatever header their proxy emits, e.g. `Cf-Access-Authenticated-User-Email`
+> (Cloudflare Access), `X-Auth-Request-Email` (oauth2-proxy), or `Remote-User` (Authelia).
 
 ### Isolation
 
@@ -103,6 +123,9 @@ The threat model is **untrusted, possibly malicious uploads from day one**
 Before exposing a host beyond localhost:
 
 - [ ] **`RESTACT_JWT_SECRET`** set (auth on; no longer anonymous-only).
+- [ ] If using **`RESTACT_TRUSTED_IDENTITY_HEADER`**: restact is reachable *only* through the trusted
+      proxy, and that proxy **sets the header and strips any client-supplied copy** (otherwise identity
+      is spoofable — ADR-0026).
 - [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
       (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
 - [ ] **`RESTACT_DATA_DIR`** set (durable store; required for process isolation).
@@ -128,6 +151,17 @@ RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=/var/lib/restact \
 RESTACT_ISOLATION=process \
 RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+  cargo run -p restact-host --release
+
+# Behind an authenticating reverse proxy (vendor-neutral): trust the identity the
+# proxy forwards. Plug in whatever header your proxy emits — e.g.
+# X-Auth-Request-Email (oauth2-proxy), Cf-Access-Authenticated-User-Email
+# (Cloudflare Access), or Remote-User (Authelia). ONLY safe when restact is
+# reachable solely through that proxy, and the proxy strips client-supplied copies.
+RESTACT_BIND=127.0.0.1:8080 \
+RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
+RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
+RESTACT_DATA_DIR=/var/lib/restact \
   cargo run -p restact-host --release
 ```
 

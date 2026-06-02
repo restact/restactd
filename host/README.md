@@ -21,6 +21,7 @@ Configuration is by environment variable (all optional):
 |---|---|
 | `RESTACT_DATA_DIR` | Durable filesystem store (content-addressed blobs + `deployments.json` + per-object `state/`). Absent → in-memory, ephemeral. |
 | `RESTACT_JWT_SECRET` | Enable HS256 bearer auth. Absent → anonymous-only. |
+| `RESTACT_TRUSTED_IDENTITY_HEADER` (+ `_ROLES_HEADER` / `_SCOPES_HEADER`) | Trust a perimeter proxy's forwarded-identity header as the principal, consulted **before** the bearer path ([ADR-0026], Phase 1 — no signature). **Only safe when restact is reachable *only* via that proxy and it strips client-supplied copies.** Absent → off. |
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
 | `RESTACT_DEMO_WASM` | Path to a demo component bootstrapped on startup. |
 | `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
@@ -48,3 +49,4 @@ the host-specific ones). For the full developer workflow see [`../CLAUDE.md`](..
 
 [ADR-0019]: ../spec/decisions/0019-process-isolation-backend.md
 [ADR-0024]: ../spec/decisions/0024-js-scripting-embed-interpret.md
+[ADR-0026]: ../spec/decisions/0026-frontend-agnostic-identity-seam.md

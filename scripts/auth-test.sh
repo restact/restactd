@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Phase 4 Milestone D — authentication & authorization test (ADR-0017).
+# Phase 4 Milestone D — authentication & authorization test (ADR-0017, ADR-0026).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir, mints test
 # JWTs with the same secret (via openssl), and exercises the MOO execute policy:
 # public verbs are open; an owner-only verb admits only its owner; anonymous and
 # wrong-subject callers are refused (401 / 403); the policy survives a restart.
+# Finally it restarts with a trusted forwarded-identity header configured and
+# checks that header establishes the principal and wins over a concurrent bearer
+# (the ordered identity chain, ADR-0026 Phase 1).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,6 +40,14 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
 
 start_host() {
   RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+    ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  return 1
+}
+start_host_trusted() { # like start_host, plus a trusted forwarded-identity header (ADR-0026)
+  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+    RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" \
     ./target/debug/restact-host >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -85,6 +96,19 @@ say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
 start_host || { echo "host did not restart; see $LOG"; exit 2; }
 code "after restart anonymous -> 401" 401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "after restart alice -> 200"     200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+stop_host
+
+say "Trusted forwarded-identity header (ADR-0026, Phase 1): X-Forwarded-User"
+start_host_trusted || { echo "host did not restart with trusted header; see $LOG"; exit 2; }
+FU=(-H "X-Forwarded-User: alice")     # the perimeter proxy forwards the subject
+FUB=(-H "X-Forwarded-User: bob")
+code "forwarded alice (owner) -> 200"        200 "${FU[@]}"  -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "forwarded bob (not owner) -> 403"      403 "${FUB[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "no identity header -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+# Precedence (ADR-0026): the trusted header is consulted before the bearer path,
+# so it wins even when a valid token for a different subject is also presented.
+code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 stop_host
 
 echo

@@ -154,9 +154,26 @@ async fn main() -> anyhow::Result<()> {
         "auth: {}",
         if jwt_secret.is_some() { "HS256 bearer tokens" } else { "anonymous-only (set RESTACT_JWT_SECRET)" }
     );
+    // Trusted forwarded identity (ADR-0026, Phase 1): a perimeter proxy that has
+    // already authenticated the user forwards the identity in a header, consulted
+    // ahead of the bearer path. Off unless the subject header name is set; the
+    // value is trusted at face value (no signature), so only safe when restact is
+    // exclusively reachable through that proxy.
+    let trusted_headers = auth::TrustedHeaders {
+        subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
+        roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
+        scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
+    };
+    if let Some(h) = &trusted_headers.subject_header {
+        println!(
+            "auth: trusted identity header '{h}' enabled (Phase 1, no signature — \
+             only safe behind a trusted proxy that sets/strips it)"
+        );
+    }
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
+        trusted_headers,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
@@ -292,6 +309,11 @@ fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
+/// Read an optional string env var, treating unset *or* empty as absent.
+fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.is_empty())
+}
+
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
 /// k8s rollout), so in-flight requests drain instead of being killed mid-flight.
 async fn shutdown_signal() {
@@ -377,10 +399,18 @@ fn run_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Authenticate a request from its `Authorization: Bearer` header, returning the
-/// caller principal or a 401 response.
+/// Authenticate a request, returning the caller principal or a 401 response.
+///
+/// An ordered identity chain (ADR-0026): a trusted forwarded-identity header set
+/// by a perimeter proxy wins first (Phase 1, no crypto), else the
+/// `Authorization: Bearer` HS256 token, else anonymous. The trusted path never
+/// errors — an absent/empty header falls through to bearer (so service tokens on
+/// the bearer path still work).
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
+    if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
+        return Ok(p);
+    }
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

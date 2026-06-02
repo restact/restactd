@@ -89,6 +89,12 @@ jobs:
         run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/spike-smoke.sh
       - name: conformance (in-process + process-isolation)
         run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/conformance-test.sh
+      # Auth & authz black-box suite (HS256 owner/public policy + the ADR-0026
+      # trusted forwarded-identity header chain). Builds its own host + demo guest
+      # and mints JWTs with openssl (present on ubuntu-latest). This is the ONLY
+      # black-box coverage of the trusted-header env-var plumbing + precedence.
+      - name: auth + authz (HS256 + ADR-0026 trusted header)
+        run: bash scripts/auth-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
