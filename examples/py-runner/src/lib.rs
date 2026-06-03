@@ -25,13 +25,17 @@
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
+//!   * `caller` is likewise a host dataclass for the ambient caller identity
+//!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
+//!     / `caller.scopes()` / `caller.claim(name)` → the `identity` interface.
+//!     Read-only and ungated (no grant), like `log`.
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
 #[allow(warnings)]
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, object};
+use bindings::rest_act::plugin::{compose, identity, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{
@@ -147,6 +151,23 @@ fn obj_dataclass() -> MontyObject {
     }
 }
 
+/// `caller` resolves to this host dataclass; `caller.subject()` etc. then arrive
+/// as method-call `FunctionCall`s (ADR-0027), dispatched alongside `obj`'s.
+fn caller_dataclass() -> MontyObject {
+    MontyObject::Dataclass {
+        name: "Caller".to_string(),
+        type_id: 2,
+        field_names: Vec::new(),
+        attrs: DictPairs::from(Vec::new()),
+        frozen: true,
+    }
+}
+
+/// A Python list of strings (for `caller.roles()` / `caller.scopes()`).
+fn string_list(items: Vec<String>) -> MontyObject {
+    MontyObject::List(items.into_iter().map(MontyObject::String).collect())
+}
+
 /// Top-level external function names the host resolves as callables.
 const EXTERNALS: &[&str] = &["log", "compose"];
 
@@ -178,6 +199,13 @@ fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> Ext
             Ok(()) => ExtFunctionResult::Return(MontyObject::None),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         },
+        // caller.subject() / .is_anonymous() / .roles() / .scopes() / .claim(name)
+        // → the ambient caller-identity interface (ADR-0027).
+        "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
+        "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::Bool(identity::is_anonymous())),
+        "roles" if method_call => ExtFunctionResult::Return(string_list(identity::roles())),
+        "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
+        "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a.first())))),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
@@ -219,6 +247,8 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
             RunProgress::NameLookup(lookup) => {
                 let result = if lookup.name == "obj" {
                     NameLookupResult::Value(obj_dataclass())
+                } else if lookup.name == "caller" {
+                    NameLookupResult::Value(caller_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {
                     NameLookupResult::Value(MontyObject::Function { name: lookup.name.clone(), docstring: None })
                 } else {

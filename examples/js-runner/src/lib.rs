@@ -17,19 +17,23 @@
 //!
 //! The user writes `function invoke(input) { ... }`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)` — each bridging to the
-//! matching gated WIT import. Per-verb authority (grants, ACLs, call graph) is
-//! still enforced by the host exactly as for a hand-written wasm verb.
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
+//! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
+//! `caller.scopes()`/`caller.claim(name)` (ADR-0027) — each bridging to the
+//! matching WIT import. Per-verb authority (grants, ACLs, call graph) is still
+//! enforced by the host exactly as for a hand-written wasm verb; `caller` is
+//! ambient (read-only, no grant), like `log`.
 #[allow(warnings)]
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, object};
+use bindings::rest_act::plugin::{compose, identity, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Module, Object, Runtime, Value,
+    CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object, Runtime,
+    Value,
 };
 
 struct Component;
@@ -108,8 +112,10 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     Some((code.to_string(), message.to_string()))
 }
 
-/// Install the host-capability globals a script may call.
-fn install_globals(ctx: &Ctx) -> rquickjs::Result<()> {
+/// Install the host-capability globals a script may call. The lifetime `'js` is
+/// named (not elided) so the `caller.*` closures can return `'js`-branded JS
+/// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
+fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
 
     // log(msg) and console.log(msg) → host.log.
@@ -146,6 +152,29 @@ fn install_globals(ctx: &Ctx) -> rquickjs::Result<()> {
         })?,
     )?;
     g.set("obj", obj)?;
+
+    // caller.* → the ambient, read-only caller identity (ADR-0027). No grant, no
+    // attenuation — it reveals no authority the verb does not already hold (it
+    // runs AS this caller), exactly like `log`. subject()/claim() return the
+    // string or null (absent/anonymous); roles()/scopes() return string arrays
+    // (`Vec<String>` reaches JS via the `&[T]` IntoJs impl).
+    let caller = Object::new(ctx.clone())?;
+    caller.set("subject", Function::new(ctx.clone(), || identity::subject())?)?;
+    caller.set("isAnonymous", Function::new(ctx.clone(), || identity::is_anonymous())?)?;
+    caller.set(
+        "roles",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            identity::roles().into_js(&ctx)
+        })?,
+    )?;
+    caller.set(
+        "scopes",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            identity::scopes().into_js(&ctx)
+        })?,
+    )?;
+    caller.set("claim", Function::new(ctx.clone(), |name: String| identity::claim(&name))?)?;
+    g.set("caller", caller)?;
     Ok(())
 }
 

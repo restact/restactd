@@ -192,7 +192,8 @@ Everything else is OPTIONAL and independently advertised, including: the object 
 source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
 triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
 **consistency level** ({{consistency-txn}}); **declared data properties** ({{data-properties}});
-collection **pagination/filtering/field masks**; and the **JSON:API** representation.
+the read-only **caller identity** ({{caller-identity}}); collection
+**pagination/filtering/field masks**; and the **JSON:API** representation.
 
 A client MUST NOT assume an unadvertised feature is present. A verb MAY declare the features and the
 minimum consistency level it requires; a server that cannot satisfy a verb's requirements MUST
@@ -373,7 +374,8 @@ interfaces it imports. A verb has **no ambient authority**: any host interface i
 is unreachable. Host capabilities are organized as **layered interfaces** that an implementation
 grants per policy:
 
-* a minimal interface (e.g. structured logging) suitable for most verbs;
+* a minimal interface (e.g. structured logging, and a read-only view of the caller's identity —
+  {{caller-identity}}) suitable for most verbs;
 * a "world" interface providing object-graph access (reading and writing the bound object's data,
   traversing ancestors, listing children, and invoking other verbs) for environment-grade use;
 * domain-specific interfaces (e.g. scoped key-value storage, allow-listed outbound HTTP).
@@ -411,6 +413,25 @@ Whether mutations are durable, and their consistency across a composition tree, 
 advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
 verb's writes as last-writer-wins per property rather than as one atomic invocation. Arbitrary-path
 writes (`set-at`) and child enumeration are reserved increments of the same interface.
+
+## Caller Identity {#caller-identity}
+
+A server MAY expose a read-only view of the **runs-as-caller** principal ({{exec-identity}}) to a
+verb, through an `identity` capability interface the verb imports (OPTIONAL feature, token
+`caller-identity`):
+
+* `subject() -> option<string>` — the authenticated subject, or none when the caller is anonymous.
+* `is-anonymous() -> bool` — true when there is no authenticated subject.
+* `roles() -> list<string>` and `scopes() -> list<string>` — the caller's roles and scopes (the same
+  sets the authorization subject matchers consult, {{authz}}); empty when none.
+* `claim(name) -> option<string>` — a single scalar token claim by name, or none if absent.
+
+Unlike composition and object-data access, this capability is **ambient**: it conveys no authority
+beyond what the caller already holds (the verb executes *as* this caller), so a server SHOULD link it
+without a separate grant or attenuation, and the value flows unchanged to composed sub-invocations. A
+server MUST NOT expose, through this interface, any identity other than the request's runs-as-caller
+principal. A verb still imports the interface to use it, so it remains visible in the verb's
+capability manifest.
 
 # Resource Limits {#limits}
 

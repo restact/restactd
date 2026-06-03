@@ -43,15 +43,19 @@ interface object {
 }
 
 /// The minimal `plugin` world plus object-data access. A leaf verb that acts on
-/// its object's data (no composition).
+/// its object's data (no composition). Also carries the ambient `identity`
+/// import (ADR-0027) so a data verb can key on the caller.
 world plugin-object {
     include plugin;
     import object;
+    import identity;
 }
 
 /// Object-data access plus the gated `compose` capability — a verb that both
-/// acts on data and invokes other verbs.
+/// acts on data and invokes other verbs. Also carries ambient `identity`
+/// (ADR-0027); this is the superset world the reference host binds.
 world plugin-object-compose {
     include plugin-compose;
     import object;
+    import identity;
 }

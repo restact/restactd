@@ -1,0 +1,22 @@
+[package]
+name = "identity-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.component]
+package = "rest-act:identity-probe"
+
+[package.metadata.component.target]
+path = "../../wit"
+# The ambient caller-identity capability only — no object data, no composition
+# (ADR-0027). Demonstrates that a leaf verb reads its caller with no grant.
+world = "plugin-identity"

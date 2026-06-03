@@ -10,7 +10,9 @@ sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cach
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`, ACL- and
-scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). Every verb is a wasip2
+scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
+runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
+`roles`/`scopes`/`claim` — ungated, like `log`, since it grants no authority). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
 no per-upload compilation). The threat model is **untrusted, possibly malicious uploads** from day
@@ -33,8 +35,11 @@ one.
   pure Rust — no WASI SDK / C — but fetches the pinned `monty` git dep). monty is **git-only** (pinned
   by exact `rev` in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; the crates.io `monty` is
   a stub). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
-  415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj` is
-  a host dataclass whose `get`/`set`/`get_at` methods bridge to the `object` capability.
+  415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
+  (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
+  `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`claim()`) are host dataclasses whose
+  methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
+  global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`claim()`.)
 - **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (a Ruby gem) and `xml2rfc` in a
   venv built from Homebrew python (the pyenv python here lacks `blake2`). The rendered
   `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
@@ -110,7 +115,9 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023:
-  `get`/`set`/`get-at`, deadlock-safe snapshot+merge), and data-property enforcement
+  `get`/`set`/`get-at`, deadlock-safe snapshot+merge), the ambient `identity` capability (ADR-0027:
+  `subject`/`is-anonymous`/`roles`/`scopes`/`claim` — a trivial `identity::Host` reading
+  `HostState.principal`, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and

@@ -170,6 +170,7 @@ function setSelect(id, value) {
 // the currently-selected language so the starter code matches the picker.
 const EXAMPLES = {
   hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
+  whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant) — with no auth configured you'll see anonymous; send a bearer token and the subject/roles fill in" },
   counter: { files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
     files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
@@ -201,9 +202,11 @@ async function loadExample(name) {
   const lbl = $("src-label");
   if (lbl) lbl.textContent = "source (" + srcLabel(lang) + ")";
   $("d-out").textContent = "";
-  $("d-status").textContent = loadedProps
-    ? "this example declares count as a shared (global) property"
-    : "";
+  $("d-status").textContent = ex.note
+    ? ex.note
+    : loadedProps
+      ? "this example declares count as a shared (global) property"
+      : "";
 }
 
 async function invoke() {

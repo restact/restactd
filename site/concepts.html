@@ -127,14 +127,19 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
         </div>
       </div>
       <p class="section-lede" style="margin-top:26px;">Capabilities are <strong>layered</strong>:
-        <code class="inline">log</code> only for most verbs; the gated <code class="inline">object</code>
-        interface for verbs that act on data; <code class="inline">compose</code> for verbs that call
-        others. The <code class="inline">object</code> tier is what makes REST/ACT more than a
+        <code class="inline">log</code> only for most verbs; the ambient
+        <code class="inline">identity</code> capability for reading the caller; the gated
+        <code class="inline">object</code> interface for verbs that act on data;
+        <code class="inline">compose</code> for verbs that call others. The
+        <code class="inline">object</code> tier is what makes REST/ACT more than a
         function runner, a verb reads and writes its bound object's declared data properties
         (<code class="inline">get</code>/<code class="inline">set</code>) and reads up the parent chain
         or other ACL-permitted paths (<code class="inline">get-at</code>), all scope- and ACL-aware
         and evaluated against the runs-as-caller principal, gated and attenuated exactly like
-        composition.</p>
+        composition. The <code class="inline">identity</code> capability (ADR-0027) is
+        <strong>ambient</strong>, not gated: a verb may read its caller
+        (<code class="inline">subject</code>/<code class="inline">roles</code>/<code class="inline">scopes</code>/<code class="inline">claim</code>)
+        with no grant, because it conveys no authority the caller doesn't already hold.</p>
       <pre><span class="c"># a verb on `plugin-object` reads its object's data through the contract</span>
 let doc = object.get("document");          <span class="c"># this object's property (ACL-checked)</span>
 object.set("views", n + 1);                <span class="c"># write-once / scope / ACL enforced</span>
@@ -185,7 +190,8 @@ def invoke(input):
     return str(n)</pre>
       <p class="section-lede" style="margin-top:6px;">The runner exposes the same host capabilities a
         wasm verb gets as JS globals (<code class="inline">log</code>,
-        <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>),
+        <code class="inline">compose</code>, <code class="inline">obj.get</code>/<code class="inline">set</code>/<code class="inline">getAt</code>,
+        and <code class="inline">caller.subject()</code> for the ambient caller identity),
         so a JS verb has the same behaviors, gating and limits, no compiler runs on the server.</p>
       <p class="section-lede" style="margin-top:6px;">The object state those
         <code class="inline">obj</code> calls touch is per-object and private by default. An optional

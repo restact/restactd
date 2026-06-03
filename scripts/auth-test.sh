@@ -17,6 +17,7 @@ TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
 command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JWTs"; exit 2; }
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 SECRET="test-secret-$$"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth.XXXXXX")"
 LOG="${TMPDIR:-/tmp}/restact-auth.log"
@@ -62,11 +63,19 @@ code() {
   [ "$c" = "$want" ] && ok "$desc (HTTP $c)" || bad "$desc — wanted $want, got $c"
 }
 
+# body <desc> <want-substr> <curl-args...> — assert the response body contains <want>
+body() {
+  local desc="$1" want="$2"; shift 2
+  local out; out="$(curl -gs "$@")"
+  case "$out" in *"$want"*) ok "$desc (body ~ '$want')";; *) bad "$desc — body '$out' lacks '$want'";; esac
+}
+
 B=localhost:8080
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -84,6 +93,14 @@ code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO
 code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me"
+body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
+body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
+# Forwarded-identity precedence is covered in the trusted-header section below.
 
 say "Management plane: read public, write owner-gated (F-1)"
 code "anonymous GET code (read public) -> 200" 200 -X GET "$B/v1/secret:op/code"
@@ -109,6 +126,8 @@ code "no identity header -> 401"             401 -X POST --data-binary 'echo hi'
 # so it wins even when a valid token for a different subject is also presented.
 code "forwarded alice + bearer bob -> 200"   200 "${FU[@]}"  "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+# The forwarded-header principal also flows into the ambient caller identity.
+body "forwarded alice sees subject"          "alice" "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 stop_host
 
 echo

@@ -17,7 +17,9 @@ safe/idempotent semantics. Every verb is a `wasm32-wasip2` component whose WIT w
 exactly which host capabilities it may use — *deny-by-default, no ambient authority*. Verbs are
 sandboxed, time- and memory-limited, metered against per-tenant quotas, compose under a single
 shared budget, and — via the gated `object` capability — **act on the server-side data of the
-object they're bound to** (read/write `this`, read up the tree, ACL- and scope-aware). The threat
+object they're bound to** (read/write `this`, read up the tree, ACL- and scope-aware). They can also
+**read their runs-as-caller** via the ambient `identity` capability (`subject`/`roles`/`scopes`/`claim`,
+ADR-0027 — ungated, like `log`). The threat
 model is **untrusted, possibly malicious uploads from day one**.
 
 This repository contains the protocol specification **and** a Rust reference implementation.
@@ -99,8 +101,10 @@ gated **object-data capability**
 ([ADR-0023](spec/decisions/0023-object-data-capability.md)) lets verbs read and write the data of
 the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane — dogfooded by
 rendering this project's own docs through a sandboxed verb (`docs/<name>:renderHTML`; see
-[`/docs.html`](site/docs.html)). Remaining deferred work is catalogued in
-[`DEFERRED.md`](DEFERRED.md).
+[`/docs.html`](site/docs.html)). The ambient **caller-identity capability**
+([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
+(`subject`/`roles`/`scopes`/`claim`) across all three tiers, for audit and per-user data. Remaining
+deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md).
 
 ## Key design choices
 

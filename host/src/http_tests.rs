@@ -43,6 +43,7 @@ const DEMO: &str = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
 const WC: &str = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
 const SUM: &str = "examples/summarize/target/wasm32-wasip1/release/summarize.wasm";
 const OBJ: &str = "examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
+const IDENT: &str = "examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm";
 const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -113,6 +114,18 @@ async fn post(state: &Arc<AppState>, uri: &str, body: &[u8]) -> (StatusCode, Str
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
+/// POST with an `Authorization: Bearer <token>` header; body returned as String.
+async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
 /// Upload a module (component or source) under `query` (the part after
 /// `/v1/modules?`), with an optional Content-Type. Returns (status, body).
 async fn upload(
@@ -157,7 +170,9 @@ async fn discovery_advertises_features_and_default_caps() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["service"]["version"], crate::EXT_VERSION);
     let feats = v["service"]["features"].as_array().unwrap();
-    for want in ["data-plane", "composition", "code-management", "object-data-access"] {
+    for want in
+        ["data-plane", "composition", "code-management", "object-data-access", "caller-identity"]
+    {
         assert!(feats.iter().any(|f| f == want), "missing feature {want}");
     }
     // No script runner registered → no source-languages feature, wasm only.
@@ -1086,6 +1101,20 @@ fn js_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// Like [`js_state`] but with HS256 bearer auth enabled, so a real principal can
+/// be threaded into a JS verb's `caller.*` (ADR-0027).
+fn js_auth_state() -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
 #[tokio::test]
 async fn js_tier_discovery_and_invocation() {
     let st = match js_state() {
@@ -1101,6 +1130,11 @@ async fn js_tier_discovery_and_invocation() {
     let (s, b) = get(&st, "/v1/hello:greet?input=Ada").await;
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("Hello, Ada!"), "{b}");
+
+    // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
+    let (s, b) = get(&st, "/v1/whoami:me").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "whoami: {b}");
 
     // Deploy + invoke a JS function.
     let (s, _) = upload_src(
@@ -1254,6 +1288,19 @@ fn py_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// Like [`py_state`] but with HS256 bearer auth enabled (ADR-0027 caller tests).
+fn py_auth_state() -> Option<Arc<AppState>> {
+    if !artifact(PY_RUNNER).exists() {
+        eprintln!("  (skip) py-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
 #[tokio::test]
 async fn py_tier_discovery_invoke_and_errors() {
     let st = match py_state() {
@@ -1266,6 +1313,11 @@ async fn py_tier_discovery_invoke_and_errors() {
     let (s, b) = get(&st, "/v1/hello-py:greet?input=Ada").await;
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("Hello, Ada!"), "{b}");
+
+    // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
+    let (s, b) = get(&st, "/v1/whoami-py:me").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "whoami-py: {b}");
 
     // Deploy + invoke.
     let (s, _) = upload_src(
@@ -1401,6 +1453,60 @@ async fn auth_owner_execute_policy_enforced() {
 }
 
 #[tokio::test]
+async fn caller_identity_wasm_tier() {
+    // ADR-0027: a verb reads its runs-as-caller through the ambient `identity`
+    // interface. The identity-probe example echoes whoami / anon / roles /
+    // scopes / claim from the caller principal — no grant required.
+    let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
+    let st = auth_state();
+    // A token carrying subject, roles, scopes, and a scalar claim.
+    let alice = mint(
+        r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","dept":"eng"}"#,
+    );
+
+    // Deploy (default public execute) so both anonymous and alice may invoke.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=who:me")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(ident.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+
+    // Authenticated caller: the full principal is visible.
+    let (s, b) = post_as(&st, "/v1/who:me", &alice, b"whoami").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "alice");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"anon").await;
+    assert_eq!(b, "false");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"roles").await;
+    assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"scopes").await;
+    assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim dept").await;
+    assert_eq!(b, "eng");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim absent").await;
+    assert_eq!(b, "<none>");
+
+    // Anonymous caller: no subject, is-anonymous true.
+    let (s, b) = post(&st, "/v1/who:me", b"whoami").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "anonymous");
+    let (_, b) = post(&st, "/v1/who:me", b"anon").await;
+    assert_eq!(b, "true");
+
+    // The descriptor surfaces the ambient identity import in its manifest.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "who:me").unwrap();
+    let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
+    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
+    assert_eq!(entry["verb"]["capabilities"]["world"], "plugin-identity");
+}
+
+#[tokio::test]
 async fn trusted_header_establishes_principal() {
     // ADR-0026: a trusted forwarded-identity header (here `X-Forwarded-User`,
     // configured in `trusted_state`) establishes the principal with no token.
@@ -1524,4 +1630,94 @@ async fn options_on_verbs_and_unknown() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+// =========================================================================
+// Caller identity in the scripting tiers (ADR-0027)
+// =========================================================================
+
+const ID_CLAIMS: &str =
+    r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","dept":"eng"}"#;
+
+#[tokio::test]
+async fn js_caller_identity() {
+    // A JS verb reads its caller via the ambient `caller.*` globals (ADR-0027):
+    // subject / isAnonymous / roles / scopes / claim, with no grant.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(ID_CLAIMS);
+    let src = "function invoke(i){\
+        if(i=='who') return caller.subject()||'anon';\
+        if(i=='anon') return String(caller.isAnonymous());\
+        if(i=='roles') return caller.roles().join(',');\
+        if(i=='scopes') return caller.scopes().join(',');\
+        if(i=='dept') return caller.claim('dept')||'<none>';\
+        return 'x'; }";
+    let (s, b) =
+        upload_src(&st, "verb=jid:who&kind=action&lang=text/javascript", "text/javascript", src)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (s, b) = post_as(&st, "/v1/jid:who", &alice, b"who").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "alice");
+    let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"anon").await;
+    assert_eq!(b, "false");
+    let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"roles").await;
+    assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"scopes").await;
+    assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"dept").await;
+    assert_eq!(b, "eng");
+
+    // Anonymous caller through the JS bridge.
+    let (_, b) = post(&st, "/v1/jid:who", b"who").await;
+    assert_eq!(b, "anon");
+    let (_, b) = post(&st, "/v1/jid:who", b"anon").await;
+    assert_eq!(b, "true");
+
+    // The descriptor surfaces identity as an effective (ambient) interface.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "jid:who").unwrap();
+    let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
+    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
+}
+
+#[tokio::test]
+async fn py_caller_identity() {
+    // The Python tier exposes the same caller identity via the `caller` host
+    // dataclass: caller.subject() / .is_anonymous() / .roles() / .claim(name).
+    let st = match py_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(ID_CLAIMS);
+    let src = "def invoke(i):\n\
+        \x20   if i == 'who': return caller.subject() or 'anon'\n\
+        \x20   if i == 'anon': return str(caller.is_anonymous())\n\
+        \x20   if i == 'roles': return caller.roles()\n\
+        \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
+        \x20   return 'x'\n";
+    let (s, b) =
+        upload_src(&st, "verb=pid:who&kind=action&lang=text/x-python", "text/x-python", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "alice");
+    let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"anon").await;
+    assert_eq!(b, "False"); // Python str(False)
+    let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"roles").await;
+    assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"dept").await;
+    assert_eq!(b, "eng");
+
+    // Anonymous caller through the Python bridge.
+    let (_, b) = post(&st, "/v1/pid:who", b"who").await;
+    assert_eq!(b, "anon");
+    let (_, b) = post(&st, "/v1/pid:who", b"anon").await;
+    assert_eq!(b, "True");
 }

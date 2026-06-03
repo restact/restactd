@@ -18,19 +18,22 @@ file the host *interprets* through a shared runner component (no toolchain;
 
 See [`spec/concepts.md`](../spec/concepts.md) for the full model.
 
-## The two worlds
+## The worlds
 
 | World | Imports | Use it for |
 |---|---|---|
 | `plugin` | `host` (structured `log`) | The minimal, deny-by-default verb. Most business logic. |
 | `plugin-compose` | `host` + gated `compose` | A verb that invokes *other* verbs (`plugin` ⊕ `compose`). |
-| `plugin-object` | `host` + gated `object` | A verb that reads/writes its object's data (`plugin` ⊕ `object`; ADR-0023). |
-| `plugin-object-compose` | `host` + `object` + `compose` | Data access **and** composition. |
+| `plugin-identity` | `host` + ambient `identity` | A verb that reads its caller (`plugin` ⊕ `identity`; ADR-0027). |
+| `plugin-object` | `host` + gated `object` (+ ambient `identity`) | A verb that reads/writes its object's data (`plugin` ⊕ `object`; ADR-0023). |
+| `plugin-object-compose` | `host` + `object` + `compose` (+ ambient `identity`) | Data access **and** composition. |
 
 There is intentionally **no** `wasi:filesystem` and **no** `wasi:sockets` in any world. A verb
 that doesn't import a capability provably cannot reach it. Targeting `plugin-compose` is itself the
 composition declaration — a host links `compose` only for verbs built against that world and
-refuses to link it to a bare-`plugin` verb.
+refuses to link it to a bare-`plugin` verb. The `identity` capability (ADR-0027) is the exception:
+it is **ambient** like `log` — a verb imports it to read its caller, but the host links it with no
+grant or attenuation, because it conveys no authority the caller doesn't already hold.
 
 Inspect/validate the contract with:
 
@@ -154,6 +157,28 @@ The [`render-html`](../examples/render-html) example is the reference consumer: 
 > via the [data plane](http-api.md#data-plane) (`PUT /v1/<obj>`) or by another verb's `set`. The
 > markdown for the docs you're reading was seeded with `PUT /v1/docs/<name>`.
 
+## Reading the caller (identity)
+
+Any verb can read **who invoked it** through the `identity` interface (ADR-0027) — the same
+runs-as-caller principal the host uses for authorization, exposed read-only. Target the
+`plugin-identity` world (the object worlds import it too) and use:
+
+```rust
+use bindings::rest_act::plugin::identity;
+
+// inside invoke():
+let who   = identity::subject().unwrap_or_else(|| "anonymous".into());  // Option<String>
+let signed_in = !identity::is_anonymous();
+let roles = identity::roles();                                          // Vec<String>
+let dept  = identity::claim("dept");                                    // Option<String>
+```
+
+Unlike `object`/`compose`, `identity` is **ambient**: no deploy-time grant, no attenuation, no ACL —
+it conveys no authority the verb doesn't already hold (it runs *as* this caller) and the egress-free
+sandbox can't leak it. Use it to audit, personalize, or key per-user data (e.g.
+`obj.set("lastEditor", &who)`). Anonymous callers have no subject and empty roles/scopes/claims. See
+[ADR-0027](../spec/decisions/0027-caller-identity-capability.md).
+
 ## Composition
 
 To call another verb, target `plugin-compose` (or `plugin-object-compose`) and declare every edge at
@@ -208,6 +233,10 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
+| `caller.subject()` | `identity.subject` | the caller's id, or `null` when anonymous (ADR-0027) |
+| `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
+| `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | string arrays (may be empty) |
+| `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `null` |
 
 Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
 
@@ -286,6 +315,10 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
+| `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous (ADR-0027) |
+| `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
+| `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | lists of strings (may be empty) |
+| `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 
 Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
 

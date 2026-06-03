@@ -82,6 +82,7 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
 ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
 ( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
 # The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
@@ -452,6 +453,14 @@ check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
+
+say "Caller identity (ambient; ADR-0027) — anonymous on this host"
+IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
+check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/v1/modules?verb=who:me&kind=action"
+check_body "anonymous subject -> anonymous"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
+check_body "anonymous is-anonymous -> true"   "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
+check_body "who:me world is plugin-identity"  "plugin-identity" "$B/.well-known/restact"
+check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
 
 say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
 if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then

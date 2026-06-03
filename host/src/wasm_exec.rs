@@ -312,10 +312,34 @@ impl wasmtime::ResourceLimiter for HostState {
 // Host trait.
 impl rest_act::plugin::types::Host for HostState {}
 
-// host.log — the only ambient capability in v1.
+// host.log — an ambient capability.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
         eprintln!("[guest {} log {level:?}] {message}", self.verb);
+    }
+}
+
+// identity.* — a read-only view of the runs-as-caller principal (ADR-0027).
+// AMBIENT, unlike the gated `compose`/`object`: no effective-set check, no
+// grant, no attenuation, no ACL — it reveals no authority the verb does not
+// already hold (it executes AS this caller), exactly like `host.log`. The
+// principal is threaded unchanged down the composition tree, so a composed
+// sub-verb reads the same caller as the root.
+impl rest_act::plugin::identity::Host for HostState {
+    fn subject(&mut self) -> Option<String> {
+        self.principal.subject.clone()
+    }
+    fn is_anonymous(&mut self) -> bool {
+        self.principal.is_anonymous()
+    }
+    fn roles(&mut self) -> Vec<String> {
+        self.principal.roles.clone()
+    }
+    fn scopes(&mut self) -> Vec<String> {
+        self.principal.scopes.clone()
+    }
+    fn claim(&mut self, name: String) -> Option<String> {
+        self.principal.claims.get(&name).cloned()
     }
 }
 

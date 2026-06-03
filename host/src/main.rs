@@ -278,8 +278,10 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // example" can fetch them — the same files the host bootstraps as the JS
         // example verbs (ADR-0024).
         .route("/examples/hello.js", get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")))
+        .route("/examples/whoami.js", get(|| site_asset("examples/whoami.js", "text/javascript; charset=utf-8")))
         .route("/examples/counter.js", get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")))
         .route("/examples/hello.py", get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")))
+        .route("/examples/whoami.py", get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")))
         .route("/examples/counter.py", get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
         .route("/v1/modules", post(upload_module))

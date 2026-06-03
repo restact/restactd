@@ -130,6 +130,7 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
 pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
     let examples: &[(&str, &str, VerbKind)] = &[
         ("hello.js", "hello:greet", VerbKind::Function),
+        ("whoami.js", "whoami:me", VerbKind::Function),
         ("counter.js", "counters/{id}:increment", VerbKind::Action),
     ];
     let mut done = Vec::new();
@@ -170,6 +171,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
 pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
     let examples: &[(&str, &str, VerbKind)] = &[
         ("hello.py", "hello-py:greet", VerbKind::Function),
+        ("whoami.py", "whoami-py:me", VerbKind::Function),
         ("counter.py", "counters-py/{id}:increment", VerbKind::Action),
     ];
     let mut done = Vec::new();

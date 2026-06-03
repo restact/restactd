@@ -34,6 +34,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "async-operations",
         "data-properties",
         "object-data-access",
+        "caller-identity",
         "query-input",
     ];
     if !langs.is_empty() {
@@ -81,6 +82,9 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         if vi.granted_data {
             ifaces.push("rest-act:plugin/object".to_string());
         }
+        // `identity` is ambient (ADR-0027): every script can read its caller, so
+        // it is always part of a source-language verb's effective manifest.
+        ifaces.push("rest-act:plugin/identity".to_string());
         (ifaces, vi.granted_compose, vi.granted_data)
     } else {
         let ifaces: Vec<String> = vi
@@ -93,10 +97,15 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         let ho = ifaces.iter().any(|i| i == "rest-act:plugin/object");
         (ifaces, hc, ho)
     };
+    // `identity` is ambient, not part of the gated world taxonomy — like `host`
+    // it does not appear in the object/compose world names. It only distinguishes
+    // a leaf verb that imports nothing else (`plugin-identity` vs bare `plugin`).
+    let has_identity = interfaces.iter().any(|i| i == "rest-act:plugin/identity");
     let world = match (has_object, has_compose) {
         (true, true) => "plugin-object-compose",
         (true, false) => "plugin-object",
         (false, true) => "plugin-compose",
+        (false, false) if has_identity => "plugin-identity",
         (false, false) => "plugin",
     };
     // Declared call graph; resolve each callee's current kind (default action).

@@ -57,14 +57,15 @@
         "bare-path-accessor-dispatch",
         "data-properties",
         "object-data-access",
+        "caller-identity",
         "query-input",
         "source-languages"
       ]
     },
     "world": {
-      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds both.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose", "plugin-object", "plugin-object-compose"]
+      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST/ACT Verb Property Names registry (e.g. code, policy, meta).",
