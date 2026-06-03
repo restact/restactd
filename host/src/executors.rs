@@ -124,6 +124,12 @@ pub trait Executor: Send + Sync {
         incoming: std::collections::BTreeMap<String, String>,
     ) -> Result<(), InvokeError>;
 
+    /// Every client-addressable object path that has stored data, sorted. Excludes
+    /// the internal `@shared/<def>` keys. Backs the object-listing endpoint
+    /// (`GET /v1`, ADR-0028); the handler further filters by per-property read ACL
+    /// (via `object_get`) so a listing never reveals a path GET would not.
+    fn object_paths(&self) -> Vec<String>;
+
     /// Whether `tenant` is over its per-tenant quota (for metering data-plane
     /// writes at the HTTP layer; invocation metering is internal to `invoke`).
     fn quota_exceeded(&self, tenant: &str) -> bool;

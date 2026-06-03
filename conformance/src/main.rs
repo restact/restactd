@@ -309,6 +309,33 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         status(&r, 400)
     });
+    // Object collection listing (draft §Object collection listing): GET /v1 lists
+    // the objects with stored data that the caller may read — each as a path +
+    // readable-property count — so the object just written shows up.
+    r.run("OPT/OBJLIST-01", "§Object collection listing", Optional("object-listing"), |c| {
+        let put = c.send(
+            "PUT",
+            "/v1/conf-list/1",
+            &[("content-type", "application/json")],
+            Some(br#"{"k":"v"}"#),
+        )?;
+        status(&put, 204)?;
+        let got = c.send("GET", "/v1", &[], None)?;
+        status(&got, 200)?;
+        // Parse the body and assert the entry carries a numeric property count
+        // (>= 1) — stronger than a bare substring match (review T-F4).
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let entry = v["objects"]
+            .as_array()
+            .ok_or("`objects` must be an array")?
+            .iter()
+            .find(|o| o["path"] == "conf-list/1")
+            .ok_or_else(|| format!("conf-list/1 missing from listing: {}", got.body))?;
+        match entry["properties"].as_u64() {
+            Some(n) if n >= 1 => Ok(()),
+            _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {}", got.body)),
+        }
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {
@@ -695,6 +722,37 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // The object listing applies per-property read ACL under auth: an object
+    // readable only by alice MUST be omitted from bob's `GET /v1` (listing ⊆
+    // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft
+    // §Object collection listing.
+    r.run("AUTHZ/OBJLIST-FILTER", "§Object collection listing", Level::Optional("object-listing"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        // alice deploys a verb on confvault/{id} declaring an alice-only-read,
+        // publicly-writable property, then writes the only property of confvault/1.
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=confvault/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(
+            &c.send(
+                "PUT",
+                "/v1/confvault/%7Bid%7D:op/props",
+                &h_json,
+                Some(br#"[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/confvault/1", &h_json, Some(br#"{"sec":"s"}"#))?, 204)?;
+        // alice (can read `sec`) sees it; bob (cannot) must not.
+        let la = c.send("GET", "/v1", &[("authorization", ah.as_str())], None)?;
+        status(&la, 200).and_then(|_| contains(&la.body, "confvault/1"))?;
+        let lb = c.send("GET", "/v1", &[("authorization", bh.as_str())], None)?;
+        status(&lb, 200)?;
+        if lb.body.contains("confvault/1") {
+            return Err("bob's listing must omit the alice-only object confvault/1".to_string());
+        }
+        Ok(())
     });
     // runs-as-caller holds for a JS (source) verb too: execute is checked against
     // the REAL caller at every hop, not the verb's owner. Gated on source-languages

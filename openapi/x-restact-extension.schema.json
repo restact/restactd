@@ -57,6 +57,7 @@
         "bare-path-accessor-dispatch",
         "data-properties",
         "object-data-access",
+        "object-listing",
         "caller-identity",
         "query-input",
         "source-languages"

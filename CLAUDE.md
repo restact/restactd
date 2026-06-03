@@ -99,7 +99,9 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
 `RESTACT_BIND` (bind address, default `127.0.0.1:8080`; set `0.0.0.0:8080` to expose),
 `RESTACT_REQUEST_TIMEOUT_MS` (outer HTTP request timeout, default 60000; 0 disables),
 `RESTACT_MAX_INFLIGHT` (global in-flight request cap, default 256; 0 disables),
-`RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000).
+`RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
+`RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
+subject, status; never object values; off by default, ADR-0028).
 
 ## Architecture (`host/src/`)
 
@@ -109,7 +111,10 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
-  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT /v1/<obj>` — the noun, ADR-0023).
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT /v1/<obj>` — the noun, ADR-0023), and
+  **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
+  ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
+  `object-listing`, ADR-0028).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
@@ -135,8 +140,9 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`).
 - **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
-  `blobs/`, `deployments.json`, per-object attribute `state/`; `@shared/<def-path>` keys hold
-  `shared`-scoped properties).
+  `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
+  backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
+  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
 - **`policy.rs`** — verb policy is the MOO `public`/`owner` subset; **canonical subject matchers**
   (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) back per-property ACLs. `auth.rs` = HS256 JWT →
   `Principal`. `quota.rs` = per-tenant quotas. `executors.rs` = the `Executor` trait seam.

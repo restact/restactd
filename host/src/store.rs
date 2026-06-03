@@ -6,7 +6,7 @@
 //! Component bytes are addressed by SHA-256, so identical modules are stored
 //! once.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -191,6 +191,17 @@ pub trait Store: Send + Sync {
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+
+    /// All object-state keys the store holds — every concrete object path ever
+    /// written, plus the internal `@shared/<def>` keys. The store is a pure
+    /// persistence layer and does NOT apply the addressability rule; callers
+    /// filter to client-addressable paths (`is_addressable_object_path`). Backs
+    /// the object-listing endpoint (`GET /v1`, ADR-0028).
+    ///
+    /// Order is **unspecified** (`MemStore` returns hash-map order); a caller that
+    /// needs a stable order must sort — the executor's `object_paths` does, and is
+    /// the single ordering guarantee, so do not drop that sort.
+    fn list_objects(&self) -> io::Result<Vec<String>>;
 }
 
 /// In-memory, ephemeral store (default). Nothing survives a restart.
@@ -236,6 +247,9 @@ impl Store for MemStore {
         self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
         Ok(())
     }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        Ok(self.attrs.lock_safe().keys().cloned().collect())
+    }
 }
 
 /// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
@@ -250,6 +264,43 @@ pub struct FsStore {
     /// the executor's per-storage-key lock (`ExecCtx::lock_for`). No store-level
     /// global lock is needed — one would only serialize unrelated objects (PERF-H3).
     state_dir: PathBuf,
+    /// Object-path index (`objects.json`). The state filename is a hash of the
+    /// path (`state_path`), so a path is otherwise unrecoverable from disk — this
+    /// records every key passed to `put_attrs` so `list_objects` can enumerate
+    /// them for `GET /v1` (ADR-0028). Holds raw keys (concrete paths AND the
+    /// internal `@shared/<def>` keys); the addressability filter is applied by the
+    /// caller, not here.
+    ///
+    /// **Disk is the source of truth** (review OPS-1): `list_objects` reads the
+    /// file fresh and `put_attrs` read-merge-writes it, so under process isolation
+    /// the parent's `GET /v1` sees objects an isolation *worker* (its own `FsStore`)
+    /// created, and neither clobbers the other's entries. `objects` below is only a
+    /// per-process *cache* of paths this process has confirmed are already indexed,
+    /// so repeat writes skip all index I/O (the common case).
+    objects_path: PathBuf,
+    objects: Mutex<BTreeSet<String>>,
+}
+
+/// Read the on-disk object-path index (`objects.json`). Disk is authoritative
+/// (review OPS-1). A missing file is an empty index; a corrupt or unreadable file
+/// degrades to empty **with a warning** rather than failing — the object *data*
+/// under `state/` is intact, and entries re-appear as each object is next written
+/// (review OPS-2). `eprintln!` (stderr) keeps the worker stdout path clean.
+fn read_object_index(path: &Path) -> BTreeSet<String> {
+    match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
+            eprintln!(
+                "warning: {} is corrupt ({e}); object listing starts empty until objects are re-written",
+                path.display()
+            );
+            BTreeSet::new()
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(e) => {
+            eprintln!("warning: could not read {} ({e}); object listing starts empty", path.display());
+            BTreeSet::new()
+        }
+    }
 }
 
 impl FsStore {
@@ -260,6 +311,7 @@ impl FsStore {
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
+        let objects_path = root.join("objects.json");
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         let manifest = if manifest_path.exists() {
@@ -269,11 +321,14 @@ impl FsStore {
         } else {
             HashMap::new()
         };
+        let objects = read_object_index(&objects_path);
         Ok(Self {
             blobs_dir,
             manifest_path,
             manifest: Mutex::new(manifest),
             state_dir,
+            objects_path,
+            objects: Mutex::new(objects),
         })
     }
 
@@ -341,7 +396,36 @@ impl Store for FsStore {
         // rewritten on every property write — avoid the pretty-printer's cost and
         // bytes (review M-perf4). The deployments manifest stays pretty.
         let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
-        write_atomic(&self.state_path(object_path), &data)
+        write_atomic(&self.state_path(object_path), &data)?;
+        // Index maintenance (ADR-0028). `objects` is a per-process cache of paths
+        // we've confirmed are already in the on-disk index; a hit means a repeat
+        // write, so we skip all index I/O (the common case). On a miss we treat the
+        // on-disk `objects.json` as authoritative: read it, add this path, write it
+        // back. This read-merge-write means a parent and an isolation worker (each
+        // its own `FsStore`) never clobber each other's additions (review OPS-1),
+        // and the state file above is written first so a crash between the two just
+        // leaves the path unindexed until its next write (NOTE: `write_atomic` is
+        // rename-atomic, not fsync'd). A rare cross-process interleave can still
+        // drop a concurrent first-write from the index; it self-heals on that
+        // path's next write (acceptable for v1 — see DEFERRED.md).
+        let mut cached = self.objects.lock_safe();
+        if !cached.contains(object_path) {
+            let mut idx = read_object_index(&self.objects_path);
+            if idx.insert(object_path.to_string()) {
+                // A BTreeSet serializes in sorted order — no explicit sort needed.
+                let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+                write_atomic(&self.objects_path, &json)?;
+            }
+            // Refresh the cache from the merged on-disk truth so future repeat
+            // writes (to this path, or any another process added) skip index I/O.
+            *cached = idx;
+        }
+        Ok(())
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        // Disk is the source of truth (review OPS-1): read the index fresh so a
+        // parent sees objects an isolation worker created. Sorted (BTreeSet).
+        Ok(read_object_index(&self.objects_path).into_iter().collect())
     }
 }
 
@@ -389,6 +473,76 @@ mod tests {
         assert_eq!(s.get_attrs("counters/1").unwrap().get("count").map(String::as_str), Some("7"));
         // distinct object path keeps independent state
         assert!(s.get_attrs("counters/2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn memstore_list_objects_returns_raw_keys() {
+        let s = MemStore::new();
+        assert!(s.list_objects().unwrap().is_empty());
+        let mut a = BTreeMap::new();
+        a.insert("count".to_string(), "1".to_string());
+        s.put_attrs("counters/1", &a).unwrap();
+        s.put_attrs("counters/2", &a).unwrap();
+        // The store is pure persistence: it returns every key written, including
+        // the internal `@shared/<def>` key — the addressability filter is applied
+        // by the caller, not the store.
+        s.put_attrs("@shared/counters/{id}", &a).unwrap();
+        let mut got = s.list_objects().unwrap();
+        got.sort();
+        assert_eq!(got, vec!["@shared/counters/{id}", "counters/1", "counters/2"]);
+    }
+
+    #[test]
+    fn fsstore_list_objects_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            assert!(s.list_objects().unwrap().is_empty());
+            s.put_attrs("docs/intro", &a).unwrap();
+            s.put_attrs("counters/1", &a).unwrap();
+            // A repeat write to an existing path doesn't duplicate the index entry.
+            s.put_attrs("counters/1", &a).unwrap();
+            s.put_attrs("@shared/counters/{id}", &a).unwrap();
+            // Sorted (BTreeSet iteration order).
+            assert_eq!(
+                s.list_objects().unwrap(),
+                vec!["@shared/counters/{id}", "counters/1", "docs/intro"]
+            );
+            // The index lives at objects.json.
+            assert!(dir.path().join("objects.json").exists());
+        }
+        // Reopen: the index is reloaded from objects.json (the state filenames are
+        // path hashes, so this is the only way the paths survive a restart).
+        let s2 = FsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            s2.list_objects().unwrap(),
+            vec!["@shared/counters/{id}", "counters/1", "docs/intro"]
+        );
+    }
+
+    #[test]
+    fn fsstore_corrupt_object_index_recovers_to_empty_and_self_heals() {
+        // A corrupt objects.json degrades the listing to empty (the object DATA
+        // under state/ is intact) rather than panicking/erroring, and the next
+        // write re-establishes the index (review OPS-2 / T-F3).
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_attrs("docs/intro", &a).unwrap();
+            assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
+        }
+        fs::write(dir.path().join("objects.json"), b"{ this is not json").unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        assert!(s.list_objects().unwrap().is_empty(), "corrupt index -> empty listing");
+        // The data is still readable directly (only the index was lost).
+        assert_eq!(s.get_attrs("docs/intro").unwrap().get("k").map(String::as_str), Some("v"));
+        // A subsequent write rebuilds a valid index.
+        s.put_attrs("docs/intro", &a).unwrap();
+        assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
     }
 
     fn rec(route: &str, sha: &str) -> DeploymentRecord {

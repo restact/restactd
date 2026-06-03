@@ -85,6 +85,10 @@ clippy: ## Clippy across the workspace (warnings are errors) — the enforced st
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
 	python3 openapi/scripts/validate.py
 
+.PHONY: js-test
+js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)
+	node --test site/play.test.mjs
+
 .PHONY: deny
 deny: ## cargo-deny over the workspace + both runner TCBs (advisories/licenses/bans/sources)
 	cargo deny check
@@ -92,7 +96,7 @@ deny: ## cargo-deny over the workspace + both runner TCBs (advisories/licenses/b
 	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
 
 .PHONY: ci
-ci: clippy test test-runners openapi-validate deny ## Run the full CI gate set (lint-test + supply-chain) locally
+ci: clippy test test-runners openapi-validate js-test deny ## Run the full CI gate set (lint-test + supply-chain) locally
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

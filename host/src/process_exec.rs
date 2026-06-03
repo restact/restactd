@@ -323,6 +323,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<(), InvokeError> {
         self.inner.object_put(object_path, principal, incoming)
     }
+    fn object_paths(&self) -> Vec<String> {
+        self.inner.object_paths()
+    }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         self.inner.quota_exceeded(tenant)
     }

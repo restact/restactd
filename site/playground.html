@@ -50,7 +50,8 @@
 
     <div class="panel reveal d2" data-n="02 · discovery">
       <h2>Discovery</h2>
-      <p class="hint"><code>GET /.well-known/restact</code>, advertised features and deployed verbs.</p>
+      <p class="hint"><code>GET /.well-known/restact</code>, advertised features and deployed verbs.
+        <b>Click a verb</b> to load it into the editor below.</p>
       <div id="service" class="hint"></div>
       <table class="verbs-table"><thead><tr><th>route</th><th>kind</th><th>binding</th><th>source</th></tr></thead>
         <tbody id="verbs"></tbody></table>
@@ -101,7 +102,8 @@
       <label id="src-label">source (JavaScript)</label>
       <textarea id="code" class="code" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
       <div class="row" style="margin-top:14px;">
-        <button class="btn primary narrow" onclick="authorAndDeploy()">Deploy</button>
+        <button class="btn primary narrow" id="d-deploy" onclick="authorAndDeploy()">Deploy</button>
+        <button class="btn ghost narrow" id="d-new" onclick="newVerb()" style="display:none;">New verb</button>
         <span id="d-status" class="hint" style="margin:0;align-self:center;flex:1;"></span>
       </div>
       <div id="d-out" class="out"></div>
@@ -133,7 +135,30 @@
       <div id="i-out" class="out"></div>
     </div>
 
-    <div class="panel reveal d5" data-n="05 · limits">
+    <div class="panel reveal d5" data-n="05 · objects">
+      <h2>Objects</h2>
+      <p class="hint">The data plane &mdash; an object's stored data is a plain noun.
+        <code>GET /v1/&lt;obj&gt;</code> reads it; <code>PUT /v1/&lt;obj&gt;</code> merges a JSON object
+        of <b>string</b> values. Seed an object here, then invoke a verb against it above and watch its
+        data change.</p>
+      <div class="row">
+        <div><label>object path</label><input type="text" id="o-path" value="counters/1" placeholder="counters/1"></div>
+        <button class="btn ghost narrow" onclick="objectGet()">Get</button>
+        <button class="btn primary narrow" onclick="objectSave()">Save</button>
+      </div>
+      <label>data (JSON object of string values)</label>
+      <textarea id="o-body" class="code" spellcheck="false" autocapitalize="off" autocomplete="off">{
+  "count": "1"
+}</textarea>
+      <div id="o-out" class="out"></div>
+      <div id="o-browser-wrap" style="display:none;">
+        <label>stored objects</label>
+        <table class="verbs-table"><thead><tr><th>path</th><th>properties</th></tr></thead>
+          <tbody id="o-list"></tbody></table>
+      </div>
+    </div>
+
+    <div class="panel reveal d6" data-n="06 · limits">
       <h2>Watch the limits</h2>
       <p class="hint">These invoke the bootstrapped <code>demo:run</code> action and show the sandbox
         refusing each one, in real time.</p>

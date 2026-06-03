@@ -48,6 +48,23 @@ impl WasmtimeExecutor {
         Some(readable)
     }
 
+    /// Every client-addressable object path that has stored data, sorted. The
+    /// store returns raw keys (concrete paths AND internal `@shared/<def>` keys);
+    /// the `@`-namespace keys are not addressable objects, so they are filtered out
+    /// here (ADR-0028). Read-ACL filtering is applied per object by the caller.
+    pub fn object_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .ctx
+            .store
+            .list_objects()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| is_addressable_object_path(p))
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// Merge `incoming` into a bare object's instance-scoped data, honoring each
     /// property's write ACL, `final`, and scope, plus per-object size caps and
     /// the caller's quota. Held under the object's per-key lock so the

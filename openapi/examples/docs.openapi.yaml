@@ -21,6 +21,7 @@ info:
     consistency: conditional
     features:
       - data-plane
+      - object-listing
       - code-management
       - composition
       - async-operations
@@ -160,6 +161,56 @@ paths:
             application/restact+json:
               schema: { type: object }
         "409": { $ref: "#/components/responses/Problem" }
+
+  # ---- The OBJECT COLLECTION: GET /v1 lists objects that have data. -----------
+  # A built-in (not a verb): enumerates the client-addressable objects with
+  # stored data that the caller may read, filtered by per-property read ACL so
+  # the listing is a subset of what GET /v1/<obj> would reveal (feature
+  # object-listing, ADR-0028).
+  /v1:
+    get:
+      operationId: listObjects
+      summary: List the objects that have stored data and are readable by the caller.
+      parameters:
+        - name: pageSize
+          in: query
+          required: false
+          description: Maximum entries to return (server caps to its own maximum, e.g. 1000).
+          schema: { type: integer, minimum: 1 }
+        - name: pageToken
+          in: query
+          required: false
+          description: Continuation token from a prior response's nextPageToken; resumes after it.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The readable object collection (a page of it).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [objects]
+                properties:
+                  objects:
+                    type: array
+                    items:
+                      type: object
+                      required: [path, properties]
+                      properties:
+                        path:
+                          type: string
+                          description: The object's client-addressable path.
+                        properties:
+                          type: integer
+                          minimum: 1
+                          description: >-
+                            Count of caller-readable properties on the object. Always at least one —
+                            an object with no caller-readable members is omitted from the listing.
+                  nextPageToken:
+                    type: string
+                    description: >-
+                      Present only when more readable objects remain; pass it as pageToken to
+                      fetch the next page. Absent on the final page (never a silent truncation).
 
   # ---- An UNBOUND verb at the service root: /:bulkImport. ---------------------
   # Resolved only at the service root, with no ancestor walk (draft §Resolution).

@@ -81,7 +81,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs — `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
-| [`site/`](site/) | Website + interactive verb playground (served by the host). |
+| [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data — a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 | [`Makefile`](Makefile) | Consolidated commands (`make help`) — build, run, test, CI gates, Docker. |
 | [`Dockerfile`](Dockerfile) | Multi-stage build of a slim, non-root container image of the host. |

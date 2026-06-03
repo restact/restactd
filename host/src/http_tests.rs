@@ -126,6 +126,30 @@ async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> 
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
+/// GET with an `Authorization: Bearer <token>` header; body returned as String.
+async fn get_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// PUT a JSON object body with a bearer token (data-plane write as a principal).
+async fn put_json_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    send(state, req).await.0
+}
+
 /// Upload a module (component or source) under `query` (the part after
 /// `/v1/modules?`), with an optional Content-Type. Returns (status, body).
 async fn upload(
@@ -170,9 +194,14 @@ async fn discovery_advertises_features_and_default_caps() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["service"]["version"], crate::EXT_VERSION);
     let feats = v["service"]["features"].as_array().unwrap();
-    for want in
-        ["data-plane", "composition", "code-management", "object-data-access", "caller-identity"]
-    {
+    for want in [
+        "data-plane",
+        "composition",
+        "code-management",
+        "object-data-access",
+        "object-listing",
+        "caller-identity",
+    ] {
         assert!(feats.iter().any(|f| f == want), "missing feature {want}");
     }
     // No script runner registered → no source-languages feature, wasm only.
@@ -707,6 +736,138 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = get(&st, "/v1/@shared/x").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn object_listing_lists_readable_objects_sorted() {
+    let st = fresh_state();
+    // The endpoint is always present; an empty store lists nothing.
+    let (s, b) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["objects"].as_array().unwrap().len(), 0, "{b}");
+
+    // Two objects written through the data plane.
+    send(&st, put_json("/v1/counters/1", br#"{"count":"1","title":"hi"}"#)).await;
+    send(&st, put_json("/v1/docs/intro", br#"{"body":"hello"}"#)).await;
+
+    let (s, b) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let objs = v["objects"].as_array().unwrap();
+    // Sorted by path (object_paths is sorted).
+    let paths: Vec<&str> = objs.iter().map(|o| o["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, vec!["counters/1", "docs/intro"], "{b}");
+    // `properties` counts caller-readable keys — `$owner` is reserved/excluded.
+    assert_eq!(objs[0]["properties"].as_u64().unwrap(), 2, "{b}");
+    assert_eq!(objs[1]["properties"].as_u64().unwrap(), 1, "{b}");
+}
+
+#[tokio::test]
+async fn object_listing_acl_filters_and_counts_under_auth() {
+    // The "listing ⊆ readable" invariant under a real principal (review T-F1/T-F2):
+    // an object none of whose properties the caller may read is OMITTED, and the
+    // `properties` count reflects only the caller-readable subset (no count leak).
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // A verb on vault/{id} declaring a public-read prop and an alice-only-read prop
+    // (both publicly writable, so alice can seed the data).
+    deploy_demo(&st, "verb=vault/{id}:probe&kind=action", &obj).await;
+    let (s, _, _) = send(
+        &st,
+        put_json(
+            "/v1/vault/{id}:probe/props",
+            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // vault/1 has both props; vault/2 has ONLY the alice-only prop.
+    assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await, StatusCode::NO_CONTENT);
+
+    // Count the `properties` reported for `path` in a `GET /v1` body, or None if absent.
+    let count = |body: &str, path: &str| -> Option<u64> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["path"] == path)
+            .map(|o| o["properties"].as_u64().unwrap())
+    };
+
+    // Alice sees both objects; vault/1 → 2 (pub+sec), vault/2 → 1 (sec).
+    let (s, la) = get_as(&st, "/v1", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(count(&la, "vault/1"), Some(2), "{la}");
+    assert_eq!(count(&la, "vault/2"), Some(1), "{la}");
+
+    // Bob: vault/1 shows ONLY the public prop (count 1, `sec` not leaked); vault/2
+    // (all-unreadable to bob) is OMITTED entirely — the T-F1 invariant.
+    let (s, lb) = get_as(&st, "/v1", &bob).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(count(&lb, "vault/1"), Some(1), "bob must not see sec's count: {lb}");
+    assert_eq!(count(&lb, "vault/2"), None, "vault/2 must be hidden from bob: {lb}");
+}
+
+#[tokio::test]
+async fn object_listing_paginates() {
+    // pageSize caps per-request work; a full page carries a continuation token and
+    // resuming after it returns the rest with no further token (review PERF-1).
+    let st = fresh_state();
+    for p in ["a/1", "a/2", "a/3"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let (s, b) = get(&st, "/v1?pageSize=2").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["objects"].as_array().unwrap().len(), 2, "{b}");
+    let tok = v["nextPageToken"].as_str().expect("a full page carries nextPageToken");
+    assert_eq!(tok, "a/2", "{b}");
+
+    let (s, b) = get(&st, &format!("/v1?pageSize=2&pageToken={tok}")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let paths: Vec<&str> =
+        v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, vec!["a/3"], "{b}");
+    assert!(v.get("nextPageToken").is_none(), "no token on the last page: {b}");
+}
+
+#[test]
+fn object_paths_filters_to_addressable() {
+    use crate::store::Store;
+    // object_paths drops the `@` namespace and empty-segment paths but keeps an
+    // ordinary special char (a quote) — pins the addressability contract (T-F7).
+    let store = Arc::new(MemStore::new());
+    let mut a = std::collections::BTreeMap::new();
+    a.insert("k".to_string(), "v".to_string());
+    for p in ["counters/1", "@shared/x", "foo/a'b", "a//b", "/a", "a/"] {
+        store.put_attrs(p, &a).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    assert_eq!(exec.object_paths(), vec!["counters/1".to_string(), "foo/a'b".to_string()]);
+}
+
+#[test]
+fn object_paths_excludes_shared_namespace() {
+    use crate::store::Store;
+    // The store holds both concrete object paths and the internal `@shared/<def>`
+    // keys; `object_paths` filters out the non-addressable `@` namespace so a
+    // listing can never name an internal storage key (ADR-0028 / review C1).
+    let store = Arc::new(MemStore::new());
+    let mut a = std::collections::BTreeMap::new();
+    a.insert("k".to_string(), "v".to_string());
+    store.put_attrs("counters/1", &a).unwrap();
+    store.put_attrs("@shared/counters/{id}", &a).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    assert_eq!(exec.object_paths(), vec!["counters/1".to_string()]);
 }
 
 #[tokio::test]

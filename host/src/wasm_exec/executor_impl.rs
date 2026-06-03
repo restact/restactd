@@ -117,6 +117,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming)
     }
+    fn object_paths(&self) -> Vec<String> {
+        WasmtimeExecutor::object_paths(self)
+    }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         WasmtimeExecutor::quota_exceeded(self, tenant)
     }

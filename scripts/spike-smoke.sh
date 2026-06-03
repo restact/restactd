@@ -403,6 +403,14 @@ check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
 
+say "Object collection listing (the noun collection; ADR-0028, feature object-listing)"
+# GET /v1 lists the objects with stored data (the one we just PUT shows up); it
+# carries each readable object's path + property count, and never the internal
+# @shared namespace.
+check_body "discovery advertises object-listing" "object-listing" -X GET "$B/.well-known/restact"
+check_body "GET /v1 lists the object we wrote" '"things/1"' -X GET "$B/v1"
+check_body "GET /v1 carries a property count"   '"properties"' -X GET "$B/v1"
+
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action"

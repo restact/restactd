@@ -188,7 +188,8 @@ A conformant server MUST implement:
   what level.
 
 Everything else is OPTIONAL and independently advertised, including: the object **data** plane
-(stored representations and their CRUD); verb **code management** and which non-`application/wasm`
+(stored representations and their CRUD) and the **object collection listing** ({{object-listing}});
+verb **code management** and which non-`application/wasm`
 source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
 triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
 **consistency level** ({{consistency-txn}}); **declared data properties** ({{data-properties}});
@@ -262,6 +263,24 @@ The standard HTTP methods on an object path have their usual {{RFC9110}} meaning
 standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
 lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
 {{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes.
+
+## Object collection listing {#object-listing}
+
+A server MAY support enumerating the objects that have stored data. When it does, it advertises the
+`object-listing` token (distinct from the `data-plane` token for the object data plane itself) and
+answers `GET` at the API root (`/v1`) with a JSON object whose `objects` member lists each
+client-addressable object the caller may read, as `{ "path", "properties" }` entries (`properties`
+is the count of caller-readable members, always at least one). The listing MUST be filtered by the
+same per-property read authorization as `GET` on the object itself, so it never reveals an object —
+or a property count — the caller could not already read directly; in particular, an object none of
+whose members are readable by the caller MUST be omitted entirely. The reserved internal namespace
+(object keys beginning with `@`) MUST NOT appear.
+
+A server SHOULD paginate the listing ({{AIP158}}): it MAY accept a `pageSize` and a `pageToken` and
+return a `nextPageToken` when more results remain, and MAY impose a maximum page size, so a single
+request cannot force unbounded work. Because the listing reflects only what the caller may already
+read, on an anonymous, public-read deployment it is anonymously enumerable (as the data plane itself
+is); a server exposing it to untrusted callers SHOULD require authentication and apply rate limiting.
 
 ## Verb invocation (the bare verb) {#taxonomy}
 

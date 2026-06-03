@@ -25,6 +25,7 @@ mod executors;
 mod http_util;
 mod invoke;
 mod management;
+mod object_list;
 mod policy;
 mod process_exec;
 mod quota;
@@ -79,6 +80,7 @@ use site::{healthz, repo_doc, site_asset, use_case_page};
 // and the `handle_v1` dispatcher reference them by name.
 use app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
 use data_plane::{data_plane_op, options_data_plane};
+use object_list::list_objects_op;
 use discovery::discovery;
 use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, start_async};
 use management::{options_for, property_op, upload_module};
@@ -284,6 +286,11 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         .route("/examples/whoami.py", get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")))
         .route("/examples/counter.py", get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")))
         .route("/.well-known/restact", get(discovery))
+        // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
+        // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
+        // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
+        // so there's no route overlap.
+        .route("/v1", get(list_objects_handler).options(options_object_collection))
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
@@ -430,6 +437,68 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Princip
 
 
 
+/// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
+/// paginated via `?pageSize`/`?pageToken` (AIP-158). Mirrors the data-plane arm of
+/// `handle_v1` — authenticate, then run the listing (which does synchronous FsStore
+/// I/O) off the async runtime thread.
+async fn list_objects_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
+    let page_token = params.get("pageToken").cloned();
+    let who = principal.label().to_string();
+    let st = state.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        list_objects_op(&st, &principal, page_size, page_token.as_deref())
+    })
+    .await
+    .unwrap_or_else(|j| {
+        problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("object-listing task failed: {j}"),
+            "",
+        )
+    });
+    access_log("GET", "/v1", &who, resp.status());
+    resp
+}
+
+/// `OPTIONS /v1`: advertise the object-collection methods (read-only — the
+/// collection is enumerated with GET; objects are created/updated via the data
+/// plane `PUT /v1/<obj>`). Parity with the data plane's `OPTIONS` (review F5).
+async fn options_object_collection() -> Response {
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    resp.headers_mut()
+        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, OPTIONS"));
+    resp
+}
+
+/// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
+/// read once. Off by default to avoid log volume.
+fn access_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RESTACT_ACCESS_LOG").map(|v| v == "1" || v == "true").unwrap_or(false)
+    })
+}
+
+/// Optional structured access log for the data / enumeration surface (review
+/// SEC-F3/OPS-4): without it, bulk enumeration and object writes leave no trace.
+/// Emitted to stderr (the worker stdout path stays sacred) and never logs object
+/// *values*. Gated by `RESTACT_ACCESS_LOG` so it's opt-in.
+fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
+    if access_log_enabled() {
+        eprintln!("access method={method} path={path} subject={subject} status={}", status.as_u16());
+    }
+}
+
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -455,9 +524,10 @@ async fn handle_v1(
             };
             // The data plane does synchronous FsStore I/O; run it off the async
             // runtime thread, like the invoke handlers (review M1).
+            let who = principal.label().to_string();
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
-            return tokio::task::spawn_blocking(move || {
+            let resp = tokio::task::spawn_blocking(move || {
                 data_plane_op(&st, &p2, &m2, &principal, body)
             })
             .await
@@ -469,6 +539,8 @@ async fn handle_v1(
                     &path,
                 )
             });
+            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+            return resp;
         }
     };
     if obj.contains(':') {

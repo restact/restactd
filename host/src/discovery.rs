@@ -34,6 +34,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "async-operations",
         "data-properties",
         "object-data-access",
+        "object-listing",
         "caller-identity",
         "query-input",
     ];
