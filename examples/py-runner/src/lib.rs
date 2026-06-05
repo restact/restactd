@@ -23,6 +23,7 @@
 //! to the host for, resolved by name in `run`'s dispatch loop:
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
+//!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
@@ -35,7 +36,7 @@
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, identity, object};
+use bindings::rest_act::plugin::{compose, event, identity, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{
@@ -169,7 +170,7 @@ fn string_list(items: Vec<String>) -> MontyObject {
 }
 
 /// Top-level external function names the host resolves as callables.
-const EXTERNALS: &[&str] = &["log", "compose"];
+const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`.
 fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> ExtFunctionResult {
@@ -187,6 +188,17 @@ fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> Ext
             let input = as_str(a.get(1));
             match compose::invoke(&verb, input.as_bytes()) {
                 Ok(out) => ExtFunctionResult::Return(MontyObject::String(String::from_utf8_lossy(&out).into_owned())),
+                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+            }
+        }
+        // publish(topic, name, data) → event.publish (ADR-0030); gated by the
+        // event grant. Throws on a denied/invalid publish.
+        "publish" if !method_call => {
+            let topic = as_str(a.first());
+            let name = as_str(a.get(1));
+            let data = as_str(a.get(2));
+            match event::publish(&topic, &name, &data) {
+                Ok(()) => ExtFunctionResult::Return(MontyObject::None),
                 Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
             }
         }

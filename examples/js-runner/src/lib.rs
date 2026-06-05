@@ -17,6 +17,7 @@
 //!
 //! The user writes `function invoke(input) { ... }`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
+//! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.claim(name)` (ADR-0027) — each bridging to the
@@ -27,7 +28,7 @@
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, identity, object};
+use bindings::rest_act::plugin::{compose, event, identity, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
@@ -137,6 +138,19 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         },
     )?;
     g.set("compose", compose_fn)?;
+
+    // publish(topic, name, data?) → event.publish (ADR-0030); throws if the verb
+    // is not granted the event capability or the topic is invalid.
+    let publish_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
+            match event::publish(&topic, &name, &data.0.unwrap_or_default()) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        },
+    )?;
+    g.set("publish", publish_fn)?;
 
     // obj.get / obj.getAt / obj.set → the object-data capability.
     let obj = Object::new(ctx.clone())?;

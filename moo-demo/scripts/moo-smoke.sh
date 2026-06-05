@@ -108,9 +108,11 @@ hasc "$(p "$P1" /v1/moo/1006:take '')" 'You take' "take a thing in the room"
 hasc "$(g "$P1" /v1/moo/1006)" '"location":"moo/u/player1"' "thing now in inventory"
 hasc "$(p "$P1" /v1/moo/1006:drop '')" 'You drop' "drop the thing"
 
-say "chat — events:post derives room from caller"
+say "chat — events:post (guest event.publish) -> SSE, room derived from caller"
 p "$P1" /v1/events:post '{"kind":"say","text":"hello garden"}' >/dev/null
-hasc "$(g "$P2" '/v1/events:feed?input=moo/1002:0')" 'hello garden' "say lands in the room feed"
+SSE2="$(curl -s -N --max-time 1 -H 'Accept: text/event-stream' "$B/v1/moo/1002" 2>/dev/null || true)"
+hasc "$SSE2" 'hello garden' "say is published to the room topic, delivered over SSE"
+hasc "$(p "$P1" /v1/events:post '{"kind":"page","to":"player2","text":"psst"}')" '"ok":true' "page publishes to the recipient's own topic"
 
 say "AUTHZ — ownership (undeclared props, first-writer)"
 hasc "$(code_pu "$P1" "/v1/$SPAWN" '{"description":"hax"}')" '403' "non-owner PUT describe -> 403"

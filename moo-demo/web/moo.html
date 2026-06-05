@@ -473,42 +473,51 @@ async function tryAuthored(verb, rest){
   print("I don't understand \""+verb+"\".",'err');
 }
 
-// ---- presence / polling via events:feed (function) ------------------------
-function enterRoom(room){ state.room=room; state.seq=0; primeSeq(room); subscribe(room); }
+// ---- presence + chat: everything pushed over SSE (ADR-0030) ----------------
+function enterRoom(room){ state.room=room; subscribe(room); }
 
-// ---- Server-Sent Events: presence pushed, not polled (ADR-0030) -----------
-// The host AUTO-PUBLISHES lifecycle events (onEnter/onLeave/onChange) on the
-// topic = the object path; we tail the current ROOM's topic with an EventSource
-// (GET /v1/<room> with Accept: text/event-stream). The subscription is anonymous
-// (EventSource can't set Authorization) — fine because MOO rooms are public-read,
-// and the host applies the same read-ACL gate to SSE as to the data-plane GET. On
-// any event we refresh the sidebar IMMEDIATELY, so arrivals/departures show the
-// instant they happen instead of waiting for the timer.
-function subscribe(room){
-  if(state.es){ try{ state.es.close(); }catch(e){} state.es=null; }
-  if(!room) return;
-  const url = API + '/v1/' + room;
-  let es;
-  try{ es = new EventSource(url); }catch(e){ return; }
-  state.es = es;
-  const setLive = on => { const el=$('#live'); if(el){ el.classList.toggle('on', on); el.textContent = (on?'● ':'○ ')+'live'; } };
+// ---- Server-Sent Events: everything pushed, nothing polled (ADR-0030) ------
+// Two streams, both `GET /v1/<topic>` with Accept: text/event-stream:
+//   * the current ROOM topic — host-published presence (onEnter/onLeave/onChange)
+//     AND chat/system events the `events:post` verb publishes to the room;
+//   * the player's OWN topic — private `page`s (events:post publishes those to the
+//     recipient's player object) + any onLook reaction.
+// Subscriptions are anonymous (EventSource can't set Authorization), which is fine:
+// MOO rooms/players are public-read and the host applies the same read-ACL gate to
+// SSE as to the data-plane GET. Movement/chat appear the instant they happen.
+const EVT_NAMES = ['onEnter','onLeave','onChange','onCreate','onLook','say','emote','system','page','world'];
+function setLive(on){ const el=$('#live'); if(el){ el.classList.toggle('on', on); el.textContent=(on?'● ':'○ ')+'live'; } }
+function openStream(topic, ref){
+  if(state[ref]){ try{ state[ref].close(); }catch(e){} state[ref]=null; }
+  if(!topic) return;
+  let es; try{ es = new EventSource(API+'/v1/'+topic); }catch(e){ return; }
+  state[ref] = es;
   es.onopen = ()=> setLive(true);
   es.onerror = ()=> setLive(false);   // EventSource auto-reconnects with Last-Event-ID
-  const onEvt = e => {
-    let d={}; try{ d=JSON.parse(e.data); }catch(_){}
-    if(d.who && d.who!==mestr()){
-      const nm = nameOfCached(d.who);
-      if(e.type==='onEnter') print((nm||'Someone')+' arrives.', 'evt move');
-      else if(e.type==='onLeave') print((nm||'Someone')+' leaves.', 'evt move');
-    }
-    refreshSide();   // push: instant presence/contents refresh
-  };
-  // The host names the SSE event after the lifecycle hook; listen for the ones
-  // that change who/what is here. (A generic 'message' covers unnamed events.)
-  ['onEnter','onLeave','onChange','onCreate','onLook'].forEach(t=> es.addEventListener(t, onEvt));
+  EVT_NAMES.forEach(t=> es.addEventListener(t, e=> renderEvent(t, e.data)));
 }
+function subscribe(room){ openStream(room, 'es'); }
+function subscribePlayer(){ openStream(mestr(), 'esMe'); }
 const _nameCache = {};
 function nameOfCached(path){ return _nameCache[path] || path.replace(/^moo\/u\//,'').replace(/^moo\//,'#'); }
+
+// Render one pushed event. Presence/lifecycle events refresh the sidebar; chat
+// events (published by events:post) render like the old poll did.
+function renderEvent(name, dataStr){
+  let d={}; try{ d=JSON.parse(dataStr); }catch(_){}
+  if(name==='onEnter' || name==='onLeave'){
+    if(d.who && d.who!==mestr()) print(nameOfCached(d.who)+(name==='onEnter'?' arrives.':' leaves.'), 'evt move');
+    refreshSide(); return;
+  }
+  if(name==='onChange' || name==='onCreate' || name==='onLook'){ refreshSide(); return; }
+  if(name==='page'){ print('>> '+(d.name||d.by)+' pages you: '+d.text, 'evt page'); return; }
+  if(d.by===state.sub && (name==='say'||name==='emote')) return;   // own echo already shown locally
+  let cls='evt world', txt=d.text;
+  if(name==='say'){ cls='evt say'; txt=(d.name||d.by)+' says, "'+d.text+'"'; }
+  else if(name==='emote'){ cls='evt emote'; txt=(d.name||d.by)+' '+d.text; }
+  else if(name==='system'){ cls='evt move'; txt='- '+d.text; }
+  if(txt) print(txt, cls);
+}
 
 // ---- self-describing API: the live verb catalog (B1) ----------------------
 async function loadCatalog(){
@@ -528,24 +537,8 @@ async function loadCatalog(){
   }).join('');
   el.querySelectorAll('[data-verb]').forEach(n=> n.onclick=()=> command('@show '+n.dataset.verb));
 }
-async function primeSeq(room){ const r=await api('GET','/v1/events:feed?input='+encodeURIComponent(room+':0')); if(r.json) state.seq=r.json.n||0; }
-async function poll(){
-  if(!state.room) return;
-  const r = await api('GET','/v1/events:feed?input='+encodeURIComponent(state.room+':'+state.seq));
-  if(r.json && r.json.events){
-    for(const e of r.json.events){
-      if(e.seq<=state.seq) continue;
-      if(e.kind==='page'){ if(e.to===state.sub) print('>> '+(e.name||e.by)+' pages you: '+e.text,'evt page'); continue; }
-      if(e.by===state.sub && (e.kind==='say'||e.kind==='emote')) continue;
-      let cls='evt world', txt=e.text;
-      if(e.kind==='say'){ cls='evt say'; txt=(e.name||e.by)+' says, "'+e.text+'"'; }
-      else if(e.kind==='emote'){ cls='evt emote'; txt=(e.name||e.by)+' '+e.text; }
-      else if(e.kind==='system'){ cls='evt move'; txt='- '+e.text; }
-      print(txt, cls);
-    }
-    state.seq = r.json.n || state.seq;
-  }
-}
+// (Polling removed: presence and chat are pushed over SSE — see renderEvent /
+// openStream above. The events:feed verb remains deployed as a non-SSE fallback.)
 
 // ---- sidebar --------------------------------------------------------------
 async function refreshSide(){
@@ -603,12 +596,11 @@ async function selectIdentity(idObj){
     + '  return { ok: true };\n'
     + '}';
   await join();
+  subscribePlayer();           // tail my own topic for private pages + onLook
   await doLook(null);
   refreshSide();
   loadCatalog();
-  if(state.poll) clearInterval(state.poll);
-  state.poll=setInterval(()=>poll(),1300);
-  setInterval(()=>refreshSide(),4000);
+  setInterval(()=>refreshSide(),4000);   // cheap safety net; real updates are pushed
   $('#cmd').focus();
 }
 
