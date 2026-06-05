@@ -597,6 +597,19 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
+        // Guest event.publish (ADR-0030) via a source runner: a granted verb may
+        // publish (200); the same source with ?event=deny is forbidden at publish
+        // (403), proving the gated capability + the deny knob end to end. Requires
+        // a runner that imports `event` (the reference runners do).
+        r.run("OPT/EVENT-PUBLISH", "§Event subscriptions", Optional("event-subscriptions"), |c| {
+            let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript", &h, Some(src))?, 201)?;
+            status(&c.send("POST", "/v1/confpub:go", &[], Some(b""))?, 200)?;
+            status(&c.send("POST", "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript", &h, Some(src))?, 201)?;
+            let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
+            status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
+        });
     }
     // SSE subscription endpoint (ADR-0030): a GET with `Accept: text/event-stream`
     // on a topic the caller cannot read (here, an absent object) is 404 — the same

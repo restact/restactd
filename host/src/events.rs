@@ -3,14 +3,19 @@
 //!
 //! A topic is an object path. Each topic has a bounded ring buffer of recent
 //! events (for late-subscriber replay / `Last-Event-ID`) and a `broadcast`
-//! channel for live fan-out to Server-Sent-Events subscribers. Events are
-//! ephemeral (lost on restart) — they are push notifications, not durable state,
-//! so the `Store` trait is untouched.
+//! channel for live fan-out to Server-Sent-Events subscribers.
 //!
-//! Two producers publish here: the `event.publish` guest capability
-//! (`wasm_exec`), and the host itself, which auto-publishes a lifecycle event
-//! whenever a trigger fires (create/change/enter/leave/look) so presence works
-//! without any guest needing the publish capability.
+//! Two producers publish here: the `event.publish` guest capability and the host
+//! itself (lifecycle auto-publish). Two cross-cutting concerns are handled here:
+//!
+//! * **Process isolation** (ADR-0019): a verb invocation runs in a worker
+//!   subprocess with its OWN bus. The worker turns on *capture* mode so its
+//!   publishes are recorded (not fanned out — it has no subscribers) and returned
+//!   to the parent, which **republishes** them to the real SSE bus.
+//! * **Durability** (opt-in via `RESTACT_DURABLE_EVENTS`): a bounded global log is
+//!   persisted to the `Store` so SSE replay survives a restart. Off by default
+//!   (events are ephemeral push notifications, and per-publish persistence is
+//!   write-heavy).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,11 +23,12 @@ use std::sync::Mutex;
 
 use tokio::sync::broadcast;
 
+use crate::store::Store;
 use crate::sync::LockExt;
 
 /// One published event. `seq` is a process-global monotonic id used as the SSE
 /// event id and the replay cursor.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub seq: u64,
     pub topic: String,
@@ -37,6 +43,11 @@ struct Topic {
     ring: VecDeque<Event>,
 }
 
+/// The reserved store key holding the durable event log (opt-in). In the `@`
+/// namespace, so it is not a client-addressable object and is filtered from
+/// listings (ADR-0028).
+const DURABLE_KEY: &str = "@events/log";
+
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
@@ -45,6 +56,18 @@ pub struct EventBus {
     ring_cap: usize,
     /// Broadcast channel capacity per topic (lagging subscribers drop oldest).
     chan_cap: usize,
+    /// When `Some`, publishes are RECORDED here instead of fanned out (the
+    /// process-isolation worker path); the parent drains + republishes them.
+    capture: Mutex<Option<Vec<(String, String, String)>>>,
+    /// Durable global log (opt-in): the bounded recent events + the backing store.
+    /// `None` when durability is off (the default).
+    durable: Option<DurableLog>,
+}
+
+struct DurableLog {
+    store: std::sync::Arc<dyn Store>,
+    recent: Mutex<VecDeque<Event>>,
+    cap: usize,
 }
 
 impl Default for EventBus {
@@ -55,7 +78,50 @@ impl Default for EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
-        Self { seq: AtomicU64::new(0), topics: Mutex::new(HashMap::new()), ring_cap: 256, chan_cap: 256 }
+        Self {
+            seq: AtomicU64::new(0),
+            topics: Mutex::new(HashMap::new()),
+            ring_cap: 256,
+            chan_cap: 256,
+            capture: Mutex::new(None),
+            durable: None,
+        }
+    }
+
+    /// A bus that persists a bounded global log to `store` (opt-in, ADR-0030), and
+    /// repopulates the rings + the seq counter from it on construction so SSE
+    /// replay survives a restart.
+    pub fn with_store(store: std::sync::Arc<dyn Store>) -> Self {
+        let mut bus = Self::new();
+        let cap = bus.ring_cap;
+        let recent = load_durable(&*store);
+        // Resume the seq counter past the highest persisted id (monotonic cursors).
+        let max_seq = recent.iter().map(|e| e.seq).max().unwrap_or(0);
+        bus.seq = AtomicU64::new(max_seq);
+        // Repopulate per-topic rings so a fresh subscriber replays the backlog.
+        {
+            let mut topics = bus.topics.lock_safe();
+            for ev in &recent {
+                let t = topics.entry(ev.topic.clone()).or_insert_with(|| Topic {
+                    tx: broadcast::channel(bus.chan_cap).0,
+                    ring: VecDeque::new(),
+                });
+                t.ring.push_back(ev.clone());
+            }
+        }
+        bus.durable = Some(DurableLog { store, recent: Mutex::new(recent), cap });
+        bus
+    }
+
+    /// Turn on capture mode (the process-isolation worker): subsequent publishes
+    /// are recorded for the parent to republish, not fanned out.
+    pub fn start_capture(&self) {
+        *self.capture.lock_safe() = Some(Vec::new());
+    }
+
+    /// Drain the captured `(topic, name, data)` triples (worker → parent forward).
+    pub fn drain_captured(&self) -> Vec<(String, String, String)> {
+        self.capture.lock_safe().take().unwrap_or_default()
     }
 
     fn with_topic<R>(&self, topic: &str, f: impl FnOnce(&mut Topic) -> R) -> R {
@@ -67,9 +133,17 @@ impl EventBus {
         f(t)
     }
 
-    /// Publish `name`/`data` on `topic`. Appends to the ring and fans out to live
-    /// subscribers (a send with no subscribers is fine). Returns the event.
+    /// Publish `name`/`data` on `topic`. In capture mode, record it for the parent
+    /// (no fan-out). Otherwise append to the ring, fan out to live subscribers, and
+    /// (when durable) persist. Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
+        // Capture (worker): record the raw triple; the parent assigns the real seq
+        // on republish. No fan-out (the worker has no subscribers) and no persist
+        // (the parent persists on republish).
+        if let Some(cap) = self.capture.lock_safe().as_mut() {
+            cap.push((topic.to_string(), name.to_string(), data.to_string()));
+            return Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string() };
+        }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let ev = Event { seq, topic: topic.to_string(), name: name.to_string(), data: data.to_string() };
         let ring_cap = self.ring_cap;
@@ -80,6 +154,9 @@ impl EventBus {
             }
             let _ = t.tx.send(ev.clone());
         });
+        if let Some(d) = &self.durable {
+            d.append(&ev);
+        }
         ev
     }
 
@@ -93,6 +170,41 @@ impl EventBus {
     }
 }
 
+impl DurableLog {
+    /// Append `ev` to the bounded global log and write it back. A persist failure
+    /// is logged (stderr; worker-stdout is sacred) and swallowed — durability is
+    /// best-effort, never blocking the live publish.
+    fn append(&self, ev: &Event) {
+        let mut recent = self.recent.lock_safe();
+        recent.push_back(ev.clone());
+        while recent.len() > self.cap {
+            recent.pop_front();
+        }
+        let json = match serde_json::to_string(&recent.iter().collect::<Vec<_>>()) {
+            Ok(j) => j,
+            Err(_) => return,
+        };
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("log".to_string(), json);
+        if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
+            eprintln!("warning: durable event log persist failed: {e}");
+        }
+    }
+}
+
+/// Load the persisted global log (opt-in durability), or empty on absence/error.
+fn load_durable(store: &dyn Store) -> VecDeque<Event> {
+    let attrs = match store.get_attrs(DURABLE_KEY) {
+        Ok(m) => m,
+        Err(_) => return VecDeque::new(),
+    };
+    attrs
+        .get("log")
+        .and_then(|s| serde_json::from_str::<Vec<Event>>(s).ok())
+        .map(VecDeque::from)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,11 +215,9 @@ mod tests {
         let a = bus.publish("rooms/1", "onEnter", "{}");
         let b = bus.publish("rooms/1", "say", "hi");
         assert_eq!(a.seq + 1, b.seq);
-        // A fresh subscriber from seq 0 replays both retained events.
         let (replay, _rx) = bus.subscribe("rooms/1", 0);
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0].name, "onEnter");
-        // Replay honors the cursor.
         let (after, _rx2) = bus.subscribe("rooms/1", a.seq);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].name, "say");
@@ -119,6 +229,24 @@ mod tests {
         bus.publish("rooms/1", "x", "1");
         let (replay, _rx) = bus.subscribe("rooms/2", 0);
         assert!(replay.is_empty());
+    }
+
+    #[test]
+    fn capture_records_without_fanout_and_drains() {
+        // The process-isolation worker path: publishes are recorded for the parent
+        // to republish, and do NOT populate the local ring.
+        let bus = EventBus::new();
+        bus.start_capture();
+        bus.publish("rooms/1", "say", "hi");
+        bus.publish("rooms/2", "onEnter", "{}");
+        let (replay, _rx) = bus.subscribe("rooms/1", 0);
+        assert!(replay.is_empty(), "capture mode must not populate the ring");
+        let drained = bus.drain_captured();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0], ("rooms/1".into(), "say".into(), "hi".into()));
+        // Draining clears capture mode → subsequent publishes fan out normally.
+        bus.publish("rooms/3", "say", "yo");
+        assert_eq!(bus.subscribe("rooms/3", 0).0.len(), 1);
     }
 
     #[tokio::test]

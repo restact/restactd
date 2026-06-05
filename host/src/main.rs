@@ -234,9 +234,34 @@ async fn main() -> anyhow::Result<()> {
     let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
     let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
-        app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_millis(request_timeout_ms),
+        // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
+        // stream (Accept: text/event-stream, ADR-0030) is EXEMPT from the deadline
+        // — otherwise the outer timeout would cut it every RESTACT_REQUEST_TIMEOUT_MS
+        // (a browser EventSource reconnects, but it churns). Everything else is
+        // bounded exactly as before (408 on elapse).
+        let dur = std::time::Duration::from_millis(request_timeout_ms);
+        app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let is_sse = req
+                    .headers()
+                    .get(axum::http::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.contains("text/event-stream"))
+                    .unwrap_or(false);
+                if is_sse {
+                    next.run(req).await
+                } else {
+                    match tokio::time::timeout(dur, next.run(req)).await {
+                        Ok(resp) => resp,
+                        Err(_) => problem(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "timeout",
+                            "request exceeded the deadline".into(),
+                            "/v1",
+                        ),
+                    }
+                }
+            },
         ))
     } else {
         app
@@ -379,6 +404,11 @@ fn run_worker() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR"))?;
         let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
         let exec = WasmtimeExecutor::new(store)?;
+        // Capture events the verb publishes (guest event.publish or host
+        // auto-publish during the invoke) so they can be forwarded to the parent's
+        // SSE bus — the worker's own bus is ephemeral (ADR-0030).
+        let bus = exec.event_bus();
+        bus.start_capture();
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -390,6 +420,7 @@ fn run_worker() -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
+        let events = bus.drain_captured();
         Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -398,6 +429,7 @@ fn run_worker() -> anyhow::Result<()> {
                 code: None,
                 detail: None,
                 consumed_fuel,
+                events,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -408,6 +440,7 @@ fn run_worker() -> anyhow::Result<()> {
                     code: Some(code),
                     detail: Some(detail),
                     consumed_fuel,
+                    events,
                 }
             }
         })

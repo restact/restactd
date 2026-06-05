@@ -167,6 +167,9 @@ pub struct DeployOptions {
     /// Grant the (gated) object-data capability if the component declares it
     /// (ADR-0023). Same rule: a grant only ever withholds, never adds.
     pub grant_data: bool,
+    /// Grant the (gated) event-publish capability if the component declares it
+    /// (ADR-0030). Same rule: a grant only ever withholds, never adds.
+    pub grant_event: bool,
     /// Output media type the verb's invocation response carries (e.g.
     /// `text/html`). `None` → the default `application/octet-stream`.
     pub produces: Option<String>,

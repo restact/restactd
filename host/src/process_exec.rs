@@ -55,6 +55,11 @@ pub struct WireResponse {
     pub detail: Option<String>,
     #[serde(default)]
     pub consumed_fuel: u64,
+    /// Events the worker published during the invocation, forwarded so the PARENT
+    /// can republish them to the real SSE bus (the worker's bus is ephemeral;
+    /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
+    #[serde(default)]
+    pub events: Vec<(String, String, String)>,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -215,6 +220,12 @@ impl ProcessExecutor {
             }
         };
         let consumed = resp.consumed_fuel;
+        // Republish the worker's events to the PARENT's bus so SSE subscribers see
+        // them under process isolation (ADR-0030); the parent assigns the real seq.
+        let bus = self.inner.event_bus();
+        for (topic, name, data) in &resp.events {
+            bus.publish(topic, name, data);
+        }
         if resp.ok {
             (Ok(unb64(&resp.output_b64.unwrap_or_default())), consumed)
         } else {
@@ -379,6 +390,7 @@ mod tests {
             policy: Policy::default_for("anonymous"),
             grant_compose: true,
             grant_data: true,
+            grant_event: true,
             produces: Some("text/plain".to_string()),
         }
     }

@@ -60,6 +60,7 @@ impl WasmtimeExecutor {
                 policy: dv.policy.clone(),
                 grant_compose: dv.granted_compose,
                 grant_data: dv.granted_data,
+                grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
             },
         ))
@@ -87,6 +88,7 @@ impl WasmtimeExecutor {
                 policy: dv.policy.clone(),
                 grant_compose: dv.granted_compose,
                 grant_data: dv.granted_data,
+                grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
             },
         ))
@@ -122,6 +124,7 @@ impl WasmtimeExecutor {
                         policy,
                         grant_compose: dv.granted_compose,
                         grant_data: dv.granted_data,
+                        grant_event: dv.granted_event,
                         produces: dv.produces.clone(),
                     },
                 )
@@ -144,6 +147,7 @@ impl WasmtimeExecutor {
                     policy,
                     grant_compose: dv.granted_compose,
                     grant_data: dv.granted_data,
+                    grant_event: dv.granted_event,
                     produces: dv.produces.clone(),
                 },
             )

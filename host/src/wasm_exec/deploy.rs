@@ -25,6 +25,7 @@ impl WasmtimeExecutor {
             policy,
             grant_compose,
             grant_data,
+            grant_event,
             produces,
         } = opts;
         // Validate + introspect the component.
@@ -37,9 +38,9 @@ impl WasmtimeExecutor {
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        // Event publish (ADR-0030) is granted iff the component declares it. A
-        // per-deploy deny knob (`?event=deny`) is deferred — DEFERRED.md.
-        let granted_event = declares_event(&imports);
+        // Event publish (ADR-0030): granted iff declared AND not denied at deploy
+        // (`?event=deny`), symmetric with compose/object.
+        let granted_event = declares_event(&imports) && grant_event;
 
         // Preserve any data-property declarations already set for THIS exact
         // route, so re-deploys via replace_code / set_policy don't wipe them
@@ -162,6 +163,7 @@ impl WasmtimeExecutor {
             policy,
             grant_compose,
             grant_data,
+            grant_event,
             produces,
         } = opts;
         let runtime = self
@@ -205,7 +207,7 @@ impl WasmtimeExecutor {
         // `event` import. The current prebuilt runners predate it, so source
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
-        let granted_event = declares_event(&runtime.imports);
+        let granted_event = declares_event(&runtime.imports) && grant_event;
 
         // Preserve any data-property declarations already set for this route.
         let prior_props: Vec<PropertyDefRecord> = self

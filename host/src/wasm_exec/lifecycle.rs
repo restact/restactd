@@ -70,7 +70,16 @@ impl WasmtimeExecutor {
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas: Arc::new(Quotas::from_env()),
-            event_bus: Arc::new(crate::events::EventBus::new()),
+            // Opt-in durable event log (ADR-0030): persist a bounded global log so
+            // SSE replay survives a restart. Off by default — events are ephemeral
+            // push notifications and per-publish persistence is write-heavy.
+            event_bus: Arc::new(
+                if std::env::var("RESTACT_DURABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false) {
+                    crate::events::EventBus::with_store(store.clone())
+                } else {
+                    crate::events::EventBus::new()
+                },
+            ),
         };
         let exec = Self { ctx, store };
         exec.load_from_store();

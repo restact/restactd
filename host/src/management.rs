@@ -23,6 +23,9 @@ pub(crate) struct UploadParams {
     /// Capability grant: `deny` withholds the object-data capability even if the
     /// component imports it (ADR-0023). Default: grant what's declared.
     object: Option<String>,
+    /// Capability grant: `deny` withholds the event-publish capability even if the
+    /// component imports it (ADR-0030). Default: grant what's declared.
+    event: Option<String>,
     /// Output media type the invocation response should carry (e.g. `text/html`).
     /// Absent → the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
@@ -89,6 +92,7 @@ pub(crate) async fn upload_module(
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
+    let grant_event = p.event.as_deref() != Some("deny");
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {
@@ -111,6 +115,7 @@ pub(crate) async fn upload_module(
         policy,
         grant_compose,
         grant_data,
+        grant_event,
         produces: p.produces.clone(),
     };
     // `application/wasm` is a component, deployed directly. Any other media type
