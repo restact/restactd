@@ -20,10 +20,11 @@ function invoke(input) {
   var esrc = at(exit, 'source');
   var edest = at(exit, 'dest');
   if (!edest || (esrc && esrc !== from)) return { ok: false, lines: ["You can't go that way."] };
-  var who = gp('name') || me;
   var dir = at(exit, 'name') || 'away';
   sp('location', edest);                           // self-write: player -> destination
-  post(from, 'system', who + ' leaves ' + dir + '.');
-  post(edest, 'system', who + ' arrives.');
+  // No manual broadcast: the self-write to `location` makes the HOST auto-publish
+  // onLeave on the old room and onEnter on the new one (ADR-0030), which every
+  // client tails over SSE. Movement is now a real lifecycle event — not a hand-
+  // rolled compose to a shared event log.
   return { ok: true, to: edest, lines: ['You go ' + dir + '.'] };
 }

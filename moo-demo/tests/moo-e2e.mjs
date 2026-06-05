@@ -38,8 +38,8 @@ const type = async (page, text) => {
   console.log('==> launching two browser contexts against ' + URL);
   const browser = await chromium.launch();
   try {
-    const ari = await enter(browser, 'Player 1');   // names himself Ari at seed
-    const bex = await enter(browser, 'Player 2');   // Bex
+    const ari = await enter(browser, 'Ari');   // identity label = in-world name
+    const bex = await enter(browser, 'Bex');
 
     // Both should be in the same starting room (Living Room).
     (await transcript(ari.page)).includes('Living Room') ? ok('Ari sees the Living Room') : bad('Ari room');
@@ -76,6 +76,29 @@ const type = async (page, text) => {
     });
     g.barBottom <= g.vh + 1 ? ok('command bar stays in the viewport after many commands') : bad(`input bar off-screen (bottom=${Math.round(g.barBottom)} > vh=${g.vh})`);
     g.scrolls ? ok('transcript scrolls instead of growing') : bad('transcript not scrolling (will push input off-screen)');
+
+    // Self-describing API (B1): the verb catalog renders from /.well-known/restact.
+    const verbCount = await ari.page.locator('#verbs .verb').count();
+    verbCount > 0 ? ok(`verb catalog renders ${verbCount} verbs from discovery`) : bad('verb catalog empty');
+
+    // Verbs are objects (B2): @show reads a verb's code/policy/meta.
+    await type(ari.page, '@show events:post');
+    (await transcript(ari.page)).includes('policy:') ? ok('@show prints a verb\'s meta + policy') : bad('@show did not render verb properties');
+
+    // Reactive profile (ADR-0030): Bex authors an onLook hook on her OWN object;
+    // when Ari looks at Bex, Bex's code runs (as Bex) and leaves a greeting Ari
+    // then sees on a second look — "your code runs when I look at you".
+    await bex.page.fill('#pv', 'moo/u/player2:onLook');
+    await bex.page.fill('#ps', 'function invoke(input){ var ev={}; try{ev=JSON.parse(input);}catch(e){} sp("greeting","Last admired by "+(ev.subject||"someone")+"."); return {ok:true}; }');
+    await bex.page.click('#deploy');
+    await bex.page.waitForTimeout(700);
+    await type(ari.page, 'look bex');   // fires onLook (sets the greeting)
+    await type(ari.page, 'look bex');   // shows the greeting left by the hook
+    (await transcript(ari.page)).includes('Last admired by player1') ? ok('onLook reactive profile ran as the owner') : bad('onLook profile greeting not shown');
+
+    // Presence is pushed over SSE (C): the live indicator connects.
+    const live = await ari.page.evaluate(() => document.querySelector('#live')?.classList.contains('on'));
+    live ? ok('SSE live indicator connected (presence pushed, not polled)') : bad('SSE not connected');
 
     await ari.ctx.close(); await bex.ctx.close();
   } finally {

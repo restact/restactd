@@ -38,6 +38,18 @@ header .tag{color:var(--faint);font-size:11.5px;letter-spacing:.14em;text-transf
 header .spacer{flex:1}
 header .who-here{color:var(--dim);font-size:12px}
 header .who-here b{color:var(--green);font-weight:500}
+header .live{font-size:11px;color:var(--faint);letter-spacing:.06em;margin-right:14px;transition:.2s}
+header .live.on{color:var(--green)}
+
+/* verb catalog (self-describing API) */
+.verbs{display:flex;flex-direction:column;gap:5px}
+.verb{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:7px 9px;cursor:pointer;transition:.14s}
+.verb:hover{border-color:var(--amber-soft)}
+.verb .vr{font-size:12px;color:var(--ink);font-weight:500}
+.verb .vk{font-size:10px;color:var(--faint);float:right;text-transform:uppercase;letter-spacing:.1em}
+.verb .vm{font-size:10.5px;color:var(--faint);margin-top:2px}
+.verb .vm b{color:var(--cyan);font-weight:500}
+.verb .vm .cg{color:var(--violet)}
 
 /* ---- terminal ---- */
 /* min-height:0 is essential: .term is a grid item and #scroll is a flex child;
@@ -131,6 +143,7 @@ header .who-here b{color:var(--green);font-weight:500}
     <span class="mark">REST<em>/</em>ACT <span style="color:var(--ink)">MOO</span></span>
     <span class="tag">a programmable world over HTTP</span>
     <span class="spacer"></span>
+    <span class="live" id="live" title="Server-Sent Events (ADR-0030): presence is pushed, not polled">○ live</span>
     <span class="who-here" id="whoHere"></span>
   </header>
 
@@ -155,6 +168,14 @@ header .who-here b{color:var(--green);font-weight:500}
     <div class="card">
       <h3>Inventory</h3>
       <div id="inv"><div class="empty">—</div></div>
+    </div>
+    <div class="card">
+      <h3>✦ Verbs — the API describes itself</h3>
+      <div class="hint" style="font-size:11px;color:var(--faint);margin:-4px 0 9px;line-height:1.4">
+        Read live from <code>/.well-known/restact</code>. Each verb is an addressable object;
+        click one to <code>@show</code> its code, policy &amp; meta. Authored verbs appear here too.
+      </div>
+      <div class="verbs" id="verbs"><div class="empty">loading…</div></div>
     </div>
     <div class="card prog">
       <h3>✦ @program — author a live verb</h3>
@@ -206,7 +227,7 @@ header .who-here b{color:var(--green);font-weight:500}
 // Authorization (ownership, role:wizard, exec=owner) is enforced by the host.
 // ============================================================================
 const API = location.origin;
-const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, roles:[], ids:[], poll:null };
+const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, roles:[], ids:[], poll:null, es:null };
 const $ = s => document.querySelector(s);
 const scroll = $('#scroll');
 const DIRS = {n:'north',s:'south',e:'east',w:'west',u:'up',d:'down',ne:'northeast',nw:'northwest',se:'southeast',sw:'southwest'};
@@ -217,15 +238,19 @@ function printHTML(html, cls){ const d=document.createElement('div'); d.classNam
 function lines(arr){ (arr||[]).forEach(l=>print(l, /^You |^Welcome/.test(l)?'echo':'evt')); }
 function mestr(){ return 'moo/u/'+state.sub; }
 
-async function api(method, path, {body, ctype}={}){
+async function api(method, path, {body, ctype, headers}={}){
   const h = {};
   if(state.token) h['Authorization'] = 'Bearer '+state.token;
   if(ctype) h['Content-Type'] = ctype;
+  if(headers) Object.assign(h, headers);
   const r = await fetch(API+path, {method, headers:h, body});
   const txt = await r.text();
   let j=null; try{ j=JSON.parse(txt); }catch(e){}
-  return {ok:r.ok, status:r.status, json:j, txt};
+  return {ok:r.ok, status:r.status, json:j, txt, etag:r.headers.get('etag')};
 }
+// A short unique key for Idempotency-Key (a retried create/dig replays instead of
+// duplicating). Date.now+random is fine for a demo's client-generated key.
+function idemKey(){ return 'moo-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8); }
 function errline(r, fallback){
   let d = (r.json && (r.json.detail||r.json.title)) || fallback || ('error '+r.status);
   if(r.status===403) d = (r.json && r.json.detail) || 'You are not allowed to do that.';
@@ -279,6 +304,7 @@ async function dispatch(v, p){
   if(v==='create'||v==='@create') return doCreate(p.rest || p.dobj);
   if(v==='dig'||v==='@dig') return doDig(p.dobj, p.iobj);
   if(v==='recycle'||v==='@recycle') return doRecycle(p.dobj);
+  if(v==='@show'||v==='show'||v==='@list') return doShow(p.dobj);
   return tryAuthored(v, p.rest);
 }
 
@@ -296,6 +322,8 @@ async function doLook(target){
 async function renderView(path, info){
   printHTML(esc(info.name||path), 'room-name');
   if(info.description) print(info.description, 'prose');
+  // A reactive-profile greeting left by the object owner's onLook hook (ADR-0030).
+  if(info.greeting) print('✦ '+info.greeting, 'evt world');
   if((info.class||'')==='room' || path===state.room){
     const c = await roomContents(path);
     const things=[], ppl=[], exits=[];
@@ -361,8 +389,14 @@ async function doDescribe(target, text){
   let path = mestr();
   if(target && !['me','myself'].includes(target.toLowerCase())){ const m=match(await scene(), target); if(!m){ print("You don't see that here.",'err'); return; } path=m.path; }
   if(!text){ print('Describe it as what? (describe <thing> as <text>)','err'); return; }
-  const r = await api('PUT','/v1/'+path,{body:JSON.stringify({description:text}), ctype:'application/json'});
+  // Optimistic concurrency (conditional-requests): read the current ETag, then
+  // PUT with If-Match so a concurrent edit by someone else is a 412, not a silent
+  // last-writer-wins clobber. Turns the old "races" caveat into a real guarantee.
+  const cur = await api('GET','/v1/'+path);
+  const headers = cur.etag ? {'If-Match': cur.etag} : undefined;
+  const r = await api('PUT','/v1/'+path,{body:JSON.stringify({description:text}), ctype:'application/json', headers});
   if(r.ok) print('You set the description of '+path+'.','echo');
+  else if(r.status===412) print('Someone else just changed '+path+' — look again, then retry.','err');
   else print(errline(r, 'You can only describe what you own.'),'err');
 }
 async function doRename(target, name){
@@ -373,7 +407,10 @@ async function doRename(target, name){
 }
 async function doCreate(name){
   if(!name){ print('Create what?','err'); return; }
-  const a = await api('POST','/v1/registry:allocate',{body:'', ctype:'text/plain'});
+  // Idempotency-Key: a double-click / retry of "create" replays the same
+  // allocation+write instead of minting a second object.
+  const ik = {'Idempotency-Key': idemKey()};
+  const a = await api('POST','/v1/registry:allocate',{body:'', ctype:'text/plain', headers:ik});
   if(!a.json||!a.json.id){ print(errline(a,'Could not allocate.'),'err'); return; }
   const r = await api('PUT','/v1/'+a.json.id,{body:JSON.stringify({name:name, class:'thing', location:state.room, description:'A brand-new '+name+'.'}), ctype:'application/json'});
   if(r.ok){ print('You create '+name+' ('+a.json.id+'). It is yours to describe.','echo'); sysEvent(state.room, state.name+' creates '+name+'.'); }
@@ -398,6 +435,31 @@ async function doRecycle(target){
 }
 async function sysEvent(room, text){ try{ await api('POST','/v1/events:post',{body:JSON.stringify({kind:'system', room:room, text:text}), ctype:'application/json'}); }catch(e){} }
 
+// @show <verb> — verbs are objects with properties (ADR-0006): read a deployed
+// verb's code, policy, and meta straight off the management plane. The write side
+// is @program; this is the read side, completing the picture.
+async function doShow(target){
+  let route = String(target||'').trim();
+  if(!route){ print('Show which verb? e.g. @show moo/{id}:look','err'); return; }
+  if(route.indexOf(':')<0){ print('Give a verb route, e.g. @show events:post','err'); return; }
+  const enc = route.replace(/\{/g,'%7B').replace(/\}/g,'%7D');
+  print('— '+route+' —','sys');
+  // meta (the deployment descriptor): kind, binding, capabilities, call graph.
+  const meta = await api('GET','/v1/'+enc+'/meta');
+  if(meta.json){ const m=meta.json;
+    print('  kind='+(m.kind||'?')+'  binding='+(m.binding||'?')+'  world='+((m.capabilities&&m.capabilities.world)||'?'),'meta');
+    const cg=(m.callGraph||[]).map(c=>c.verb).join(', '); if(cg) print('  calls: '+cg,'meta');
+    if(m.capabilities) print('  limits: '+Math.round((m.capabilities.maxComputeUnits||0)/1e6)+'M fuel · '+(m.capabilities.maxDurationSeconds||0)+'s · '+Math.round((m.capabilities.maxMemoryBytes||0)/1048576)+'MiB','meta');
+  } else { print('  (no such verb)','err'); return; }
+  // policy (authorization): owner + read/execute/write visibility.
+  const pol = await api('GET','/v1/'+enc+'/policy');
+  if(pol.json){ const p=pol.json; print('  policy: owner='+(p.owner||'?')+' execute='+(p.execute||'?')+' write='+(p.write||'?'),'meta'); }
+  // code (the source the host interprets), Accept-negotiated to the source language.
+  const code = await api('GET','/v1/'+enc+'/code',{ctype:null});
+  if(code.txt){ const src=code.txt.split('\n').slice(0,14).join('\n');
+    printHTML('<span class="meta">  code:</span>\n'+esc(src)+(code.txt.split('\n').length>14?'\n  …':''),'evt'); }
+}
+
 async function tryAuthored(verb, rest){
   for(const base of [mestr(), state.room]){
     const r = await api('POST','/v1/'+base+':'+encodeURIComponent(verb),{body:rest||'', ctype:'text/plain'});
@@ -412,7 +474,60 @@ async function tryAuthored(verb, rest){
 }
 
 // ---- presence / polling via events:feed (function) ------------------------
-function enterRoom(room){ state.room=room; state.seq=0; primeSeq(room); }
+function enterRoom(room){ state.room=room; state.seq=0; primeSeq(room); subscribe(room); }
+
+// ---- Server-Sent Events: presence pushed, not polled (ADR-0030) -----------
+// The host AUTO-PUBLISHES lifecycle events (onEnter/onLeave/onChange) on the
+// topic = the object path; we tail the current ROOM's topic with an EventSource
+// (GET /v1/<room> with Accept: text/event-stream). The subscription is anonymous
+// (EventSource can't set Authorization) — fine because MOO rooms are public-read,
+// and the host applies the same read-ACL gate to SSE as to the data-plane GET. On
+// any event we refresh the sidebar IMMEDIATELY, so arrivals/departures show the
+// instant they happen instead of waiting for the timer.
+function subscribe(room){
+  if(state.es){ try{ state.es.close(); }catch(e){} state.es=null; }
+  if(!room) return;
+  const url = API + '/v1/' + room;
+  let es;
+  try{ es = new EventSource(url); }catch(e){ return; }
+  state.es = es;
+  const setLive = on => { const el=$('#live'); if(el){ el.classList.toggle('on', on); el.textContent = (on?'● ':'○ ')+'live'; } };
+  es.onopen = ()=> setLive(true);
+  es.onerror = ()=> setLive(false);   // EventSource auto-reconnects with Last-Event-ID
+  const onEvt = e => {
+    let d={}; try{ d=JSON.parse(e.data); }catch(_){}
+    if(d.who && d.who!==mestr()){
+      const nm = nameOfCached(d.who);
+      if(e.type==='onEnter') print((nm||'Someone')+' arrives.', 'evt move');
+      else if(e.type==='onLeave') print((nm||'Someone')+' leaves.', 'evt move');
+    }
+    refreshSide();   // push: instant presence/contents refresh
+  };
+  // The host names the SSE event after the lifecycle hook; listen for the ones
+  // that change who/what is here. (A generic 'message' covers unnamed events.)
+  ['onEnter','onLeave','onChange','onCreate','onLook'].forEach(t=> es.addEventListener(t, onEvt));
+}
+const _nameCache = {};
+function nameOfCached(path){ return _nameCache[path] || path.replace(/^moo\/u\//,'').replace(/^moo\//,'#'); }
+
+// ---- self-describing API: the live verb catalog (B1) ----------------------
+async function loadCatalog(){
+  const el=$('#verbs'); if(!el) return;
+  let disc=null; try{ disc=(await api('GET','/.well-known/restact')).json; }catch(e){}
+  if(!disc || !disc.verbs){ el.innerHTML='<div class="empty">discovery unavailable</div>'; return; }
+  const verbs=[...disc.verbs].sort((a,b)=> a.route.localeCompare(b.route));
+  el.innerHTML = verbs.map(v=>{
+    const d=v.verb||{}, caps=(d.capabilities&&d.capabilities.world)||'plugin';
+    const cg=(d.callGraph||[]).map(c=>c.verb).join(', ');
+    const lang=(d.sourceMediaType||'').split('/').pop();
+    return '<div class="verb" data-verb="'+esc(v.route)+'">'
+      +'<span class="vk">'+esc(d.kind||'')+'</span>'
+      +'<div class="vr">'+esc(v.route)+'</div>'
+      +'<div class="vm"><b>'+esc(caps)+'</b>'+(lang&&lang!=='wasm'?(' · '+esc(lang)):'')
+      + (cg?(' · <span class="cg">calls '+esc(cg)+'</span>'):'')+'</div></div>';
+  }).join('');
+  el.querySelectorAll('[data-verb]').forEach(n=> n.onclick=()=> command('@show '+n.dataset.verb));
+}
 async function primeSeq(room){ const r=await api('GET','/v1/events:feed?input='+encodeURIComponent(room+':0')); if(r.json) state.seq=r.json.n||0; }
 async function poll(){
   if(!state.room) return;
@@ -475,9 +590,22 @@ async function selectIdentity(idObj){
   document.querySelectorAll('.id').forEach(el=>el.classList.toggle('on', el.dataset.sub===idObj.subject));
   scroll.innerHTML='';
   print('- connected as '+idObj.label+' ('+idObj.subject+(state.roles.length?', '+state.roles.join('/'):'')+') -','sys');
+  // Preload the flagship example into @program: an onLook hook on YOUR OWN object.
+  // It runs as you (registrant authority, ADR-0030) when another player looks at
+  // you — the "your code runs when I visit" reactive profile, made real.
+  $('#pv').value = 'moo/u/'+idObj.subject+':onLook';
+  $('#ps').value =
+    'function invoke(input){\n'
+    + '  // Fires when someone looks at you. Runs as YOU (not the viewer), so it\n'
+    + '  // may write your own object. The viewer is in input.subject.\n'
+    + '  var ev = {}; try { ev = JSON.parse(input); } catch (e) {}\n'
+    + "  sp('greeting', 'Last admired by ' + (ev.subject || 'a stranger') + '.');\n"
+    + '  return { ok: true };\n'
+    + '}';
   await join();
   await doLook(null);
   refreshSide();
+  loadCatalog();
   if(state.poll) clearInterval(state.poll);
   state.poll=setInterval(()=>poll(),1300);
   setInterval(()=>refreshSide(),4000);
@@ -509,7 +637,8 @@ async function deployVerb(){
   if(r.ok){ out.className='progout ok';
     const bare = v.split(':').pop();
     out.textContent='deployed '+v+' ('+r.status+'). Type "'+bare+'" to run it on an object here.';
-    print('* you authored a live verb: '+v+' ('+lang.split('/').pop()+')','evt world'); }
+    print('* you authored a live verb: '+v+' ('+lang.split('/').pop()+')','evt world');
+    loadCatalog(); }
   else { out.className='progout bad'; out.textContent='x '+r.status+': '+errline(r); }
 }
 

@@ -83,11 +83,25 @@ hasc "$CONTENTS" 'moo/1005' "filter=location lists room contents"
 hasc "$CONTENTS" '"class":"exit"' "filter projects exit via read_mask"
 hasc "$(g "$P1" '/v1?filter=oops')" 'invalid-filter' "malformed filter -> 400 problem"
 
-say "movement — self-write + compose to events:post"
+say "movement — self-write fires host onEnter/onLeave (ADR-0030), tailed via SSE"
 code_pu "$P1" "/v1/moo/u/player1" "{\"name\":\"Ari\",\"subject\":\"player1\",\"class\":\"player\",\"location\":\"$SPAWN\"}" >/dev/null
 hasc "$(p "$P1" /v1/moo/u/player1:go 'moo/1003')" '"to":"moo/1002"' "go follows exit (self-write location)"
 hasc "$(g "$P1" /v1/moo/u/player1)" '"location":"moo/1002"' "player location persisted"
-hasc "$(g "$P1" '/v1/events:feed?input=moo/1002:0')" 'arrives' "arrival event on the shared stream"
+# The self-write to `location` makes the HOST auto-publish onEnter on the
+# destination room; an SSE GET (Accept: text/event-stream) replays the ring buffer.
+SSE="$(curl -s -N --max-time 1 -H 'Accept: text/event-stream' "$B/v1/moo/1002" 2>/dev/null || true)"
+hasc "$SSE" 'onEnter' "movement auto-publishes onEnter, delivered over SSE (ADR-0030)"
+hasc "$SSE" 'moo/u/player1' "onEnter event names who entered"
+
+say "events — SSE read-ACL gate"
+hasc "$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: text/event-stream' "$B/v1/moo/does-not-exist")" '404' "SSE on an unreadable/absent topic -> 404"
+
+say "concurrency — conditional requests on the data plane (If-Match -> 412)"
+ETAG="$(curl -s -D - -o /dev/null -H "Authorization: Bearer $WIZ" "$B/v1/$SPAWN" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+hasc "$ETAG" '"' "GET /v1/<obj> returns an ETag"
+STALE='"sha256:0000000000000000000000000000000000000000000000000000000000000000"'
+hasc "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $WIZ" -H 'Content-Type: application/json' -H "If-Match: $STALE" --data '{"description":"x"}' "$B/v1/$SPAWN")" '412' "stale If-Match PUT -> 412 precondition-failed"
+hasc "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $WIZ" -H 'Content-Type: application/json' -H "If-Match: $ETAG" --data '{"description":"fresh"}' "$B/v1/$SPAWN")" '204' "matching If-Match PUT -> 204"
 
 say "things — take / drop (self-write on the thing)"
 hasc "$(p "$P1" /v1/moo/1006:take '')" 'You take' "take a thing in the room"
@@ -118,6 +132,17 @@ say "programming — live verb authoring on a per-object pattern"
 WAVE='function invoke(input){ return { lines: ["You wave at "+(caller.subject()||"someone")+"."] }; }'
 hasc "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $P1" -H 'Content-Type: text/javascript' --data-binary "$WAVE" "$B/v1/modules?verb=moo/u/%7Bid%7D:wave&kind=action&lang=text/javascript")" '201' "deploy live verb moo/u/{id}:wave"
 hasc "$(p "$P1" /v1/moo/u/player1:wave '')" 'You wave' "invoke the live-authored verb"
+
+say "verbs are objects — @show reads code/policy/meta (ADR-0006)"
+hasc "$(g "$WIZ" /v1/events:post/meta)" '"kind"' "GET <verb>/meta returns the descriptor"
+hasc "$(g "$WIZ" '/v1/moo/u/%7Bid%7D:wave/code')" 'invoke' "GET <verb>/code returns the source"
+
+say "reactive profile — onLook runs as the owner when looked at (ADR-0030)"
+# Deployed inline (no _lib.js prepended), so use obj.set directly, not the sp() helper.
+ONLOOK='function invoke(input){ var ev={}; try{ev=JSON.parse(input);}catch(e){} obj.set("greeting","Last admired by "+(ev.subject||"someone")+"."); return {ok:true}; }'
+hasc "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $P1" -H 'Content-Type: text/javascript' --data-binary "$ONLOOK" "$B/v1/modules?verb=moo/u/player1:onLook&kind=action&lang=text/javascript")" '201' "player authors onLook on their OWN object"
+g "$P2" /v1/moo/u/player1:look >/dev/null      # P2 looks at P1 -> fires onLook (runs as P1)
+hasc "$(g "$P2" /v1/moo/u/player1:look)" 'Last admired by player2' "onLook fired as owner, recorded the visitor"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

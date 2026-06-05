@@ -139,9 +139,9 @@ cat > "$ROOT/web/moo-tokens.json" <<JSON
 {
   "note": "DEMO ONLY — pre-minted HS256 tokens for the identity switcher. Do not ship.",
   "identities": [
-    { "label": "Wizard",   "subject": "wizard",  "roles": ["wizard"], "token": "$WIZ" },
-    { "label": "Player 1", "subject": "player1", "roles": [], "token": "$P1" },
-    { "label": "Player 2", "subject": "player2", "roles": [], "token": "$P2" }
+    { "label": "Wizard", "subject": "wizard",  "roles": ["wizard"], "token": "$WIZ" },
+    { "label": "Ari",    "subject": "player1", "roles": [], "token": "$P1" },
+    { "label": "Bex",    "subject": "player2", "roles": [], "token": "$P2" }
   ]
 }
 JSON
