@@ -86,7 +86,20 @@ header .live.on{color:var(--green)}
 /* ---- sidebar ---- */
 .side{border-left:1px solid var(--line);background:var(--bg2);overflow-y:auto;min-height:0;display:flex;flex-direction:column}
 .side::-webkit-scrollbar{width:8px}.side::-webkit-scrollbar-thumb{background:var(--line)}
-.card{border-bottom:1px solid var(--line);padding:16px 18px}
+/* collapsible cards (native <details>) — the right pane folds to manage length */
+.card{border-bottom:1px solid var(--line)}
+.card>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:13px 18px;
+  font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);font-weight:700;
+  user-select:none;transition:color .14s,background .14s}
+.card>summary::-webkit-details-marker{display:none}
+.card>summary:hover{color:var(--dim);background:rgba(240,168,48,.04)}
+.card>summary .chev{margin-left:auto;font-size:14px;color:var(--faint);transition:transform .22s ease,color .14s;line-height:1}
+.card[open]>summary{color:var(--dim)}
+.card[open]>summary .chev{transform:rotate(90deg);color:var(--amber-soft)}
+.cbody{padding:0 18px 16px}
+/* a quiet reveal on open (instant collapse) */
+.card[open]>.cbody{animation:reveal .22s ease both}
+@keyframes reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 .card h3{margin:0 0 10px;font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);font-weight:700}
 .ids{display:flex;gap:8px;flex-wrap:wrap}
 .id{flex:1;min-width:96px;cursor:pointer;border:1px solid var(--line);background:var(--panel);
@@ -112,8 +125,9 @@ header .live.on{color:var(--green)}
 
 /* @program panel — the headline */
 .prog{background:linear-gradient(180deg,rgba(240,168,48,.05),transparent)}
-.prog h3{color:var(--amber)}
-.prog .hint{font-size:11.5px;color:var(--faint);margin:-4px 0 10px;line-height:1.4}
+.prog>summary{color:var(--amber-soft)}
+.prog[open]>summary,.prog>summary:hover{color:var(--amber)}
+.prog .hint{font-size:11.5px;color:var(--faint);margin:0 0 10px;line-height:1.4}
 .prog label{display:block;font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:8px 0 3px}
 .prog input,.prog select,.prog textarea{width:100%;background:#0d0a07;border:1px solid var(--line);
   color:var(--ink);font-family:var(--mono);font-size:12.5px;border-radius:6px;padding:7px 9px;outline:none}
@@ -157,56 +171,62 @@ header .live.on{color:var(--green)}
   </main>
 
   <aside class="side">
-    <div class="card">
-      <h3>Identity</h3>
-      <div class="ids" id="ids"></div>
-    </div>
-    <div class="card">
-      <h3>Here</h3>
-      <div id="here"><div class="empty">Connecting…</div></div>
-    </div>
-    <div class="card">
-      <h3>Inventory</h3>
-      <div id="inv"><div class="empty">—</div></div>
-    </div>
-    <div class="card">
-      <h3>✦ Verbs — the API describes itself</h3>
-      <div class="hint" style="font-size:11px;color:var(--faint);margin:-4px 0 9px;line-height:1.4">
-        Read live from <code>/.well-known/restact</code>. Each verb is an addressable object;
-        click one to <code>@show</code> its code, policy &amp; meta. Authored verbs appear here too.
+    <details class="card" data-card="identity" open>
+      <summary><span class="ct">Identity</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody"><div class="ids" id="ids"></div></div>
+    </details>
+    <details class="card" data-card="here" open>
+      <summary><span class="ct">Here</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody"><div id="here"><div class="empty">Connecting…</div></div></div>
+    </details>
+    <details class="card" data-card="inv" open>
+      <summary><span class="ct">Inventory</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody"><div id="inv"><div class="empty">—</div></div></div>
+    </details>
+    <details class="card" data-card="verbs">
+      <summary><span class="ct">✦ Verbs — the API describes itself</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody">
+        <div class="hint" style="font-size:11px;color:var(--faint);margin:0 0 9px;line-height:1.4">
+          Read live from <code>/.well-known/restact</code>. Each verb is an addressable object;
+          click one to <code>@show</code> its code, policy &amp; meta. Authored verbs appear here too.
+        </div>
+        <div class="verbs" id="verbs"><div class="empty">loading…</div></div>
       </div>
-      <div class="verbs" id="verbs"><div class="empty">loading…</div></div>
-    </div>
-    <div class="card prog">
-      <h3>✦ @program — author a live verb</h3>
-      <div class="hint">Deploy your own sandboxed verb onto an object pattern. It runs as you, capability-confined, in JavaScript <em>or</em> Python. This is REST/ACT: untrusted code, metered &amp; safe. Invoke it by typing its bare name.</div>
-      <div class="row">
-        <div><label>verb route</label><input id="pv" value="moo:wave" spellcheck="false"></div>
-        <div style="flex:.6"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
-      </div>
-      <div class="row">
-        <div><label>language</label><select id="pl"><option value="text/javascript">JavaScript</option><option value="text/x-python">Python</option></select></div>
-        <div style="flex:1.4"><label>&nbsp;</label><span class="hint" style="margin:0">helpers (<code>gp</code>,<code>sp</code>,<code>post</code>,<code>sub</code>) are prepended for JS</span></div>
-      </div>
-      <label>source — define <code>invoke(input)</code></label>
-      <textarea id="ps" spellcheck="false">function invoke(input){
+    </details>
+    <details class="card prog" data-card="program">
+      <summary><span class="ct">✦ @program — author a live verb</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody">
+        <div class="hint">Deploy your own sandboxed verb onto an object pattern. It runs as you, capability-confined, in JavaScript <em>or</em> Python. This is REST/ACT: untrusted code, metered &amp; safe. Invoke it by typing its bare name.</div>
+        <div class="row">
+          <div><label>verb route</label><input id="pv" value="moo:wave" spellcheck="false"></div>
+          <div style="flex:.6"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
+        </div>
+        <div class="row">
+          <div><label>language</label><select id="pl"><option value="text/javascript">JavaScript</option><option value="text/x-python">Python</option></select></div>
+          <div style="flex:1.4"><label>&nbsp;</label><span class="hint" style="margin:0">helpers (<code>gp</code>,<code>sp</code>,<code>post</code>,<code>sub</code>) are prepended for JS</span></div>
+        </div>
+        <label>source — define <code>invoke(input)</code></label>
+        <textarea id="ps" spellcheck="false">function invoke(input){
   // deployed on `moo` (the root) -> inherited by every object via the ancestor
   // walk; obj is the object you invoke it on (your player / room / thing)
   var who = sub();
   post(gp('location') || myRoom(who), 'emote', (nameOf(ppath(who))) + ' waves hello.');
   return { lines: ['You wave.'] };
 }</textarea>
-      <button class="btn" id="deploy">▲ Deploy verb</button>
-      <div class="progout" id="progout"></div>
-    </div>
-    <div class="card prog" style="background:linear-gradient(180deg,rgba(217,122,108,.06),transparent)">
-      <h3 style="color:var(--rose)">⚠ Sandbox — untrusted code, safely contained</h3>
-      <div class="hint">REST/ACT's reason to exist: assume every upload is hostile. Each button deploys a
-        deliberately <em>malicious</em> verb and runs it — watch the host contain it (metered,
-        capability-confined, runs-as-you). <span id="limitsLine" style="color:var(--amber-soft)"></span></div>
-      <div class="verbs" id="sandbox"><div class="empty">loading…</div></div>
-      <div class="progout" id="sandout"></div>
-    </div>
+        <button class="btn" id="deploy">▲ Deploy verb</button>
+        <div class="progout" id="progout"></div>
+      </div>
+    </details>
+    <details class="card prog" data-card="sandbox" style="background:linear-gradient(180deg,rgba(217,122,108,.06),transparent)">
+      <summary><span class="ct" style="color:var(--rose)">⚠ Sandbox — untrusted code, safely contained</span><span class="chev">&rsaquo;</span></summary>
+      <div class="cbody">
+        <div class="hint">REST/ACT's reason to exist: assume every upload is hostile. Each button deploys a
+          deliberately <em>malicious</em> verb and runs it — watch the host contain it (metered,
+          capability-confined, runs-as-you). <span id="limitsLine" style="color:var(--amber-soft)"></span></div>
+        <div class="verbs" id="sandbox"><div class="empty">loading…</div></div>
+        <div class="progout" id="sandout"></div>
+      </div>
+    </details>
     <div class="foot">
       Each object is a real noun: <code>GET/PUT /v1/moo/thing/{id}</code>. Objects live under
       prototype subtrees (<code>moo/room</code>, <code>moo/thing</code>, <code>moo/u</code>); a base
@@ -812,7 +832,21 @@ async function loadLimits(){
   }catch(e){}
 }
 
+// Collapsible sidebar sections (native <details>): remember each card's open/closed
+// state across reloads, so a player can fold the long reference panels and keep them
+// folded. Defaults come from the markup's `open` attribute (Identity/Here/Inventory
+// open; Verbs/@program/Sandbox collapsed).
+function wireCollapsibles(){
+  document.querySelectorAll('details.card[data-card]').forEach(d=>{
+    const k='moo.card.'+d.dataset.card;
+    let saved=null; try{ saved=localStorage.getItem(k); }catch(e){}
+    if(saved!=null) d.open = saved==='1';
+    d.addEventListener('toggle',()=>{ try{ localStorage.setItem(k, d.open?'1':'0'); }catch(e){} });
+  });
+}
+
 async function boot(){
+  wireCollapsibles();
   try{ const r=await fetch(API+'/moo-tokens.json'); if(r.ok){ const j=await r.json(); state.ids=j.identities||[]; } }catch(e){}
   if(!state.ids.length){
     $('#gate').innerHTML='<div class="box"><div class="mark">REST/ACT MOO</div><p>No demo identities found. Run <code>moo-demo/scripts/seed.sh</code> to mint tokens, then reload.</p></div>';

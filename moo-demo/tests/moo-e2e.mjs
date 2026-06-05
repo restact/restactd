@@ -25,6 +25,9 @@ async function enter(browser, label) {
   await page.locator('#gateIds .id', { hasText: label }).first().click();
   await page.waitForSelector('#gate', { state: 'hidden' });
   await page.waitForFunction(() => /The /.test(document.querySelector('#scroll')?.textContent || ''));
+  // The sidebar sections are collapsible <details>; open them all so the catalog,
+  // @program form, and sandbox controls are interactable in this test.
+  await page.evaluate(() => document.querySelectorAll('details.card').forEach(d => (d.open = true)));
   return { ctx, page };
 }
 const transcript = (page) => page.evaluate(() => document.querySelector('#scroll').textContent);
