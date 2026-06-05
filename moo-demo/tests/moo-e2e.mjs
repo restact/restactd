@@ -62,6 +62,19 @@ const type = async (page, text) => {
     await ari.page.waitForTimeout(1800);
     (await transcript(ari.page)).includes('cheers!') ? ok('Ari sees Bex\'s authored-verb emote') : bad('authored emote not broadcast');
 
+    // Regression (input-pinned): the command bar must stay within the viewport
+    // and the transcript must SCROLL — not grow and shove the input off-screen
+    // (the min-height:0 flexbox fix). Drive a long transcript, then check geometry.
+    for (const c of ['look','look','who','inventory','look','look','examine here']) await type(ari.page, c);
+    const g = await ari.page.evaluate(() => {
+      const bar = document.querySelector('.inputbar').getBoundingClientRect();
+      const s = document.querySelector('#scroll');
+      return { barBottom: bar.bottom, vh: window.innerHeight,
+               scrolls: s.scrollHeight > s.clientHeight + 1 };
+    });
+    g.barBottom <= g.vh + 1 ? ok('command bar stays in the viewport after many commands') : bad(`input bar off-screen (bottom=${Math.round(g.barBottom)} > vh=${g.vh})`);
+    g.scrolls ? ok('transcript scrolls instead of growing') : bad('transcript not scrolling (will push input off-screen)');
+
     await ari.ctx.close(); await bex.ctx.close();
   } finally {
     await browser.close();
