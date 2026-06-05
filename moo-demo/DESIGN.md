@@ -199,7 +199,10 @@ the documented REST/ACT surface — `POST /v1/modules` (deploy the verbs, JS *an
 `PUT /v1/moo/{id}:…/props` (declare meta's ACLs), `PUT /v1/<obj>` (seed each noun), and minted bearer
 tokens (the wizard with `roles:["wizard"]`). The JavaScript and Python verbs run side by side under
 the same capabilities, limits, and runs-as-caller identity — the language-agnostic story (ADR-0024/25)
-made tangible.
+made tangible. The `@program` panel makes this approachable: a one-click library of eight classic MOO
+verbs (`wave`, `kick`, `guestbook`, `tally`, `parrot`, `mood`, `whoami`, `onLook` — drawn from MOO
+programmer culture), each authored in **both** JavaScript and Python, with the editor swapping to the
+matching tier when you toggle the language select (and leaving your code alone once you hand-edit it).
 
 ## Why this is a good REST/ACT demo
 

@@ -122,6 +122,13 @@ header .live.on{color:var(--green)}
 .chip.player{color:var(--green)}
 .empty{color:var(--faint);font-size:12px;font-style:italic}
 .subhead{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:10px 0 5px}
+/* @program example picker — one-click starting points */
+.exrow{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.ex{font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);
+  color:var(--dim);cursor:pointer;transition:.14s;user-select:none}
+.ex:hover{border-color:var(--amber-soft);color:var(--ink)}
+.ex.on{border-color:var(--amber);color:var(--amber);background:linear-gradient(180deg,rgba(240,168,48,.14),transparent);
+  box-shadow:0 0 0 1px rgba(240,168,48,.25)}
 
 /* @program panel — the headline */
 .prog{background:linear-gradient(180deg,rgba(240,168,48,.05),transparent)}
@@ -197,6 +204,8 @@ header .live.on{color:var(--green)}
       <summary><span class="ct">✦ @program — author a live verb</span><span class="chev">&rsaquo;</span></summary>
       <div class="cbody">
         <div class="hint">Deploy your own sandboxed verb onto an object pattern. It runs as you, capability-confined, in JavaScript <em>or</em> Python. This is REST/ACT: untrusted code, metered &amp; safe. Invoke it by typing its bare name.</div>
+        <div class="subhead">Start from an example</div>
+        <div class="exrow" id="examples"></div>
         <div class="row">
           <div><label>verb route</label><input id="pv" value="moo:wave" spellcheck="false"></div>
           <div style="flex:.6"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
@@ -257,7 +266,7 @@ header .live.on{color:var(--green)}
 // Authorization (ownership, role:wizard, exec=owner) is enforced by the host.
 // ============================================================================
 const API = location.origin;
-const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, roles:[], ids:[], poll:null, es:null };
+const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, roles:[], ids:[], poll:null, es:null, example:null };
 const $ = s => document.querySelector(s);
 const scroll = $('#scroll');
 const DIRS = {n:'north',s:'south',e:'east',w:'west',u:'up',d:'down',ne:'northeast',nw:'northwest',se:'southeast',sw:'southwest'};
@@ -714,18 +723,10 @@ async function selectIdentity(idObj){
   document.querySelectorAll('.id').forEach(el=>el.classList.toggle('on', el.dataset.sub===idObj.subject));
   scroll.innerHTML='';
   print('- connected as '+idObj.label+' ('+idObj.subject+(state.roles.length?', '+state.roles.join('/'):'')+') -','sys');
-  // Preload the flagship example into @program: an onLook hook on YOUR OWN object.
-  // It runs as you (registrant authority, ADR-0030) when another player looks at
-  // you — the "your code runs when I visit" reactive profile, made real.
-  $('#pv').value = 'moo/u/'+idObj.subject+':onLook';
-  $('#ps').value =
-    'function invoke(input){\n'
-    + '  // Fires when someone looks at you. Runs as YOU (not the viewer), so it\n'
-    + '  // may write your own object. The viewer is in input.subject.\n'
-    + '  var ev = {}; try { ev = JSON.parse(input); } catch (e) {}\n'
-    + "  sp('greeting', 'Last admired by ' + (ev.subject || 'a stranger') + '.');\n"
-    + '  return { ok: true };\n'
-    + '}';
+  // The @program panel seeds itself from the example library (renderExamples in
+  // boot picks `wave`); the onLook reactive profile is one of those examples now.
+  // Re-apply the active example so any {me} route resolves to THIS identity.
+  if(state.example) selectExample(state.example);
   await join();
   subscribePlayer();           // tail my own topic for private pages + onLook
   await doLook(null);
@@ -745,6 +746,156 @@ function renderIdentityChips(){
     d.onclick=()=>selectIdentity(i); el.appendChild(d);
   });
   $('#ids').innerHTML=''; $('#gateIds').innerHTML=''; mk($('#ids')); mk($('#gateIds'));
+}
+
+// ---- the example library: classic MOO verbs, one click into the form ----------
+// Each example ships in BOTH tiers: the `js` source uses the _lib.js helpers the
+// host prepends (sub/gp/sp/post/nameOf/ppath/myRoom/jarr/asObj); the `py` source
+// uses the raw bridges (obj.get/set/get_at, caller.subject(), compose) — reading
+// caller.subject() first (monty quirk) and str()-coercing on set. Broadcasting is
+// portable via compose('events:post', …); deployVerb already grants calls=events:post.
+// `{me}` in a route is the current player's object path. All are actions so they
+// run by typing their bare name.
+const EXAMPLES = [
+  { id:'wave', title:'wave', blurb:'A social emote — the most common first MOO verb. Waves to everyone in your room.', route:'moo:wave', kind:'action',
+    js:`function invoke(input){
+  // emote to your room (events:post fills in your name)
+  post(myRoom(sub()), 'emote', 'waves hello.');
+  return { lines: ['You wave.'] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    compose('events:post', '{"kind":"emote","text":"waves hello."}')
+    return {"lines": ["You wave."]}` },
+
+  { id:'kick', title:'kick', blurb:"Uncle Tak's canonical first verb. Deploy on things, then: kick <thing>.", route:'moo/thing:kick', kind:'action',
+    js:`function invoke(input){
+  // bound to a thing (try: kick notebook). gp reads THIS thing's data.
+  var nm = gp('name') || 'it';
+  post(myRoom(sub()), 'system', nameOf(ppath(sub())) + ' kicks ' + nm + '.');
+  return { lines: ['You kick ' + nm + '. It clatters across the room.'] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    nm = obj.get('name') or 'it'
+    name = obj.get_at('moo/u/' + who, 'name') or who
+    compose('events:post', '{"kind":"system","text":"' + name + ' kicks ' + nm + '."}')
+    return {"lines": ["You kick " + nm + ". It clatters across the room."]}` },
+
+  { id:'guestbook', title:'guestbook', blurb:'A readable object ($note). "guestbook <message>" signs it; bare "guestbook" reads it back.', route:'{me}:guestbook', kind:'action',
+    js:`function invoke(input){
+  var book = gp('guestbook') || '';
+  var msg = String(input || '').trim();
+  if (msg) { sp('guestbook', book + (sub() || 'someone') + ': ' + msg + '\\n'); return { lines: ['You sign the guestbook.'] }; }
+  var lines = book.split('\\n').filter(function(l){ return l; });
+  return { lines: lines.length ? lines : ['The guestbook is empty. Try: guestbook <message>'] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject() or 'someone'
+    book = obj.get('guestbook') or ''
+    msg = (input or '').strip()
+    if msg:
+        obj.set('guestbook', book + who + ': ' + msg + '\\n')
+        return {"lines": ["You sign the guestbook."]}
+    lines = []
+    for l in book.split('\\n'):
+        if l:
+            lines.append(l)
+    if not lines:
+        lines = ["The guestbook is empty. Try: guestbook <message>"]
+    return {"lines": lines}` },
+
+  { id:'tally', title:'tally', blurb:'A counter that lives on the object and announces its new total. Run it again and again.', route:'moo:tally', kind:'action',
+    js:`function invoke(input){
+  var n = parseInt(gp('count') || '0', 10) + 1;
+  sp('count', n);
+  post(myRoom(sub()), 'system', nameOf(ppath(sub())) + ' adds a tally (now ' + n + ').');
+  return { lines: ['Tallied ' + n + ' times.'] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    n = int(obj.get('count') or '0') + 1
+    obj.set('count', str(n))
+    name = obj.get_at('moo/u/' + who, 'name') or who
+    compose('events:post', '{"kind":"system","text":"' + name + ' adds a tally (now ' + str(n) + ')."}')
+    return {"lines": ["Tallied " + str(n) + " times."]}` },
+
+  { id:'parrot', title:'parrot', blurb:'The Living-Room cockatoo: repeats what you say to the room and remembers the last phrase.', route:'moo:parrot', kind:'action',
+    js:`function invoke(input){
+  var said = String(input || '').trim() || gp('lastHeard') || '...';
+  sp('lastHeard', said);
+  post(myRoom(sub()), 'system', 'Polly squawks: ' + said);
+  return { lines: ['Polly repeats: ' + said] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    said = (input or '').strip() or obj.get('lastHeard') or '...'
+    obj.set('lastHeard', said)
+    compose('events:post', '{"kind":"system","text":"Polly squawks: ' + said + '"}')
+    return {"lines": ["Polly repeats: " + said]}` },
+
+  { id:'mood', title:'mood', blurb:"A pet's state machine (Yib's pet rock): cycles through moods deterministically each call.", route:'moo:mood', kind:'action',
+    js:`function invoke(input){
+  var moods = ['content', 'curious', 'grumpy', 'sleepy'];
+  var i = (parseInt(gp('moodIdx') || '0', 10) + 1) % moods.length;
+  sp('moodIdx', i);
+  post(myRoom(sub()), 'emote', 'looks ' + moods[i] + '.');
+  return { lines: ['You feel ' + moods[i] + '.'] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    moods = ['content', 'curious', 'grumpy', 'sleepy']
+    i = (int(obj.get('moodIdx') or '0') + 1) % len(moods)
+    obj.set('moodIdx', str(i))
+    compose('events:post', '{"kind":"emote","text":"looks ' + moods[i] + '."}')
+    return {"lines": ["You feel " + moods[i] + "."]}` },
+
+  { id:'whoami', title:'whoami', blurb:'A "business card": prints your caller identity — subject, roles, and anonymous flag.', route:'moo:whoami', kind:'action',
+    js:`function invoke(input){
+  var roles = caller.roles();
+  return { lines: [
+    'subject: ' + (sub() || '(anonymous)'),
+    'roles: ' + (roles.length ? roles.join(', ') : '(none)'),
+    'anonymous: ' + caller.isAnonymous()
+  ] };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    roles = caller.roles()
+    return {"lines": [
+        "subject: " + (who or "(anonymous)"),
+        "roles: " + (", ".join(roles) if roles else "(none)"),
+        "anonymous: " + str(caller.is_anonymous())
+    ]}` },
+
+  { id:'onLook', title:'onLook', blurb:'A reactive profile (ADR-0030): runs as YOU when another player looks at you, leaving a greeting.', route:'{me}:onLook', kind:'action',
+    js:`function invoke(input){
+  // Fires when someone looks at you. Runs as YOU (registrant authority), so it
+  // may write your OWN object — leave a greeting that counts your admirers.
+  var n = parseInt(gp('looks') || '0', 10) + 1;
+  sp('looks', n);
+  sp('greeting', 'Admired ' + n + (n === 1 ? ' time.' : ' times.'));
+  return { ok: true };
+}`,
+    py:`def invoke(input):
+    who = caller.subject()
+    n = int(obj.get('looks') or '0') + 1
+    obj.set('looks', str(n))
+    obj.set('greeting', 'Admired ' + str(n) + ' times.')
+    return {"ok": True}` },
+];
+function selectExample(id){
+  const ex = EXAMPLES.find(e=>e.id===id); if(!ex) return;
+  state.example = id;
+  $('#pv').value = ex.route.replace('{me}', mestr());
+  $('#pk').value = ex.kind;
+  $('#ps').value = ($('#pl').value === 'text/x-python') ? ex.py : ex.js;   // setting .value does NOT fire 'input'
+  document.querySelectorAll('.ex').forEach(c=>c.classList.toggle('on', c.dataset.ex===id));
+}
+function renderExamples(){
+  const el=$('#examples'); if(!el) return;
+  el.innerHTML = EXAMPLES.map(e=>'<span class="ex" data-ex="'+e.id+'" title="'+esc(e.blurb)+'">'+esc(e.title)+'</span>').join('');
+  el.querySelectorAll('.ex').forEach(c=>c.onclick=()=>selectExample(c.dataset.ex));
 }
 
 async function deployVerb(){
@@ -847,6 +998,8 @@ function wireCollapsibles(){
 
 async function boot(){
   wireCollapsibles();
+  renderExamples();
+  selectExample('wave');   // a sensible default in the editor before you connect
   try{ const r=await fetch(API+'/moo-tokens.json'); if(r.ok){ const j=await r.json(); state.ids=j.identities||[]; } }catch(e){}
   if(!state.ids.length){
     $('#gate').innerHTML='<div class="box"><div class="mark">REST/ACT MOO</div><p>No demo identities found. Run <code>moo-demo/scripts/seed.sh</code> to mint tokens, then reload.</p></div>';
@@ -859,6 +1012,10 @@ $('#cmd').addEventListener('keydown', e=>{
     command(v); }
 });
 $('#deploy').addEventListener('click', deployVerb);
+// Switching language rewrites the editor to the SAME example in the other tier;
+// once you hand-edit the source you "own" it, so a later toggle won't clobber it.
+$('#pl').addEventListener('change', ()=>{ if(state.example) selectExample(state.example); });
+$('#ps').addEventListener('input', ()=>{ if(state.example){ state.example=null; document.querySelectorAll('.ex.on').forEach(c=>c.classList.remove('on')); } });
 boot();
 </script>
 </body>

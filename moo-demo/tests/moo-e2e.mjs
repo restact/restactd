@@ -117,6 +117,23 @@ const type = async (page, text) => {
     (await ari.page.evaluate(() => document.querySelector('#sandout').textContent)).includes('CONTAINED')
       ? ok('sandbox: an infinite-loop upload is metered + contained') : bad('sandbox attack not contained');
 
+    // Example library: click a premade example → form fills; toggle language →
+    // the source swaps to that tier; toggle back, deploy, and run it by name.
+    await ari.page.locator('#examples .ex', { hasText: 'guestbook' }).click();
+    await ari.page.waitForTimeout(150);
+    /function invoke/.test(await ari.page.inputValue('#ps')) ? ok('clicking an example chip fills the editor (JS)') : bad('example chip did not fill the form');
+    await ari.page.selectOption('#pl', 'text/x-python');
+    await ari.page.waitForTimeout(150);
+    /def invoke/.test(await ari.page.inputValue('#ps')) ? ok('switching language rewrites the example to Python') : bad('language switch did not swap the source');
+    await ari.page.selectOption('#pl', 'text/javascript');
+    await ari.page.waitForTimeout(150);
+    await ari.page.click('#deploy');
+    await ari.page.waitForTimeout(800);
+    (await ari.page.evaluate(() => document.querySelector('#progout').textContent)).includes('deployed') ? ok('deployed the example verb') : bad('example deploy failed');
+    await type(ari.page, 'guestbook hello from ari');
+    await type(ari.page, 'guestbook');
+    (await transcript(ari.page)).includes('hello from ari') ? ok('ran the example by name (guestbook signed + read back)') : bad('example verb did not run by name');
+
     // Verbs are objects (B2): @show reads a verb's code/policy/meta.
     await type(ari.page, '@show events:post');
     (await transcript(ari.page)).includes('policy:') ? ok('@show prints a verb\'s meta + policy') : bad('@show did not render verb properties');
