@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// moo-e2e.mjs — multi-user browser end-to-end test for the REST/ACT MOO SPA.
+// Drives TWO independent browser contexts (Ari and Bex) against a running host
+// and asserts that one player's actions appear in the other's live transcript —
+// the real multiplayer path (identity switch -> join -> command -> events poll).
+//
+// Requires Playwright:  npm i -D playwright && npx playwright install chromium
+// Assumes the host is already seeded + serving (moo-demo/scripts/run.sh).
+//
+// Usage:  node moo-demo/tests/moo-e2e.mjs            (headless)
+//         MOO_URL=http://127.0.0.1:8080/moo node moo-demo/tests/moo-e2e.mjs
+import { chromium } from 'playwright';
+
+const URL = process.env.MOO_URL || 'http://127.0.0.1:8080/moo';
+let failures = 0;
+const ok = (m) => console.log('  \x1b[32mPASS\x1b[0m ' + m);
+const bad = (m) => { failures++; console.log('  \x1b[31mFAIL\x1b[0m ' + m); };
+
+async function enter(browser, label) {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.goto(URL);
+  await page.waitForSelector('#gateIds .id');
+  // pick the identity whose label matches
+  await page.locator('#gateIds .id', { hasText: label }).first().click();
+  await page.waitForSelector('#gate', { state: 'hidden' });
+  await page.waitForFunction(() => /The /.test(document.querySelector('#scroll')?.textContent || ''));
+  return { ctx, page };
+}
+const transcript = (page) => page.evaluate(() => document.querySelector('#scroll').textContent);
+const type = async (page, text) => {
+  await page.fill('#cmd', text);
+  await page.press('#cmd', 'Enter');
+  await page.waitForTimeout(400);
+};
+
+(async () => {
+  console.log('==> launching two browser contexts against ' + URL);
+  const browser = await chromium.launch();
+  try {
+    const ari = await enter(browser, 'Player 1');   // names himself Ari at seed
+    const bex = await enter(browser, 'Player 2');   // Bex
+
+    // Both should be in the same starting room (Living Room).
+    (await transcript(ari.page)).includes('Living Room') ? ok('Ari sees the Living Room') : bad('Ari room');
+    (await transcript(bex.page)).includes('Living Room') ? ok('Bex sees the Living Room') : bad('Bex room');
+
+    // Ari says something; Bex's transcript should pick it up via the events poll.
+    await type(ari.page, 'say knock knock');
+    (await transcript(ari.page)).includes('You say, "knock knock"') ? ok('Ari sees her own line') : bad('Ari echo');
+    await bex.page.waitForTimeout(1800);            // > poll interval
+    (await transcript(bex.page)).includes('knock knock') ? ok('Bex receives Ari\'s say (multiplayer!)') : bad('Bex did not receive the say');
+
+    // Bex live-authors a verb via @program, then runs it by name (direct-invoke fallback).
+    await bex.page.fill('#pv', 'world:cheer');
+    await bex.page.fill('#ps', 'function invoke(i){ var me=actorId(),st=S(); var r=roomOf(me,st),n=playerName(me,st); emit(r,"emote",n+" cheers!",me,n); return out([n+", you cheer!"]); }');
+    await bex.page.click('#deploy');
+    await bex.page.waitForTimeout(700);
+    (await bex.page.evaluate(() => document.querySelector('#progout').textContent)).includes('deployed') ? ok('Bex deployed world:cheer') : bad('deploy failed');
+    await type(bex.page, 'cheer');
+    (await transcript(bex.page)).includes('you cheer!') ? ok('Bex ran her live-authored verb by name') : bad('authored verb did not run');
+    await ari.page.waitForTimeout(1800);
+    (await transcript(ari.page)).includes('cheers!') ? ok('Ari sees Bex\'s authored-verb emote') : bad('authored emote not broadcast');
+
+    await ari.ctx.close(); await bex.ctx.close();
+  } finally {
+    await browser.close();
+  }
+  console.log(failures ? `\n\x1b[31m${failures} failed\x1b[0m` : '\n\x1b[32mall e2e checks passed\x1b[0m');
+  process.exit(failures ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(2); });

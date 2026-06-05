@@ -276,6 +276,14 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
         .route("/reference.js", get(|| site_asset("reference.js", "application/javascript; charset=utf-8")))
+        // The MOO demo SPA (moo-demo/): a programmable world over REST/ACT. Served
+        // same-origin so the client's verb invocations need no CORS. Point
+        // RESTACT_SITE_DIR at moo-demo/web (moo-demo/scripts/run.sh does this);
+        // moo-lib.js + moo-tokens.json are written by moo-demo/scripts/seed.sh.
+        .route("/moo", get(|| site_asset("moo.html", "text/html; charset=utf-8")))
+        .route("/moo.html", get(|| site_asset("moo.html", "text/html; charset=utf-8")))
+        .route("/moo-lib.js", get(|| site_asset("moo-lib.js", "text/javascript; charset=utf-8")))
+        .route("/moo-tokens.json", get(|| site_asset("moo-tokens.json", "application/json; charset=utf-8")))
         // The example verb sources, served so the playground editor's "load
         // example" can fetch them — the same files the host bootstraps as the JS
         // example verbs (ADR-0024).

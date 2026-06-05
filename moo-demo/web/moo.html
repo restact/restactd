@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>REST/ACT MOO — a programmable world over HTTP</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#100d0a; --bg2:#16120d; --panel:#1c1711; --line:#332a20;
+  --ink:#e9dcc6; --dim:#9a8b73; --faint:#6b5e4c;
+  --amber:#f0a830; --amber-soft:#d99a3c; --green:#7fb069; --rose:#d97a6c;
+  --cyan:#6fb4ad; --violet:#b08cc9;
+  --mono:'JetBrains Mono',ui-monospace,Menlo,monospace;
+  --serif:'Fraunces',Georgia,serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--bg); color:var(--ink); font-family:var(--mono);
+  font-size:14px; line-height:1.55; overflow:hidden;
+  background-image:
+    radial-gradient( ellipse 80% 50% at 50% -10%, rgba(240,168,48,.06), transparent 60%),
+    repeating-linear-gradient(0deg, rgba(255,255,255,.012) 0 1px, transparent 1px 3px);
+}
+/* film grain */
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opacity:.035;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");}
+
+.app{display:grid;grid-template-columns:1fr 360px;grid-template-rows:auto 1fr;height:100vh;gap:0}
+header{grid-column:1/3;display:flex;align-items:baseline;gap:18px;padding:14px 22px;
+  border-bottom:1px solid var(--line);background:linear-gradient(180deg,var(--bg2),transparent)}
+header .mark{font-family:var(--serif);font-weight:600;font-size:22px;letter-spacing:.5px}
+header .mark em{font-style:italic;color:var(--amber)}
+header .tag{color:var(--faint);font-size:11.5px;letter-spacing:.14em;text-transform:uppercase}
+header .spacer{flex:1}
+header .who-here{color:var(--dim);font-size:12px}
+header .who-here b{color:var(--green);font-weight:500}
+
+/* ---- terminal ---- */
+.term{position:relative;display:flex;flex-direction:column;min-width:0;background:
+  radial-gradient(ellipse 120% 80% at 50% 120%, rgba(240,168,48,.04), transparent 55%)}
+#scroll{flex:1;overflow-y:auto;padding:22px 26px 8px;scroll-behavior:smooth}
+#scroll::-webkit-scrollbar{width:10px}
+#scroll::-webkit-scrollbar-thumb{background:var(--line);border-radius:10px}
+.line{white-space:pre-wrap;word-break:break-word;margin:0 0 2px;animation:rise .26s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.room-name{font-family:var(--serif);font-size:20px;font-weight:600;color:var(--amber);
+  margin:14px 0 2px;letter-spacing:.3px}
+.prose{font-family:var(--serif);font-size:15.5px;color:#dccdb4;font-style:italic;margin:0 0 6px;max-width:62ch}
+.evt{color:var(--ink)}
+.evt.say{color:var(--cyan)} .evt.emote{color:var(--violet)} .evt.page{color:var(--rose)}
+.evt.move{color:var(--faint)} .evt.world{color:var(--green)}
+.echo{color:var(--amber-soft)} .sys{color:var(--faint);font-size:12.5px}
+.err{color:var(--rose)}
+.meta{color:var(--faint)}
+.exits b,.contents b{color:var(--amber-soft);font-weight:500}
+
+.inputbar{display:flex;align-items:center;gap:10px;padding:12px 26px 20px;border-top:1px solid var(--line);
+  background:linear-gradient(0deg,var(--bg2),transparent)}
+.prompt{color:var(--amber);font-weight:700;user-select:none}
+#cmd{flex:1;background:transparent;border:none;color:var(--ink);font-family:var(--mono);
+  font-size:14.5px;outline:none;caret-color:var(--amber)}
+#cmd::placeholder{color:var(--faint)}
+.blink{width:9px;height:17px;background:var(--amber);animation:bl 1.1s steps(1) infinite;opacity:.0}
+@keyframes bl{50%{opacity:.8}}
+
+/* ---- sidebar ---- */
+.side{border-left:1px solid var(--line);background:var(--bg2);overflow-y:auto;display:flex;flex-direction:column}
+.side::-webkit-scrollbar{width:8px}.side::-webkit-scrollbar-thumb{background:var(--line)}
+.card{border-bottom:1px solid var(--line);padding:16px 18px}
+.card h3{margin:0 0 10px;font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);font-weight:700}
+.ids{display:flex;gap:8px;flex-wrap:wrap}
+.id{flex:1;min-width:96px;cursor:pointer;border:1px solid var(--line);background:var(--panel);
+  border-radius:8px;padding:9px 10px;transition:.16s;display:flex;flex-direction:column;gap:2px}
+.id:hover{border-color:var(--amber-soft);transform:translateY(-1px)}
+.id.on{border-color:var(--amber);background:linear-gradient(180deg,rgba(240,168,48,.14),transparent);box-shadow:0 0 0 1px rgba(240,168,48,.25)}
+.id .nm{font-weight:600;color:var(--ink);font-size:13px}
+.id .sub{font-size:10.5px;color:var(--faint)}
+.id .dot{width:6px;height:6px;border-radius:50%;background:var(--faint);display:inline-block;margin-right:5px}
+.id.on .dot{background:var(--green);box-shadow:0 0 6px var(--green)}
+
+.kv{font-size:13px}
+.roomhead{font-family:var(--serif);font-size:17px;color:var(--amber);font-weight:600;margin-bottom:4px}
+.roomdesc{font-family:var(--serif);font-style:italic;color:var(--dim);font-size:13.5px;line-height:1.4;margin-bottom:8px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.chip{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel);
+  color:var(--dim);cursor:pointer;transition:.14s}
+.chip:hover{border-color:var(--amber-soft);color:var(--ink)}
+.chip.exit{color:var(--amber-soft);border-color:#3a2f1f}
+.chip.player{color:var(--green)}
+.empty{color:var(--faint);font-size:12px;font-style:italic}
+.subhead{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:10px 0 5px}
+
+/* @program panel — the headline */
+.prog{background:linear-gradient(180deg,rgba(240,168,48,.05),transparent)}
+.prog h3{color:var(--amber)}
+.prog .hint{font-size:11.5px;color:var(--faint);margin:-4px 0 10px;line-height:1.4}
+.prog label{display:block;font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:8px 0 3px}
+.prog input,.prog select,.prog textarea{width:100%;background:#0d0a07;border:1px solid var(--line);
+  color:var(--ink);font-family:var(--mono);font-size:12.5px;border-radius:6px;padding:7px 9px;outline:none}
+.prog input:focus,.prog textarea:focus,.prog select:focus{border-color:var(--amber-soft)}
+.prog textarea{resize:vertical;min-height:120px;line-height:1.5;tab-size:2}
+.prog .row{display:flex;gap:8px}.prog .row>*{flex:1}
+.btn{margin-top:10px;width:100%;cursor:pointer;border:1px solid var(--amber);border-radius:7px;
+  background:linear-gradient(180deg,rgba(240,168,48,.2),rgba(240,168,48,.06));color:var(--amber);
+  font-family:var(--mono);font-weight:700;font-size:12.5px;letter-spacing:.05em;padding:9px;transition:.15s}
+.btn:hover{background:var(--amber);color:#1a1206}
+.progout{margin-top:9px;font-size:11.5px;white-space:pre-wrap;color:var(--dim)}
+.progout.ok{color:var(--green)} .progout.bad{color:var(--rose)}
+.gate{position:fixed;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;
+  background:rgba(8,6,4,.86);backdrop-filter:blur(3px)}
+.gate .box{text-align:center;max-width:420px;padding:28px}
+.gate .mark{font-family:var(--serif);font-size:30px;font-weight:600}
+.gate .mark em{font-style:italic;color:var(--amber)}
+.gate p{color:var(--dim);font-size:13px;margin:10px 0 20px}
+.gate .ids{justify-content:center}
+.foot{padding:12px 18px;color:var(--faint);font-size:11px;line-height:1.5}
+.foot code{color:var(--amber-soft)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <span class="mark">REST<em>/</em>ACT <span style="color:var(--ink)">MOO</span></span>
+    <span class="tag">a programmable world over HTTP</span>
+    <span class="spacer"></span>
+    <span class="who-here" id="whoHere"></span>
+  </header>
+
+  <main class="term">
+    <div id="scroll"></div>
+    <div class="inputbar">
+      <span class="prompt">&rsaquo;</span>
+      <input id="cmd" autocomplete="off" spellcheck="false" placeholder="look · go north · say hi · create a lantern · dig east to The Vault · @program">
+      <span class="blink"></span>
+    </div>
+  </main>
+
+  <aside class="side">
+    <div class="card">
+      <h3>Identity</h3>
+      <div class="ids" id="ids"></div>
+    </div>
+    <div class="card">
+      <h3>Here</h3>
+      <div id="here"><div class="empty">Connecting…</div></div>
+    </div>
+    <div class="card">
+      <h3>Inventory</h3>
+      <div id="inv"><div class="empty">—</div></div>
+    </div>
+    <div class="card prog">
+      <h3>✦ @program — author a live verb</h3>
+      <div class="hint">Upload your own sandboxed JavaScript verb to the world. It runs as you, capability-confined. This is REST/ACT: untrusted code, metered &amp; safe.</div>
+      <div class="row">
+        <div><label>verb name</label><input id="pv" value="world:wave" spellcheck="false"></div>
+        <div style="flex:.7"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
+      </div>
+      <label>source — define <code>function invoke(input)</code></label>
+      <textarea id="ps" spellcheck="false">function invoke(input){
+  var me = actorId(), st = S();
+  var room = roomOf(me, st), name = playerName(me, st);
+  emit(room, "emote", name + " waves hello.", me, name);
+  return out([name + ", you wave."]);
+}</textarea>
+      <button class="btn" id="deploy">▲ Deploy verb</button>
+      <div class="progout" id="progout"></div>
+    </div>
+    <div class="foot">
+      Verbs are JavaScript bound to one <code>world</code> object. Commands parse &amp;
+      <code>compose()</code> to sub-verbs by name; identity flows from your bearer token via
+      <code>caller.subject()</code>. Polls <code>GET /v1/world:events</code>.
+    </div>
+  </aside>
+</div>
+
+<div class="gate" id="gate">
+  <div class="box">
+    <div class="mark">REST<em>/</em>ACT MOO</div>
+    <p>Pick a character to enter the world. Each is a real bearer identity (a minted HS256 token); open a second browser as another character to play together.</p>
+    <div class="ids" id="gateIds"></div>
+  </div>
+</div>
+
+<script>
+const API = location.origin;
+const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, ids:[], poll:null, present:[] };
+
+const $ = s => document.querySelector(s);
+const scroll = $('#scroll');
+
+function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+// strip the simple ANSI bold our verbs emit (we re-style structurally instead)
+function clean(s){ return String(s).replace(/\[[0-9;]*m/g,''); }
+
+function print(text, cls){ const d=document.createElement('div'); d.className='line '+(cls||''); d.textContent=clean(text); scroll.appendChild(d); scroll.scrollTop=scroll.scrollHeight; return d; }
+function printHTML(html, cls){ const d=document.createElement('div'); d.className='line '+(cls||''); d.innerHTML=html; scroll.appendChild(d); scroll.scrollTop=scroll.scrollHeight; return d; }
+
+// Render the array of lines returned by a verb: first bold line = room name,
+// italic following line = prose; "Exits:" / "You see" get light styling.
+function renderLines(lines){
+  (lines||[]).forEach((raw,i)=>{
+    const wasBold = /\[1m/.test(raw);
+    const t = clean(raw);
+    if(wasBold && i===0) printHTML(esc(t),'room-name');
+    else if(t.startsWith('Exits:')) printHTML(esc(t),'exits');
+    else if(t.startsWith('You see')||t.endsWith('here.')) printHTML(esc(t),'contents');
+    else if(i===1 && lines.length>2 && !t.startsWith('You')) print(t,'prose');
+    else print(t, t.startsWith('You ')||t.startsWith('Welcome')?'echo':'evt');
+  });
+}
+
+async function api(method, path, {body, ctype, raw}={}){
+  const h = {};
+  if(state.token) h['Authorization'] = 'Bearer '+state.token;
+  if(ctype) h['Content-Type'] = ctype;
+  const r = await fetch(API+path, {method, headers:h, body});
+  const txt = await r.text();
+  if(raw) return {ok:r.ok, status:r.status, txt};
+  let j=null; try{ j=JSON.parse(txt); }catch(e){}
+  return {ok:r.ok, status:r.status, json:j, txt};
+}
+
+async function command(line){
+  print('› '+line, 'echo meta');
+  const r = await api('POST','/v1/world:command',{body:line, ctype:'text/plain'});
+  if(r.json && r.json.lines){
+    if(r.json.error==='not-joined'){ await join(); return command(line); }
+    // The parser only composes to the fixed core verbs. If it doesn't recognize
+    // the word, try invoking world:<word> DIRECTLY — that's how a player runs a
+    // verb they live-authored in the @program panel (it can't be in the fixed
+    // compose allowlist, but direct invocation runs it under the same sandbox).
+    const dunno = r.json.lines.length===1 && /^I don't understand/.test(r.json.lines[0]);
+    if(dunno && await tryAuthored(line)) { refreshSide(); return; }
+    renderLines(r.json.lines);
+    if(r.json.room && String(r.json.room)!==String(state.room)) enterRoom(String(r.json.room));
+  } else if(r.json && r.json.detail){ print(r.json.detail.split('\n')[0],'err'); }
+  else print('(no response: '+r.status+')','err');
+  refreshSide();
+}
+
+// Direct-invoke a live-authored verb world:<verb>; rest-of-line is the body.
+async function tryAuthored(line){
+  const sp = line.trim().split(/\s+/);
+  const verb = sp.shift().replace(/^world:/,''), rest = sp.join(' ');
+  const r = await api('POST','/v1/world:'+encodeURIComponent(verb),{body:rest, ctype:'text/plain'});
+  if(r.status===404 || (r.json && r.json.restact_code==='not-found')) return false;
+  if(r.json && r.json.lines){ print('✦ '+verb+' (your verb):','sys'); renderLines(r.json.lines); return true; }
+  if(r.json && r.json.detail){ print('✦ '+verb+': '+r.json.detail.split('\n')[0],'err'); return true; }
+  if(r.txt){ print('✦ '+verb+' → '+r.txt.slice(0,200),'evt world'); return true; }
+  return false;
+}
+
+function enterRoom(room){ state.room=room; state.seq=0; primeSeq(room); }
+async function primeSeq(room){ // skip backlog so we only see NEW events
+  const r = await api('GET','/v1/world:events?input='+encodeURIComponent(room+':0'));
+  if(r.json) state.seq = r.json.n||0;
+}
+
+async function poll(){
+  if(!state.room) return;
+  const r = await api('GET','/v1/world:events?input='+encodeURIComponent(state.room+':'+state.seq));
+  if(r.json && r.json.events){
+    for(const e of r.json.events){
+      if(e.i<=state.seq) continue;
+      if(e.type==='page'){ if(String(e.actor)===String(state.me)) print('» '+e.text,'evt page'); continue; }
+      if(String(e.actor)===String(state.me)) continue; // already echoed first-person
+      const cls = e.type==='say'?'say':e.type==='emote'?'emote':
+        (e.type==='arrive'||e.type==='leave')?'move':'world';
+      print((cls==='move'?'· ':'')+e.text, 'evt '+cls);
+    }
+    state.seq = r.json.n || state.seq;
+  }
+}
+
+async function refreshSide(){
+  if(!state.token) return;
+  // room snapshot via look (read-only fn)
+  const look = await api('GET','/v1/world:look');
+  const here=$('#here');
+  if(look.json && look.json.lines){
+    const L=look.json.lines.map(clean);
+    let html='';
+    html += '<div class="roomhead">'+esc(L[0]||'Somewhere')+'</div>';
+    const desc = L[1] && !L[1].startsWith('You see') && !L[1].startsWith('Exits') && !L[1].endsWith('here.')?L[1]:'';
+    if(desc) html+='<div class="roomdesc">'+esc(desc)+'</div>';
+    const exitsLine=L.find(x=>x.startsWith('Exits:'));
+    const present=[];
+    let chips='';
+    L.forEach(x=>{
+      if(x.startsWith('You see')){ const items=x.replace('You see','').replace(/here\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
+        items.forEach(it=> chips+='<span class="chip" data-cmd="examine '+esc(it)+'">'+esc(it)+'</span>'); }
+      if(x.endsWith('here.') && !x.startsWith('You see')){ const ppl=x.replace(/ (is|are) here\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
+        ppl.forEach(p=>{present.push(p); chips+='<span class="chip player" data-cmd="examine '+esc(p)+'">'+esc(p)+'</span>';}); }
+    });
+    if(chips) html+='<div class="subhead">Contents</div><div class="chips">'+chips+'</div>';
+    if(exitsLine){ const ex=exitsLine.replace('Exits:','').replace(/\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
+      html+='<div class="subhead">Exits</div><div class="chips">'+ex.map(e=>'<span class="chip exit" data-cmd="go '+esc(e)+'">'+esc(e)+' →</span>').join('')+'</div>'; }
+    here.innerHTML=html;
+    bindChips(here);
+    state.present = present;
+  }
+  // inventory
+  const inv = await api('GET','/v1/world:inventory');
+  const ie=$('#inv');
+  if(inv.json && inv.json.lines){
+    const items=inv.json.lines.filter(l=>l.startsWith('  ')).map(l=>clean(l).trim());
+    ie.innerHTML = items.length? '<div class="chips">'+items.map(i=>'<span class="chip" data-cmd="drop '+esc(i)+'">'+esc(i)+'</span>').join('')+'</div>'
+      : '<div class="empty">empty-handed</div>';
+    bindChips(ie);
+  }
+  // who -> header
+  const who = await api('GET','/v1/world:who');
+  if(who.json && who.json.who){
+    const online=who.json.who.filter(w=>w.online).map(w=>w.name);
+    $('#whoHere').innerHTML = online.length? 'online: '+online.map(n=>'<b>'+esc(n)+'</b>').join(', ') : '';
+  }
+}
+
+function bindChips(root){ root.querySelectorAll('[data-cmd]').forEach(c=>c.onclick=()=>command(c.dataset.cmd)); }
+
+async function join(){
+  const r = await api('POST','/v1/world:join',{body:JSON.stringify({}), ctype:'application/json'});
+  if(r.json){ state.me=String(r.json.me); enterRoom(String(r.json.room)); return r.json; }
+}
+
+async function selectIdentity(idObj){
+  state.token=idObj.token; state.sub=idObj.subject; state.name=idObj.label;
+  $('#gate').style.display='none';
+  document.querySelectorAll('.id').forEach(el=>el.classList.toggle('on', el.dataset.sub===idObj.subject));
+  scroll.innerHTML='';
+  print('— connected as '+idObj.label+' ('+idObj.subject+') —','sys');
+  const j = await join();
+  if(j && j.lines) renderLines(j.lines);
+  refreshSide();
+  if(state.poll) clearInterval(state.poll);
+  state.poll=setInterval(()=>{ poll(); },1300);
+  setInterval(()=>refreshSide(), 4000);
+  $('#cmd').focus();
+}
+
+function renderIdentityChips(){
+  const mk = el => state.ids.map(i=>{
+    const d=document.createElement('div'); d.className='id'; d.dataset.sub=i.subject;
+    d.innerHTML='<span class="nm"><span class="dot"></span>'+esc(i.label)+'</span><span class="sub">'+esc(i.subject)+'</span>';
+    d.onclick=()=>selectIdentity(i); el.appendChild(d);
+  });
+  $('#ids').innerHTML=''; $('#gateIds').innerHTML=''; mk($('#ids')); mk($('#gateIds'));
+}
+
+async function deployVerb(){
+  const v=$('#pv').value.trim(), kind=$('#pk').value, src=$('#ps').value;
+  const out=$('#progout'); out.className='progout'; out.textContent='deploying '+v+' …';
+  // prepend the shared library so helpers (S, emit, actorId…) are in scope
+  let lib=''; try{ const r=await fetch(API+'/moo-lib.js'); if(r.ok) lib=await r.text(); }catch(e){}
+  const body=lib+'\n'+src;
+  const q='verb='+encodeURIComponent(v)+'&kind='+kind+'&lang=text/javascript';
+  const r=await api('POST','/v1/modules?'+q,{body, ctype:'text/javascript', raw:true});
+  if(r.ok){ out.className='progout ok'; out.textContent='✓ deployed '+v+' ('+r.status+'). Invoke it: POST /v1/'+v+(kind==='function'?' (or GET)':'');
+    print('✦ you authored a new verb: '+v,'evt world'); }
+  else { out.className='progout bad'; let msg=r.txt; try{msg=JSON.parse(r.txt).detail||msg;}catch(e){} out.textContent='✗ '+r.status+': '+String(msg).split('\n')[0]; }
+}
+
+async function boot(){
+  try{
+    const r=await fetch(API+'/moo-tokens.json');
+    if(r.ok){ const j=await r.json(); state.ids=j.identities||[]; }
+  }catch(e){}
+  if(!state.ids.length){
+    $('#gate').innerHTML='<div class="box"><div class="mark">REST/ACT MOO</div><p>No demo identities found. Run <code>moo-demo/scripts/seed.sh</code> to mint tokens, then reload.</p></div>';
+  } else renderIdentityChips();
+}
+
+$('#cmd').addEventListener('keydown', e=>{
+  if(e.key==='Enter'){ const v=e.target.value.trim(); if(!v) return; e.target.value='';
+    if(v==='@program'||v==='program'){ $('#ps').focus(); print('› (use the @program panel on the right →)','sys'); return; }
+    command(v); }
+});
+$('#deploy').addEventListener('click', deployVerb);
+boot();
+</script>
+</body>
+</html>

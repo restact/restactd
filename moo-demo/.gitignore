@@ -1,0 +1,2 @@
+# Downloaded core database (provenance recorded in core/README.md; fetch with scripts/fetch-core.sh)
+core/*.db
