@@ -631,7 +631,16 @@ impl rest_act::plugin::object::Host for HostState {
                 } else {
                     path
                 };
-                self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned()
+                // Property-value inheritance (ADR-0031): fall back to the resolved
+                // declaration's default when the target has no stored value — so a
+                // default declared on a prototype is read on every descendant via
+                // get-at, just as for the bound `get`.
+                self.ctx
+                    .store
+                    .get_attrs(&key)
+                    .ok()
+                    .and_then(|m| m.get(&name).cloned())
+                    .or_else(|| p.default.clone())
             }
             // Undeclared → instance-scoped, public-read (same default as `get`).
             None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),

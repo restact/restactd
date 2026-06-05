@@ -33,6 +33,14 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// The value of property `name` honoring its scope and read ACL, or `None` if
 /// absent or read-denied. Undeclared properties default to instance-scoped,
 /// public-read (backward compatible). Reserved (`$`-prefixed) names read as None.
+///
+/// PROPERTY-VALUE INHERITANCE (ADR-0031, feature `property-defaults`): when a
+/// DECLARED property has no stored value on this object, fall back to the
+/// declaration's `default`. Because the declaration is resolved up the ancestry,
+/// a default set on a prototype is inherited by every descendant until one stores
+/// its own value — the MOO "$thing has a default, a specific thing overrides it"
+/// idea. The fallback applies only to declared properties (an undeclared property
+/// has no declaration to carry a default).
 pub(crate) fn prop_read(
     props: &HashMap<String, PropertyDef>,
     principal: &Principal,
@@ -50,7 +58,7 @@ pub(crate) fn prop_read(
                 return None;
             }
             let map = if p.scope == PropScope::Shared { shared } else { instance };
-            map.get(name).cloned()
+            map.get(name).cloned().or_else(|| p.default.clone())
         }
         None => instance.get(name).cloned(),
     }
@@ -146,6 +154,37 @@ mod tests {
         let op = pmap(pdef("doc", PropScope::Instance, false, Subject::Owner, Subject::Owner));
         assert_eq!(prop_read(&op, &alice, "alice", &instance, &shared, "doc").as_deref(), Some("hi"));
         assert_eq!(prop_read(&op, &anon, "alice", &instance, &shared, "doc"), None);
+    }
+
+    #[test]
+    fn prop_read_falls_back_to_declared_default() {
+        // ADR-0031: a declared property with no stored value reads its default;
+        // a stored value (an override) shadows it; an undeclared property has none.
+        let instance: BTreeMap<String, String> = BTreeMap::new();
+        let shared: BTreeMap<String, String> = BTreeMap::new();
+        let anon = Principal::anonymous();
+        let mut withdef = pdef("aura", PropScope::Instance, false, Subject::Public, Subject::Public);
+        withdef.default = Some("an unremarkable aura".to_string());
+        let p = pmap(withdef);
+        // absent value -> the inherited default
+        assert_eq!(
+            prop_read(&p, &anon, "anonymous", &instance, &shared, "aura").as_deref(),
+            Some("an unremarkable aura")
+        );
+        // a stored value overrides the default
+        let mut over = instance.clone();
+        over.insert("aura".to_string(), "a rosy glow".to_string());
+        assert_eq!(
+            prop_read(&p, &anon, "anonymous", &over, &shared, "aura").as_deref(),
+            Some("a rosy glow")
+        );
+        // read-denied still returns None, never the default
+        let mut secret = pdef("aura", PropScope::Instance, false, Subject::Owner, Subject::Owner);
+        secret.default = Some("hidden".to_string());
+        assert_eq!(prop_read(&pmap(secret), &anon, "alice", &instance, &shared, "aura"), None);
+        // undeclared property: no declaration, so no default
+        let empty: HashMap<String, PropertyDef> = HashMap::new();
+        assert_eq!(prop_read(&empty, &anon, "anonymous", &instance, &shared, "aura"), None);
     }
 
     #[test]

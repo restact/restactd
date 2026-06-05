@@ -5,13 +5,16 @@ every MOO object is a real REST/ACT object (a noun), every action is a real verb
 mutation is a genuine `GET`/`PUT`/`POST` against the object it concerns — with authorization enforced
 by the host, not the game code.
 
-## Objects are nouns; verbs bind to object patterns
+## Objects are nouns; verbs are inherited down a prototype hierarchy
 
-Each MOO object is a REST/ACT object addressed under `moo/`:
+Each MOO object is a REST/ACT object addressed under a **prototype subtree** keyed by its kind, so the
+host's ancestor-walk verb resolution does real work (the central MOO idea — `$room`/`$thing`/`$player`
+prototypes with per-instance override — and REST/ACT's most distinctive core feature):
 
 ```
-moo/{id}          rooms, things, exits      (data: name, description, class, parent,
-                                             aliases, location, source, dest)
+moo/room/{id}     rooms                     (data: name, description, class, …)
+moo/thing/{id}    things & creatures        (data: name, description, class, aura, …)
+moo/exit/{id}     exits                     (data: name, source, dest, location)
 moo/u/{subject}   players                   (data: name, subject, class, location)
 events            the shared event stream   (data: log:<room> ring buffers)
 registry          the id allocator          (data: next)
@@ -22,27 +25,46 @@ A player's object path is **derived from their bearer subject** (`moo/u/<subject
 central subject→id map: `caller.subject()` *is* the key, and the player is the first-writer/owner of
 their own object.
 
-Verbs bind to **entity patterns**, so a single deployment serves every matching object via the host's
-ancestor-walk resolution (`moo/{id}:look` answers `GET /v1/moo/1001:look`, `GET /v1/moo/1006:look`, …):
+### Inheritance & override (ADR-0005)
+
+A **generic base verb on the `moo` collection** is inherited by every object beneath it; a
+more-specific definition **overrides** it. Crucially, override is by **depth** (within one path depth
+literal-vs-wildcard is not disambiguated), so base verbs live on collections and overrides on
+deeper/literal paths:
+
+| definition | depth | applies to | demonstrates |
+|---|---|---|---|
+| `moo:look` (generic) | 1 | every object | the inherited base |
+| `moo/room:look` | 2 | all rooms | a **prototype override** |
+| `moo/thing/1005:look` | 3 | the notebook only | a **per-instance override** |
+
+Each `look` returns a `via` field naming the definition that handled the call, so the client shows the
+resolution at work (`⟐ moo/thing/1006 → resolved moo:look`). The mutating verbs live on their natural
+prototype, and one verb is **bespoke to a single object**:
 
 | verb | kind | bound to | what it does |
 |------|------|----------|--------------|
-| `moo/{id}:look`, `moo/u/{id}:look` | function (GET) | any object | render the object's own name/description |
-| `moo/{id}:examine`, `moo/u/{id}:examine` | function (GET) | any object | detailed view — **authored in Python** (ADR-0025) |
-| `moo/{id}:take`, `moo/{id}:drop` | action (POST) | a thing | move the thing (self-write its `location`) |
-| `moo/u/{id}:go` | action (POST) | a player | move yourself (self-write your `location`) |
-| `moo/{id}:recycle` | action (POST) | any object | **admin**, `exec=owner` (wizard-only) |
-| `moo/u/<you>:onLook` | action (POST) | your player | **lifecycle hook** (ADR-0030) — author-it-yourself reactive profile; runs as you when looked at |
+| `moo:look` | function (GET) | every object (base) | render name/description; overridden by `moo/room:look`, `moo/thing/1005:look` |
+| `moo:examine` | function (GET) | every object (base) | detailed view — **authored in Python** (ADR-0025); reads the inherited `aura` default (ADR-0031) |
+| `moo/thing:take`, `moo/thing:drop` | action (POST) | a thing | move the thing (self-write its `location`) |
+| `moo/thing:put` | action (POST) | a thing | `put <thing> in <container>` — `verb dobj prep iobj`, get-at on a 2nd object |
+| `moo/thing:give` | action (POST) | a thing | `give <thing> to <player>` |
+| `moo/thing:ritual` | action (POST) | a thing | a slow task invoked **async** (`Prefer: respond-async` → 202 + poll) |
+| `moo/thing/1007:poke` | action (POST) | **one object** (the cockatoo) | a **bespoke per-object verb**, discovered + dispatched at runtime |
+| `moo/u:go` | action (POST) | a player | move yourself (self-write your `location`) |
+| `moo:recycle` | action (POST) | every object (base) | **admin**, `exec=owner` (wizard-only) |
+| `moo/u/<you>:onLook` | action (POST) | your player | **lifecycle hook** (ADR-0030) — reactive profile; runs as you when looked at |
 | `events:post` / `events:feed` | action / function | `events` | append to / read the per-room event stream |
-| `registry:allocate` | action (POST) | `registry` | hand out a fresh object id |
+| `registry:allocate` | action (POST) | `registry` | hand out a fresh object number |
 | `moo:parse` | function (GET) | `moo` | tokenize a command line (pure) |
 | `meta:config` | function (GET) | `meta` | read world config; carries meta's property ACLs |
 
 The remaining MOO commands need **no verb at all** — they are plain noun operations:
 
-- **describe / rename** → `PUT /v1/moo/{id}` (edit the noun's data; owner-gated).
-- **create** → `registry:allocate` then `PUT /v1/moo/{newId}` (you become its owner).
-- **dig** → `registry:allocate` ×3 then `PUT` the room + two exits.
+- **describe / rename** → `PUT /v1/moo/<kind>/{id}` (edit the noun's data; owner-gated).
+- **create** → `registry:allocate` (a number) then `PUT /v1/moo/thing/<n>` — the client picks the
+  prototype subtree, which selects the verbs/properties the new object inherits; you become its owner.
+- **dig** → `registry:allocate` ×3 then `PUT` the `moo/room/<n>` + two `moo/exit/<n>`.
 - **look-with-contents / inventory / who** → `GET /v1?filter=location=<room>` (the object query).
 
 ## The three techniques (no host change needed)
@@ -102,6 +124,31 @@ To make movement and the reactive profile real (above), the host gained `on<Even
 implementing ADR-0014, additive, optional, discovery-gated (`lifecycle-hooks`/`event-subscriptions`),
 and conformance-tested. See `spec/decisions/0030-lifecycle-hooks-and-events.md`. Everything else uses
 the protocol exactly as it stood; both extensions complete alignments the spec already anticipated.
+
+## Host change 3: property-value inheritance + async owner-scoping (ADR-0031)
+
+Two small, additive host changes complete the showcase:
+
+- **Property-value inheritance** (feature `property-defaults`): a declared property's `default` — long
+  parsed but never read — now backs `object.get`/`get-at` and the data-plane representation when an
+  object has stored no value of its own. Resolved up the ancestry, a default on a prototype is
+  inherited by every descendant until one overrides it — the MOO data model (`aura` here), expressed
+  through REST/ACT's existing resolution rules. Conformance-tested (`OPT/PROPDEF-01`).
+- **Owner-scoped async operations**: the `Prefer: respond-async` path already existed; it now records
+  the starting principal and a quota pre-check, and poll/cancel are owner-scoped (a non-owner sees a
+  404), so the sequential `op-N` id is not a cross-tenant handle. Conformance-tested
+  (`AUTHZ/ASYNC-OWNER`). See `spec/decisions/0031-property-value-inheritance.md`.
+
+## The threat model, made visible — the adversary's sandbox
+
+REST/ACT exists because uploads are **untrusted, possibly malicious, from day one**. The `⚠ Sandbox`
+card in the client deploys deliberately hostile verbs through the ordinary `@program` path and shows
+the host containing each, surfacing the actual status + `restact_code`: an infinite loop → `429`
+(CPU/epoch metering), a memory bomb → killed, `fetch()` → `undefined` (deny-by-default, no ambient
+authority), host APIs → `undefined`, an **undeclared** compose → refused (the allowlist), and a read of
+the wizard's secret → `null` for a player but the value for a wizard (per-property ACL × runs-as-caller).
+The per-call limits are shown live from discovery's `defaultCapabilities`. This turns the otherwise-
+invisible sandbox into the demo's most persuasive moment.
 
 ## Authorization — declarative and host-enforced
 

@@ -12,7 +12,7 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 |---|---|---|
 | **Functions** `GET /v1/obj:fn` (safe/cacheable) | `look`, `examine`, `parse`, `events:feed`, `meta:config` | `verbs/look.js`, `verbs/examine.py` |
 | **Actions** `POST /v1/obj:action` (side-effecting) | `go`, `take`, `drop`, `recycle`, `events:post`, `registry:allocate` | `verbs/*.js` |
-| **Verb resolution / entity patterns** (`{id}`, ancestor walk) | one `moo/{id}:look` serves every room/thing/exit; `moo/u/{id}:go` every player | `seed.sh` deploy routes |
+| **Verb resolution — inheritance & override** (ancestor walk, ADR-0005) | objects live under prototype subtrees (`moo/room/{id}`, `moo/thing/{id}`, players `moo/u/<subject>`); the generic `moo:look` base is inherited by every object, `moo/room:look` **overrides** it for rooms, and `moo/thing/1005:look` **overrides** it for one object — each `look` returns a `via` the client surfaces | `verbs/look*.js`, `seed.sh` deploy routes |
 | **Capability confinement** (deny-by-default, no ambient authority) | every authored verb runs with no `fetch`/sockets/fs | `@program` panel; host-enforced |
 | **Resource metering** (fuel/epoch/memory) | every verb invocation is metered; an infinite loop is killed | host (`429`/`408`/`507`) |
 | **RFC 9457 errors** | `403`/`404`/`412`/`429` surface as Problem Details the client renders | `errline()` in `moo.html` |
@@ -31,6 +31,10 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | **`code-management`** (`POST /v1/modules`, `code`/`policy`/`meta`/`props`) | `@program` *writes* verbs; `@show` *reads* their code/policy/meta | `deployVerb` / `doShow` (ADR-0006) |
 | **`source-languages`** (JavaScript + Python) | 11 JS verbs + `examine.py` run side by side under identical limits/caps | `verbs/*.js`, `verbs/examine.py` (ADR-0024/0025) |
 | **`data-properties`** (declared scope/`final`/ACL) | `meta`'s `spawn`/`firstRoom`/`secret` carry `role:wizard` ACLs | `seed.sh` `meta:config/props` |
+| **`property-defaults`** (declared `default`, inherited then overridden, ADR-0031) | `aura` is declared with a default on the root `moo:examine`, so every object inherits "an unremarkable presence." until it stores its own — read via `obj.get` and shown in the data-plane representation | `verbs/examine.py`, `seed.sh` `moo:examine/props` |
+| **`async-operations`** (`Prefer: respond-async` → `202` + `/operations/{id}`) | `ritual` runs as a background operation the client polls to completion (the MOO forked/suspended-task analogue); operations are **owner-scoped** (a non-owner poll → 404) | `verbs/ritual.js`; `doRitual`/`pollOperation` in `moo.html` |
+| **custom per-object verbs** (bespoke verb on one object) | the scarlet cockatoo carries its own `:poke` (`moo/thing/1007:poke`), discovered + dispatched against the direct object; poking a thing without `:poke` → 404 | `verbs/poke.js`; `tryOnObject` in `moo.html` |
+| **full command grammar** (`verb dobj prep iobj`) | `put <thing> in <container>` and `give <thing> to <player>` use `moo:parse`'s prep/iobj and reason about a second object via `get-at` | `verbs/put.js`, `verbs/give.js`; `doPut`/`doGive` |
 | **`conditional-requests`** (ETag / `If-Match` → 412) | `describe` reads the ETag and `PUT`s `If-Match`, so a concurrent edit is a clean `412`, not a silent clobber | `doDescribe` in `moo.html` |
 | **idempotency** (`Idempotency-Key`) | `create`/`dig` send a key so a double-click doesn't mint duplicates | `doCreate`/`doDig` |
 | **`lifecycle-hooks`** (`on<Event>` verbs, registrant authority) | movement fires `onEnter`/`onLeave`; a player's own `onLook` is the reactive profile ("your code runs when I look at you") | `verbs/go.js` (self-write → host hook); `@program` onLook default (ADR-0030) |
@@ -45,18 +49,37 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | Verb exec policy (`exec=owner`) | `recycle` is wizard-only, refused before the code runs | `seed.sh` recycle deploy |
 | Registrant authority (hooks) | an `onLook` hook runs as its **owner**, not the visitor who triggered it | host (ADR-0030); proven by the e2e |
 
+## The threat model, made visible — the adversary's sandbox
+
+The headline of REST/ACT is that **uploads are untrusted, possibly malicious, from day one**. The
+`⚠ Sandbox` card deploys deliberately hostile verbs through the ordinary `@program` path and shows the
+host containing each — the otherwise-invisible defenses, made visible (the per-call limits are shown
+from discovery's `defaultCapabilities`).
+
+| Attack | Contained by | Outcome |
+|---|---|---|
+| infinite loop | per-invocation CPU/epoch metering | `429` budget-exhausted |
+| memory bomb | memory limit | killed (`429`/`507`) |
+| network egress (`fetch`) | deny-by-default capability confinement (no ambient authority) | `fetch` is `undefined` — `ReferenceError` |
+| host/filesystem access | deny-by-default | `require`/`process`/`Deno` are all `undefined` |
+| undeclared compose | composition allowlist | refused (`not-declared`) |
+| read the wizard's secret | per-property ACL × runs-as-caller | `null` for a player; the value for a wizard (identity-aware) |
+
 ## Not yet exercised (and why)
 
 | Feature | Why not |
 |---|---|
-| **`async-operations`** (`202` + `/operations/{id}`) | MOO actions are fast and synchronous; nothing needs a long-running operation. |
 | **Higher consistency levels** (atomic-invocation / transactional) | The host advertises `conditional`; world state is last-writer-wins per key, now guardable with `If-Match`. |
 | **`active-properties`, `jsonapi`, schedules/subscription resources** | Reserved/optional protocol features the host doesn't implement; not needed by the demo. |
 
 ## How to verify
 
-- `moo-demo/scripts/moo-smoke.sh` — black-box HTTP assertions over the whole surface above (incl. SSE replay, `If-Match`→412, `@show`, onLook).
-- `node moo-demo/tests/moo-e2e.mjs` — two real browsers: multiplayer chat, live-authored verbs, the verb catalog, `@show`, the onLook reactive profile, and SSE presence.
+- `moo-demo/scripts/moo-smoke.sh` — 57 black-box HTTP assertions over the whole surface above (incl.
+  inheritance/override `via`, property defaults, poke/put/give, async + owner-scoping, the sandbox,
+  SSE replay, `If-Match`→412, `@show`, onLook).
+- `node moo-demo/tests/moo-e2e.mjs` — 21 checks in two real browsers: multiplayer chat, live-authored
+  verbs, the inheritance marker, poke/examine-default, the async ritual, the sandbox containment, the
+  verb catalog, `@show`, the onLook reactive profile, and SSE presence.
 - Host CI: `./scripts/conformance-test.sh` gates `lifecycle-hooks` / `event-subscriptions`
   (`OPT/HOOK-*`, `OPT/EVENT-SSE-GATE`, `OPT/EVENT-PUBLISH` — guest publish + `event=deny`) on both
   executor backends.

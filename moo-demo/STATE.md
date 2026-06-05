@@ -1,14 +1,72 @@
 # moo-demo — Session State / Handoff
 
-**Last updated:** 2026-06-05 (session 5 — addressed the ADR-0030 deferred items).
+**Last updated:** 2026-06-05 (session 7 — showcase deepening: inheritance/override, property defaults,
+custom verbs + grammar, async, the adversary sandbox).
 **Branch:** `moo-demo`.
 
-## ⏯️ SESSION 5: deferred items addressed — CHECKPOINT (resume steps below)
+## ✅ SESSION 7: showcase deepening — five improvements, all gates green
+
+A Lead-Engineer review (vs. the REST/ACT spec and rdaum/moor + the mooR Book) found four things
+under-showcased; all are now built (host + demo, additive + discovery-gated + conformance-tested):
+
+1. **Inheritance & override via the path hierarchy (ADR-0005), no host change.** Objects moved under
+   prototype subtrees (`moo/room/{id}`, `moo/thing/{id}`, `moo/exit/{id}`, players `moo/u/<subject>`).
+   A generic `moo:look` base is inherited by all; `moo/room:look` overrides it for rooms; and
+   `moo/thing/1005:look` overrides it for one object. Override is by **depth** (within a depth,
+   literal-vs-wildcard is insertion-order — so base verbs live on collections, overrides go deeper).
+   `look` returns a `via` the client surfaces (`⟐ … → resolved moo/room:look`).
+   Files: `tools/to-objects.mjs`, `verbs/look*.js`, `scripts/seed.sh`, `web/moo.html`.
+2. **Property-value inheritance (ADR-0031), host change.** `PropertyDef.default` was parsed but never
+   read; now `prop_read` / `object.get-at` / the data-plane representation fall back to the resolved
+   default. New `property-defaults` feature + `Registry::properties_for` + `OPT/PROPDEF-01` conformance
+   + ADR-0031 + OpenAPI token. Demo declares an `aura` default on root `moo:examine`, surfaced by
+   `examine.py`. Files: `host/src/wasm_exec/props.rs`, `…/data.rs`, `wasm_exec.rs`, `registry.rs`,
+   `discovery.rs`, `openapi/x-restact-extension.schema.json`, `conformance/src/main.rs`.
+3. **Custom per-object verbs + full grammar.** A bespoke `moo/thing/1007:poke` (the cockatoo),
+   discovered + dispatched against the direct object (`tryOnObject`); `put <thing> in <container>` and
+   `give <thing> to <player>` exercising `verb dobj prep iobj` + get-at on a 2nd object.
+   Files: `verbs/poke.js`, `verbs/put.js`, `verbs/give.js`, `web/moo.html`.
+4. **async-operations made real + owner-scoped.** `verbs/ritual.js` invoked with `Prefer:
+   respond-async` (202 + `/operations/{id}`, polled). Host hardening: `Operation.owner`, a quota
+   pre-check, and owner-scoped poll/cancel (non-owner → 404) + `AUTHZ/ASYNC-OWNER` conformance.
+   Files: `host/src/app_state.rs`, `host/src/invoke.rs`, `host/src/main.rs`.
+5. **The adversary's sandbox + metering visibility (capstone).** A client panel deploys hostile verbs
+   through `@program` and shows each contained (loop→429, memory→killed, `fetch`/host APIs→undefined,
+   undeclared compose→refused, secret→ACL-gated); per-call limits shown from discovery. Demo-only,
+   `web/moo.html`.
+
+**All gates green:** host unit tests **137/0**; **moo-smoke 57/0**; **browser e2e 21/0**;
+**conformance 71/0 on BOTH backends** (incl. `OPT/PROPDEF-01`, `AUTHZ/ASYNC-OWNER`); OpenAPI validate
+OK. New ADR `spec/decisions/0031-property-value-inheritance.md`. Docs updated (`DESIGN.md`,
+`COVERAGE.md`). The session-6 detail below is retained for history.
+
+## ✅ SESSION 6: session-5 deferred items RE-VERIFIED — all gates green
+
+Session 5's four deferred items are committed (`851bb01` host D1/D2/D4, `0d1587f` runners+demo D3,
+`b36da19` docs). Session 5 ended as a checkpoint — disk had filled mid-D4, the runner `.wasm`s were
+cleaned, and the full gate plus the D4 process-isolation **runtime** path were never re-run. Session 6
+ran the entire resume checklist from a clean state and **everything is green**:
+
+- Rebuilt both runners (`build-js-runner.sh` QuickJS / `build-py-runner.sh` monty); py-runner
+  sha256 `cb57fdbe…`. Host builds; **unit tests 136/0**.
+- **moo-smoke 37/37**, **browser e2e 13/13** (multiplayer say + live-authored verb + SSE presence).
+- **spike-smoke 203/0**, **conformance 69/0 on BOTH backends** (incl. `OPT/EVENT-PUBLISH`), OpenAPI
+  validate OK.
+- **D4 verified at runtime** (the one path session 5 never exercised): under
+  `RESTACT_ISOLATION=process`, a worker-run verb's `event.publish` is captured into the
+  `WireResponse` and re-published by the parent — both movement `onEnter` and guest `say`
+  (`events:post`) arrive over SSE. With `RESTACT_DURABLE_EVENTS=1`, the SSE replay survives a host
+  restart. (Repro: `/tmp/d4-verify.sh durable`, 6/6.)
+
+Working tree is clean except the pre-existing `CLAUDE.md` ADR-range edit (not part of this work).
+Nothing new to commit. The session-5 detail below is retained for history.
+
+## ⏯️ SESSION 5: deferred items addressed — CHECKPOINT (now verified by session 6 above)
 
 Worked the four deferred items the user selected. Disk filled mid-D4 (APFS purgeable space);
 recovered. **The host code COMPILES and host unit tests pass (136/0)**, but the runner `.wasm`
 artifacts were cleaned and the full browser/conformance gate was **not** re-run after the disk event —
-so **re-verify after restart** (steps below).
+so **re-verify after restart** (steps below). *(Session 6 did exactly this — all green.)*
 
 - **D1 SSE timeout exemption** ✅ done + verified. `main.rs` replaces the blanket `TimeoutLayer` with a
   `from_fn` middleware that exempts `Accept: text/event-stream` (everything else still 408s). Verified

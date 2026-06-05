@@ -58,6 +58,7 @@
         "jsonapi",
         "bare-path-accessor-dispatch",
         "data-properties",
+        "property-defaults",
         "object-data-access",
         "object-listing",
         "object-query",

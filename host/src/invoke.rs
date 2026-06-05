@@ -108,8 +108,18 @@ pub(crate) async fn invoke_action(
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
 pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Principal, body: Bytes) -> Response {
+    // Quota pre-check (mirrors the data-plane write path): refuse to register an
+    // operation a tenant has no budget to run, rather than accepting it and only
+    // surfacing the refusal on poll. The actual fuel is debited by the executor.
+    if state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(route, InvokeError::Quota);
+    }
+    let owner = principal.label().to_string();
     let id = format!("op-{}", state.op_counter.fetch_add(1, Ordering::Relaxed));
-    state.operations.lock_safe().insert(id.clone(), Operation::default());
+    state
+        .operations
+        .lock_safe()
+        .insert(id.clone(), Operation { owner, ..Operation::default() });
 
     let st = state.clone();
     let route_s = route.to_string();
@@ -168,19 +178,41 @@ pub(crate) fn operation_json(id: &str, op: &Operation) -> serde_json::Value {
     v
 }
 
-/// Poll an asynchronous operation (AIP-151).
-pub(crate) async fn get_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+/// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
+/// the operation's owner is told it does not exist (404), so the sequential `op-N`
+/// id is not a handle onto another tenant's work.
+pub(crate) async fn get_operation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let not_found = || problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id);
     match state.operations.lock_safe().get(&id) {
-        Some(op) => json_response(StatusCode::OK, operation_json(&id, op)),
-        None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
+        Some(op) if op.owner == principal.label() => {
+            json_response(StatusCode::OK, operation_json(&id, op))
+        }
+        _ => not_found(),
     }
 }
 
-/// Request cancellation of an asynchronous operation (best-effort).
-pub(crate) async fn cancel_operation(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+/// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
+/// like `get_operation`: only the operation's owner may cancel it.
+pub(crate) async fn cancel_operation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let principal = match authenticate_request(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let mut ops = state.operations.lock_safe();
     match ops.get_mut(&id) {
-        Some(op) => {
+        Some(op) if op.owner == principal.label() => {
             if !op.done {
                 op.cancelled = true;
                 op.done = true;
@@ -193,7 +225,8 @@ pub(crate) async fn cancel_operation(State(state): State<Arc<AppState>>, Path(id
             }
             json_response(StatusCode::OK, operation_json(&id, op))
         }
-        None => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
+        // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
+        _ => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
     }
 }
 

@@ -81,6 +81,39 @@ const type = async (page, text) => {
     const verbCount = await ari.page.locator('#verbs .verb').count();
     verbCount > 0 ? ok(`verb catalog renders ${verbCount} verbs from discovery`) : bad('verb catalog empty');
 
+    // Inheritance/override (ADR-0005): looking at the room resolves the
+    // moo/room:look PROTOTYPE override; the resolution marker is in the transcript.
+    (await transcript(ari.page)).includes('resolved moo/room:look')
+      ? ok('look shows the ancestor-walk resolution (moo/room:look override)')
+      : bad('inheritance resolution marker missing');
+
+    // Bespoke per-object verb: the cockatoo carries its own :poke, discovered and
+    // dispatched against the direct object (Ari is still in the Living Room).
+    await type(ari.page, 'poke cockatoo');
+    (await transcript(ari.page)).includes('You poke')
+      ? ok('poke runs the cockatoo\'s bespoke per-object verb') : bad('poke did not run');
+
+    // Property-value inheritance (ADR-0031): examine shows the aura default that
+    // every thing inherits from the root declaration until it stores its own.
+    await type(ari.page, 'examine cockatoo');
+    (await transcript(ari.page)).includes('unremarkable presence')
+      ? ok('examine shows the inherited property default (ADR-0031)') : bad('aura default not shown');
+
+    // async-operations (ADR-0031 hardening): "ritual" → 202 Accepted + a polled
+    // /operations/{id} that completes (the MOO forked/suspended-task analogue).
+    await type(ari.page, 'ritual cockatoo');
+    await ari.page.waitForTimeout(1200);
+    { const t = await transcript(ari.page);
+      (t.includes('202') && /ritual.*complete|completes/.test(t))
+        ? ok('async ritual: 202 accepted, polled to completion') : bad('async ritual did not complete'); }
+
+    // The adversary's playground: deploying + running a hostile verb is safely
+    // contained. Click the infinite-loop attack and assert the host kills it.
+    await ari.page.click('#sandbox [data-sb="loop"]');
+    await ari.page.waitForTimeout(2800);
+    (await ari.page.evaluate(() => document.querySelector('#sandout').textContent)).includes('CONTAINED')
+      ? ok('sandbox: an infinite-loop upload is metered + contained') : bad('sandbox attack not contained');
+
     // Verbs are objects (B2): @show reads a verb's code/policy/meta.
     await type(ari.page, '@show events:post');
     (await transcript(ari.page)).includes('policy:') ? ok('@show prints a verb\'s meta + policy') : bad('@show did not render verb properties');

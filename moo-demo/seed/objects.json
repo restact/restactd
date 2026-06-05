@@ -1,14 +1,14 @@
 {
   "objects": [
     {
-      "path": "moo/1",
+      "path": "moo/thing/1",
       "props": {
         "name": "Root Class",
         "class": "root_class"
       }
     },
     {
-      "path": "moo/2",
+      "path": "moo/thing/2",
       "props": {
         "name": "Wizard",
         "class": "wiz",
@@ -18,7 +18,7 @@
       }
     },
     {
-      "path": "moo/3",
+      "path": "moo/room/3",
       "props": {
         "name": "generic room",
         "class": "room",
@@ -27,7 +27,7 @@
       }
     },
     {
-      "path": "moo/5",
+      "path": "moo/thing/5",
       "props": {
         "name": "generic thing",
         "class": "thing",
@@ -36,7 +36,7 @@
       }
     },
     {
-      "path": "moo/6",
+      "path": "moo/u/6",
       "props": {
         "name": "generic player",
         "description": "You see a player who should type '@describe me as ...'.",
@@ -46,7 +46,7 @@
       }
     },
     {
-      "path": "moo/7",
+      "path": "moo/exit/7",
       "props": {
         "name": "generic exit",
         "class": "exit",
@@ -55,7 +55,7 @@
       }
     },
     {
-      "path": "moo/8",
+      "path": "moo/thing/8",
       "props": {
         "name": "generic container",
         "class": "container",
@@ -64,7 +64,7 @@
       }
     },
     {
-      "path": "moo/9",
+      "path": "moo/thing/9",
       "props": {
         "name": "generic note",
         "description": "There appears to be some writing on the note ...",
@@ -74,7 +74,7 @@
       }
     },
     {
-      "path": "moo/20",
+      "path": "moo/thing/20",
       "props": {
         "name": "string utilities",
         "description": "This is the string utilities utility package.  See `help $string_utils' for more details.",
@@ -84,7 +84,7 @@
       }
     },
     {
-      "path": "moo/36",
+      "path": "moo/thing/36",
       "props": {
         "name": "Hacker",
         "description": "A system character used to own non-wizardly system verbs , properties, and objects in the core.",
@@ -94,7 +94,7 @@
       }
     },
     {
-      "path": "moo/38",
+      "path": "moo/u/38",
       "props": {
         "name": "Everyman",
         "description": "The character used for \"safe\" evals.",
@@ -104,7 +104,7 @@
       }
     },
     {
-      "path": "moo/50",
+      "path": "moo/room/50",
       "props": {
         "name": "Generic Editor",
         "class": "generic_editor",
@@ -113,7 +113,7 @@
       }
     },
     {
-      "path": "moo/58",
+      "path": "moo/thing/58",
       "props": {
         "name": "generic programmer",
         "description": "You see a player who is too experienced to have any excuse for not having a description.",
@@ -123,7 +123,7 @@
       }
     },
     {
-      "path": "moo/62",
+      "path": "moo/room/62",
       "props": {
         "name": "The First Room",
         "description": "This is all there is right now.",
@@ -132,7 +132,7 @@
       }
     },
     {
-      "path": "moo/71",
+      "path": "moo/thing/71",
       "props": {
         "name": "housekeeper",
         "description": "A very clean, neat, tidy person who doesn't mind lugging players and their gear all over the place.",
@@ -142,7 +142,7 @@
       }
     },
     {
-      "path": "moo/96",
+      "path": "moo/thing/96",
       "props": {
         "name": "Editor_Owner",
         "description": "This player owns all editor-related verbs.",
@@ -152,7 +152,7 @@
       }
     },
     {
-      "path": "moo/1001",
+      "path": "moo/room/1001",
       "props": {
         "name": "The Living Room",
         "description": "A comfortable room with a worn but cozy sofa, a crackling fireplace, and shelves of well-thumbed books. An archway opens onto a garden to the north.",
@@ -162,7 +162,7 @@
       }
     },
     {
-      "path": "moo/1002",
+      "path": "moo/room/1002",
       "props": {
         "name": "The Garden",
         "description": "A small walled garden. Ivy climbs the brick, a stone bench sits by a bubbling fountain, and the smell of jasmine hangs in the air. The archway back to the living room lies south.",
@@ -172,59 +172,70 @@
       }
     },
     {
-      "path": "moo/1003",
+      "path": "moo/exit/1003",
       "props": {
         "name": "north",
         "description": "an archway leading north",
         "class": "exit",
         "parent": "generic exit",
         "aliases": "[\"n\",\"north\"]",
-        "location": "moo/1001",
-        "source": "moo/1001",
-        "dest": "moo/1002"
+        "location": "moo/room/1001",
+        "source": "moo/room/1001",
+        "dest": "moo/room/1002"
       }
     },
     {
-      "path": "moo/1004",
+      "path": "moo/exit/1004",
       "props": {
         "name": "south",
         "description": "an archway leading south",
         "class": "exit",
         "parent": "generic exit",
         "aliases": "[\"s\",\"south\"]",
-        "location": "moo/1002",
-        "source": "moo/1002",
-        "dest": "moo/1001"
+        "location": "moo/room/1002",
+        "source": "moo/room/1002",
+        "dest": "moo/room/1001"
       }
     },
     {
-      "path": "moo/1005",
+      "path": "moo/thing/1005",
       "props": {
         "name": "a dog-eared notebook",
         "description": "A small notebook. Its pages invite you to write — try authoring a verb on it.",
         "class": "thing",
         "parent": "generic thing",
         "aliases": "[\"notebook\",\"book\"]",
-        "location": "moo/1001"
+        "location": "moo/room/1001"
       }
     },
     {
-      "path": "moo/1006",
+      "path": "moo/thing/1006",
       "props": {
         "name": "a red rose",
         "description": "A single red rose, dew still on its petals.",
         "class": "thing",
         "parent": "generic thing",
         "aliases": "[\"rose\",\"flower\"]",
-        "location": "moo/1002"
+        "location": "moo/room/1002"
+      }
+    },
+    {
+      "path": "moo/thing/1007",
+      "props": {
+        "name": "a scarlet cockatoo",
+        "description": "A scarlet cockatoo preens on a brass perch, eyeing you sidelong.",
+        "class": "creature",
+        "parent": "generic thing",
+        "aliases": "[\"cockatoo\",\"bird\"]",
+        "location": "moo/room/1001"
       }
     }
   ],
   "meta": {
-    "spawn": "moo/1001",
-    "firstRoom": "moo/62"
+    "spawn": "moo/room/1001",
+    "firstRoom": "moo/room/62"
   },
   "registry": {
-    "next": "1007"
+    "next": "1008"
   }
 }

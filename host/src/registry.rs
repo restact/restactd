@@ -217,6 +217,32 @@ impl Registry {
         None
     }
 
+    /// Enumerate every data property DECLARED on the object at `object_path` or
+    /// any ancestor (across all verbs), most-specific definition first,
+    /// deduplicated by name (the most-specific declaration wins, mirroring
+    /// `resolve_property`). Each entry carries the declaring verb's policy owner
+    /// (for the `owner` subject matcher). Used by the data plane to surface
+    /// declared `default` values (ADR-0031) that have no stored value yet.
+    pub fn properties_for(&self, object_path: &str) -> Vec<(PropertyDef, String)> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<(PropertyDef, String)> = Vec::new();
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            for e in r.iter() {
+                if pattern_matches(&e.path, anc) {
+                    for p in &e.dv.data_properties {
+                        if seen.insert(p.name.clone()) {
+                            out.push((p.clone(), e.dv.policy.owner.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern).

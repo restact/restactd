@@ -146,6 +146,7 @@ fn setup(c: &Client) {
     // unbound verb at the service root.
     deploy("conf:greet", &demo); // resolved from a child path
     deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard
+    deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0031)
     deploy(":rootping", &demo); // unbound at root
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
@@ -536,6 +537,37 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
 
+    // Property-value inheritance (ADR-0031): a declared property's `default` is
+    // read on a CHILD object that has stored no value of its own (inherited from
+    // the prototype via the ancestor walk), and a stored value shadows it. Uses a
+    // collection carrier (`dp-default:carry`) so `dp-default/<id>` inherits it.
+    // Gated on the `property-defaults` feature.
+    r.run("OPT/PROPDEF-01", "§Data Properties", Optional("property-defaults"), |c| {
+        dp_props(
+            c,
+            "dp-default:carry",
+            r#"[{"name":"hue","default":"amber","acl":{"read":["public"],"write":["public"]}}]"#,
+        )?;
+        let h = [("content-type", "application/json")];
+        // A child with its OWN unrelated data and no `hue` stored.
+        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"x":"1"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/dp-default/1", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v["hue"] != "amber" {
+            return Err(format!("expected inherited default hue=amber: {}", got.body));
+        }
+        // A stored value shadows the default.
+        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"hue":"violet"}"#))?, 204)?;
+        let got2 = c.send("GET", "/v1/dp-default/1", &[], None)?;
+        status(&got2, 200)?;
+        let v2: serde_json::Value = serde_json::from_str(&got2.body).map_err(|e| e.to_string())?;
+        if v2["hue"] != "violet" {
+            return Err(format!("override did not shadow the default: {}", got2.body));
+        }
+        Ok(())
+    });
+
     // JavaScript scripting tier (ADR-0024): a source verb gets the runner's full
     // surface but is contained by the SAME per-verb gates as a wasm verb. Gated on
     // the `source-languages` feature (advertised only when a runtime is registered)
@@ -811,6 +843,21 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // Async operations are OWNER-SCOPED (ADR-0031 hardening): the sequential
+    // operation id is not a cross-tenant handle. alice starts an async op; bob
+    // gets 404 polling it (indistinguishable from absent), alice gets 200.
+    r.run("AUTHZ/ASYNC-OWNER", "§Async Operations", Level::Optional("async-operations"), |c| {
+        let start = c.send(
+            "POST",
+            "/v1/conf:run",
+            &[("authorization", ah.as_str()), ("prefer", "respond-async")],
+            Some(b"echo owned"),
+        )?;
+        status(&start, 202)?;
+        let loc = start.location.ok_or("no Location for async op")?;
+        status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
+        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)
     });
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /v1` (listing ⊆

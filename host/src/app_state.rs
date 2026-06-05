@@ -82,6 +82,10 @@ pub(crate) struct Operation {
     pub(crate) result: Option<Vec<u8>>,
     pub(crate) error: Option<serde_json::Value>,
     pub(crate) cancelled: bool,
+    /// The principal that started the operation (its `label()`). Poll/cancel are
+    /// owner-scoped: only this caller may observe or cancel it, so sequential
+    /// `op-N` ids are not a cross-tenant handle (ADR-0031 hardening).
+    pub(crate) owner: String,
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ impl WasmtimeExecutor {
         if attrs.is_empty() {
             return None;
         }
-        let readable: BTreeMap<String, String> = attrs
+        let mut readable: BTreeMap<String, String> = attrs
             .into_iter()
             // Reserved system fields (e.g. `$owner`) are never part of the
             // representation (concepts §13 / ADR-0023).
@@ -45,6 +45,20 @@ impl WasmtimeExecutor {
                 None => true, // undeclared → instance-scoped, public read
             })
             .collect();
+        // Property-value inheritance (ADR-0031): surface a declared `default` for
+        // any instance-scoped, read-permitted property with no stored value, so an
+        // inherited default appears in the object's representation (and in
+        // `read_mask` queries) — not only when a verb reads it via `object.get`.
+        for (p, owner) in self.ctx.registry.properties_for(object_path) {
+            if p.scope == PropScope::Shared || readable.contains_key(&p.name) {
+                continue;
+            }
+            if let Some(def) = &p.default {
+                if p.acl.allows_read(principal, &owner) {
+                    readable.insert(p.name.clone(), def.clone());
+                }
+            }
+        }
         Some(readable)
     }
 

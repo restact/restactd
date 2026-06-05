@@ -17,6 +17,10 @@ def invoke(input):
     parent = obj.get("parent")
     aliases = obj.get("aliases")
     loc = obj.get("location")
+    # `aura` is a DECLARED property with a default on the root (moo:examine), so
+    # every object inherits the default value until one stores its own — property-
+    # value inheritance (ADR-0031). obj.get returns the default here when unset.
+    aura = obj.get("aura")
     lines = [name + "  [" + kind + "]", desc]
     if parent:
         lines.append("It is a kind of " + parent + ".")
@@ -24,6 +28,8 @@ def invoke(input):
         lines.append("Also known as: " + aliases)
     if loc:
         lines.append("Location: " + loc)
+    if aura:
+        lines.append("Aura: " + aura)
     if who:
         lines.append("(examined by " + who + ", via the Python verb tier)")
-    return {"lines": lines, "name": name, "class": kind}
+    return {"lines": lines, "name": name, "class": kind, "aura": aura}

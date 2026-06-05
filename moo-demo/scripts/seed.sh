@@ -62,17 +62,29 @@ deploy_py() { local route="$1" kind="$2" base="$3" enc q code
 }
 
 echo "==> deploying verbs (POST /v1/modules)"
-# Read/render verbs (functions, GET): one deployment each serves all objects.
-deploy_js 'moo/{id}:look'   function '' look
-deploy_js 'moo/u/{id}:look' function '' look
-deploy_py 'moo/{id}:examine'   function examine
-deploy_py 'moo/u/{id}:examine' function examine
+# --- Inheritance & override (ADR-0005 ancestor-walk resolution) ----------
+# Objects live under prototype subtrees (moo/room/<id>, moo/thing/<id>,
+# moo/exit/<id>, players at moo/u/<subject>). A GENERIC base verb on the `moo`
+# collection is inherited by EVERY object beneath it; more-specific definitions
+# OVERRIDE it by DEPTH (the ancestor walk takes the deepest match first). This is
+# the central MOO idea ($root -> $room -> a single object) made real.
+deploy_js 'moo:look'    function '' look          # generic base: all objects
+deploy_py 'moo:examine' function    examine       # generic base, in Python
+deploy_js 'moo/room:look' function '' look-room   # prototype override: rooms
+deploy_js 'moo/thing/1005:look' function '' look-notebook  # instance override: the notebook
 # Mutating verbs (actions, POST) — self-write; go/take/drop compose events:post.
-deploy_js 'moo/{id}:take' action 'calls=events:post' take
-deploy_js 'moo/{id}:drop' action 'calls=events:post' drop
-deploy_js 'moo/u/{id}:go' action 'calls=events:post' go
+deploy_js 'moo/thing:take' action 'calls=events:post' take
+deploy_js 'moo/thing:drop' action 'calls=events:post' drop
+deploy_js 'moo/thing:put'  action 'calls=events:post' put    # put <thing> in <container>
+deploy_js 'moo/thing:give' action 'calls=events:post' give   # give <thing> to <player>
+deploy_js 'moo/thing:ritual' action 'calls=events:post' ritual  # async-operations (Prefer: respond-async)
+deploy_js 'moo/u:go'       action 'calls=events:post' go
+# A BESPOKE per-object verb: the scarlet cockatoo carries its own `poke` (classic
+# LambdaMOO). Deployed on the single object moo/thing/1007, discovered + dispatched
+# dynamically by the client from the object's advertised verbs.
+deploy_js 'moo/thing/1007:poke' action 'calls=events:post' poke
 # Admin verb: exec=owner -> only the wizard (the verb's owner) may invoke it (403 else).
-deploy_js 'moo/{id}:recycle' action 'exec=owner' recycle
+deploy_js 'moo:recycle' action 'exec=owner' recycle
 # Fixed collection verbs (exact-name compose targets / direct REST).
 deploy_js 'events:post'       action   '' events-post
 deploy_js 'events:feed'       function '' events-feed
@@ -95,6 +107,18 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
   -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
   --data-binary "$META_PROPS" "$B/v1/meta:config/props")
 echo "    meta props -> $code"
+
+# ----- declare a DEFAULT property (property-value inheritance, ADR-0031) -----
+# `aura` is declared on the root verb `moo:examine` with a default, so EVERY
+# object under moo inherits "an unremarkable presence." until it stores its own
+# value (e.g. `PUT /v1/moo/thing/1006 {"aura":"a rosy glow"}`). The examine verb
+# reads it via obj.get; the default also appears in the data-plane representation.
+echo "==> declaring a default property: aura (PUT /v1/moo:examine/props)"
+AURA_PROPS='[{"name":"aura","default":"an unremarkable presence.","acl":{"read":["public"],"write":["public"]}}]'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
+  --data-binary "$AURA_PROPS" "$B/v1/moo:examine/props")
+echo "    aura prop -> $code"
 
 # ----- seed object data (PUT each noun, as the wizard = first-writer/owner) --
 echo "==> seeding objects (PUT /v1/moo/<id>)"
