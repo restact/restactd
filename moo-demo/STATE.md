@@ -1,7 +1,59 @@
 # moo-demo — Session State / Handoff
 
-**Last updated:** 2026-06-05 (session 4 — lifecycle hooks + events + self-describing demo).
+**Last updated:** 2026-06-05 (session 5 — addressed the ADR-0030 deferred items).
 **Branch:** `moo-demo`.
+
+## ⏯️ SESSION 5: deferred items addressed — CHECKPOINT (resume steps below)
+
+Worked the four deferred items the user selected. Disk filled mid-D4 (APFS purgeable space);
+recovered. **The host code COMPILES and host unit tests pass (136/0)**, but the runner `.wasm`
+artifacts were cleaned and the full browser/conformance gate was **not** re-run after the disk event —
+so **re-verify after restart** (steps below).
+
+- **D1 SSE timeout exemption** ✅ done + verified. `main.rs` replaces the blanket `TimeoutLayer` with a
+  `from_fn` middleware that exempts `Accept: text/event-stream` (everything else still 408s). Verified
+  earlier: SSE held 2.5s under a 1s timeout.
+- **D2 `event=deny` knob** ✅ done + verified (403 on a denied publish). `DeployOptions.grant_event`
+  threaded through `management.rs` (`?event=deny`), `types.rs`, `deploy.rs`, and all construction
+  sites (`bootstrap.rs`, `wasm_exec/manage.rs`, `process_exec.rs`).
+- **D3 guest `event.publish` + chat-over-SSE** ✅ done; verified BEFORE the disk event (moo-smoke 37,
+  e2e 13, conformance 69). **Both runners** now target `plugin-object-compose-event` and expose
+  `publish(topic,name,data)` (`examples/{js,py}-runner/src/lib.rs` + `Cargo.toml` + regenerated
+  `bindings.rs`). MOO chat migrated: `verbs/events-post.js` publishes (room topic / recipient player
+  topic); `web/moo.html` tails room + own-player SSE and the `events:feed` poll is removed;
+  `verbs/go.js` already dropped manual broadcast. Conformance `OPT/EVENT-PUBLISH` added.
+  ⚠️ **Runner `.wasm`s were deleted** (gitignored build artifacts) — rebuild them (step 1).
+- **D4 process-isolation events + opt-in durable log** ⚠️ **code complete, COMPILES + unit-tested,
+  but the process-isolation RUNTIME path is NOT yet verified.** `events.rs` gained capture mode
+  (`start_capture`/`drain_captured`) + an opt-in durable log (`with_store`, gated by
+  `RESTACT_DURABLE_EVENTS`); `process_exec.rs` `WireResponse.events` + parent republish; `main.rs`
+  `run_worker` captures + drains; `wasm_exec/lifecycle.rs` builds the durable bus when enabled.
+
+### Resume checklist (run in order; all should be green)
+1. **Rebuild the runners** (deleted): `scripts/build-js-runner.sh` (needs cargo-component + the WASI
+   SDK the rquickjs build fetches) and `scripts/build-py-runner.sh` (pure-Rust monty).
+2. `cargo build -p restact-host` (already compiles) and `cargo test -p restact-host --bins` (136/0).
+3. `moo-demo/scripts/moo-smoke.sh` → expect **37/37** (incl. SSE replay, `If-Match`→412, guest-publish
+   chat, page, onLook). `node moo-demo/tests/moo-e2e.mjs` against a seeded host → **13/13**.
+4. `./scripts/spike-smoke.sh` (203) and `./scripts/conformance-test.sh` → **69/0 both backends**
+   (incl. `OPT/EVENT-PUBLISH`). `openapi/scripts/validate.py` (use a venv w/ pyyaml+jsonschema).
+5. **Verify D4 (the one unverified path):** start a host with `RESTACT_ISOLATION=process` +
+   `RESTACT_DATA_DIR=…`, seed, then over SSE on a room confirm a worker-run verb's publish arrives
+   (e.g. `say` via `events:post`, or movement `onEnter`). Optionally `RESTACT_DURABLE_EVENTS=1` and
+   confirm SSE replay survives a host restart.
+6. **Commit** the deferred-items work. Suggested split: (a) host — D1/D2/D4 (`main.rs`,
+   `management.rs`, `types.rs`, `deploy.rs`, `bootstrap.rs`, `wasm_exec/*`, `process_exec.rs`,
+   `events.rs`, `conformance/src/main.rs`); (b) runners + demo — D3 (`examples/{js,py}-runner/*`,
+   `moo-demo/verbs/events-post.js`, `moo-demo/web/moo.html`, `moo-demo/scripts/moo-smoke.sh`);
+   (c) docs (`DEFERRED.md`, `moo-demo/{README,DESIGN,COVERAGE,STATE}.md`). Leave `CLAUDE.md` (it had
+   pre-existing uncommitted edits — not mine).
+
+### Disk note
+Root volume filled during D4 from build artifacts + APFS local snapshots holding freed space as
+*purgeable*. Recovered by deleting `target/` and caches. If it recurs: `cargo clean`, clear
+`~/.cargo/registry/cache`, and `tmutil thinlocalsnapshots / <bytes> 4` (or a restart). The three
+prior commits (`40fd553`/`d47f19a`/`4410fe1`) are safe; session-5 work is **uncommitted** (survives a
+restart as working-tree changes).
 
 ## ✅ SESSION 4: events/hooks host feature (ADR-0030) + demo showcase — all green
 

@@ -54,11 +54,12 @@ target) and the `object` capability can only **write its own bound object**. Bot
 1. **Self-mutation verbs.** Every action writes only the object it is bound to. `go` is bound to the
    *player* and sets the player's own `location`; `take`/`drop` are bound to the *thing* and set the
    thing's own `location`. No verb ever writes a second object.
-2. **A fixed `events` verb for the one shared effect.** Cross-cutting **chat** logging goes through the
-   single fixed-name `events:post` (bound to the `events` object, writing its own `log:<room>` keys —
-   last-writer-wins *per key*, so chatter in different rooms never collides), reached with
-   `compose('events:post', …)` — an **exact** string, satisfying the allowlist. (Movement no longer
-   uses this — see *Lifecycle hooks + SSE* below; it became a real host event.)
+2. **A fixed `events` verb for the one shared effect.** Cross-cutting **chat** goes through the single
+   fixed-name `events:post`, which **publishes** (the gated `event.publish` capability) to the room
+   topic — or, for a private `page`, to the recipient's own player topic. It is reached directly by
+   say/emote/page and as an **exact** compose target by take/drop's system narration
+   (`compose('events:post', …)`, satisfying the allowlist). (Movement doesn't use it — see *Lifecycle
+   hooks + SSE* below; it became a real host event.)
 3. **Parse, don't dispatch.** The command line is parsed by the `moo:parse` *function*, but the client
    then resolves nouns against the live graph (`GET /v1?filter=…`) and issues the real per-object
    REST/ACT call. Every mutation is a genuine `GET`/`PUT`/`POST` — the most RESTful framing — instead
@@ -78,9 +79,11 @@ as **them** (the owner), not the visitor who triggered it — so it may write th
 own identity, while the visitor's authority never leaks in. That is exactly the founding
 "code runs when others interact with your profile" example, finally real. The host bounds it
 (synchronous, fire-and-observe so a hook failure never fails the trigger; a `MAX_HOOK_DEPTH` loop cap;
-the registrant's quota). The guest `event.publish` capability also ships (gated), but the prebuilt
-runners predate it, so chat still uses `events:post`/`events:feed` until a runner rebuild
-(see `../DEFERRED.md`).
+the registrant's quota). **Chat** rides the same SSE path: the `events:post` verb calls the gated
+guest `event.publish` (both runners expose it) to publish say/emote/system to the room topic and a
+private `page` to the recipient's own player topic — so the demo polls nothing. (`?event=deny`
+withholds the capability; under process isolation the worker's publishes are captured and republished
+by the parent — ADR-0030.)
 
 ## Host change 1: AIP-160 query on `GET /v1` (ADR-0029)
 

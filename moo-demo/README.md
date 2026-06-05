@@ -140,10 +140,10 @@ node moo-demo/tests/moo-e2e.mjs    # multi-user browser e2e (host must be runnin
 - A thing's `location` is writable by any player through `take`/`drop` (a verb writing its own bound
   object), which is MOO-appropriate but means anyone can move loose things. Names/descriptions are
   owner-gated; players are self-move-only.
-- **Presence is pushed over SSE** (movement → host `onEnter`/`onLeave`); **chat** still short-polls
-  `events:feed`, because broadcasting chat to a room topic needs the guest `event.publish` capability,
-  which awaits a runner rebuild ([`../DEFERRED.md`](../DEFERRED.md)). MOO bytecode is not run; the core
-  verbs are hand-ported, and the import is a curated subset of LambdaCore.
+- **Everything real-time is pushed over SSE, nothing is polled**: presence via the host's
+  `onEnter`/`onLeave`, and chat/system/page via the `events:post` verb's guest `event.publish` (the
+  runner exposes it). Clients tail their room topic + their own player topic with `EventSource`. MOO
+  bytecode is not run; the core verbs are hand-ported, and the import is a curated subset of LambdaCore.
 - `moo-tokens.json` (pre-minted demo identities) is served openly for the identity switcher — **demo
   only**; never do that with real tokens.
 ```

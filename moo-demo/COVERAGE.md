@@ -26,7 +26,8 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | **`object-data-access`** (`object` cap: get/set/get-at) | verbs read/write their bound object; `go` reads the exit's `dest` via `get-at` | `_lib.js` `gp`/`sp`/`at`; `verbs/go.js` |
 | **`object-listing`** (`GET /v1`) + **`object-query`** (`filter=`/`read_mask=`) | "what's in this room?", inventory, `who` | `q()` / `roomContents` in `moo.html` (ADR-0029) |
 | **`caller-identity`** (`identity` cap) | `go` self-guards on `caller.subject()`; authored verbs greet the caller | `verbs/go.js`; `sub()` in `_lib.js` |
-| **`composition`** (`compose` cap, declared call graph, shared budget) | chat/system narration composes the fixed `events:post`; the catalog shows each verb's **call graph** | `_lib.js` `post()`; the Verbs card |
+| **`composition`** (`compose` cap, declared call graph, shared budget) | take/drop's system narration composes the fixed `events:post`; the catalog shows each verb's **call graph** | `_lib.js` `post()`; the Verbs card |
+| **`event.publish`** (gated guest capability, ADR-0030) | `events:post` publishes chat/system/page to the room or recipient topic — so chat is pushed over SSE, not polled; `?event=deny` withholds it | `verbs/events-post.js`; both runners expose `publish` |
 | **`code-management`** (`POST /v1/modules`, `code`/`policy`/`meta`/`props`) | `@program` *writes* verbs; `@show` *reads* their code/policy/meta | `deployVerb` / `doShow` (ADR-0006) |
 | **`source-languages`** (JavaScript + Python) | 11 JS verbs + `examine.py` run side by side under identical limits/caps | `verbs/*.js`, `verbs/examine.py` (ADR-0024/0025) |
 | **`data-properties`** (declared scope/`final`/ACL) | `meta`'s `spawn`/`firstRoom`/`secret` carry `role:wizard` ACLs | `seed.sh` `meta:config/props` |
@@ -48,7 +49,6 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 
 | Feature | Why not |
 |---|---|
-| **Guest `event.publish`** | The capability ships, but the prebuilt JS/Python runners predate `event.wit`, so source verbs can't publish yet — the host **auto-publishes** lifecycle events instead, which covers presence. Chat still uses the `events:post`/`events:feed` path. Enabling guest publish is a runner rebuild ([`DEFERRED.md`](../DEFERRED.md)). |
 | **`async-operations`** (`202` + `/operations/{id}`) | MOO actions are fast and synchronous; nothing needs a long-running operation. |
 | **Higher consistency levels** (atomic-invocation / transactional) | The host advertises `conditional`; world state is last-writer-wins per key, now guardable with `If-Match`. |
 | **`active-properties`, `jsonapi`, schedules/subscription resources** | Reserved/optional protocol features the host doesn't implement; not needed by the demo. |
@@ -57,4 +57,9 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 
 - `moo-demo/scripts/moo-smoke.sh` — black-box HTTP assertions over the whole surface above (incl. SSE replay, `If-Match`→412, `@show`, onLook).
 - `node moo-demo/tests/moo-e2e.mjs` — two real browsers: multiplayer chat, live-authored verbs, the verb catalog, `@show`, the onLook reactive profile, and SSE presence.
-- Host CI: `./scripts/conformance-test.sh` gates `lifecycle-hooks` / `event-subscriptions` (`OPT/HOOK-*`, `OPT/EVENT-SSE-GATE`) on both executor backends.
+- Host CI: `./scripts/conformance-test.sh` gates `lifecycle-hooks` / `event-subscriptions`
+  (`OPT/HOOK-*`, `OPT/EVENT-SSE-GATE`, `OPT/EVENT-PUBLISH` — guest publish + `event=deny`) on both
+  executor backends.
+
+> Both scripting runners expose the guest `publish` capability, so a fresh checkout must build them
+> once (`scripts/build-js-runner.sh` + `scripts/build-py-runner.sh`) before chat-over-SSE works.
