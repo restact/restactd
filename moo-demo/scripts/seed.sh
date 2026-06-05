@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
-# seed.sh — bootstrap the MOO over plain REST/ACT HTTP against a running host.
-#   1. PUT the imported world state onto the central `world` object (data plane).
-#   2. POST every `world:<verb>` (each = _lib.js + verbs/<name>.js) to /v1/modules.
-#   3. Mint demo HS256 tokens (wizard/player1/player2) and write them where the SPA
-#      can read them (web/moo-tokens.json), then connect the demo players.
-# Nothing here is MOO-specific host code: it is all the documented REST/ACT surface.
+# seed.sh — bootstrap the IDIOMATIC REST/ACT MOO over plain HTTP against a running
+# host. Nothing here is MOO-specific host code: it is all the documented REST/ACT
+# surface — `POST /v1/modules` (deploy verbs), `PUT /v1/<obj>` (the data plane /
+# nouns), `PUT /v1/<obj>:<verb>/props` (declared property ACLs), and minted bearer
+# tokens. Each MOO object is a real object at `moo/<id>` (players at
+# `moo/u/<subject>`); verbs are bound to entity patterns (`moo/{id}:look`) so one
+# deployment serves every object via the host's ancestor-walk resolution.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 B="${MOO_BASE:-http://127.0.0.1:8080}"
 SECRET="${RESTACT_JWT_SECRET:-moo-demo-secret}"
-WORLD="$ROOT/seed/world.json"
 VERBS="$ROOT/verbs"
 LIB="$VERBS/_lib.js"
+OBJ="$ROOT/seed/objects.json"
 
-[ -f "$WORLD" ] || { echo "missing $WORLD — run: node $ROOT/tools/import-core.mjs" >&2; exit 1; }
-[ -f "$LIB" ]   || { echo "missing $LIB" >&2; exit 1; }
+[ -f "$OBJ" ] || { echo "missing $OBJ — run: node $ROOT/tools/to-objects.mjs" >&2; exit 1; }
+[ -f "$LIB" ] || { echo "missing $LIB" >&2; exit 1; }
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-mint() { local sub="$1" exp h p sig
+# mint <sub> [rolesJSON]
+mint() { local sub="$1" roles="${2:-}" exp h p claims sig
   exp=$(( $(date +%s) + 86400 ))
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  if [ -n "$roles" ]; then claims="{\"sub\":\"$sub\",\"roles\":$roles,\"exp\":$exp}"
+  else claims="{\"sub\":\"$sub\",\"exp\":$exp}"; fi
+  p=$(printf '%s' "$claims" | b64url)
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 
@@ -29,72 +33,120 @@ echo "==> waiting for host at $B"
 for _ in $(seq 1 100); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -sf "$B/healthz" >/dev/null || { echo "host not responding at $B" >&2; exit 1; }
 
-WIZ="$(mint wizard)"
+# The wizard token carries roles:["wizard"] -> the host maps it to Principal.roles,
+# so `role:wizard` property ACLs and admin verbs are enforced by the host (ADR-0007).
+WIZ="$(mint wizard '["wizard"]')"
+P1="$(mint player1)"; P2="$(mint player2)"
 
-echo "==> seeding world state (PUT /v1/world)"
-code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-  -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
-  --data-binary @"$WORLD" "$B/v1/world")
-echo "    PUT /v1/world -> $code"
-[ "$code" = 204 ] || [ "$code" = 200 ] || { echo "world seed failed ($code)" >&2; exit 1; }
-
-# verb -> kind. Functions are read-only (safe/cacheable); the rest are actions.
-deploy() { # deploy <name> <kind> [calls]
-  local name="$1" kind="$2" calls="${3:-}" q
-  q="verb=world:${name}&kind=${kind}&lang=text/javascript"
-  [ -n "$calls" ] && q="${q}&calls=${calls}"
-  local body; body="$(cat "$LIB" "$VERBS/${name}.js")"
-  local code; code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+# ----- deploy verbs ---------------------------------------------------------
+# deploy <route> <kind> [extra-query]   source = _lib.js + verbs/<base>.js
+deploy_js() { local route="$1" kind="$2" extra="${3:-}" base="$4"
+  local enc q body code
+  enc="${route//\{/%7B}"; enc="${enc//\}/%7D}"
+  q="verb=${enc}&kind=${kind}&lang=text/javascript"; [ -n "$extra" ] && q="${q}&${extra}"
+  body="$(cat "$LIB" "$VERBS/${base}.js")"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
     -H 'Content-Type: text/javascript' -H "Authorization: Bearer $WIZ" \
     --data-binary "$body" "$B/v1/modules?${q}")
-  printf '    world:%-10s %-8s -> %s\n' "$name" "$kind" "$code"
-  [ "$code" = 201 ] || [ "$code" = 200 ] || { echo "deploy world:$name failed ($code)" >&2; return 1; }
+  printf '    %-26s %-8s -> %s\n' "$route" "$kind" "$code"
+  [ "$code" = 201 ] || [ "$code" = 200 ] || { echo "deploy $route failed ($code)" >&2; return 1; }
+}
+deploy_py() { local route="$1" kind="$2" base="$3" enc q code
+  enc="${route//\{/%7B}"; enc="${enc//\}/%7D}"
+  q="verb=${enc}&kind=${kind}&lang=text/x-python"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H 'Content-Type: text/x-python' -H "Authorization: Bearer $WIZ" \
+    --data-binary "@$VERBS/${base}.py" "$B/v1/modules?${q}")
+  printf '    %-26s %-8s -> %s (python)\n' "$route" "$kind" "$code"
+  [ "$code" = 201 ] || [ "$code" = 200 ] || { echo "deploy $route failed ($code)" >&2; return 1; }
 }
 
-CALLS="world:look,world:say,world:go,world:get,world:drop,world:dig,world:create,world:describe,world:who,world:page,world:emote,world:inventory,world:examine"
-
 echo "==> deploying verbs (POST /v1/modules)"
-deploy command   action  "$CALLS"
-deploy join      action
-deploy look      function
-deploy say       action
-deploy emote     action
-deploy go        action
-deploy get       action
-deploy drop      action
-deploy inventory function
-deploy examine   function
-deploy create    action
-deploy dig       action
-deploy describe  action
-deploy who       function
-deploy page      action
-deploy events    function
+# Read/render verbs (functions, GET): one deployment each serves all objects.
+deploy_js 'moo/{id}:look'   function '' look
+deploy_js 'moo/u/{id}:look' function '' look
+deploy_py 'moo/{id}:examine'   function examine
+deploy_py 'moo/u/{id}:examine' function examine
+# Mutating verbs (actions, POST) — self-write; go/take/drop compose events:post.
+deploy_js 'moo/{id}:take' action 'calls=events:post' take
+deploy_js 'moo/{id}:drop' action 'calls=events:post' drop
+deploy_js 'moo/u/{id}:go' action 'calls=events:post' go
+# Admin verb: exec=owner -> only the wizard (the verb's owner) may invoke it (403 else).
+deploy_js 'moo/{id}:recycle' action 'exec=owner' recycle
+# Fixed collection verbs (exact-name compose targets / direct REST).
+deploy_js 'events:post'       action   '' events-post
+deploy_js 'events:feed'       function '' events-feed
+deploy_js 'registry:allocate' action   '' allocate
+deploy_js 'moo:parse'         function '' parse
+# Carrier verb for the meta object's declared property ACLs (also returns config).
+deploy_js 'meta:config'       function '' meta-config
 
-echo "==> minting demo tokens -> web/moo-tokens.json"
+# ----- declare meta property ACLs (authorization showcase) ------------------
+# spawn/firstRoom are world-readable but writable only by role:wizard; `secret` is
+# readable only by role:wizard (so it is filtered out of a player's GET /v1/meta and
+# GET /v1 listing — listing ⊆ readable, ADR-0028/0029).
+echo "==> declaring meta property ACLs (PUT /v1/meta:config/props)"
+META_PROPS='[
+  {"name":"spawn","acl":{"read":["public"],"write":["role:wizard"]}},
+  {"name":"firstRoom","acl":{"read":["public"],"write":["role:wizard"]}},
+  {"name":"secret","acl":{"read":["role:wizard"],"write":["role:wizard"]}}
+]'
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
+  --data-binary "$META_PROPS" "$B/v1/meta:config/props")
+echo "    meta props -> $code"
+
+# ----- seed object data (PUT each noun, as the wizard = first-writer/owner) --
+echo "==> seeding objects (PUT /v1/moo/<id>)"
+node -e '
+const fs=require("fs");
+const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+for(const r of d.objects){ process.stdout.write(r.path+"\t"+JSON.stringify(r.props)+"\n"); }
+' "$OBJ" | while IFS=$'\t' read -r path props; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
+    --data-binary "$props" "$B/v1/$path")
+  [ "$code" = 204 ] || [ "$code" = 200 ] || echo "    WARN PUT /v1/$path -> $code" >&2
+done
+echo "    seeded $(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).objects.length)' "$OBJ") objects"
+
+# meta + registry config objects.
+SPAWN="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).meta.spawn)' "$OBJ")"
+FIRST="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).meta.firstRoom)' "$OBJ")"
+NEXT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).registry.next)' "$OBJ")"
+curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
+  --data-binary "{\"spawn\":\"$SPAWN\",\"firstRoom\":\"$FIRST\",\"secret\":\"the wizard's private note\"}" "$B/v1/meta"
+curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
+  --data-binary "{\"next\":\"$NEXT\"}" "$B/v1/registry"
+echo "    meta spawn=$SPAWN firstRoom=$FIRST ; registry next=$NEXT"
+
+# ----- connect the demo players (each PUTs their OWN player object = join) ---
+echo "==> connecting demo players (PUT /v1/moo/u/<subject>)"
+join() { local tok="$1" subj="$2" nm="$3" code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H 'Content-Type: application/json' -H "Authorization: Bearer $tok" \
+    --data-binary "{\"name\":\"$nm\",\"subject\":\"$subj\",\"class\":\"player\",\"location\":\"$SPAWN\"}" \
+    "$B/v1/moo/u/$subj")
+  printf '    %-8s %-8s -> %s\n' "$nm" "$subj" "$code"; }
+join "$WIZ" wizard  Wizard
+join "$P1"  player1 Ari
+join "$P2"  player2 Bex
+
+# ----- tokens + lib for the SPA --------------------------------------------
+echo "==> writing web/moo-tokens.json + web/moo-lib.js"
 mkdir -p "$ROOT/web"
-P1="$(mint player1)"; P2="$(mint player2)"
 cat > "$ROOT/web/moo-tokens.json" <<JSON
 {
   "note": "DEMO ONLY — pre-minted HS256 tokens for the identity switcher. Do not ship.",
   "identities": [
-    { "label": "Wizard",  "subject": "wizard",  "token": "$WIZ" },
-    { "label": "Player 1", "subject": "player1", "token": "$P1" },
-    { "label": "Player 2", "subject": "player2", "token": "$P2" }
+    { "label": "Wizard",   "subject": "wizard",  "roles": ["wizard"], "token": "$WIZ" },
+    { "label": "Player 1", "subject": "player1", "roles": [], "token": "$P1" },
+    { "label": "Player 2", "subject": "player2", "roles": [], "token": "$P2" }
   ]
 }
 JSON
-echo "    wrote $ROOT/web/moo-tokens.json"
-cp "$LIB" "$ROOT/web/moo-lib.js"   # served as /moo-lib.js so @program can prepend helpers
-echo "    wrote $ROOT/web/moo-lib.js"
-
-echo "==> connecting demo players (world:join)"
-for who in "$WIZ:Wizard" "$P1:Ari" "$P2:Bex"; do
-  tok="${who%%:*}"; nm="${who##*:}"
-  curl -s -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' \
-    --data-binary "{\"name\":\"$nm\"}" "$B/v1/world:join" >/dev/null
-  echo "    joined $nm"
-done
+cp "$LIB" "$ROOT/web/moo-lib.js"
 
 echo "==> done. Try:"
-echo "    curl -s -X POST -H 'Authorization: Bearer \$WIZ' --data 'look' $B/v1/world:command | jq"
+echo "    curl -s '$B/v1?filter=location=$SPAWN&read_mask=name,class' -H \"Authorization: Bearer \$WIZ\" | jq"
+echo "    curl -s '$B/v1/$SPAWN:look' -H \"Authorization: Bearer \$WIZ\" | jq"

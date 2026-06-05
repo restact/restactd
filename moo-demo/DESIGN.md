@@ -1,101 +1,129 @@
 # REST/ACT MOO — design notes
 
-How a LambdaMOO-style world maps onto REST/ACT, and the one constraint that shaped the whole thing.
+A LambdaMOO-style world built to use the REST/ACT specification **as idiomatically as possible**:
+every MOO object is a real REST/ACT object (a noun), every action is a real verb, and every game
+mutation is a genuine `GET`/`PUT`/`POST` against the object it concerns — with authorization enforced
+by the host, not the game code.
 
-## The constraint that decided the architecture
+## Objects are nouns; verbs bind to object patterns
 
-Two facts about the REST/ACT host drive every design choice here:
-
-1. **`compose(verb, input)` resolves the target by EXACT string match** against the calling verb's
-   declared `calls` allowlist (`host/src/wasm_exec.rs`). A declared pattern like `moo/{id}:look` does
-   **not** match a concrete `moo/7:look` at compose time — only an exact, literal verb id does.
-2. **The `object` capability is bound to one object.** A verb can `obj.get`/`obj.set` **its own**
-   bound object's data; it can read others via `obj.get-at` but cannot *write* across objects.
-
-Together these kill the intuitive design ("each MOO object is a REST/ACT object with its own verbs
-that compose to other objects' verbs at runtime"). You can neither compose to a dynamically-named
-per-object verb, nor have one verb mutate several objects.
-
-### The resolution: one central `world` object
-
-So the entire mutable game graph lives as data-plane properties on a **single `world` object**, and
-every command verb is **bound to `world` at a fixed name**. The parser composes to `world:look`,
-`world:say`, … — all literal strings in a fixed allowlist, satisfying (1) — and every verb writes
-only `world`'s own properties, satisfying (2).
+Each MOO object is a REST/ACT object addressed under `moo/`:
 
 ```
-world  (one REST/ACT object)
-  objects : id -> {name,description,parent,owner,class,aliases[],source,dest}   # the static graph
-  loc     : id -> containerId        # location graph; "contents of X" = inverse lookup
-  players : subject -> {id,name,seen} # bearer subject -> player object id
-  log:<roomId> : {n, events:[…]}      # per-room event ring buffer (poll target)
-  next, gseq : integer counters       # next object id, global event sequence
+moo/{id}          rooms, things, exits      (data: name, description, class, parent,
+                                             aliases, location, source, dest)
+moo/u/{subject}   players                   (data: name, subject, class, location)
+events            the shared event stream   (data: log:<room> ring buffers)
+registry          the id allocator          (data: next)
+meta              world config              (data: spawn, firstRoom, secret)
 ```
 
-Properties are string→string (the `object` capability's value type), so each is a JSON blob.
-**Per-room** log keys (`log:42`) matter: writes are last-writer-wins *per key*, so a `say` in room A
-can't clobber a `say` in room B. The lower-frequency `objects`/`loc` share a key each and can race
-under concurrent builds — acceptable for a demo, called out in the README.
+A player's object path is **derived from their bearer subject** (`moo/u/<subject>`), so there is no
+central subject→id map: `caller.subject()` *is* the key, and the player is the first-writer/owner of
+their own object.
 
-## Request flow
+Verbs bind to **entity patterns**, so a single deployment serves every matching object via the host's
+ancestor-walk resolution (`moo/{id}:look` answers `GET /v1/moo/1001:look`, `GET /v1/moo/1006:look`, …):
+
+| verb | kind | bound to | what it does |
+|------|------|----------|--------------|
+| `moo/{id}:look`, `moo/u/{id}:look` | function (GET) | any object | render the object's own name/description |
+| `moo/{id}:examine`, `moo/u/{id}:examine` | function (GET) | any object | detailed view — **authored in Python** (ADR-0025) |
+| `moo/{id}:take`, `moo/{id}:drop` | action (POST) | a thing | move the thing (self-write its `location`) |
+| `moo/u/{id}:go` | action (POST) | a player | move yourself (self-write your `location`) |
+| `moo/{id}:recycle` | action (POST) | any object | **admin**, `exec=owner` (wizard-only) |
+| `events:post` / `events:feed` | action / function | `events` | append to / read the per-room event stream |
+| `registry:allocate` | action (POST) | `registry` | hand out a fresh object id |
+| `moo:parse` | function (GET) | `moo` | tokenize a command line (pure) |
+| `meta:config` | function (GET) | `meta` | read world config; carries meta's property ACLs |
+
+The remaining MOO commands need **no verb at all** — they are plain noun operations:
+
+- **describe / rename** → `PUT /v1/moo/{id}` (edit the noun's data; owner-gated).
+- **create** → `registry:allocate` then `PUT /v1/moo/{newId}` (you become its owner).
+- **dig** → `registry:allocate` ×3 then `PUT` the room + two exits.
+- **look-with-contents / inventory / who** → `GET /v1?filter=location=<room>` (the object query).
+
+## The three techniques (no host change needed)
+
+An earlier version of this demo concluded a per-object design was *impossible* given two host facts —
+`compose` matches its allowlist by **exact string** (so `moo/{id}:look` can't be a dynamic compose
+target) and the `object` capability can only **write its own bound object**. Both are escapable:
+
+1. **Self-mutation verbs.** Every action writes only the object it is bound to. `go` is bound to the
+   *player* and sets the player's own `location`; `take`/`drop` are bound to the *thing* and set the
+   thing's own `location`. No verb ever writes a second object.
+2. **A fixed `events` verb for the one shared effect.** Cross-cutting event logging goes through the
+   single fixed-name `events:post` (bound to the `events` object, writing its own `log:<room>` keys —
+   last-writer-wins *per key*, so chatter in different rooms never collides). `go`/`take`/`drop`
+   reach it with `compose('events:post', …)` — an **exact** string, satisfying the allowlist.
+3. **Parse, don't dispatch.** The command line is parsed by the `moo:parse` *function*, but the client
+   then resolves nouns against the live graph (`GET /v1?filter=…`) and issues the real per-object
+   REST/ACT call. Every mutation is a genuine `GET`/`PUT`/`POST` — the most RESTful framing — instead
+   of a server-side compose to a dynamic route (which the exact-match rule forbids anyway).
+
+## The one host change: AIP-160 query on `GET /v1` (ADR-0029)
+
+The single primitive a per-object world genuinely lacks is the ability to ask *"what is in this
+room?"* A verb cannot enumerate objects, and `GET /v1` (ADR-0028) returned only paths and property
+*counts*. So `GET /v1` was extended with **`filter=key=value`** (AIP-160) and **`read_mask=a,b`**
+(AIP-161, returning the values) — completing an AIP alignment ADR-0011 already commits to. It is
+additive, discovery-gated (`object-query`), and ACL-safe by construction: both refinements run over
+the *same* per-property read-ACL filter the data plane applies, so they can never reveal a value
+`GET /v1/<obj>` would withhold. This is the **only** change to the host/spec; everything else uses the
+protocol exactly as it stood. See `spec/decisions/0029-object-collection-query.md`.
+
+## Authorization — declarative and host-enforced
+
+The demo leans on four distinct, faithful mechanisms (a key subtlety: in a *declared* property ACL,
+`owner` means the **verb-declarer's** owner, fixed at deploy — not the object's per-instance owner;
+so per-creator ownership comes from *undeclared* props instead):
+
+- **Per-creator ownership** (undeclared props + first-writer-owns): you may `PUT`-edit only objects
+  you created. A non-owner `PUT /v1/moo/{id}` → **403**. (You can describe your own lantern, not the
+  wizard's room.)
+- **Role-gated writes** (declared `write:[role:wizard]` on `meta`): only a `role:wizard` bearer may
+  change world config (`spawn`, `firstRoom`). A player → **403**.
+- **Role-gated reads** (declared `read:[role:wizard]` on `meta.secret`): the secret is filtered out of
+  a player's `GET /v1/meta` *and* their `GET /v1` listing (listing ⊆ readable), visible only to a
+  wizard.
+- **Verb exec policy** (`exec=owner` on `moo/{id}:recycle`): the host refuses execution by a
+  non-wizard before the code runs → **403**.
+
+Roles come from the JWT: the wizard token carries `roles:["wizard"]`, which the host maps to
+`Principal.roles` and the `role:wizard` matcher checks. Identity threads through `compose` unchanged,
+so a composed `events:post` still runs as the original caller. Where a verb must self-guard (the verb
+path does not auto-gate undeclared writes by object-owner), it uses the ambient identity capability in
+code — e.g. `go` checks `caller.subject()` against the player object's stored `subject` so you cannot
+move another player.
+
+## Request flow (example: "go north")
 
 ```
-POST /v1/world:command   body: "say hello"      (action, run as your bearer identity)
-  └─ world:command parses the line, resolves dobj/iobj in your context,
-     and  compose("world:say", {text, dobj, …})        ← exact-name compose
-        └─ world:say reads caller.subject() (UNCHANGED through compose),
-           looks up your player, appends to log:<room>, returns "You say…"
+type "go north"
+  client: GET /v1/moo:parse?input=go north        -> {verb:"go", dobj:"north"}
+  client: GET /v1?filter=location=moo/1001         -> find the exit named "north" (moo/1003)
+  client: POST /v1/moo/u/ari:go   body "moo/1003"  (action, runs as Ari)
+            go: checks caller owns this player; reads exit dest via get-at;
+                self-writes own location; compose("events:post", arrival/departure)
+  client: GET /v1/moo/1002:look + GET /v1?filter=location=moo/1002   (render the new room)
+poll: GET /v1/events:feed?input=moo/1002:<seq>     (others see "Ari arrives")
 ```
 
-`world:command` is the only verb that composes; it declares the fixed sub-verb set as `calls=`. The
-sub-verbs (`look`, `say`, `go`, `get`, `drop`, `dig`, `create`, `describe`, `who`, `page`, `emote`,
-`inventory`, `examine`) are **also directly invocable over HTTP** — `POST /v1/world:say` works on its
-own, which is what makes a *live-authored* verb playable even though the fixed parser can't compose to
-it (the SPA falls back to direct invocation for any word the parser doesn't recognize).
+## Seeding & language tiers
 
-Read-only verbs (`look`, `examine`, `inventory`, `who`, `events`) are **functions** (`GET`, safe,
-cacheable); state-changing verbs are **actions** (`POST`). Identity is never passed through the
-compose frame — each verb re-derives the actor from `caller.subject()`, because the principal is
-preserved across composition.
-
-## Identity & multiplayer
-
-- Each demo character is a minted **HS256 bearer token** (`seed.sh`, signed with
-  `RESTACT_JWT_SECRET`). `caller.subject()` returns `wizard`/`player1`/`player2`; `world:join` maps a
-  subject to a player object on first connect.
-- Presence is time-free: every command bumps a global sequence `gseq` and stamps the player's `seen`;
-  `who` calls a player "online" if seen within the last few events. (The QuickJS runner has no
-  ambient clock to depend on — by design.)
-- The SPA polls `GET /v1/world:events?input=<room>:<sinceSeq>` ~once a second and renders new room-log
-  entries, skipping the caller's own (already echoed first-person) and showing `page` events only to
-  their addressee.
-
-## The verbs: one shared library, sandbox-friendly
-
-`verbs/_lib.js` is prepended to every verb at deploy time (`seed.sh` does `cat _lib.js verb.js`), so
-helpers like `S()` (load state), `emit()`, `resolveRef()`, `renderRoom()` are in scope everywhere
-without a module system. A verb is just `function invoke(input){…}`; globals `obj`, `caller`,
-`compose`, `log` are the host capabilities (ADR-0023/0024/0027). The same `_lib.js` is served as
-`/moo-lib.js` so the browser's `@program` panel can prepend it to user code before upload.
-
-## Importing LambdaCore
-
-`tools/import-core.mjs` parses the LambdaMOO **DB v4** text format: a header, then per-object blocks
-(name, flags, owner, location/parent links, verbdefs, **propdefs**, **propvals**). The one subtlety:
-an object's property *values* are stored in the order **own-properties-first, then inherited up the
-parent chain** — verified against `#0` (whose first propval is its own `builder` = `#4`). Get that
-order wrong and every description binds to the wrong name. We resolve `description`/`aliases` by
-walking that order with `TYPE_CLEAR` meaning "inherit from parent".
-
-The importer keeps a **curated subset** — the generic class hierarchy (`$root`/`$room`/`$exit`/
-`$thing`/`$container`/`$note`/`$player`/`$prog`), the first room, and the player objects — because
-bare LambdaCore ships almost no actual rooms. It then **synthesizes** a tiny explorable starter area
-(a Living Room, a Garden, two exits, two things), logging exactly what was imported vs. synthesized.
+`tools/import-core.mjs` parses the LambdaMOO DB into the legacy `seed/world.json`; `tools/to-objects.mjs`
+transforms that into **per-object records** (`seed/objects.json`). `scripts/seed.sh` then drives only
+the documented REST/ACT surface — `POST /v1/modules` (deploy the verbs, JS *and* Python),
+`PUT /v1/moo/{id}:…/props` (declare meta's ACLs), `PUT /v1/<obj>` (seed each noun), and minted bearer
+tokens (the wizard with `roles:["wizard"]`). The JavaScript and Python verbs run side by side under
+the same capabilities, limits, and runs-as-caller identity — the language-agnostic story (ADR-0024/25)
+made tangible.
 
 ## Why this is a good REST/ACT demo
 
-A MOO is the *original* "users program the running server" system — and that is exactly the dangerous
-capability REST/ACT is built to make safe. Here, an anonymous-ish player can `POST` JavaScript that
-becomes a live API endpoint, runs as them, touches shared state through a gated capability, and is
-metered and confined — with the threat model being *malicious uploads from day one*. The MOO just
-makes that property tangible and fun.
+A MOO is the original "users program the running server" system — exactly the dangerous capability
+REST/ACT exists to make safe. Here a player live-authors a sandboxed verb (JS or Python) onto an
+object, it runs as them, is capability-confined and metered, and acts on real per-object data that is
+itself a plain REST noun — with ownership, roles, and exec policy all enforced by the host. The whole
+world is just objects, verbs, and authorization, addressed over HTTP.

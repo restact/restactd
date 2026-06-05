@@ -15,13 +15,19 @@ cd "$REPO"
 
 BIN="$REPO/target/debug/restact-host"
 JS_RUNNER="$REPO/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
+PY_RUNNER="$REPO/examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"
 DATA="${MOO_DATA_DIR:-/tmp/moo-data}"
 SECRET="${RESTACT_JWT_SECRET:-moo-demo-secret}"
 BIND="${RESTACT_BIND:-127.0.0.1:8080}"
 
 [ -f "$JS_RUNNER" ] || { echo "JS runner missing — build it first: ./scripts/build-js-runner.sh" >&2; exit 1; }
+[ -f "$PY_RUNNER" ] || { echo "Python runner missing — build it first: ./scripts/build-py-runner.sh (the examine verb is Python)" >&2; exit 1; }
 [ -f "$ROOT/core/LambdaCore.db" ] || { echo "fetching LambdaCore.db…"; bash "$ROOT/scripts/fetch-core.sh"; }
 [ -f "$ROOT/seed/world.json" ] || { echo "importing core…"; node "$ROOT/tools/import-core.mjs"; }
+# Transform the imported central blob into per-object records (idiomatic nouns).
+if [ ! -f "$ROOT/seed/objects.json" ] || [ "$ROOT/seed/world.json" -nt "$ROOT/seed/objects.json" ]; then
+  echo "==> building per-object seed (to-objects.mjs)"; node "$ROOT/tools/to-objects.mjs"
+fi
 
 if [ ! -x "$BIN" ]; then
   echo "==> building restact-host (first run)…"
@@ -38,6 +44,7 @@ echo "==> launching host on $BIND (site = moo-demo/web)"
 RESTACT_DATA_DIR="$DATA" \
 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
+RESTACT_PY_RUNNER_WASM="$PY_RUNNER" \
 RESTACT_SITE_DIR="$ROOT/web" \
 RESTACT_BIND="$BIND" \
   "$BIN" >/tmp/moo-host.log 2>&1 &

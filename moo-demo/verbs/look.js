@@ -1,20 +1,15 @@
-// world:look (function) — read-only. With no argument, render the actor's room;
-// with a target, render that object's name + description.
+// look (FUNCTION, GET) — bound to moo/{id} and moo/u/{id}. Returns the object's
+// OWN presentation: name, description, class, location. It deliberately does NOT
+// enumerate the room's contents/exits — a verb has no listing capability — that
+// is the client's job via `GET /v1?filter=location=<this>` (ADR-0029). So a room
+// view is composed client-side: this verb renders the prose, the query lists what
+// is inside. Pure/read-only, hence a function (cacheable).
 function invoke(input) {
-  var me = actorId();
-  if (!me) return notJoined();
-  var f = frame(input);
-  var st = S();
-  var targetStr = f.dobjStr || f.rest || '';
-  if (!targetStr || targetStr === 'here') return out(renderRoom(roomOf(me, st), me, st));
-  var id = (f.dobj != null) ? f.dobj : resolveRef(targetStr, me, st);
-  if (!id) return out(["You don't see that here."]);
-  var o = st.objects[id];
-  var lines = ['[1m' + o.name + '[0m'];
-  if (o.description) lines.push(o.description);
-  if (o.class === 'container' || o.class === 'player') {
-    var inside = contentsOf(id, st).map(function (c) { return st.objects[c] ? st.objects[c].name : c; });
-    if (inside.length) lines.push((o.class === 'player' ? 'Carrying: ' : 'Contains: ') + inside.join(', ') + '.');
-  }
-  return out(lines);
+  return {
+    name: gp('name') || '(nameless)',
+    description: gp('description') || 'You see nothing special.',
+    class: gp('class') || 'object',
+    location: gp('location') || null,
+    viewer: sub(),
+  };
 }

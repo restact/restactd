@@ -446,9 +446,10 @@ fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Princip
 
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
-/// paginated via `?pageSize`/`?pageToken` (AIP-158). Mirrors the data-plane arm of
-/// `handle_v1` — authenticate, then run the listing (which does synchronous FsStore
-/// I/O) off the async runtime thread.
+/// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
+/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0029.
+/// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
+/// (which does synchronous FsStore I/O) off the async runtime thread.
 async fn list_objects_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -460,10 +461,20 @@ async fn list_objects_handler(
     };
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
+    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0029).
+    let filter = params.get("filter").cloned();
+    let read_mask = params.get("read_mask").or_else(|| params.get("readMask")).cloned();
     let who = principal.label().to_string();
     let st = state.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        list_objects_op(&st, &principal, page_size, page_token.as_deref())
+        list_objects_op(
+            &st,
+            &principal,
+            page_size,
+            page_token.as_deref(),
+            filter.as_deref(),
+            read_mask.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|j| {

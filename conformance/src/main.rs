@@ -336,6 +336,35 @@ fn checks(r: &mut Runner, disc: &Resp) {
             _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {}", got.body)),
         }
     });
+    // Object collection query (ADR-0029): `filter=key=value` keeps only objects
+    // whose readable property matches, and `read_mask=a,b` projects those values.
+    // Gated on the object-query feature. Draft §Object collection listing.
+    r.run("OPT/OBJQUERY-01", "§Object collection listing", Optional("object-query"), |c| {
+        let h = [("content-type", "application/json")];
+        // Two objects share a `group`; a third differs. Filtering on the shared
+        // value must return exactly the first two, with names projected.
+        status(&c.send("PUT", "/v1/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?, 204)?;
+        let got = c.send("GET", "/v1?filter=group=g&read_mask=name", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
+        // confq/3 (group=h) must be absent; confq/1 and confq/2 present with a
+        // projected `values.name`.
+        if arr.iter().any(|o| o["path"] == "confq/3") {
+            return Err(format!("filter group=g must exclude confq/3: {}", got.body));
+        }
+        let one = arr
+            .iter()
+            .find(|o| o["path"] == "confq/1")
+            .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
+        if one["values"]["name"] != "one" {
+            return Err(format!("read_mask must project confq/1 name=one: {}", got.body));
+        }
+        // A malformed filter (no `=`) is a client error, not an empty result.
+        status(&c.send("GET", "/v1?filter=oops", &[], None)?, 400)
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {

@@ -138,7 +138,7 @@ header .who-here b{color:var(--green);font-weight:500}
     <div id="scroll"></div>
     <div class="inputbar">
       <span class="prompt">&rsaquo;</span>
-      <input id="cmd" autocomplete="off" spellcheck="false" placeholder="look · go north · say hi · create a lantern · dig east to The Vault · @program">
+      <input id="cmd" autocomplete="off" spellcheck="false" placeholder="look · go north · examine rose · take notebook · describe me as … · create a lantern · @program">
       <span class="blink"></span>
     </div>
   </main>
@@ -158,25 +158,31 @@ header .who-here b{color:var(--green);font-weight:500}
     </div>
     <div class="card prog">
       <h3>✦ @program — author a live verb</h3>
-      <div class="hint">Upload your own sandboxed JavaScript verb to the world. It runs as you, capability-confined. This is REST/ACT: untrusted code, metered &amp; safe.</div>
+      <div class="hint">Deploy your own sandboxed verb onto an object pattern. It runs as you, capability-confined, in JavaScript <em>or</em> Python. This is REST/ACT: untrusted code, metered &amp; safe. Invoke it by typing its bare name.</div>
       <div class="row">
-        <div><label>verb name</label><input id="pv" value="world:wave" spellcheck="false"></div>
-        <div style="flex:.7"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
+        <div><label>verb route</label><input id="pv" value="moo/{id}:wave" spellcheck="false"></div>
+        <div style="flex:.6"><label>kind</label><select id="pk"><option>action</option><option>function</option></select></div>
       </div>
-      <label>source — define <code>function invoke(input)</code></label>
+      <div class="row">
+        <div><label>language</label><select id="pl"><option value="text/javascript">JavaScript</option><option value="text/x-python">Python</option></select></div>
+        <div style="flex:1.4"><label>&nbsp;</label><span class="hint" style="margin:0">helpers (<code>gp</code>,<code>sp</code>,<code>post</code>,<code>sub</code>) are prepended for JS</span></div>
+      </div>
+      <label>source — define <code>invoke(input)</code></label>
       <textarea id="ps" spellcheck="false">function invoke(input){
-  var me = actorId(), st = S();
-  var room = roomOf(me, st), name = playerName(me, st);
-  emit(room, "emote", name + " waves hello.", me, name);
-  return out([name + ", you wave."]);
+  // bound to moo/{id}; obj is the object you invoke it on (your room/thing)
+  var who = sub();
+  post(gp('location') || myRoom(who), 'emote', (nameOf(ppath(who))) + ' waves hello.');
+  return { lines: ['You wave.'] };
 }</textarea>
       <button class="btn" id="deploy">▲ Deploy verb</button>
       <div class="progout" id="progout"></div>
     </div>
     <div class="foot">
-      Verbs are JavaScript bound to one <code>world</code> object. Commands parse &amp;
-      <code>compose()</code> to sub-verbs by name; identity flows from your bearer token via
-      <code>caller.subject()</code>. Polls <code>GET /v1/world:events</code>.
+      Each object is a real noun: <code>GET/PUT /v1/moo/{id}</code>. Verbs bind to entity patterns
+      (<code>moo/{id}:look</code>); reads are <code>GET</code> functions, mutations <code>POST</code>
+      actions, edits <code>PUT</code>. The client resolves names with
+      <code>GET /v1?filter=…</code> (ADR-0029) and dispatches real per-object calls. Identity &amp;
+      authorization are host-enforced.
     </div>
   </aside>
 </div>
@@ -190,189 +196,325 @@ header .who-here b{color:var(--green);font-weight:500}
 </div>
 
 <script>
+// ============================================================================
+// REST/ACT MOO - idiomatic client. Each MOO object is a real REST/ACT noun at
+// moo/<id> (players at moo/u/<subject>). The client PARSES a command (via the
+// moo:parse GET function), RESOLVES nouns against the live object graph with
+// GET /v1?filter=... (ADR-0029), then issues the real per-object REST/ACT call:
+//   GET  /v1/moo/{id}            read a noun           GET  /v1/moo/{id}:look   function
+//   PUT  /v1/moo/{id}            edit a noun (describe) POST /v1/moo/{id}:take   action
+// Authorization (ownership, role:wizard, exec=owner) is enforced by the host.
+// ============================================================================
 const API = location.origin;
-const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, ids:[], poll:null, present:[] };
-
+const state = { token:null, sub:null, me:null, room:null, name:null, seq:0, roles:[], ids:[], poll:null };
 const $ = s => document.querySelector(s);
 const scroll = $('#scroll');
+const DIRS = {n:'north',s:'south',e:'east',w:'west',u:'up',d:'down',ne:'northeast',nw:'northwest',se:'southeast',sw:'southwest'};
 
 function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-// strip the simple ANSI bold our verbs emit (we re-style structurally instead)
-function clean(s){ return String(s).replace(/\[[0-9;]*m/g,''); }
-
-function print(text, cls){ const d=document.createElement('div'); d.className='line '+(cls||''); d.textContent=clean(text); scroll.appendChild(d); scroll.scrollTop=scroll.scrollHeight; return d; }
+function print(text, cls){ const d=document.createElement('div'); d.className='line '+(cls||''); d.textContent=String(text); scroll.appendChild(d); scroll.scrollTop=scroll.scrollHeight; return d; }
 function printHTML(html, cls){ const d=document.createElement('div'); d.className='line '+(cls||''); d.innerHTML=html; scroll.appendChild(d); scroll.scrollTop=scroll.scrollHeight; return d; }
+function lines(arr){ (arr||[]).forEach(l=>print(l, /^You |^Welcome/.test(l)?'echo':'evt')); }
+function mestr(){ return 'moo/u/'+state.sub; }
 
-// Render the array of lines returned by a verb: first bold line = room name,
-// italic following line = prose; "Exits:" / "You see" get light styling.
-function renderLines(lines){
-  (lines||[]).forEach((raw,i)=>{
-    const wasBold = /\[1m/.test(raw);
-    const t = clean(raw);
-    if(wasBold && i===0) printHTML(esc(t),'room-name');
-    else if(t.startsWith('Exits:')) printHTML(esc(t),'exits');
-    else if(t.startsWith('You see')||t.endsWith('here.')) printHTML(esc(t),'contents');
-    else if(i===1 && lines.length>2 && !t.startsWith('You')) print(t,'prose');
-    else print(t, t.startsWith('You ')||t.startsWith('Welcome')?'echo':'evt');
-  });
-}
-
-async function api(method, path, {body, ctype, raw}={}){
+async function api(method, path, {body, ctype}={}){
   const h = {};
   if(state.token) h['Authorization'] = 'Bearer '+state.token;
   if(ctype) h['Content-Type'] = ctype;
   const r = await fetch(API+path, {method, headers:h, body});
   const txt = await r.text();
-  if(raw) return {ok:r.ok, status:r.status, txt};
   let j=null; try{ j=JSON.parse(txt); }catch(e){}
   return {ok:r.ok, status:r.status, json:j, txt};
 }
+function errline(r, fallback){
+  let d = (r.json && (r.json.detail||r.json.title)) || fallback || ('error '+r.status);
+  if(r.status===403) d = (r.json && r.json.detail) || 'You are not allowed to do that.';
+  return String(d).split('\n')[0];
+}
 
+// ---- the object graph: query + name resolution (ADR-0029) -----------------
+async function q(filter, mask){
+  let p='/v1?'; if(filter) p+='filter='+encodeURIComponent(filter)+'&'; if(mask) p+='read_mask='+encodeURIComponent(mask);
+  const r=await api('GET',p); return (r.json&&r.json.objects)||[];
+}
+const roomContents = room => q('location='+room, 'name,class,dest,source,aliases');
+const myInventory = () => q('location='+mestr(), 'name,class,aliases');
+async function scene(){ const a = await roomContents(state.room); const b = await myInventory(); return a.concat(b); }
+function match(objs, s){
+  s=String(s||'').trim().toLowerCase(); if(!s) return null;
+  if(s==='me'||s==='myself') return {path:mestr(), values:{}};
+  if(s==='here') return {path:state.room, values:{}};
+  for(const o of objs){ const v=o.values||{};
+    if(o.path.toLowerCase()===s || o.path.toLowerCase()==='moo/'+s) return o;
+    if(v.name && v.name.toLowerCase().indexOf(s)>=0) return o;
+    let al=[]; try{ al=JSON.parse(v.aliases||'[]'); }catch(e){}
+    if(al.some(a=>String(a).toLowerCase()===s)) return o;
+  }
+  return null;
+}
+
+// ---- command pipeline: parse (server fn) -> resolve -> real REST call ------
 async function command(line){
-  print('› '+line, 'echo meta');
-  const r = await api('POST','/v1/world:command',{body:line, ctype:'text/plain'});
-  if(r.json && r.json.lines){
-    if(r.json.error==='not-joined'){ await join(); return command(line); }
-    // The parser only composes to the fixed core verbs. If it doesn't recognize
-    // the word, try invoking world:<word> DIRECTLY — that's how a player runs a
-    // verb they live-authored in the @program panel (it can't be in the fixed
-    // compose allowlist, but direct invocation runs it under the same sandbox).
-    const dunno = r.json.lines.length===1 && /^I don't understand/.test(r.json.lines[0]);
-    if(dunno && await tryAuthored(line)) { refreshSide(); return; }
-    renderLines(r.json.lines);
-    if(r.json.room && String(r.json.room)!==String(state.room)) enterRoom(String(r.json.room));
-  } else if(r.json && r.json.detail){ print(r.json.detail.split('\n')[0],'err'); }
-  else print('(no response: '+r.status+')','err');
+  print('> '+line, 'echo meta');
+  const pr = await api('GET','/v1/moo:parse?input='+encodeURIComponent(line));
+  const p = (pr.json && pr.json.verb!=null) ? pr.json : {verb:(line.split(/\s+/)[0]||'').toLowerCase(), dobj:line.split(/\s+/).slice(1).join(' '), iobj:'', rest:line.split(/\s+/).slice(1).join(' ')};
+  try{ await dispatch((p.verb||'').toLowerCase(), p, line); }
+  catch(e){ print('error: '+e.message,'err'); }
   refreshSide();
 }
-
-// Direct-invoke a live-authored verb world:<verb>; rest-of-line is the body.
-async function tryAuthored(line){
-  const sp = line.trim().split(/\s+/);
-  const verb = sp.shift().replace(/^world:/,''), rest = sp.join(' ');
-  const r = await api('POST','/v1/world:'+encodeURIComponent(verb),{body:rest, ctype:'text/plain'});
-  if(r.status===404 || (r.json && r.json.restact_code==='not-found')) return false;
-  if(r.json && r.json.lines){ print('✦ '+verb+' (your verb):','sys'); renderLines(r.json.lines); return true; }
-  if(r.json && r.json.detail){ print('✦ '+verb+': '+r.json.detail.split('\n')[0],'err'); return true; }
-  if(r.txt){ print('✦ '+verb+' → '+r.txt.slice(0,200),'evt world'); return true; }
-  return false;
+async function dispatch(v, p){
+  if(v==='look'||v==='l') return doLook(p.dobj);
+  if(v==='examine'||v==='x'||v==='exam') return doExamine(p.dobj);
+  if(DIRS[v]) return doGo(DIRS[v]);
+  if(v==='go'||v==='move'||v==='walk') return doGo(p.dobj);
+  if(v==='say') return doSay('say', p.dobj || p.rest);
+  if(v==='emote') return doSay('emote', p.dobj || p.rest);
+  if(v==='page') return doPage(p.dobj, p.iobj);
+  if(v==='get'||v==='take') return doTake(p.dobj);
+  if(v==='drop') return doDrop(p.dobj);
+  if(v==='i'||v==='inv'||v==='inventory') return doInv();
+  if(v==='who') return doWho();
+  if(v==='describe'||v==='desc'||v==='@describe') return doDescribe(p.dobj, p.iobj);
+  if(v==='rename') return doRename(p.dobj, p.iobj);
+  if(v==='create'||v==='@create') return doCreate(p.rest || p.dobj);
+  if(v==='dig'||v==='@dig') return doDig(p.dobj, p.iobj);
+  if(v==='recycle'||v==='@recycle') return doRecycle(p.dobj);
+  return tryAuthored(v, p.rest);
 }
 
+async function doLook(target){
+  let path = state.room;
+  if(target && !['here',''].includes(target.toLowerCase())){
+    const m = match(await scene(), target);
+    if(!m){ print("You don't see that here.",'err'); return; }
+    path = m.path;
+  }
+  const r = await api('GET','/v1/'+path+':look');
+  if(!r.json){ print(errline(r,'You see nothing.'),'err'); return; }
+  await renderView(path, r.json);
+}
+async function renderView(path, info){
+  printHTML(esc(info.name||path), 'room-name');
+  if(info.description) print(info.description, 'prose');
+  if((info.class||'')==='room' || path===state.room){
+    const c = await roomContents(path);
+    const things=[], ppl=[], exits=[];
+    for(const o of c){ if(o.path===mestr()) continue; const k=(o.values&&o.values.class)||'', nm=(o.values&&o.values.name)||o.path;
+      if(k==='exit') exits.push(nm); else if(k==='player') ppl.push(nm); else if(k!=='recycled') things.push(nm); }
+    if(things.length) printHTML('You see '+esc(things.join(', '))+' here.','contents');
+    if(ppl.length) printHTML(esc(ppl.join(', '))+(ppl.length>1?' are':' is')+' here.','contents');
+    if(exits.length) printHTML('Exits: '+esc(exits.join(', '))+'.','exits');
+  }
+}
+async function doExamine(target){
+  let path = state.room;
+  if(target){ const m = match(await scene(), target); if(!m){ print("You don't see that here.",'err'); return; } path=m.path; }
+  const r = await api('GET','/v1/'+path+':examine');
+  if(r.json && r.json.lines) lines(r.json.lines); else print(errline(r,'Nothing to examine.'),'err');
+}
+async function doGo(dir){
+  if(!dir){ print('Go where?','err'); return; }
+  const exits = (await roomContents(state.room)).filter(o=>(o.values&&o.values.class)==='exit');
+  const m = match(exits, dir) || match(exits, (dir||'').toLowerCase());
+  if(!m){ print("You can't go that way.",'err'); return; }
+  const r = await api('POST','/v1/'+mestr()+':go',{body:m.path, ctype:'text/plain'});
+  if(r.json && r.json.lines) lines(r.json.lines);
+  if(r.json && r.json.to){ enterRoom(String(r.json.to)); await doLook(null); }
+  else if(!r.ok) print(errline(r),'err');
+}
+async function doSay(kind, text){
+  if(!text){ print((kind==='say'?'Say what?':'Emote what?'),'err'); return; }
+  const r = await api('POST','/v1/events:post',{body:JSON.stringify({kind:kind, text:text}), ctype:'application/json'});
+  if(r.ok) print(kind==='say'?('You say, "'+text+'"'):(state.name+' '+text), kind==='say'?'evt say':'evt emote');
+  else print(errline(r),'err');
+}
+async function doPage(target, text){
+  const players = await q('class=player','name,location');
+  const m = match(players, target);
+  if(!m){ print('No such player.','err'); return; }
+  const room = m.values && m.values.location;
+  await api('POST','/v1/events:post',{body:JSON.stringify({kind:'page', to:m.path.replace('moo/u/',''), room:room, text:text}), ctype:'application/json'});
+  print('You page '+((m.values&&m.values.name)||target)+': "'+text+'"','evt page');
+}
+async function doTake(target){
+  const m = match(await roomContents(state.room), target);
+  if(!m){ print("That isn't here.",'err'); return; }
+  const r = await api('POST','/v1/'+m.path+':take',{body:'', ctype:'text/plain'});
+  if(r.json && r.json.lines) lines(r.json.lines); else print(errline(r),'err');
+}
+async function doDrop(target){
+  const m = match(await myInventory(), target);
+  if(!m){ print("You aren't holding that.",'err'); return; }
+  const r = await api('POST','/v1/'+m.path+':drop',{body:'', ctype:'text/plain'});
+  if(r.json && r.json.lines) lines(r.json.lines); else print(errline(r),'err');
+}
+async function doInv(){
+  const inv = await myInventory();
+  if(!inv.length){ print('You are empty-handed.','evt'); return; }
+  print('You are carrying: '+inv.map(o=>(o.values&&o.values.name)||o.path).join(', ')+'.','evt');
+}
+async function doWho(){
+  const ppl = await q('class=player','name,location');
+  print('Players: '+ppl.map(o=>(o.values&&o.values.name)||o.path).join(', ')+'.','evt world');
+}
+async function doDescribe(target, text){
+  let path = mestr();
+  if(target && !['me','myself'].includes(target.toLowerCase())){ const m=match(await scene(), target); if(!m){ print("You don't see that here.",'err'); return; } path=m.path; }
+  if(!text){ print('Describe it as what? (describe <thing> as <text>)','err'); return; }
+  const r = await api('PUT','/v1/'+path,{body:JSON.stringify({description:text}), ctype:'application/json'});
+  if(r.ok) print('You set the description of '+path+'.','echo');
+  else print(errline(r, 'You can only describe what you own.'),'err');
+}
+async function doRename(target, name){
+  if(!target||!name){ print('rename <thing> as <name>','err'); return; }
+  const m = match(await scene(), target); if(!m){ print("You don't see that here.",'err'); return; }
+  const r = await api('PUT','/v1/'+m.path,{body:JSON.stringify({name:name}), ctype:'application/json'});
+  print(r.ok? 'Renamed.' : errline(r), r.ok?'echo':'err');
+}
+async function doCreate(name){
+  if(!name){ print('Create what?','err'); return; }
+  const a = await api('POST','/v1/registry:allocate',{body:'', ctype:'text/plain'});
+  if(!a.json||!a.json.id){ print(errline(a,'Could not allocate.'),'err'); return; }
+  const r = await api('PUT','/v1/'+a.json.id,{body:JSON.stringify({name:name, class:'thing', location:state.room, description:'A brand-new '+name+'.'}), ctype:'application/json'});
+  if(r.ok){ print('You create '+name+' ('+a.json.id+'). It is yours to describe.','echo'); sysEvent(state.room, state.name+' creates '+name+'.'); }
+  else print(errline(r),'err');
+}
+async function doDig(dir, roomName){
+  if(!dir||!roomName){ print('dig <direction> to <room name>','err'); return; }
+  const back = {north:'south',south:'north',east:'west',west:'east',up:'down',down:'up'}[dir]||'back';
+  const R = (await api('POST','/v1/registry:allocate',{body:''})).json;
+  const E1 = (await api('POST','/v1/registry:allocate',{body:''})).json;
+  const E2 = (await api('POST','/v1/registry:allocate',{body:''})).json;
+  if(!R||!E1||!E2){ print('Could not allocate.','err'); return; }
+  await api('PUT','/v1/'+R.id,{body:JSON.stringify({name:roomName, class:'room', description:'A freshly-dug room.'}), ctype:'application/json'});
+  await api('PUT','/v1/'+E1.id,{body:JSON.stringify({name:dir, class:'exit', location:state.room, source:state.room, dest:R.id, aliases:JSON.stringify([dir])}), ctype:'application/json'});
+  await api('PUT','/v1/'+E2.id,{body:JSON.stringify({name:back, class:'exit', location:R.id, source:R.id, dest:state.room, aliases:JSON.stringify([back])}), ctype:'application/json'});
+  print('You dig '+dir+' to '+roomName+' ('+R.id+').','echo');
+}
+async function doRecycle(target){
+  const m = match(await scene(), target); if(!m){ print("You don't see that here.",'err'); return; }
+  const r = await api('POST','/v1/'+m.path+':recycle',{body:'', ctype:'text/plain'});
+  if(r.json && r.json.lines) lines(r.json.lines); else print(errline(r,'Only a wizard may recycle.'),'err');
+}
+async function sysEvent(room, text){ try{ await api('POST','/v1/events:post',{body:JSON.stringify({kind:'system', room:room, text:text}), ctype:'application/json'}); }catch(e){} }
+
+async function tryAuthored(verb, rest){
+  for(const base of [mestr(), state.room]){
+    const r = await api('POST','/v1/'+base+':'+encodeURIComponent(verb),{body:rest||'', ctype:'text/plain'});
+    if(r.status===404 || (r.json && r.json.restact_code==='not-found')) continue;
+    print('* '+verb+' (a live-authored verb):','sys');
+    if(r.json && r.json.lines) lines(r.json.lines);
+    else if(r.json) print(JSON.stringify(r.json).slice(0,240),'evt world');
+    else if(r.txt) print(r.txt.slice(0,240),'evt world');
+    return;
+  }
+  print("I don't understand \""+verb+"\".",'err');
+}
+
+// ---- presence / polling via events:feed (function) ------------------------
 function enterRoom(room){ state.room=room; state.seq=0; primeSeq(room); }
-async function primeSeq(room){ // skip backlog so we only see NEW events
-  const r = await api('GET','/v1/world:events?input='+encodeURIComponent(room+':0'));
-  if(r.json) state.seq = r.json.n||0;
-}
-
+async function primeSeq(room){ const r=await api('GET','/v1/events:feed?input='+encodeURIComponent(room+':0')); if(r.json) state.seq=r.json.n||0; }
 async function poll(){
   if(!state.room) return;
-  const r = await api('GET','/v1/world:events?input='+encodeURIComponent(state.room+':'+state.seq));
+  const r = await api('GET','/v1/events:feed?input='+encodeURIComponent(state.room+':'+state.seq));
   if(r.json && r.json.events){
     for(const e of r.json.events){
-      if(e.i<=state.seq) continue;
-      if(e.type==='page'){ if(String(e.actor)===String(state.me)) print('» '+e.text,'evt page'); continue; }
-      if(String(e.actor)===String(state.me)) continue; // already echoed first-person
-      const cls = e.type==='say'?'say':e.type==='emote'?'emote':
-        (e.type==='arrive'||e.type==='leave')?'move':'world';
-      print((cls==='move'?'· ':'')+e.text, 'evt '+cls);
+      if(e.seq<=state.seq) continue;
+      if(e.kind==='page'){ if(e.to===state.sub) print('>> '+(e.name||e.by)+' pages you: '+e.text,'evt page'); continue; }
+      if(e.by===state.sub && (e.kind==='say'||e.kind==='emote')) continue;
+      let cls='evt world', txt=e.text;
+      if(e.kind==='say'){ cls='evt say'; txt=(e.name||e.by)+' says, "'+e.text+'"'; }
+      else if(e.kind==='emote'){ cls='evt emote'; txt=(e.name||e.by)+' '+e.text; }
+      else if(e.kind==='system'){ cls='evt move'; txt='- '+e.text; }
+      print(txt, cls);
     }
     state.seq = r.json.n || state.seq;
   }
 }
 
+// ---- sidebar --------------------------------------------------------------
 async function refreshSide(){
-  if(!state.token) return;
-  // room snapshot via look (read-only fn)
-  const look = await api('GET','/v1/world:look');
-  const here=$('#here');
-  if(look.json && look.json.lines){
-    const L=look.json.lines.map(clean);
-    let html='';
-    html += '<div class="roomhead">'+esc(L[0]||'Somewhere')+'</div>';
-    const desc = L[1] && !L[1].startsWith('You see') && !L[1].startsWith('Exits') && !L[1].endsWith('here.')?L[1]:'';
-    if(desc) html+='<div class="roomdesc">'+esc(desc)+'</div>';
-    const exitsLine=L.find(x=>x.startsWith('Exits:'));
-    const present=[];
-    let chips='';
-    L.forEach(x=>{
-      if(x.startsWith('You see')){ const items=x.replace('You see','').replace(/here\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
-        items.forEach(it=> chips+='<span class="chip" data-cmd="examine '+esc(it)+'">'+esc(it)+'</span>'); }
-      if(x.endsWith('here.') && !x.startsWith('You see')){ const ppl=x.replace(/ (is|are) here\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
-        ppl.forEach(p=>{present.push(p); chips+='<span class="chip player" data-cmd="examine '+esc(p)+'">'+esc(p)+'</span>';}); }
-    });
-    if(chips) html+='<div class="subhead">Contents</div><div class="chips">'+chips+'</div>';
-    if(exitsLine){ const ex=exitsLine.replace('Exits:','').replace(/\.$/,'').split(',').map(s=>s.trim()).filter(Boolean);
-      html+='<div class="subhead">Exits</div><div class="chips">'+ex.map(e=>'<span class="chip exit" data-cmd="go '+esc(e)+'">'+esc(e)+' →</span>').join('')+'</div>'; }
-    here.innerHTML=html;
-    bindChips(here);
-    state.present = present;
-  }
-  // inventory
-  const inv = await api('GET','/v1/world:inventory');
-  const ie=$('#inv');
-  if(inv.json && inv.json.lines){
-    const items=inv.json.lines.filter(l=>l.startsWith('  ')).map(l=>clean(l).trim());
-    ie.innerHTML = items.length? '<div class="chips">'+items.map(i=>'<span class="chip" data-cmd="drop '+esc(i)+'">'+esc(i)+'</span>').join('')+'</div>'
-      : '<div class="empty">empty-handed</div>';
-    bindChips(ie);
-  }
-  // who -> header
-  const who = await api('GET','/v1/world:who');
-  if(who.json && who.json.who){
-    const online=who.json.who.filter(w=>w.online).map(w=>w.name);
-    $('#whoHere').innerHTML = online.length? 'online: '+online.map(n=>'<b>'+esc(n)+'</b>').join(', ') : '';
-  }
+  if(!state.token || !state.room) return;
+  const info = (await api('GET','/v1/'+state.room+':look')).json || {};
+  const c = await roomContents(state.room);
+  const here=$('#here'); let html='';
+  html += '<div class="roomhead">'+esc(info.name||'Somewhere')+'</div>';
+  if(info.description) html += '<div class="roomdesc">'+esc(info.description)+'</div>';
+  const things=[], ppl=[], exits=[];
+  for(const o of c){ if(o.path===mestr()) continue; const v=o.values||{}, k=v.class||'', nm=v.name||o.path;
+    if(k==='exit') exits.push({nm, p:o.path}); else if(k==='player') ppl.push({nm, p:o.path}); else if(k!=='recycled') things.push({nm, p:o.path}); }
+  let chips='';
+  things.forEach(t=> chips+='<span class="chip" data-cmd="examine '+esc(t.nm)+'">'+esc(t.nm)+'</span>');
+  ppl.forEach(t=> chips+='<span class="chip player" data-cmd="examine '+esc(t.nm)+'">'+esc(t.nm)+'</span>');
+  if(chips) html += '<div class="subhead">Contents</div><div class="chips">'+chips+'</div>';
+  if(exits.length){ html += '<div class="subhead">Exits</div><div class="chips">'+exits.map(e=>'<span class="chip exit" data-cmd="go '+esc(e.nm)+'">'+esc(e.nm)+' &rarr;</span>').join('')+'</div>'; }
+  here.innerHTML = html; bindChips(here);
+  const inv = await myInventory(); const ie=$('#inv');
+  ie.innerHTML = inv.length ? '<div class="chips">'+inv.map(o=>'<span class="chip" data-cmd="drop '+esc((o.values&&o.values.name)||o.path)+'">'+esc((o.values&&o.values.name)||o.path)+'</span>').join('')+'</div>' : '<div class="empty">empty-handed</div>';
+  bindChips(ie);
+  // presence: players actually in this room (from the room query), including me
+  const roomPpl = c.filter(o=>(o.values&&o.values.class)==='player').map(o=>(o.values&&o.values.name)||o.path);
+  if(c.every(o=>o.path!==mestr())) roomPpl.push(state.name);
+  $('#whoHere').innerHTML = roomPpl.length ? 'here: '+roomPpl.map(n=>'<b>'+esc(n)+'</b>').join(', ') : '';
 }
-
 function bindChips(root){ root.querySelectorAll('[data-cmd]').forEach(c=>c.onclick=()=>command(c.dataset.cmd)); }
 
+// ---- join = PUT your own player noun (you become its owner) ----------------
 async function join(){
-  const r = await api('POST','/v1/world:join',{body:JSON.stringify({}), ctype:'application/json'});
-  if(r.json){ state.me=String(r.json.me); enterRoom(String(r.json.room)); return r.json; }
+  const cfg = (await api('GET','/v1/meta:config')).json || {};
+  const spawn = cfg.spawn || 'moo/1001';
+  await api('PUT','/v1/'+mestr(),{body:JSON.stringify({name:state.name, subject:state.sub, class:'player', location:spawn}), ctype:'application/json'});
+  state.me = mestr();
+  enterRoom(spawn);
+  if(cfg.youAreWizard) print('(you are a wizard - you may configure the world and recycle objects)','sys');
 }
 
 async function selectIdentity(idObj){
-  state.token=idObj.token; state.sub=idObj.subject; state.name=idObj.label;
+  state.token=idObj.token; state.sub=idObj.subject; state.name=idObj.label; state.roles=idObj.roles||[];
   $('#gate').style.display='none';
   document.querySelectorAll('.id').forEach(el=>el.classList.toggle('on', el.dataset.sub===idObj.subject));
   scroll.innerHTML='';
-  print('— connected as '+idObj.label+' ('+idObj.subject+') —','sys');
-  const j = await join();
-  if(j && j.lines) renderLines(j.lines);
+  print('- connected as '+idObj.label+' ('+idObj.subject+(state.roles.length?', '+state.roles.join('/'):'')+') -','sys');
+  await join();
+  await doLook(null);
   refreshSide();
   if(state.poll) clearInterval(state.poll);
-  state.poll=setInterval(()=>{ poll(); },1300);
-  setInterval(()=>refreshSide(), 4000);
+  state.poll=setInterval(()=>poll(),1300);
+  setInterval(()=>refreshSide(),4000);
   $('#cmd').focus();
 }
 
 function renderIdentityChips(){
-  const mk = el => state.ids.map(i=>{
+  const mk = el => state.ids.forEach(i=>{
     const d=document.createElement('div'); d.className='id'; d.dataset.sub=i.subject;
-    d.innerHTML='<span class="nm"><span class="dot"></span>'+esc(i.label)+'</span><span class="sub">'+esc(i.subject)+'</span>';
+    const tag = (i.roles&&i.roles.length)? ' ('+i.roles.join('/')+')':'';
+    d.innerHTML='<span class="nm"><span class="dot"></span>'+esc(i.label)+'</span><span class="sub">'+esc(i.subject)+esc(tag)+'</span>';
     d.onclick=()=>selectIdentity(i); el.appendChild(d);
   });
   $('#ids').innerHTML=''; $('#gateIds').innerHTML=''; mk($('#ids')); mk($('#gateIds'));
 }
 
 async function deployVerb(){
-  const v=$('#pv').value.trim(), kind=$('#pk').value, src=$('#ps').value;
-  const out=$('#progout'); out.className='progout'; out.textContent='deploying '+v+' …';
-  // prepend the shared library so helpers (S, emit, actorId…) are in scope
-  let lib=''; try{ const r=await fetch(API+'/moo-lib.js'); if(r.ok) lib=await r.text(); }catch(e){}
-  const body=lib+'\n'+src;
-  const q='verb='+encodeURIComponent(v)+'&kind='+kind+'&lang=text/javascript';
-  const r=await api('POST','/v1/modules?'+q,{body, ctype:'text/javascript', raw:true});
-  if(r.ok){ out.className='progout ok'; out.textContent='✓ deployed '+v+' ('+r.status+'). Invoke it: POST /v1/'+v+(kind==='function'?' (or GET)':'');
-    print('✦ you authored a new verb: '+v,'evt world'); }
-  else { out.className='progout bad'; let msg=r.txt; try{msg=JSON.parse(r.txt).detail||msg;}catch(e){} out.textContent='✗ '+r.status+': '+String(msg).split('\n')[0]; }
+  const v=$('#pv').value.trim(), kind=$('#pk').value, lang=$('#pl').value, src=$('#ps').value;
+  const out=$('#progout'); out.className='progout'; out.textContent='deploying '+v+' ...';
+  let body=src;
+  if(lang==='text/javascript'){
+    let lib=''; try{ const r=await fetch(API+'/moo-lib.js'); if(r.ok) lib=await r.text(); }catch(e){}
+    body=lib+'\n'+src;
+  }
+  const enc=v.replace(/\{/g,'%7B').replace(/\}/g,'%7D');
+  // Authored verbs may broadcast via the helper post() (compose -> events:post),
+  // so declare that call in the deploy allowlist (exact-name compose, host-gated).
+  const r=await api('POST','/v1/modules?verb='+enc+'&kind='+kind+'&calls=events:post&lang='+encodeURIComponent(lang),{body, ctype:lang});
+  if(r.ok){ out.className='progout ok';
+    const bare = v.split(':').pop();
+    out.textContent='deployed '+v+' ('+r.status+'). Type "'+bare+'" to run it on an object here.';
+    print('* you authored a live verb: '+v+' ('+lang.split('/').pop()+')','evt world'); }
+  else { out.className='progout bad'; out.textContent='x '+r.status+': '+errline(r); }
 }
 
 async function boot(){
-  try{
-    const r=await fetch(API+'/moo-tokens.json');
-    if(r.ok){ const j=await r.json(); state.ids=j.identities||[]; }
-  }catch(e){}
+  try{ const r=await fetch(API+'/moo-tokens.json'); if(r.ok){ const j=await r.json(); state.ids=j.identities||[]; } }catch(e){}
   if(!state.ids.length){
     $('#gate').innerHTML='<div class="box"><div class="mark">REST/ACT MOO</div><p>No demo identities found. Run <code>moo-demo/scripts/seed.sh</code> to mint tokens, then reload.</p></div>';
   } else renderIdentityChips();
@@ -380,7 +522,7 @@ async function boot(){
 
 $('#cmd').addEventListener('keydown', e=>{
   if(e.key==='Enter'){ const v=e.target.value.trim(); if(!v) return; e.target.value='';
-    if(v==='@program'||v==='program'){ $('#ps').focus(); print('› (use the @program panel on the right →)','sys'); return; }
+    if(v==='@program'||v==='program'){ $('#ps').focus(); print('> (use the @program panel on the right)','sys'); return; }
     command(v); }
 });
 $('#deploy').addEventListener('click', deployVerb);

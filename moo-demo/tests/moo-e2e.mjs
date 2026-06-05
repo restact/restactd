@@ -51,14 +51,16 @@ const type = async (page, text) => {
     await bex.page.waitForTimeout(1800);            // > poll interval
     (await transcript(bex.page)).includes('knock knock') ? ok('Bex receives Ari\'s say (multiplayer!)') : bad('Bex did not receive the say');
 
-    // Bex live-authors a verb via @program, then runs it by name (direct-invoke fallback).
-    await bex.page.fill('#pv', 'world:cheer');
-    await bex.page.fill('#ps', 'function invoke(i){ var me=actorId(),st=S(); var r=roomOf(me,st),n=playerName(me,st); emit(r,"emote",n+" cheers!",me,n); return out([n+", you cheer!"]); }');
+    // Bex live-authors a per-object verb via @program (bound to her player object,
+    // moo/u/{id}), then runs it by name — the client direct-invokes the authored
+    // verb on her player. The verb posts an emote to the room, so Ari sees it too.
+    await bex.page.fill('#pv', 'moo/u/{id}:cheer');
+    await bex.page.fill('#ps', 'function invoke(i){ var who=sub(); post(myRoom(who),"emote", nameOf(ppath(who))+" cheers!"); return { lines: ["You cheer!"] }; }');
     await bex.page.click('#deploy');
     await bex.page.waitForTimeout(700);
-    (await bex.page.evaluate(() => document.querySelector('#progout').textContent)).includes('deployed') ? ok('Bex deployed world:cheer') : bad('deploy failed');
+    (await bex.page.evaluate(() => document.querySelector('#progout').textContent)).includes('deployed') ? ok('Bex deployed moo/u/{id}:cheer') : bad('deploy failed');
     await type(bex.page, 'cheer');
-    (await transcript(bex.page)).includes('you cheer!') ? ok('Bex ran her live-authored verb by name') : bad('authored verb did not run');
+    (await transcript(bex.page)).toLowerCase().includes('you cheer!') ? ok('Bex ran her live-authored verb by name') : bad('authored verb did not run');
     await ari.page.waitForTimeout(1800);
     (await transcript(ari.page)).includes('cheers!') ? ok('Ari sees Bex\'s authored-verb emote') : bad('authored emote not broadcast');
 

@@ -58,6 +58,7 @@
         "data-properties",
         "object-data-access",
         "object-listing",
+        "object-query",
         "caller-identity",
         "query-input",
         "source-languages"

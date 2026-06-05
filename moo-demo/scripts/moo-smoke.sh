@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# moo-smoke.sh — black-box assertions for the REST/ACT MOO, exercised entirely
-# over HTTP. Starts its own host (with the JS tier), seeds, then drives the verbs
-# as three identities and checks the multiplayer/authoring behavior. Self-contained.
+# moo-smoke.sh — black-box assertions for the idiomatic REST/ACT MOO, exercised
+# entirely over HTTP. Starts its own host (JS + Python tiers), seeds the per-object
+# world, then drives the real REST/ACT surface — per-object nouns (GET/PUT
+# /v1/moo/{id}), entity-pattern verbs (GET function, POST action), the AIP-160
+# object query (GET /v1?filter=…), and the host-enforced authorization — as three
+# identities. Self-contained: builds nothing, asserts behavior.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,6 +14,7 @@ cd "$REPO"
 
 BIN="$REPO/target/debug/restact-host"
 JS_RUNNER="$REPO/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
+PY_RUNNER="$REPO/examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"
 SECRET="moo-smoke-$$"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/moo-smoke.XXXXXX")"
 B="http://127.0.0.1:8080"
@@ -23,92 +27,98 @@ cleanup(){ [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
 trap cleanup EXIT
 
 b64url(){ openssl base64 -A|tr '+/' '-_'|tr -d '='; }
-mint(){ local e h p s; e=$(( $(date +%s)+3600 ))
+mint(){ local sub="$1" roles="${2:-}" e h p c s; e=$(( $(date +%s)+3600 ))
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}'|b64url)
-  p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$e}"|b64url)
-  s=$(printf '%s' "$h.$p"|openssl dgst -sha256 -hmac "$SECRET" -binary|b64url)
+  if [ -n "$roles" ]; then c="{\"sub\":\"$sub\",\"roles\":$roles,\"exp\":$e}"; else c="{\"sub\":\"$sub\",\"exp\":$e}"; fi
+  p=$(printf '%s' "$c"|b64url); s=$(printf '%s' "$h.$p"|openssl dgst -sha256 -hmac "$SECRET" -binary|b64url)
   printf '%s.%s.%s' "$h" "$p" "$s"; }
-# cmd <token> <line> -> prints the JSON .lines joined
-cmd(){ curl -s -X POST -H "Authorization: Bearer $1" --data-binary "$2" "$B/v1/world:command"; }
-has(){ # has <token> <line> <substring> <label>
-  local r; r="$(cmd "$1" "$2")"
-  case "$r" in *"$3"*) ok "$4";; *) bad "$4 (got: $(printf '%s' "$r"|head -c160))";; esac; }
+
+g(){ curl -s -H "Authorization: Bearer $1" "$B$2"; }
+p(){ curl -s -X POST -H "Authorization: Bearer $1" --data "$3" "$B$2"; }
+code_pu(){ curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $1" -H 'Content-Type: application/json' --data "$3" "$B$2"; }
+code_p(){ curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $1" --data "$3" "$B$2"; }
+hasc(){ case "$1" in *"$2"*) ok "$3";; *) bad "$3 (got: $(printf '%s' "$1"|head -c160))";; esac; }
 
 [ -f "$JS_RUNNER" ] || { echo "JS runner missing — run scripts/build-js-runner.sh" >&2; exit 1; }
+[ -f "$PY_RUNNER" ] || { echo "Python runner missing — run scripts/build-py-runner.sh" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "host not built — cargo build -p restact-host" >&2; exit 1; }
 [ -f "$ROOT/seed/world.json" ] || node "$ROOT/tools/import-core.mjs" >/dev/null 2>&1
+node "$ROOT/tools/to-objects.mjs" >/dev/null 2>&1
 
-say "starting host"
+say "starting host (JS + Python tiers)"
 pkill -f restact-host 2>/dev/null; sleep 1
-# wait for :8080 to be free so we don't bind-collide with a stale host
 for _ in $(seq 1 40); do lsof -ti :8080 >/dev/null 2>&1 || break; sleep 0.25; done
 lsof -ti :8080 2>/dev/null | xargs -r kill -9 2>/dev/null; sleep 0.5
 RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" \
-  RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_SITE_DIR="$ROOT/web" \
+RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" \
+RESTACT_SITE_DIR="$ROOT/web" RESTACT_BIND=127.0.0.1:8080 \
   "$BIN" >"$DATA/host.log" 2>&1 &
 HOST=$!
-for _ in $(seq 1 100); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 1 80); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.25; done
 curl -sf "$B/healthz" >/dev/null || { echo "host did not start" >&2; cat "$DATA/host.log"; exit 1; }
 
 say "seeding"
 MOO_BASE="$B" RESTACT_JWT_SECRET="$SECRET" bash "$ROOT/scripts/seed.sh" >"$DATA/seed.log" 2>&1 \
-  && ok "seed.sh completed" || { bad "seed.sh failed"; cat "$DATA/seed.log"; }
+  || { echo "seed failed" >&2; tail "$DATA/seed.log"; exit 1; }
 
-WIZ=$(mint wizard); P1=$(mint player1); P2=$(mint player2)
+WIZ="$(mint wizard '["wizard"]')"; P1="$(mint player1)"; P2="$(mint player2)"
+SPAWN="$(g "$WIZ" /v1/meta | python3 -c 'import sys,json;print(json.load(sys.stdin).get("spawn","moo/1001"))')"
 
-say "JS tier registered"
-curl -s "$B/.well-known/restact" | grep -q 'text/javascript' && ok "discovery advertises text/javascript" || bad "no JS tier"
+say "discovery advertises object-query + python"
+hasc "$(g "$WIZ" /.well-known/restact)" '"object-query"' "discovery: object-query feature"
+hasc "$(g "$WIZ" /.well-known/restact)" 'text/x-python' "discovery: python tier present"
 
-say "look + world state"
-has "$WIZ" "look" "The Living Room" "wizard looks at the Living Room"
-has "$WIZ" "look" "Exits:" "room shows exits"
+say "nouns — verb types GET / PUT"
+hasc "$(g "$WIZ" "/v1/$SPAWN")" 'Living Room' "GET /v1/<spawn> reads the noun"
+hasc "$(g "$WIZ" "/v1/$SPAWN:look")" 'Living Room' "GET /v1/<spawn>:look (function)"
+code_pu "$WIZ" "/v1/$SPAWN" '{"description":"A newly-redecorated room."}' >/dev/null
+hasc "$(g "$WIZ" "/v1/$SPAWN")" 'newly-redecorated' "PUT describe round-trips via GET (verb-types)"
 
-say "movement"
-has "$P1" "north" "The Garden" "player1 walks north to the Garden"
-has "$P1" "look" "red rose" "garden contains the rose"
-has "$P1" "south" "Living Room" "player1 walks back south"
+say "programming — Python verb tier"
+hasc "$(g "$P1" "/v1/moo/1006:examine")" 'Python verb tier' "examine.py (text/x-python) runs"
 
-say "multiplayer: say broadcasts via room log"
-cmd "$P1" "north" >/dev/null   # P1 to garden
-cmd "$P2" "say anyone there?" >/dev/null   # P2 speaks in Living Room
-EV="$(curl -s -H "Authorization: Bearer $WIZ" "$B/v1/world:events?input=1001:0")"
-case "$EV" in *"anyone there?"*) ok "say appears in the room event log";; *) bad "say not in log (got: $(printf '%s' "$EV"|head -c160))";; esac
+say "query — AIP-160 filter (ADR-0029)"
+CONTENTS="$(g "$P1" "/v1?filter=location=$SPAWN&read_mask=name,class")"
+hasc "$CONTENTS" 'moo/1005' "filter=location lists room contents"
+hasc "$CONTENTS" '"class":"exit"' "filter projects exit via read_mask"
+hasc "$(g "$P1" '/v1?filter=oops')" 'invalid-filter' "malformed filter -> 400 problem"
 
-say "presence / who"
-WHO="$(cmd "$WIZ" "who")"
-case "$WHO" in *"Ari"*) ok "who lists Ari";; *) bad "who missing Ari";; esac
+say "movement — self-write + compose to events:post"
+code_pu "$P1" "/v1/moo/u/player1" "{\"name\":\"Ari\",\"subject\":\"player1\",\"class\":\"player\",\"location\":\"$SPAWN\"}" >/dev/null
+hasc "$(p "$P1" /v1/moo/u/player1:go 'moo/1003')" '"to":"moo/1002"' "go follows exit (self-write location)"
+hasc "$(g "$P1" /v1/moo/u/player1)" '"location":"moo/1002"' "player location persisted"
+hasc "$(g "$P1" '/v1/events:feed?input=moo/1002:0')" 'arrives' "arrival event on the shared stream"
 
-say "build verbs: dig / describe / create"
-has "$WIZ" "dig east to The Vault" "The Vault" "dig carves a new room"
-cmd "$WIZ" "east" >/dev/null
-has "$WIZ" "describe here as A cold stone vault." "set" "describe sets the room description"
-has "$WIZ" "look" "cold stone vault" "new description renders"
-has "$WIZ" "create a brass key" "brass key" "create makes a thing"
-has "$WIZ" "get brass key" "take" "get picks it up"
-has "$WIZ" "inventory" "brass key" "inventory shows the key"
+say "things — take / drop (self-write on the thing)"
+hasc "$(p "$P1" /v1/moo/1006:take '')" 'You take' "take a thing in the room"
+hasc "$(g "$P1" /v1/moo/1006)" '"location":"moo/u/player1"' "thing now in inventory"
+hasc "$(p "$P1" /v1/moo/1006:drop '')" 'You drop' "drop the thing"
 
-say "HEADLINE: a player live-authors a verb (untrusted upload), then invokes it"
-LIB="$(cat "$ROOT/verbs/_lib.js")"
-SRC='function invoke(input){ var me=actorId(),st=S(); return out(["spin! id="+me]); }'
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' \
-  -H "Authorization: Bearer $P1" --data-binary "$LIB
-$SRC" "$B/v1/modules?verb=world:spin&kind=action&lang=text/javascript")
-[ "$CODE" = 201 ] && ok "player1 deployed world:spin ($CODE)" || bad "deploy failed ($CODE)"
-SPIN="$(curl -s -X POST -H "Authorization: Bearer $P1" "$B/v1/world:spin")"
-case "$SPIN" in *spin!*) ok "player1 invoked their own new verb";; *) bad "invoke failed (got: $SPIN)";; esac
+say "chat — events:post derives room from caller"
+p "$P1" /v1/events:post '{"kind":"say","text":"hello garden"}' >/dev/null
+hasc "$(g "$P2" '/v1/events:feed?input=moo/1002:0')" 'hello garden' "say lands in the room feed"
 
-say "sandbox holds: malicious upload has no network"
-curl -s -o /dev/null -H 'Content-Type: text/javascript' -H "Authorization: Bearer $P1" \
-  --data-binary 'function invoke(i){return fetch("http://x");}' \
-  -X POST "$B/v1/modules?verb=world:evil&kind=function&lang=text/javascript"
-EVIL="$(curl -s -H "Authorization: Bearer $P1" "$B/v1/world:evil")"
-case "$EVIL" in *"fetch is not defined"*) ok "fetch is undefined in the sandbox";; *) bad "sandbox leak? (got: $(printf '%s' "$EVIL"|head -c120))";; esac
+say "AUTHZ — ownership (undeclared props, first-writer)"
+hasc "$(code_pu "$P1" "/v1/$SPAWN" '{"description":"hax"}')" '403' "non-owner PUT describe -> 403"
+NID="$(p "$P1" /v1/registry:allocate '' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')"
+hasc "$(code_pu "$P1" "/v1/$NID" '{"name":"gizmo","class":"thing","location":"moo/1002"}')" '204' "creator PUTs own new object -> 204"
+hasc "$(code_pu "$P1" "/v1/$NID" '{"description":"mine"}')" '204' "creator edits own object -> 204"
 
-say "SPA + assets are served"
-curl -sf "$B/moo" | grep -q 'REST/ACT MOO' && ok "GET /moo serves the SPA" || bad "/moo not served"
-curl -sf "$B/moo-tokens.json" | grep -q 'identities' && ok "GET /moo-tokens.json served" || bad "tokens not served"
-curl -sf "$B/moo-lib.js" | grep -q 'function S()' && ok "GET /moo-lib.js served" || bad "lib not served"
+say "AUTHZ — role:wizard property ACLs (declared on meta)"
+hasc "$(code_pu "$P1" /v1/meta '{"spawn":"moo/9"}')" '403' "non-wizard PUT meta.spawn -> 403"
+hasc "$(code_pu "$WIZ" /v1/meta '{"spawn":"moo/1001"}')" '204' "wizard PUT meta.spawn -> 204"
+case "$(g "$P1" /v1/meta)" in *secret*) bad "player GET /v1/meta leaks secret";; *) ok "player GET /v1/meta omits role:wizard secret";; esac
+hasc "$(g "$WIZ" /v1/meta)" 'secret' "wizard GET /v1/meta includes secret"
+
+say "AUTHZ — exec=owner admin verb"
+hasc "$(code_p "$P1" /v1/moo/1005:recycle '')" '403' "non-owner recycle -> 403 (exec=owner)"
+hasc "$(p "$WIZ" /v1/moo/1005:recycle '')" 'recycle' "wizard recycle -> ok"
+
+say "programming — live verb authoring on a per-object pattern"
+WAVE='function invoke(input){ return { lines: ["You wave at "+(caller.subject()||"someone")+"."] }; }'
+hasc "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $P1" -H 'Content-Type: text/javascript' --data-binary "$WAVE" "$B/v1/modules?verb=moo/u/%7Bid%7D:wave&kind=action&lang=text/javascript")" '201' "deploy live verb moo/u/{id}:wave"
+hasc "$(p "$P1" /v1/moo/u/player1:wave '')" 'You wave' "invoke the live-authored verb"
 
 echo
-printf '\033[1m%d passed, %d failed\033[0m\n' "$PASS" "$FAIL"
+say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
