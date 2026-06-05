@@ -1,9 +1,31 @@
 # moo-demo — Session State / Handoff
 
-**Last updated:** 2026-06-05 (session 3 — idiomatic-REST/ACT rework).
+**Last updated:** 2026-06-05 (session 4 — lifecycle hooks + events + self-describing demo).
 **Branch:** `moo-demo`.
 
-## ✅ STATUS: idiomatic rework COMPLETE — all phases done, all tests green
+## ✅ SESSION 4: events/hooks host feature (ADR-0030) + demo showcase — all green
+
+Added the server-initiated-invocation tier and used it in the demo:
+- **Host (ADR-0030, implementing ADR-0014):** convention `on<Event>` lifecycle hooks
+  (onCreate/onChange/onDelete/onEnter/onLeave/onLook) fired under **registrant authority**; the gated
+  `event.publish` capability (`wit/event.wit`, new superset world `plugin-object-compose-event`); the
+  host **auto-publishes** lifecycle events; **SSE** on the topic path (`Accept: text/event-stream`).
+  Plus **data-plane conditional requests** (ETag / `If-Match`→412). Two new feature tokens
+  (`lifecycle-hooks`, `event-subscriptions`), suppressible via `RESTACT_DISABLE_HOOKS`/`_EVENTS`.
+  Conformance: `OPT/HOOK-ONCREATE`, `OPT/HOOK-NO-FAIL-TRIGGER`, `OPT/EVENT-SSE-GATE` (68 total).
+- **Demo:** movement now fires host `onEnter`/`onLeave` (go.js dropped its manual `post()`), **pushed
+  over SSE** (EventSource per room, "live" indicator); the `@program` panel preloads an **onLook
+  reactive profile** on your own object; a discovery-driven **Verbs catalog** + **`@show`** (read
+  code/policy/meta); `describe` uses **If-Match** and `create`/`dig` use **Idempotency-Key**. Identity
+  labels are now the in-world names (Ari/Bex/Wizard). New docs: `COVERAGE.md` + philosophy in README.
+- **Deferred (DEFERRED.md):** guest `event.publish` from the JS/Python tiers (needs a runner rebuild —
+  so chat still uses `events:post`/`events:feed` poll; presence is SSE); events under process
+  isolation; SSE/outer-timeout exemption (EventSource reconnects with Last-Event-ID meanwhile).
+
+**Tests (all green):** moo-smoke 36/36, e2e 13/13 (browser), host unit 135, spike-smoke 203,
+conformance 68 (both backends), OpenAPI validate. NOT committed (CLAUDE.md: commit only when asked).
+
+## ✅ SESSION 3: idiomatic rework COMPLETE — all phases done, all tests green
 
 The MOO was rebuilt to use the REST/ACT spec **as purely as possible**: each MOO object is a real
 REST/ACT noun (`moo/{id}`, players at `moo/u/{subject}`), verbs bind to entity patterns, mutations are

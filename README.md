@@ -80,6 +80,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
 | [`host/`](host/) | Rust reference server (axum + Wasmtime): management + invocation planes. |
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs — `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
+| [`moo-demo/`](moo-demo/) | **A multiplayer MOO running natively on REST/ACT** — a playable showcase: every object a noun, players author sandboxed JS/Python verbs while it runs, presence pushed over SSE, and "your code runs when I look at you" reactive profiles. See its [philosophy](moo-demo/README.md#why-this-matters-the-philosophy) + [feature-coverage map](moo-demo/COVERAGE.md). |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
 | [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data — a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
