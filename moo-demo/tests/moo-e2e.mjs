@@ -100,6 +100,28 @@ const type = async (page, text) => {
     const live = await ari.page.evaluate(() => document.querySelector('#live')?.classList.contains('on'));
     live ? ok('SSE live indicator connected (presence pushed, not polled)') : bad('SSE not connected');
 
+    // Regression: a BARE exit name walks you through it. The room advertises
+    // "Exits: north."; typing "north" (not just the "n" abbreviation or "go north")
+    // must move you, not error with I-don't-understand. Ari is still in the Living
+    // Room, whose north exit opens onto The Garden.
+    await type(ari.page, 'north');
+    const afterNorth = await transcript(ari.page);
+    (afterNorth.includes('You go north.') && afterNorth.includes('The Garden') && !/I don't understand "north"/.test(afterNorth))
+      ? ok('bare exit name "north" moves you (== go north)')
+      : bad('bare exit name did not move (still "I don\'t understand")');
+
+    // Regression: "page <who> <message>" has no preposition, so moo:parse lumps the
+    // recipient + message into dobj. doPage must peel the recipient off the front,
+    // not treat "bex pssst …" as one player name (which errored "No such player").
+    // The page is delivered to the recipient's OWN SSE topic, so Bex receives it.
+    await type(ari.page, 'page bex pssst over here');
+    const aPage = await transcript(ari.page);
+    (aPage.includes('You page Bex') && !aPage.includes('No such player'))
+      ? ok('page <who> <message> resolves the recipient (not "No such player")')
+      : bad('page command did not resolve the recipient');
+    await bex.page.waitForTimeout(1000);
+    (await transcript(bex.page)).includes('pssst over here') ? ok('paged player receives it over their own SSE topic') : bad('page not delivered to recipient');
+
     await ari.ctx.close(); await bex.ctx.close();
   } finally {
     await browser.close();

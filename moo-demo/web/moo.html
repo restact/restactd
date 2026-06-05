@@ -305,6 +305,12 @@ async function dispatch(v, p){
   if(v==='dig'||v==='@dig') return doDig(p.dobj, p.iobj);
   if(v==='recycle'||v==='@recycle') return doRecycle(p.dobj);
   if(v==='@show'||v==='show'||v==='@list') return doShow(p.dobj);
+  // A bare exit name walks you through it ("north" == "go north"), matching both
+  // the "Exits: north." affordance and LambdaMOO's exit-as-verb convention. Only a
+  // single bare word that matches a REAL exit in this room (by name/alias) counts,
+  // so authored verbs and typos still fall through to tryAuthored. (DIRS above only
+  // covers the n/s/e/w abbreviations; this also handles full + custom-dug names.)
+  if(!p.rest && match((await roomContents(state.room)).filter(o=>(o.values&&o.values.class)==='exit'), v)) return doGo(v);
   return tryAuthored(v, p.rest);
 }
 
@@ -357,9 +363,14 @@ async function doSay(kind, text){
   else print(errline(r),'err');
 }
 async function doPage(target, text){
+  // "page <who> <message>" carries no preposition, so moo:parse puts the whole tail
+  // in dobj (iobj empty). Peel the recipient (first word) off the front; the rest is
+  // the message. A "page <who> to <words>" form arrives already split (prep -> iobj).
+  if(!String(text||'').trim()){ const w=String(target||'').trim().split(/\s+/); target=w.shift()||''; text=w.join(' '); }
   const players = await q('class=player','name,location');
   const m = match(players, target);
   if(!m){ print('No such player.','err'); return; }
+  if(!String(text||'').trim()){ print('Page them what? (page <who> <message>)','err'); return; }
   const room = m.values && m.values.location;
   await api('POST','/v1/events:post',{body:JSON.stringify({kind:'page', to:m.path.replace('moo/u/',''), room:room, text:text}), ctype:'application/json'});
   print('You page '+((m.values&&m.values.name)||target)+': "'+text+'"','evt page');
