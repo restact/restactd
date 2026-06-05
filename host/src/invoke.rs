@@ -21,7 +21,15 @@ pub(crate) async fn invoke_op(
     let st = state.clone();
     let route2 = route.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        st.exec.invoke(&route2, Some(required), &principal, input)
+        let r = st.exec.invoke(&route2, Some(required), &principal, input);
+        // onLook lifecycle trigger (ADR-0030): a successful `:look` function fires
+        // the object's onLook hook + auto-publishes (the "your code runs when I
+        // look at your object" reactive-profile case). On the blocking pool since
+        // it may run a verb. A no-op unless the verb is named `look`.
+        if r.is_ok() && required == VerbKind::Function {
+            st.exec.notify_look(&route2, &principal);
+        }
+        r
     })
     .await;
     match result {

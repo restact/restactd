@@ -70,6 +70,9 @@ pub(crate) struct AppState {
     /// Asynchronous operation resources, by id (F-4, AIP-151).
     pub(crate) operations: Mutex<BoundedMap<Operation>>,
     pub(crate) op_counter: AtomicU64,
+    /// The event bus (ADR-0030): the same one the executor's verbs publish to and
+    /// the host auto-publishes lifecycle events to; the SSE endpoint tails it.
+    pub(crate) event_bus: Arc<crate::events::EventBus>,
 }
 
 /// An asynchronous operation resource (AIP-151).

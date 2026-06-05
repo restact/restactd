@@ -50,6 +50,8 @@
         "composition",
         "active-properties",
         "events",
+        "lifecycle-hooks",
+        "event-subscriptions",
         "async-operations",
         "conditional-requests",
         "collections",

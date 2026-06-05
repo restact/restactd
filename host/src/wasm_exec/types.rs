@@ -23,15 +23,21 @@ pub struct CapSet {
     pub compose: bool,
     /// Object-graph data access (the `object` interface; ADR-0023).
     pub data: bool,
+    /// Event publish (the `event` interface; ADR-0030).
+    pub event: bool,
 }
 
 impl CapSet {
     /// The full host grant (the ceiling for a request root).
     pub fn all() -> Self {
-        Self { compose: true, data: true }
+        Self { compose: true, data: true, event: true }
     }
     pub fn intersect(self, other: CapSet) -> Self {
-        Self { compose: self.compose && other.compose, data: self.data && other.data }
+        Self {
+            compose: self.compose && other.compose,
+            data: self.data && other.data,
+            event: self.event && other.event,
+        }
     }
 }
 
@@ -43,6 +49,11 @@ pub(crate) fn declares_compose(imports: &[String]) -> bool {
 /// Does this import set declare the (gated) object-data capability (ADR-0023)?
 pub(crate) fn declares_data(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
+}
+
+/// Does this import set declare the (gated) event-publish capability (ADR-0030)?
+pub(crate) fn declares_event(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/event"))
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
@@ -290,11 +301,21 @@ mod tests {
     fn capset_intersection_narrows() {
         assert!(CapSet::all().compose);
         assert!(CapSet::all().data);
-        let denied = CapSet::all().intersect(CapSet { compose: false, data: false });
+        assert!(CapSet::all().event);
+        let denied = CapSet::all().intersect(CapSet { compose: false, data: false, event: false });
         assert!(!denied.compose);
         assert!(!denied.data);
+        assert!(!denied.event);
         assert!(CapSet::all().intersect(CapSet::all()).compose);
         assert!(CapSet::all().intersect(CapSet::all()).data);
+        assert!(CapSet::all().intersect(CapSet::all()).event);
+    }
+
+    #[test]
+    fn declares_event_detects_event_import() {
+        assert!(declares_event(&["rest-act:plugin/event@0.1.0".to_string()]));
+        assert!(!declares_event(&["rest-act:plugin/object@0.1.0".to_string()]));
+        assert!(!declares_event(&[]));
     }
 
     #[test]

@@ -66,7 +66,7 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // component actually declares, so a verb that imports neither `compose` nor
 // `object` simply never has them linked — deny-by-default falls out for free.
 wasmtime::component::bindgen!({
-    world: "plugin-object-compose",
+    world: "plugin-object-compose-event",
     path: "../wit",
 });
 
@@ -75,7 +75,7 @@ wasmtime::component::bindgen!({
 use rest_act::plugin::types::LogLevel;
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
-type VerbPre = Arc<PluginObjectComposePre<HostState>>;
+type VerbPre = Arc<PluginObjectComposeEventPre<HostState>>;
 
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
@@ -113,6 +113,13 @@ struct ExecCtx {
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.
     source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+    /// Per-tenant quota ledger. Shared here (not just on `WasmtimeExecutor`) so
+    /// server-initiated invocations (lifecycle hooks, ADR-0030) can charge their
+    /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
+    quotas: Arc<Quotas>,
+    /// The in-memory event bus (ADR-0030): the `event.publish` capability and the
+    /// host's lifecycle auto-publish both feed it; the SSE endpoint tails it.
+    event_bus: Arc<crate::events::EventBus>,
 }
 
 impl ExecCtx {
@@ -173,7 +180,7 @@ impl ExecCtx {
             .linker
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let pre = Arc::new(PluginObjectComposePre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
+        let pre = Arc::new(PluginObjectComposeEventPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
     }
@@ -187,6 +194,129 @@ impl ExecCtx {
 /// Composition guard rails.
 const MAX_DEPTH: usize = 8;
 const MAX_FANOUT: u32 = 16;
+
+/// Cross-firing loop bound for lifecycle hooks (ADR-0030). A hook may trigger
+/// further object writes that fire more hooks (`onEnter` → write → `onChange` →
+/// …); the per-firing composition bounds reset each firing and so do not catch a
+/// hook→write→hook chain. This thread-local depth counter does: once
+/// `MAX_HOOK_DEPTH` firings are nested on the current (synchronous) request
+/// thread, further hooks are not fired (logged, not errored).
+const MAX_HOOK_DEPTH: u32 = 4;
+thread_local! {
+    static HOOK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Fire the lifecycle hook `hook` on the concrete object `object_path` (ADR-0030)
+/// if an `on<Event>` verb resolves for it via the standard ancestry walk. A no-op
+/// when no such verb is deployed (the common case — including all pre-hook tests
+/// and host-initiated seeding).
+///
+/// Runs under **registrant authority**: the hook executes as its verb's owner
+/// (the principal who deployed it), NOT the caller who triggered it, and its cost
+/// is charged to the registrant's tenant. This is what makes "your code runs when
+/// I touch your object" safe — the triggering caller's authority never leaks in,
+/// and the hook acts strictly as its owner (so it may write its own object's data
+/// and reads its own identity). The triggering subject is carried in the JSON
+/// `payload` for information only, granting no authority.
+///
+/// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
+/// is logged to stderr (worker-stdout is sacred) and swallowed, so it never fails
+/// the triggering write. Bounded by [`MAX_HOOK_DEPTH`].
+fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
+    let (dv, _def) = match ctx.registry.resolve_def(object_path, hook) {
+        Some(x) => x,
+        None => return,
+    };
+    let depth = HOOK_DEPTH.with(|d| d.get());
+    if depth >= MAX_HOOK_DEPTH {
+        eprintln!("[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached");
+        return;
+    }
+    // Registrant authority: synthesize the owner's principal. The MOO/MOO-profile
+    // policy captures only the owning subject at deploy time, so the registrant
+    // gets that subject with no roles/scopes — a conservative attenuation (it can
+    // satisfy `owner`/`sub:` matchers on its own object, not role-gated authority).
+    let owner = dv.policy.owner.clone();
+    let registrant = if owner == "anonymous" {
+        Principal::anonymous()
+    } else {
+        Principal { subject: Some(owner.clone()), ..Default::default() }
+    };
+    // Cost is charged to the registrant; fail-closed if they are over quota.
+    if ctx.quotas.is_exceeded(&owner) {
+        eprintln!("[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota");
+        return;
+    }
+    let route = format!("{object_path}:{hook}");
+    let input = serde_json::to_vec(&payload).unwrap_or_default();
+    HOOK_DEPTH.with(|d| d.set(depth + 1));
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant);
+    HOOK_DEPTH.with(|d| d.set(depth));
+    ctx.quotas.debit(&owner, consumed);
+    if let Err(e) = result {
+        eprintln!("[hook {route}] not fired: {e}");
+    }
+}
+
+/// Fire the `onLook` lifecycle trigger on `object_path` (ADR-0030): run the
+/// object's `onLook` hook under registrant authority — the reactive-profile case,
+/// where your code runs when someone looks at your object. Unlike the write
+/// triggers, onLook does NOT auto-publish to the event bus: looks are frequent
+/// (every sidebar refresh is a `:look`) and its effect is the data the hook writes
+/// (seen on the next look), so broadcasting it would be noise — and, since a
+/// client refreshes by looking, a self-perpetuating refresh loop.
+fn fire_look(ctx: &ExecCtx, object_path: &str, subject: Option<&str>) {
+    let payload = serde_json::json!({ "event": "onLook", "object": object_path, "subject": subject });
+    fire_hook(ctx, object_path, "onLook", payload);
+}
+
+/// React to a successful write to `object_path` (ADR-0030), from EITHER write
+/// path — the data plane (`object_put`) or the `object` capability
+/// (`persist_object_data`). Two effects per event: (1) the host AUTO-PUBLISHES it
+/// to the event bus so SSE subscribers see it even when no guest hook exists
+/// (this is what makes presence push-based without any guest needing the publish
+/// capability), and (2) it fires the object's guest `on<Event>` verb if one is
+/// deployed (registrant authority, via `fire_hook`).
+///
+/// `created` selects onCreate vs onChange; a `location` change additionally fires
+/// onLeave on the old container and onEnter on the new one (topic = the
+/// container, so room subscribers see arrivals/departures). `subject` is the
+/// triggering caller, carried in the payload for information only.
+fn on_object_write(
+    ctx: &ExecCtx,
+    object_path: &str,
+    created: bool,
+    old_location: Option<&str>,
+    new_location: Option<&str>,
+    subject: Option<&str>,
+) {
+    let emit = |topic: &str, name: &str, payload: serde_json::Value| {
+        ctx.event_bus.publish(topic, name, &payload.to_string());
+        fire_hook(ctx, topic, name, payload);
+    };
+    let kind = if created { "onCreate" } else { "onChange" };
+    emit(
+        object_path,
+        kind,
+        serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
+    );
+    if new_location != old_location {
+        if let Some(old) = old_location.filter(|s| is_addressable_object_path(s)) {
+            emit(
+                old,
+                "onLeave",
+                serde_json::json!({ "event": "onLeave", "object": old, "who": object_path, "subject": subject }),
+            );
+        }
+        if let Some(new) = new_location.filter(|s| is_addressable_object_path(s)) {
+            emit(
+                new,
+                "onEnter",
+                serde_json::json!({ "event": "onEnter", "object": new, "who": object_path, "subject": subject }),
+            );
+        }
+    }
+}
 
 /// Per-`Store` host state.
 struct HostState {
@@ -244,7 +374,7 @@ struct ObjData {
 /// object is not clobbered), write back. Locks are never held across guest
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
-fn persist_object_data(ctx: &ExecCtx, d: &ObjData) {
+fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
     // write-back erase every other key on the object (review M-int1). Bail and
@@ -269,12 +399,58 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData) {
             eprintln!("warning: object-data persist failed for '{key}': {e}");
         }
     };
-    if !d.wrote_instance.is_empty() {
-        merge(&d.object_path, &d.wrote_instance, &d.instance_attrs);
-    }
+    // The instance write captures the create/location transition for the lifecycle
+    // reaction below. The lock is released (the inner block ends) BEFORE firing,
+    // because a hook may write this same object via `object.set` and re-acquire it.
+    let instance_change: Option<(bool, Option<String>, Option<String>)> = if d
+        .wrote_instance
+        .is_empty()
+    {
+        None
+    } else {
+        let _g = ctx.lock_for(&d.object_path);
+        let _held = _g.lock_safe();
+        match ctx.store.get_attrs(&d.object_path) {
+            Ok(mut fresh) => {
+                let created = fresh.is_empty();
+                let old_location = fresh.get("location").cloned();
+                for name in &d.wrote_instance {
+                    if let Some(v) = d.instance_attrs.get(name) {
+                        fresh.insert(name.clone(), v.clone());
+                    }
+                }
+                let new_location = fresh.get("location").cloned();
+                if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
+                    eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
+                    None
+                } else {
+                    Some((created, old_location, new_location))
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: object-data persist skipped for '{}' (reload failed: {e})",
+                    d.object_path
+                );
+                None
+            }
+        }
+    };
     if !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
         merge(&key, &d.wrote_shared, &d.shared_attrs);
+    }
+    // Lifecycle reaction (ADR-0030) for the `object.set` write path — auto-publish
+    // + fire guest hooks. Done after the lock is released (see above).
+    if let Some((created, old_location, new_location)) = instance_change {
+        on_object_write(
+            ctx,
+            &d.object_path,
+            created,
+            old_location.as_deref(),
+            new_location.as_deref(),
+            subject,
+        );
     }
 }
 
@@ -463,6 +639,32 @@ impl rest_act::plugin::object::Host for HostState {
     }
 }
 
+// event.publish — gated event emission on a topic (ADR-0030). Linked only for a
+// verb whose world imports `event`, and additionally gated on the EFFECTIVE
+// capability set (attenuated down the tree like `compose`/`object`). The host
+// appends to the topic's ring buffer and fans out to SSE subscribers; the
+// publisher's compute is already metered by the enclosing invocation.
+impl rest_act::plugin::event::Host for HostState {
+    fn publish(
+        &mut self,
+        topic: String,
+        name: String,
+        data: String,
+    ) -> std::result::Result<(), InvocationError> {
+        if !self.effective.event {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the event-publish capability", self.verb),
+            ));
+        }
+        if !is_addressable_object_path(&topic) {
+            return Err(ie("invalid-input", format!("'{topic}' is not an addressable topic path")));
+        }
+        self.ctx.event_bus.publish(&topic, &name, &data);
+        Ok(())
+    }
+}
+
 fn ie(code: &str, message: String) -> InvocationError {
     InvocationError { code: code.to_string(), message }
 }
@@ -517,7 +719,7 @@ fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-    PluginObjectCompose::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
+    PluginObjectComposeEvent::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
     Ok(linker)
 }
 
@@ -575,8 +777,11 @@ fn invoke_core(
     // Effective authority = caller's effective set ∩ this verb's GRANTED
     // capabilities (E-3). Flows down the tree; a descendant never exceeds an
     // ancestor.
-    let effective =
-        caller_caps.intersect(CapSet { compose: dv.granted_compose, data: dv.granted_data });
+    let effective = caller_caps.intersect(CapSet {
+        compose: dv.granted_compose,
+        data: dv.granted_data,
+        event: dv.granted_event,
+    });
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
@@ -688,10 +893,11 @@ fn invoke_core(
             };
             let (r, store) =
                 instantiate_and_call(&ctx.engine, &pre, state, deadline, sub_fuel, input);
-            // Persist buffered object-data writes only on success.
+            // Persist buffered object-data writes only on success. The lifecycle
+            // reaction (ADR-0030) inside fires as the triggering caller's subject.
             if r.is_ok() {
                 if let Some(d) = store.data().data.as_ref() {
-                    persist_object_data(ctx, d);
+                    persist_object_data(ctx, d, principal.subject.as_deref());
                 }
             }
             // Fuel actually burned; `map_or(0, …)` keeps consumed at 0 if the
@@ -717,7 +923,25 @@ fn invoke_core(
 pub struct WasmtimeExecutor {
     ctx: ExecCtx,
     store: Arc<dyn VerbStore>,
-    quotas: Quotas,
+}
+
+impl WasmtimeExecutor {
+    /// The shared event bus (ADR-0030), so the HTTP layer can serve SSE from the
+    /// same bus this executor's verbs publish to (and the host auto-publishes to).
+    pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
+        self.ctx.event_bus.clone()
+    }
+
+    /// Fire the `onLook` trigger (ADR-0030) for a successful function invocation,
+    /// but only when the verb is the reserved `look` function — so reads like
+    /// `:parse`/`:config` don't spuriously publish. Called by the HTTP function
+    /// path after a successful invoke.
+    pub fn notify_look(&self, route: &str, principal: &Principal) {
+        let (object_path, verb) = split_route(route);
+        if verb == "look" {
+            fire_look(&self.ctx, object_path, principal.subject.as_deref());
+        }
+    }
 }
 
 impl WasmtimeExecutor {
@@ -741,7 +965,7 @@ impl WasmtimeExecutor {
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
-        if self.quotas.is_exceeded(&tenant) {
+        if self.ctx.quotas.is_exceeded(&tenant) {
             return Err(InvokeError::Quota);
         }
         // Authorization (execute) is enforced uniformly in invoke_core, so it
@@ -750,7 +974,7 @@ impl WasmtimeExecutor {
         // down the tree (E-3).
         let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // Debit the whole tree's compute against the caller's tenant.
-        self.quotas.debit(&tenant, consumed);
+        self.ctx.quotas.debit(&tenant, consumed);
         result
     }
 

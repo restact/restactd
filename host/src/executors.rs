@@ -53,6 +53,13 @@ pub trait Executor: Send + Sync {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError>;
 
+    /// Notify the executor that a function `route` was successfully invoked, so it
+    /// can fire the `onLook` lifecycle trigger (ADR-0030) — auto-publish + run the
+    /// object's `onLook` hook — when the verb is the reserved `look` function. A
+    /// no-op by default (and under process isolation, where events don't span the
+    /// worker boundary); the in-process backend overrides it.
+    fn notify_look(&self, _route: &str, _principal: &Principal) {}
+
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 

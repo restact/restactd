@@ -42,6 +42,17 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     if !langs.is_empty() {
         features.push("source-languages");
     }
+    // Server-initiated invocation (ADR-0030, implementing ADR-0014). Each is
+    // independently advertised and independently suppressible, so an operator can
+    // prove the optional-feature contract (token absent → conformance skips the
+    // gated checks) by toggling either env var.
+    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
+    if !disabled("RESTACT_DISABLE_HOOKS") {
+        features.push("lifecycle-hooks");
+    }
+    if !disabled("RESTACT_DISABLE_EVENTS") {
+        features.push("event-subscriptions");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     Json(serde_json::json!({
@@ -83,6 +94,10 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         }
         if vi.granted_data {
             ifaces.push("rest-act:plugin/object".to_string());
+        }
+        // Event publish (ADR-0030), gated like object/compose — shown when granted.
+        if vi.granted_event {
+            ifaces.push("rest-act:plugin/event".to_string());
         }
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.

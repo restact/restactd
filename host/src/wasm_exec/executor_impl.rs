@@ -43,6 +43,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         WasmtimeExecutor::invoke(self, route, required, principal, input)
     }
+    fn notify_look(&self, route: &str, principal: &Principal) {
+        WasmtimeExecutor::notify_look(self, route, principal)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }

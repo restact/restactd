@@ -232,11 +232,11 @@ impl WasmtimeExecutor {
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,
     /// e.g. the process-isolation backend that runs the verb in a worker).
     pub fn quota_exceeded(&self, principal: &str) -> bool {
-        self.quotas.is_exceeded(principal)
+        self.ctx.quotas.is_exceeded(principal)
     }
 
     /// Debit a tenant's quota by `fuel` compute units (and one invocation).
     pub fn quota_debit(&self, principal: &str, fuel: u64) {
-        self.quotas.debit(principal, fuel);
+        self.ctx.quotas.debit(principal, fuel);
     }
 }

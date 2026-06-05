@@ -69,8 +69,10 @@ impl WasmtimeExecutor {
             tick_ms,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
+            quotas: Arc::new(Quotas::from_env()),
+            event_bus: Arc::new(crate::events::EventBus::new()),
         };
-        let exec = Self { ctx, store, quotas: Quotas::from_env() };
+        let exec = Self { ctx, store };
         exec.load_from_store();
         Ok(exec)
     }
@@ -153,6 +155,7 @@ impl WasmtimeExecutor {
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
+        let granted_event = rec.granted_event && declares_event(&imports);
         let data_properties: Vec<PropertyDef> =
             rec.data_properties.iter().map(|p| p.to_def()).collect();
         let (object_path, verb) = split_route(&rec.route);
@@ -168,6 +171,7 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 granted_data,
+                granted_event,
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),

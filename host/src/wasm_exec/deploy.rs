@@ -37,6 +37,9 @@ impl WasmtimeExecutor {
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
+        // Event publish (ADR-0030) is granted iff the component declares it. A
+        // per-deploy deny knob (`?event=deny`) is deferred — DEFERRED.md.
+        let granted_event = declares_event(&imports);
 
         // Preserve any data-property declarations already set for THIS exact
         // route, so re-deploys via replace_code / set_policy don't wipe them
@@ -68,6 +71,7 @@ impl WasmtimeExecutor {
             write: policy.write.as_str().to_string(),
             granted_compose,
             granted_data,
+            granted_event,
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
@@ -79,7 +83,7 @@ impl WasmtimeExecutor {
         // We compiled `component` to validate; warm the lazy pre-cache with it so
         // the first invocation after deploy doesn't recompile (PERF-C2).
         if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposePre::new(ip) {
+            if let Ok(pre) = PluginObjectComposeEventPre::new(ip) {
                 self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
             }
         }
@@ -98,6 +102,7 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 granted_data,
+                granted_event,
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
@@ -136,7 +141,7 @@ impl WasmtimeExecutor {
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             principal: Principal::anonymous(),
-            effective: CapSet { compose: false, data: false },
+            effective: CapSet { compose: false, data: false, event: false },
             fan_out: 0,
             data: None,
         };
@@ -196,6 +201,11 @@ impl WasmtimeExecutor {
         // host still enforces allowed_calls + ACLs per verb at runtime.
         let granted_compose = declares_compose(&runtime.imports) && grant_compose;
         let granted_data = declares_data(&runtime.imports) && grant_data;
+        // Event publish (ADR-0030): granted iff the shared runner declares the
+        // `event` import. The current prebuilt runners predate it, so source
+        // verbs are not yet granted publish (host lifecycle auto-publish covers
+        // the demo); a rebuilt runner that imports `event` enables it.
+        let granted_event = declares_event(&runtime.imports);
 
         // Preserve any data-property declarations already set for this route.
         let prior_props: Vec<PropertyDefRecord> = self
@@ -225,6 +235,7 @@ impl WasmtimeExecutor {
             write: policy.write.as_str().to_string(),
             granted_compose,
             granted_data,
+            granted_event,
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
@@ -245,6 +256,7 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 granted_data,
+                granted_event,
                 source_media_type: source_media_type.clone(),
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
@@ -271,7 +283,7 @@ impl WasmtimeExecutor {
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         // Warm the lazy pre-cache so the first script invocation doesn't compile.
         if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposePre::new(ip) {
+            if let Ok(pre) = PluginObjectComposeEventPre::new(ip) {
                 self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
             }
         }

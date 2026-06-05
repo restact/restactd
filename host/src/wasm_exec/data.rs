@@ -95,6 +95,11 @@ impl WasmtimeExecutor {
             Ok(m) => m,
             Err(e) => return Err(InvokeError::Trap(format!("object reload failed: {e}"))),
         };
+        // Lifecycle-hook classification (ADR-0030): an object with no prior stored
+        // data is being CREATED; otherwise CHANGED. Captured before the merge.
+        let created = fresh.is_empty();
+        // The old location, for the onEnter/onLeave transition (ADR-0030, A6).
+        let old_location = fresh.get("location").cloned();
         // Object-level ownership (review M-sec2): the first writer owns the object
         // (`$owner`, a host-managed reserved field). An *undeclared* property may
         // be written only by the owner — so undeclared object data is no longer
@@ -162,9 +167,35 @@ impl WasmtimeExecutor {
                 "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
             )));
         }
-        self.ctx
+        let new_location = fresh.get("location").cloned();
+        let put_result = self
+            .ctx
             .store
             .put_attrs(object_path, &fresh)
-            .map_err(|e| InvokeError::Trap(e.to_string()))
+            .map_err(|e| InvokeError::Trap(e.to_string()));
+        // Release the per-object lock BEFORE firing hooks: a hook may write this
+        // same object via `object.set`, whose persist re-acquires `lock_for` (a
+        // non-reentrant std mutex) — holding it across the synchronous hook would
+        // self-deadlock.
+        drop(_held);
+        put_result?;
+
+        // Lifecycle reaction (ADR-0030), after the write has persisted: auto-publish
+        // to the event bus (so SSE subscribers see it) and fire any guest
+        // `on<Event>` hook (registrant authority). Synchronous, fire-and-observe —
+        // a hook failure is logged, never failing this write. A no-op for the bus
+        // is harmless; `fire_hook` is a no-op when no hook is deployed (the common
+        // case, including host-initiated seeding). The triggering subject rides in
+        // the payload for information only.
+        let by = principal.subject.clone();
+        on_object_write(
+            &self.ctx,
+            object_path,
+            created,
+            old_location.as_deref(),
+            new_location.as_deref(),
+            by.as_deref(),
+        );
+        Ok(())
     }
 }

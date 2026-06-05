@@ -21,6 +21,7 @@ mod auth;
 mod bootstrap;
 mod data_plane;
 mod discovery;
+mod events;
 mod executors;
 mod http_util;
 mod invoke;
@@ -133,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let wexec = WasmtimeExecutor::new(store)?;
+    // The event bus (ADR-0030) is owned by the executor; grab a handle before
+    // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
+    // same bus the in-process verbs publish to (and the host auto-publishes to).
+    let event_bus = wexec.event_bus();
 
     // Isolation backend (ADR-0019): RESTACT_ISOLATION=process runs each
     // invocation in a worker subprocess (needs a durable data dir).
@@ -179,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        event_bus,
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -518,6 +524,66 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     }
 }
 
+/// Does the request accept an SSE stream (ADR-0030 event subscription)?
+fn wants_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+/// The SSE replay cursor: the `Last-Event-ID` header (set automatically by a
+/// reconnecting `EventSource`) or an `?after=` query fallback; 0 (replay all
+/// retained) if absent or unparsable.
+fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| params.get("after").cloned())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
+fn event_to_sse(
+    ev: crate::events::Event,
+) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(ev.data))
+}
+
+/// Subscribe to a topic's events as an SSE stream (ADR-0030): replay the retained
+/// events past `after`, then live-tail. Read-ACL gated like the data-plane GET —
+/// a topic whose object the caller can't read 404s (indistinguishable from
+/// absent), so a stream can never reveal what `GET /v1/<obj>` would withhold.
+/// The outer request-timeout layer will recycle a long-lived stream; a browser
+/// `EventSource` reconnects with `Last-Event-ID` and the ring buffer replays the
+/// gap, so delivery is seamless across the recycle.
+fn sse_subscribe(
+    state: &Arc<AppState>,
+    topic: &str,
+    principal: &crate::auth::Principal,
+    after: u64,
+) -> Response {
+    use axum::response::sse::{KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    use tokio_stream::StreamExt;
+    if state.exec.object_get(topic, principal).is_none() {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no readable topic at '{topic}'"),
+            topic,
+        );
+    }
+    let (replay, rx) = state.event_bus.subscribe(topic, after);
+    let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
+    let live = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(|r| r.ok().map(event_to_sse));
+    Sse::new(replay_stream.chain(live)).keep_alive(KeepAlive::default()).into_response()
+}
+
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -541,13 +607,25 @@ async fn handle_v1(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            // Event subscription (ADR-0030): a GET on the bare object path with
+            // `Accept: text/event-stream` tails that topic's events over SSE
+            // instead of returning the JSON representation — content negotiation
+            // on the data-plane path. Read-ACL gated like the data-plane GET.
+            if method == Method::GET && wants_event_stream(&headers) {
+                let last_id = last_event_id(&headers, &params);
+                let resp = sse_subscribe(&state, &path, &principal, last_id);
+                access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
+                return resp;
+            }
             // The data plane does synchronous FsStore I/O; run it off the async
             // runtime thread, like the invoke handlers (review M1).
             let who = principal.label().to_string();
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
+            let if_match = header_str(&headers, IF_MATCH).map(String::from);
+            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
             let resp = tokio::task::spawn_blocking(move || {
-                data_plane_op(&st, &p2, &m2, &principal, body)
+                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match)
             })
             .await
             .unwrap_or_else(|j| {

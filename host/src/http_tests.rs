@@ -83,6 +83,9 @@ fn mk_state(
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        // Tests that exercise SSE end-to-end go through the black-box conformance
+        // suite; this in-process helper just needs a bus to satisfy the struct.
+        event_bus: Arc::new(crate::events::EventBus::new()),
     })
 }
 

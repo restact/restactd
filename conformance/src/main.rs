@@ -561,6 +561,53 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
     });
 
+    // Lifecycle hooks + event subscriptions (ADR-0030). The hook fixtures are JS
+    // source, so they need a JS runtime; gate the hook block on that, and each
+    // check on the `lifecycle-hooks` feature so it skips cleanly on a host without
+    // it. The SSE existence/ACL gate needs no fixture.
+    let has_js = r.features.contains("source-languages");
+    if has_js {
+        // A deployed `onCreate` verb fires on a data-plane create and writes its
+        // own object's data (registrant authority) — observable on a later GET.
+        r.run("OPT/HOOK-ONCREATE", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
+            let hook = br#"function invoke(i){ obj.set("hooked","yes"); return "ok"; }"#;
+            dp_deploy(c, "confhook/%7Bid%7D:onCreate", hook)?;
+            let put = c.send(
+                "PUT",
+                "/v1/confhook/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"x":"1"}"#),
+            )?;
+            status(&put, 204)?;
+            let got = c.send("GET", "/v1/confhook/1", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "hooked"))
+        });
+        // A hook that traps must NOT fail the triggering write (fire-and-observe):
+        // the create still succeeds (204) and the object persists.
+        r.run("OPT/HOOK-NO-FAIL-TRIGGER", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
+            let hook = br#"function invoke(i){ throw new Error("boom"); }"#;
+            dp_deploy(c, "confhookfail/%7Bid%7D:onCreate", hook)?;
+            let put = c.send(
+                "PUT",
+                "/v1/confhookfail/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"x":"1"}"#),
+            )?;
+            status(&put, 204)?;
+            // The primary write persisted despite the hook trap.
+            status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
+        });
+    }
+    // SSE subscription endpoint (ADR-0030): a GET with `Accept: text/event-stream`
+    // on a topic the caller cannot read (here, an absent object) is 404 — the same
+    // read-ACL/existence gate as the data-plane GET, returned before any stream
+    // (so this is safe to assert with a non-streaming client). Live delivery is
+    // covered by the demo's browser e2e.
+    r.run("OPT/EVENT-SSE-GATE", "§Event subscriptions", Optional("event-subscriptions"), |c| {
+        let r = c.send("GET", "/v1/conf-absent-topic/zzz", &[("accept", "text/event-stream")], None)?;
+        status(&r, 404)
+    });
+
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
     // only the JS runtime registered (where `source-languages` is still advertised).
