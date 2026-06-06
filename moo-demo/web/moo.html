@@ -80,8 +80,6 @@ header .live.on{color:var(--green)}
 #cmd{flex:1;background:transparent;border:none;color:var(--ink);font-family:var(--mono);
   font-size:14.5px;outline:none;caret-color:var(--amber)}
 #cmd::placeholder{color:var(--faint)}
-.blink{width:9px;height:17px;background:var(--amber);animation:bl 1.1s steps(1) infinite;opacity:.0}
-@keyframes bl{50%{opacity:.8}}
 
 /* ---- sidebar ---- */
 .side{border-left:1px solid var(--line);background:var(--bg2);overflow-y:auto;min-height:0;display:flex;flex-direction:column}
@@ -120,6 +118,7 @@ header .live.on{color:var(--green)}
 .chip:hover{border-color:var(--amber-soft);color:var(--ink)}
 .chip.exit{color:var(--amber-soft);border-color:#3a2f1f}
 .chip.player{color:var(--green)}
+.line .chip{display:inline-block;vertical-align:baseline;margin:1px 2px}
 .empty{color:var(--faint);font-size:12px;font-style:italic}
 .subhead{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin:10px 0 5px}
 /* @program example picker — one-click starting points */
@@ -173,7 +172,6 @@ header .live.on{color:var(--green)}
     <div class="inputbar">
       <span class="prompt">&rsaquo;</span>
       <input id="cmd" autocomplete="off" spellcheck="false" placeholder="look · go north · examine rose · take notebook · poke cockatoo · give rose to bex · describe me as … · @program">
-      <span class="blink"></span>
     </div>
   </main>
 
@@ -326,6 +324,7 @@ async function command(line){
   try{ await dispatch((p.verb||'').toLowerCase(), p, line); }
   catch(e){ print('error: '+e.message,'err'); }
   refreshSide();
+  $('#cmd').focus();   // a chip click (either pane) steals focus; give it back so typing always lands
 }
 async function dispatch(v, p){
   if(v==='look'||v==='l') return doLook(p.dobj);
@@ -387,9 +386,13 @@ async function renderView(path, info){
     const things=[], ppl=[], exits=[];
     for(const o of c){ if(o.path===mestr()) continue; const k=(o.values&&o.values.class)||'', nm=(o.values&&o.values.name)||o.path;
       if(k==='exit') exits.push(nm); else if(k==='player') ppl.push(nm); else if(k!=='recycled') things.push(nm); }
-    if(things.length) printHTML('You see '+esc(things.join(', '))+' here.','contents');
-    if(ppl.length) printHTML(esc(ppl.join(', '))+(ppl.length>1?' are':' is')+' here.','contents');
-    if(exits.length) printHTML('Exits: '+esc(exits.join(', '))+'.','exits');
+    // Render listed objects as clickable chips — the same component the "Here" sidebar
+    // uses (refreshSide), wired the same way (bindChips -> command(data-cmd)). printHTML
+    // returns the line element so bindChips can bind the chips it just created.
+    const chip = (nm, cls, cmd) => '<span class="chip'+(cls?' '+cls:'')+'" data-cmd="'+cmd+' '+esc(nm)+'">'+esc(nm)+'</span>';
+    if(things.length) bindChips(printHTML('You see '+things.map(n=>chip(n,'','examine')).join(' ')+' here.','contents'));
+    if(ppl.length) bindChips(printHTML(ppl.map(n=>chip(n,'player','examine')).join(' ')+(ppl.length>1?' are':' is')+' here.','contents'));
+    if(exits.length) bindChips(printHTML('Exits: '+exits.map(n=>'<span class="chip exit" data-cmd="go '+esc(n)+'">'+esc(n)+' &rarr;</span>').join(' ')+'.','exits'));
   }
 }
 async function doExamine(target){
