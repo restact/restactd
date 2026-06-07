@@ -104,6 +104,13 @@ jobs:
       # scripting tier required.
       - name: object-binding modes (ADR-0030)
         run: bash scripts/object-binding-test.sh
+      # Object policy ($policy CRUD gate + the manage-gated ?meta=policy read-back),
+      # property inheritance, and accessor-verb dispatch (ADR-0031), on BOTH executor
+      # backends. The ONLY automated coverage of the policy-read DENY path under
+      # process isolation; builds its own host + obj-probe/word-count guests (no
+      # scripting tier required). Mirror of `make suites`.
+      - name: object policy + inheritance + accessors (ADR-0031)
+        run: bash scripts/accessor-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)

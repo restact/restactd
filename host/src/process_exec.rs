@@ -329,6 +329,13 @@ impl Executor for ProcessExecutor {
     fn object_owner(&self, object_path: &str) -> Option<String> {
         self.inner.object_owner(object_path)
     }
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
+        self.inner.object_policy(object_path, principal)
+    }
     fn object_delete(
         &self,
         object_path: &str,

@@ -588,21 +588,70 @@ async function objectGet() {
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   out.innerHTML = fmtResponse(r);
   if (r.status === 200) {
-    // The representation is data values only — the host omits reserved system
-    // fields (`$owner`, `$policy`) from reads (concepts §13), so `$policy` is
-    // write-only here: set it via Save, but a Get never echoes it back.
-    try { $("o-body").value = JSON.stringify(JSON.parse(r.text), null, 2); } catch (_) { /* keep raw */ }
+    // The representation is data values only — the host keeps reserved system
+    // fields (`$owner`, `$policy`) out of reads (concepts §13). The object-level
+    // `$policy` is read back through the manage-gated metadata channel
+    // (`?meta=policy`, ADR-0031): if the caller may manage the object, fold the
+    // policy into the editor as `$policy` so it's visible and round-trips on Save.
+    // A 404 there just means it's not the caller's to manage — omit it silently.
+    let doc;
+    try { doc = JSON.parse(r.text); } catch (_) { doc = null; }
+    if (doc && typeof doc === "object" && !Array.isArray(doc)) {
+      try {
+        const pr = await api("GET", "/v1/" + encPath(path) + "?meta=policy");
+        if (pr.status === 200) {
+          const pol = JSON.parse(pr.text);
+          doc.$policy = { read: pol.read, write: pol.write, delete: pol.delete };
+          out.innerHTML +=
+            `\n<span class="ok">policy</span> readable — owner <b>${esc(pol.owner)}</b> (folded into the editor as $policy)`;
+        }
+      } catch (_) { /* leave $policy out of the editor */ }
+      $("o-body").value = JSON.stringify(doc, null, 2);
+    } else {
+      try { $("o-body").value = JSON.stringify(JSON.parse(r.text), null, 2); } catch (_) { /* keep raw */ }
+    }
   } else if (r.status === 404) {
     $("o-body").value = "{\n  \n}";
   }
 }
 
-// Save the JSON editor to an object (PUT /v1/<obj>). Validates locally before
-// sending so mistakes get a friendly message instead of a 400 round-trip:
-// ordinary properties must be string values (the v1 model); the reserved
-// `$policy` may be an object (read/write/delete token arrays, ADR-0031); other
-// `$`-prefixed fields (e.g. `$owner`) are host-managed, so they are dropped
-// rather than rejected — letting a GET'd object round-trip cleanly.
+// Normalize the parsed object-editor body into the PUT payload, returning
+// `{ outgoing }` on success or `{ error }` (a plain message) on a client-side
+// validation failure. Pure (no DOM, no escaping — the caller esc()s the message
+// at the render boundary) so it is unit-testable. Rules: ordinary members must be
+// string values (the v1 model); the reserved `$policy` may be an object OR the
+// JSON string a GET returns (ADR-0031); every other `$`-prefixed field (e.g.
+// `$owner`) is host-managed and dropped rather than rejected, so a GET'd object
+// round-trips cleanly.
+function normalizeOutgoing(parsed) {
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { error: "body must be a JSON object" };
+  }
+  const outgoing = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (k === "$policy") {
+      let pol = v;
+      if (typeof pol === "string") {
+        try { pol = JSON.parse(pol); } catch (_) { /* fall through to the type check */ }
+      }
+      if (pol === null || typeof pol !== "object" || Array.isArray(pol)) {
+        return { error: `"$policy" must be an object of read/write/delete token arrays` };
+      }
+      outgoing.$policy = pol;
+      continue;
+    }
+    if (k.startsWith("$")) continue; // host-managed system field (e.g. $owner) — not client-writable
+    if (typeof v !== "string") {
+      return { error: `property "${k}" must be a string value (v1 model)` };
+    }
+    outgoing[k] = v;
+  }
+  return { outgoing };
+}
+
+// Save the JSON editor to an object (PUT /v1/<obj>). Validates locally via
+// normalizeOutgoing so mistakes get a friendly message instead of a 400
+// round-trip.
 async function objectSave() {
   const out = $("o-out");
   const path = objPath(out);
@@ -614,38 +663,17 @@ async function objectSave() {
     out.innerHTML = `<span class="bad">not valid JSON: ${esc(e.message)}</span>`;
     return;
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    out.innerHTML = `<span class="bad">body must be a JSON object</span>`;
+  const norm = normalizeOutgoing(parsed);
+  if (norm.error) {
+    out.innerHTML = `<span class="bad">${esc(norm.error)}</span>`;
     return;
-  }
-  const outgoing = {};
-  for (const [k, v] of Object.entries(parsed)) {
-    if (k === "$policy") {
-      // Accept either an object (preferred) or a JSON string (as GET returns it).
-      let pol = v;
-      if (typeof pol === "string") {
-        try { pol = JSON.parse(pol); } catch (_) { /* fall through to the type check */ }
-      }
-      if (pol === null || typeof pol !== "object" || Array.isArray(pol)) {
-        out.innerHTML = `<span class="bad">"$policy" must be an object of read/write/delete token arrays</span>`;
-        return;
-      }
-      outgoing.$policy = pol;
-      continue;
-    }
-    if (k.startsWith("$")) continue; // host-managed system field (e.g. $owner) — not client-writable
-    if (typeof v !== "string") {
-      out.innerHTML = `<span class="bad">property "${esc(k)}" must be a string value (v1 model)</span>`;
-      return;
-    }
-    outgoing[k] = v;
   }
   out.textContent = "saving…";
   let r;
   try {
     r = await api("PUT", "/v1/" + encPath(path), {
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(outgoing),
+      body: JSON.stringify(norm.outgoing),
     });
   } catch (e) {
     out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`;

@@ -163,6 +163,67 @@ pub(crate) fn data_plane_op(
     }
 }
 
+/// The object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>`. Reads
+/// object-level information that is deliberately NOT part of the representation
+/// (concepts §13). The one facet today is `policy` — the object's effective
+/// `$policy`, gated on manage authority (see [`Executor::object_policy`]);
+/// `$policy` is otherwise write-only, so this is the read-back path. An unknown
+/// facet is `400`; a denied or non-existent object is `404`
+/// (absent-indistinguishable; no oracle).
+///
+/// This is structurally like the verb `:policy`/`:meta` sub-resources (metadata on
+/// a side channel), but **deliberately NOT a verbatim mirror**: the verb `:policy`
+/// GET is a *read* gate returning `401`/`403` on denial, whereas this object
+/// channel is a *manage (write)* gate returning `404` — object existence is not
+/// otherwise discoverable, so a `403` here would be an existence oracle. Keep the
+/// `404`; do not "harmonize" it to the verb plane's `403`.
+pub(crate) fn meta_op(
+    state: &Arc<AppState>,
+    object_path: &str,
+    facet: &str,
+    principal: &Principal,
+) -> Response {
+    // A reserved `@`-namespace / empty path is a malformed request, rejected here
+    // with 400 — deliberately the SAME outcome as `data_plane_op`'s own guard, so
+    // `?meta=policy` and a plain read agree on what a non-addressable path means.
+    // `object_policy` re-checks this too (returning `None`), but that branch is
+    // unreachable via `meta_op` — it is defense-in-depth for any direct caller of
+    // the executor method.
+    if !is_addressable_object_path(object_path) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path is empty or uses the reserved '@' namespace".into(),
+            object_path,
+        );
+    }
+    match facet {
+        "policy" => match state.exec.object_policy(object_path, principal) {
+            Some((owner, rec)) => json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "owner": owner,
+                    "read": rec.read,
+                    "write": rec.write,
+                    "delete": rec.delete,
+                }),
+            ),
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no readable object policy at /v1/{object_path}"),
+                object_path,
+            ),
+        },
+        other => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("unknown meta facet '{other}' (try 'policy')"),
+            object_path,
+        ),
+    }
+}
+
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
 /// accessor-only methods that a deployed accessor makes valid (ADR-0031). `GET`,
 /// `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor); `POST`

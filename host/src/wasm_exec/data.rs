@@ -231,6 +231,43 @@ impl WasmtimeExecutor {
         self.ctx.store.get_attrs(object_path).ok()?.get("$owner").cloned()
     }
 
+    /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) for
+    /// the metadata channel `GET /v1/<obj>?meta=policy`. `$policy` is never part of
+    /// the representation (filtered in `object_get`), so this is the read-back path.
+    ///
+    /// **Manage-authority gate:** only a principal the object's `write` policy admits
+    /// may read the policy — that is exactly who may *set* `$policy` (the data plane
+    /// gates `$policy` writes on the object's `write` policy), so "if you can change
+    /// it, you can read it" (read-before-write). A denial — and a non-existent object
+    /// — return `None` (the handler maps that to `404`), so the read is
+    /// absent-indistinguishable: no existence or authorization oracle, matching the
+    /// object read gate. The returned record is the **effective** policy (defaults
+    /// filled for any dimension `$policy` left unset) rendered back to wire tokens.
+    pub fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
+        if !is_addressable_object_path(object_path) {
+            return None;
+        }
+        let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+        // A non-existent object (no stored attrs) is indistinguishable from a denied
+        // read: both `None` → 404.
+        if attrs.is_empty() {
+            return None;
+        }
+        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        let pol = crate::store::object_policy_from_attrs(&attrs);
+        if !pol.allows_write(principal, owner) {
+            return None;
+        }
+        // Render the effective policy back to wire tokens; `from_policy` drops any
+        // `Subject::Never` so a corrupt stored token never surfaces as the literal
+        // non-round-trippable `"never"` (see ObjectPolicyRecord::from_policy).
+        Some((owner.to_string(), crate::store::ObjectPolicyRecord::from_policy(&pol)))
+    }
+
     /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
     /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
     /// entity that owns its verbs, so also remove every verb bound EXACTLY to this

@@ -224,9 +224,11 @@
         <code>GET /v1/&lt;obj&gt;</code> reads it; <code>PUT /v1/&lt;obj&gt;</code> merges a JSON object
         of <b>string</b> values; <code>DELETE</code> removes it. Set the reserved <code>$policy</code>
         key (an object of <code>read</code>/<code>write</code>/<code>delete</code> token arrays) to govern
-        object-level access (ADR-0031); it's <b>write-only</b> here &mdash; the host omits system fields
-        from reads, so a restrictive <code>$policy.read</code> just makes the object 404 for everyone else.
-        Seed an object here, then invoke a verb against it above and watch its data change.</p>
+        object-level access (ADR-0031). It's kept out of the representation, but a <b>manager</b> reads it
+        back via <code>?meta=policy</code> &mdash; <b>Get</b> folds it into the editor as <code>$policy</code>
+        so it round-trips on <b>Save</b>. A restrictive <code>$policy.read</code> still makes the object 404
+        for everyone else. Seed an object here, then invoke a verb against it above and watch its data
+        change.</p>
       <div class="row">
         <div><label>object path</label><input type="text" id="o-path" value="counters/1" placeholder="counters/1"></div>
         <button class="btn ghost narrow" onclick="objectGet()">Get</button>

@@ -65,6 +65,24 @@ making an object private hides every property; the write gate is the **baseline 
 state**, which a declared property's ACL overrides — reads default-expose (so you need a gate to
 hide), writes default-restrict (so declaration is how you open up).
 
+**Reading it back — feature `object-policy-read` (shipped).** `$policy` stays out of the
+representation, but a manager can read it through a metadata channel rather than re-deriving it blindly:
+`GET /v1/<obj>?meta=policy` returns the **effective** policy as `{ owner, read, write, delete }` wire
+tokens (defaults filled for any dimension `$policy` left unset). The read is gated on **manage
+authority** — the same `write` policy that governs *setting* `$policy` — so "if you can change it, you
+can read it" (read-before-write); the owner and any delegated `role:`/`scope:`/`sub:` manager qualify,
+while everyone else (and a non-existent object) gets `404`, absent-indistinguishable, no
+existence/authorization oracle. This is structurally *like* the verb `:policy`/`:meta` sub-resources —
+object-level metadata lives on a side channel, never in the noun's representation (concepts §13) — but it
+is **not a verbatim mirror, by design**: the verb `:policy` GET is a **read** gate that returns
+`401`/`403` on denial (a verb's existence is already public via discovery), whereas this object channel
+is a **manage (write)** gate that returns `404` on denial, chosen so a policy read leaks no existence or
+authority signal on an object. **Do not "harmonize" the two** — switching this channel to a read-gate or
+a `403` would reintroduce an oracle. A **query** channel is used (not `obj:policy`, which the dispatcher
+would parse as invoking a verb named `policy`), following the data plane's existing `?input=`/`?pageSize`
+convention; the representation GET is byte-unchanged. An unknown `?meta=` facet is a `400`. (A `raw` view
+that distinguishes an explicitly-default dimension from an unset one remains future work.)
+
 ### 2. Property value inheritance (`inherit`) — feature `property-inheritance`
 
 A new per-property boolean **`inherit`** (default false). When set, reading a concrete object that
@@ -145,10 +163,11 @@ guaranteed to be the GET-safe function the dispatcher invokes.
 ## Still deferred
 
 `set` (single-property) and `list` (collection-enumeration) accessor dispatch; ownership
-transfer/grant and a richer canonical *object* policy beyond `{read,write,delete}`; reading `$policy`
-back through the representation (it is currently write-only by the owner); cross-verb-ancestor-declared
-inheritance in the verb path (the verb path keys inheritance off the resolved verb's own
-declarations, matching the existing `ObjData.props` model). Tracked in `DEFERRED.md`.
+transfer/grant and a richer canonical *object* policy beyond `{read,write,delete}`; a `raw` `$policy`
+read (the `?meta=policy` channel above returns the *effective* policy, so an explicitly-default
+dimension is indistinguishable from an unset one); cross-verb-ancestor-declared inheritance in the verb
+path (the verb path keys inheritance off the resolved verb's own declarations, matching the existing
+`ObjData.props` model). Tracked in `DEFERRED.md`.
 
 ## Verification
 

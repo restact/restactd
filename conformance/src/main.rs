@@ -315,6 +315,37 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         status(&r, 400)
     });
+    // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
+    // of the representation but a manager reads its effective value through the
+    // metadata channel `GET /v1/<obj>?meta=policy`. The caller owns the object it
+    // writes, so it is the manager; the read echoes `owner` + the effective tokens,
+    // and an unknown facet is a 400.
+    r.run("OPT/OBJPOL-READ-01", "§Representations", Optional("object-policy-read"), |c| {
+        let put = c.send(
+            "PUT",
+            "/v1/conf-pol/1",
+            &[("content-type", "application/json")],
+            Some(br#"{"a":"1","$policy":{"read":["public"],"write":["owner","role:admin"],"delete":["owner"]}}"#),
+        )?;
+        status(&put, 204)?;
+        let got = c.send("GET", "/v1/conf-pol/1?meta=policy", &[], None)?;
+        status(&got, 200)?;
+        contains(&got.body, "role:admin").and_then(|_| contains(&got.body, "\"owner\""))
+    });
+    r.run("OPT/OBJPOL-READ-02", "§Representations", Optional("object-policy-read"), |c| {
+        // `$policy` must never leak into the plain representation.
+        let got = c.send("GET", "/v1/conf-pol/1", &[], None)?;
+        status(&got, 200)?;
+        match contains(&got.body, "$policy") {
+            Ok(()) => Err("`$policy` must not appear in the representation".into()),
+            Err(_) => Ok(()),
+        }
+    });
+    r.run("OPT/OBJPOL-READ-03", "§Representations", Optional("object-policy-read"), |c| {
+        // An unknown meta facet is a 400; a missing object is a 404.
+        status(&c.send("GET", "/v1/conf-pol/1?meta=bogus", &[], None)?, 400)?;
+        status(&c.send("GET", "/v1/conf-pol/absent?meta=policy", &[], None)?, 404)
+    });
     // Object collection listing (draft §Object collection listing): GET /v1 lists
     // the objects with stored data that the caller may read — each as a path +
     // readable-property count — so the object just written shows up.

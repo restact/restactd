@@ -37,8 +37,10 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "object-listing",
         "object-binding",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
-        // both ship unconditionally.
+        // all ship unconditionally. `object-policy-read` adds the manage-gated
+        // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
         "object-policy",
+        "object-policy-read",
         "property-inheritance",
         "caller-identity",
         "query-input",

@@ -65,6 +65,7 @@
         "object-listing",
         "object-binding",
         "object-policy",
+        "object-policy-read",
         "property-inheritance",
         "caller-identity",
         "query-input",

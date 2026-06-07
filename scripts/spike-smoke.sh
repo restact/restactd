@@ -401,6 +401,13 @@ check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
 check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
+# Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
+# Anonymous owns things/1, so it is the manager and reads the effective $policy;
+# $policy still never appears in the plain representation. Unknown facet -> 400.
+check_body "GET ?meta=policy effective policy" '"write":["owner"]' -X GET "$B/v1/things/1?meta=policy"
+check_body "GET ?meta=policy echoes owner"     '"owner":"anonymous"' -X GET "$B/v1/things/1?meta=policy"
+check_code "GET ?meta=bogus -> 400"        400 -X GET "$B/v1/things/1?meta=bogus"
+check_code "GET ?meta=policy missing -> 404" 404 -X GET "$B/v1/things/missing?meta=policy"
 check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
 # DELETE on a bare object (ADR-0030). Default mode is implicit, so this removes
 # only the object's data. Use a dedicated object so the later things/1 checks stand.

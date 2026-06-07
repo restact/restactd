@@ -26,6 +26,8 @@ info:
       - data-plane
       - object-listing
       - object-binding
+      - object-policy
+      - object-policy-read
       - code-management
       - composition
       - async-operations
@@ -165,6 +167,69 @@ paths:
             application/restact+json:
               schema: { type: object }
         "409": { $ref: "#/components/responses/Problem" }
+
+  # ---- The OBJECT DATA PLANE: the bare noun GET/PUT/DELETE /v1/docs/{id}. -----
+  # An object's stored data is a plain REST resource (features data-plane /
+  # object-data-access, ADR-0023). The object-level `$policy` (ADR-0031) governs
+  # access but is NEVER part of the representation; an authorized manager reads it
+  # back through the metadata channel `?meta=policy` (feature object-policy-read).
+  /v1/docs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocId"
+    get:
+      operationId: getDoc
+      summary: Read a document's stored representation — or its $policy via ?meta=policy.
+      parameters:
+        - name: meta
+          in: query
+          required: false
+          description: >-
+            Read an out-of-representation metadata facet instead of the object body.
+            `policy` returns the object's effective $policy as subject tokens, gated on
+            manage authority (the object's write policy) — anyone else, or an absent
+            object, gets 404 (no oracle). Omit to read the normal representation.
+          schema: { type: string, enum: [policy] }
+      responses:
+        "200":
+          description: >-
+            Discriminated by the `meta` query parameter, NOT by `Accept`: with no
+            `meta`, the object representation (user-defined members only; no
+            $-prefixed system fields); with `?meta=policy`, the object-level policy
+            (RestactObjectPolicy). The reference host returns both as
+            `application/json`. (The draft reserves `application/restact+json` as the
+            native representation media type; the reference host currently emits
+            `application/json`.)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  # ?meta=policy → the manage-gated object policy read-back
+                  - $ref: "#/components/schemas/RestactObjectPolicy"
+                  # no meta → the stored representation (user-defined members only)
+                  - type: object
+                    description: User-defined members only; $-prefixed system fields are never returned.
+        "400": { $ref: "#/components/responses/Problem" }   # unknown ?meta facet
+        "404": { $ref: "#/components/responses/Problem" }   # absent / read-denied (no oracle)
+    put:
+      operationId: putDoc
+      summary: Merge string-valued members (the owner may also set the reserved $policy).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: { type: string }
+      responses:
+        "204": { description: Stored. }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: deleteDoc
+      summary: Delete the object's stored data.
+      responses:
+        "204": { description: Deleted. }
+        "404": { $ref: "#/components/responses/Problem" }
 
   # ---- The OBJECT COLLECTION: GET /v1 lists objects that have data. -----------
   # A built-in (not a verb): enumerates the client-addressable objects with
@@ -322,6 +387,19 @@ components:
         callId: { type: string }
         statusUrl: { type: string, format: uri-reference }
         estimatedDurationSeconds: { type: number, minimum: 0 }
+    RestactObjectPolicy:
+      type: object
+      description: >-
+        An object's effective object-level policy (ADR-0031), returned by
+        GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject
+        tokens (public / owner / sub: / role: / scope: / claim:); defaults are
+        filled for any dimension $policy left unset.
+      required: [owner, read, write, delete]
+      properties:
+        owner: { type: string, description: The recorded $owner the `owner` matcher resolves against. }
+        read: { type: array, items: { type: string } }
+        write: { type: array, items: { type: string } }
+        delete: { type: array, items: { type: string } }
     RestactOperation:
       type: object
       required: [name, done]

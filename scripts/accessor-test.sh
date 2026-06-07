@@ -68,6 +68,22 @@ suite() {
   code "[$m] lock delete=nobody -> 204"         204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
   code "[$m] DELETE dg/1 denied -> 403"         403 -X DELETE "$B/v1/dg/1"
 
+  say "[$m] Object policy read-back (?meta=policy, feature object-policy-read)"
+  # Anonymous owns the objects it creates, so it is the manager and may read the
+  # policy; the read renders the EFFECTIVE policy (defaults filled) + $owner.
+  code "[$m] PUT pol/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/pol/1"
+  body "[$m] owner reads default policy"         '"write":["owner"]' -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] policy read echoes \$owner"         '"owner":"anonymous"' -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] policy read NOT in representation: facet only" '"delete"' -X GET "$B/v1/pol/1?meta=policy"
+  code "[$m] set \$policy w/ delegate -> 204"    204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/pol/1"
+  body "[$m] policy read-back round-trips delegate" 'sub:bob' -X GET "$B/v1/pol/1?meta=policy"
+  nbody "[$m] plain GET still omits \$policy"    '$policy' -X GET "$B/v1/pol/1"
+  code "[$m] unknown ?meta facet -> 400"         400 -X GET "$B/v1/pol/1?meta=bogus"
+  code "[$m] ?meta=policy on missing obj -> 404" 404 -X GET "$B/v1/pol/absent?meta=policy"
+  code "[$m] lock write=nobody -> 204"           204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/pol/1"
+  code "[$m] non-manager policy read -> 404"     404 -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] but public read of body still works" '"a"' -X GET "$B/v1/pol/1"
+
   say "[$m] Property value inheritance (REST and via a verb)"
   code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
   code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]' "$B/v1/cfg:init/props"

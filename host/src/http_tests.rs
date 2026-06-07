@@ -856,6 +856,59 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
 }
 
 #[tokio::test]
+async fn object_policy_read_back_gated_by_manage_authority() {
+    // `$policy` is write-only in the representation; the `?meta=policy` channel
+    // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
+    // authority (the object's `write` policy) — owner + delegated managers may read
+    // it; everyone else, and a missing object, get 404 (no oracle). The plain
+    // representation never carries `$policy`.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // Alice owns widgets/1 and delegates manage authority to bob via `write`.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/widgets/1",
+            &alice,
+            br#"{"color":"teal","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    );
+
+    // Owner reads it back: 200, echoes $owner + the effective tokens (incl. delegate).
+    let (s, body) = get_as(&st, "/v1/widgets/1?meta=policy", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"owner\":\"alice\""), "owner echoed: {body}");
+    assert!(body.contains("sub:bob"), "delegate token present: {body}");
+    assert!(body.contains("\"delete\":[\"owner\"]"), "effective delete: {body}");
+
+    // Delegated manager (in the write set) may also read it.
+    let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
+    assert_eq!(get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&st, "/v1/widgets/1?meta=policy").await.0, StatusCode::NOT_FOUND);
+
+    // Unknown facet → 400; missing object → 404.
+    assert_eq!(get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(get_as(&st, "/v1/widgets/absent?meta=policy", &alice).await.0, StatusCode::NOT_FOUND);
+    // The reserved `@`-namespace is not a client-addressable object → 400 (parity
+    // with the data plane; the `?meta=policy` channel must not read internal keys).
+    assert_eq!(get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0, StatusCode::BAD_REQUEST);
+
+    // The plain representation still omits `$policy` (and the public read works).
+    let (s, rep) = get_as(&st, "/v1/widgets/1", &carol).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rep.contains("teal"), "public read of body: {rep}");
+    assert!(!rep.contains("$policy"), "$policy must not leak into the representation: {rep}");
+}
+
+#[tokio::test]
 async fn object_listing_paginates() {
     // pageSize caps per-request work; a full page carries a continuation token and
     // resuming after it returns the rest with no further token (review PERF-1).

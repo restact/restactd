@@ -192,6 +192,21 @@ impl ObjectPolicyRecord {
     pub fn all_tokens_valid(&self) -> bool {
         self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
     }
+
+    /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
+    /// [`to_policy`](Self::to_policy)) — used by the `?meta=policy` read-back
+    /// channel (ADR-0031). `Subject::Never` is **dropped**, never emitted: it has
+    /// no canonical token (`as_token` would yield the non-round-trippable literal
+    /// `"never"`), and it can only arise from an already-corrupt stored `$policy`
+    /// (the write path rejects unparseable tokens via [`all_tokens_valid`]). So a
+    /// corrupt dimension reads back as the surviving valid tokens (possibly empty)
+    /// rather than surfacing a sentinel a client could not re-`PUT`.
+    pub fn from_policy(p: &ObjectPolicy) -> Self {
+        let render = |subs: &[Subject]| -> Vec<String> {
+            subs.iter().filter(|s| **s != Subject::Never).map(|s| s.as_token()).collect()
+        };
+        Self { read: render(&p.read), write: render(&p.write), delete: render(&p.delete) }
+    }
 }
 
 /// The object's effective policy from its attribute map: parse the reserved
@@ -842,5 +857,37 @@ mod tests {
         // Unparseable $policy fails safe to the default (never deny-all).
         attrs.insert("$policy".to_string(), "{not json".to_string());
         assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+    }
+
+    #[test]
+    fn from_policy_round_trips_and_drops_never_on_corrupt_input() {
+        // The forward render is the inverse of to_policy for canonical tokens.
+        let rec: ObjectPolicyRecord = serde_json::from_str(
+            r#"{"read":["public"],"write":["owner","role:editor"],"delete":["owner"]}"#,
+        )
+        .unwrap();
+        let round = ObjectPolicyRecord::from_policy(&rec.to_policy());
+        assert_eq!(round.read, vec!["public".to_string()]);
+        assert_eq!(round.write, vec!["owner".to_string(), "role:editor".to_string()]);
+        assert_eq!(round.delete, vec!["owner".to_string()]);
+
+        // A corrupt/legacy $policy — valid JSON, unrecognized token — parses each
+        // bad token to Subject::Never (only reachable via out-of-band store
+        // corruption; the write path rejects it via all_tokens_valid). The
+        // read-back render must DROP Never, never surface the literal "never"
+        // sentinel (which a client could not re-PUT). Here `read` corrupts away to
+        // empty while the valid `write`/`delete` survive.
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        attrs.insert(
+            "$policy".to_string(),
+            r#"{"read":["legacy-broken"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        let rendered = ObjectPolicyRecord::from_policy(&object_policy_from_attrs(&attrs));
+        assert!(
+            !rendered.read.iter().chain(&rendered.write).chain(&rendered.delete).any(|t| t == "never"),
+            "corrupt token leaked as the 'never' sentinel: {rendered:?}"
+        );
+        assert!(rendered.read.is_empty(), "the corrupt read token must be dropped, not rendered");
+        assert_eq!(rendered.write, vec!["owner".to_string()]);
     }
 }

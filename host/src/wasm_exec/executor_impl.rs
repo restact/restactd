@@ -123,6 +123,13 @@ impl Executor for WasmtimeExecutor {
     fn object_owner(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_owner(self, object_path)
     }
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
+        WasmtimeExecutor::object_policy(self, object_path, principal)
+    }
     fn object_delete(
         &self,
         object_path: &str,

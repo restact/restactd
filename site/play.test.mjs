@@ -29,7 +29,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox);
-const { esc, propRowHtml } = sandbox;
+const { esc, propRowHtml, normalizeOutgoing } = sandbox;
 
 test("esc encodes all five HTML break-out characters", () => {
   assert.strictEqual(typeof esc, "function", "esc must load from play.js");
@@ -66,6 +66,38 @@ test("property-definition rows escape server-supplied values (no attribute break
   assert.ok(!html.includes("<script>"), "angle brackets must be escaped");
   assert.ok(html.includes("&quot;"), "double-quotes must be escaped to &quot;");
   assert.ok(html.includes("&lt;script&gt;"), "the type value must be HTML-escaped");
+});
+
+test("normalizeOutgoing round-trips $policy and drops host-managed $-fields", () => {
+  assert.strictEqual(typeof normalizeOutgoing, "function", "normalizeOutgoing must load from play.js");
+  // Compare wire-serialized forms: play.js runs in a vm sandbox, so its JSON.parse
+  // output carries the sandbox's Object/Array prototypes — deepStrictEqual against
+  // this file's literals would trip on prototype identity. The serialized shape is
+  // what actually rides the PUT, so it's the right thing to assert anyway.
+  // Object form (as folded in from ?meta=policy) is preserved as $policy …
+  const a = normalizeOutgoing({
+    color: "teal",
+    $policy: { read: ["public"], write: ["owner", "sub:bob"], delete: ["owner"] },
+  });
+  assert.ok(!a.error, "valid body must not error");
+  assert.strictEqual(
+    JSON.stringify(a.outgoing.$policy),
+    JSON.stringify({ read: ["public"], write: ["owner", "sub:bob"], delete: ["owner"] }),
+  );
+  assert.strictEqual(a.outgoing.color, "teal");
+  // … the JSON-string form (as a raw GET could return it) is parsed back to an object …
+  const b = normalizeOutgoing({ $policy: '{"read":["public"]}' });
+  assert.strictEqual(JSON.stringify(b.outgoing.$policy), JSON.stringify({ read: ["public"] }));
+  // … host-managed $owner (and any other $-field) is dropped, never sent …
+  const c = normalizeOutgoing({ x: "1", $owner: "alice", $uid: "u1" });
+  assert.ok(!("$owner" in c.outgoing) && !("$uid" in c.outgoing), "$-system fields must be stripped");
+  assert.strictEqual(c.outgoing.x, "1");
+  // … a non-string member is a friendly client-side error (the v1 model) …
+  const d = normalizeOutgoing({ n: 5 });
+  assert.ok(d.error && /must be a string value/.test(d.error), "non-string member must be rejected");
+  // … and a malformed $policy is rejected before any request.
+  const e = normalizeOutgoing({ $policy: 42 });
+  assert.ok(e.error && /\$policy/.test(e.error), "non-object $policy must be rejected client-side");
 });
 
 test("property rows use data-action + delegated listeners, not inline onclick", () => {

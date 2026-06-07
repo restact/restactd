@@ -439,7 +439,14 @@ system fields include:
 | `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization |
 | `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as the one writable `$`-member on `PUT`); it is not returned in the representation |
 
-A server that implements object-level policy advertises the `object-policy` feature. Servers MAY
+A server that implements object-level policy advertises the `object-policy` feature. Because `$policy`
+is not part of the representation, a server MAY additionally offer a read-back through a metadata channel
+(feature `object-policy-read`): `GET /v1/<obj>?meta=policy` returns the object's effective policy as
+`{ owner, read, write, delete }` (subject tokens, {{authz}}), so a manager can inspect it before
+replacing it. The read is gated on **manage authority** — the same `write` policy that authorizes
+*setting* `$policy` — and an unauthorized caller, like a non-existent object, MUST receive a not-found
+response (no existence or authorization oracle), consistent with the object read gate. The
+representation itself remains free of `$`-prefixed fields. Servers MAY
 additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
 `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 

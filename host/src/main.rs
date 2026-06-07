@@ -79,7 +79,7 @@ use site::{healthz, repo_doc, site_asset, use_case_page};
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
 use app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
-use data_plane::{data_plane_op, options_data_plane};
+use data_plane::{data_plane_op, meta_op, options_data_plane};
 use object_list::list_objects_op;
 use discovery::discovery;
 use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, start_async};
@@ -557,6 +557,29 @@ async fn handle_v1(
                 Err(resp) => return resp,
             };
             let who = principal.label().to_string();
+            // Object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>` reads
+            // object-level info kept OUT of the representation (today `?meta=policy`,
+            // the manage-gated `$policy` read-back). Checked before accessor dispatch
+            // so a deployed `:get` accessor can't shadow it, and so it never collides
+            // with the `?input=` accessor convention. GET-only.
+            if method == Method::GET {
+                if let Some(facet) = params.get("meta") {
+                    let st = state.clone();
+                    let (p2, facet2) = (path.clone(), facet.clone());
+                    let resp = tokio::task::spawn_blocking(move || meta_op(&st, &p2, &facet2, &principal))
+                        .await
+                        .unwrap_or_else(|j| {
+                            problem(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "host-error",
+                                format!("meta task failed: {j}"),
+                                &path,
+                            )
+                        });
+                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                    return resp;
+                }
+            }
             // Accessor dispatch (ADR-0031): if enabled AND a representation accessor
             // for this method resolves on the object (or an ancestor), invoke it
             // through the ordinary verb path — inheriting its policy, capabilities,

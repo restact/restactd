@@ -11,7 +11,7 @@
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::registry::VerbInfo;
-use crate::store::PropertyDefRecord;
+use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -133,6 +133,21 @@ pub trait Executor: Send + Sync {
     /// The object's owner (`$owner`), or `None` if unset / no data. Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
     fn object_owner(&self, object_path: &str) -> Option<String>;
+
+    /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
+    /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
+    /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
+    /// representation (concepts §13), so this is the only way to read it back.
+    /// Gated on **manage authority**: only a principal the object's `write` policy
+    /// admits (the owner, or a delegated `role:`/`scope:`/`sub:` manager who may
+    /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
+    /// `None`, which the handler maps to `404` (absent-indistinguishable; no
+    /// existence or authorization oracle, like the object read gate).
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, ObjectPolicyRecord)>;
 
     /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound

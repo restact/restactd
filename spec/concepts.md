@@ -402,7 +402,14 @@ policy — gating CRUD at the object level (`read` denials read as not-found; de
 owner-write/delete, first-writer-owns). Declared data properties may opt into **value inheritance**
 (`inherit`): a concrete object that lacks a value falls back to the nearest ancestor's value, then the
 declared `default` — applied identically via REST or via a verb's `object` capability, gated by the
-property's read ACL. Both default to today's behavior, so plain REST is unaffected.
+property's read ACL. Both default to today's behavior, so plain REST is unaffected. `$policy` is never
+part of the representation; a manager reads it back through a metadata channel —
+`GET /v1/<obj>?meta=policy` (feature `object-policy-read`) returns the effective `{owner, read, write,
+delete}`, gated on the same `write` authority that sets it. This is *like* the verb `:policy`/`:meta`
+side channels in keeping object metadata off the representation, but — **unlike** them — it is
+**manage(write)-gated and answers a denial with not-found (404), not 403**: object existence is not
+otherwise discoverable, so a 403 would be an existence oracle (whereas a verb's existence is already
+public via discovery). Denied and absent are therefore indistinguishable.
 
 **Reserved/system fields** in the native representation are prefixed **`$`** (`$name`, `$uid`,
 `$create_time`, `$update_time`, `$links`, `$verbs`, `$owner`, `$policy`), clearly distinct from user
