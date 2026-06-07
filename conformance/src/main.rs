@@ -145,7 +145,13 @@ fn setup(c: &Client) {
     // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
     // unbound verb at the service root.
     deploy("conf:greet", &demo); // resolved from a child path
-    deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard
+    deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard (word-count)
+    // A LITERAL entity definition of the same verb on one concrete id: it must
+    // override the {id} wildcard for that id, deterministically and on every call
+    // (ADR-0029). Deployed AFTER the wildcard, so a first-match-wins resolver would
+    // pick the wildcard — the override only holds with the most-specific rule. Demo
+    // `echo` gives an output (the echoed token) word-count never produces.
+    deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
     deploy(":rootping", &demo); // unbound at root
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
@@ -626,6 +632,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // Unbound verb at the service root.
         let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "root"))
+    });
+    r.run("CORE/RES-04", "§Resolution", Must, |c| {
+        // Most-specific match: a literal entity definition (`conf/7:item`, demo
+        // `echo`) overrides the same-depth `{id}` wildcard (`conf/{id}:item`,
+        // word-count) for that one concrete id — on EVERY call and independent of
+        // deploy/storage order (ADR-0029). Before the fix this resolved
+        // order-dependently in-process and FLAPPED between the two definitions
+        // under process isolation. Vary the input each call so a response cache
+        // can't mask a wrong resolution; the literal must echo the token back
+        // (word-count would instead return a digit count).
+        for i in 0..6 {
+            let body = format!("echo OVR{i}");
+            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            status(&r, 200)?;
+            contains(&r.body, &format!("OVR{i}"))?;
+        }
+        // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
+        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
     // Wall-clock timeout → 408 (completing the limit triad with 429/507).

@@ -82,6 +82,8 @@ GET  /animals/dogs/fido:noise     → run a pure function (cacheable)
 ```
 Invocation **resolves up the inheritance chain**: `:noise` on `fido` searches `fido`, then
 `dogs`, then `animals`, then `/`, and runs the first match — **bound to `fido`** (`this` = fido).
+When one level holds both a literal definition (`counters/2`) and a wildcard one (`counters/{id}`),
+the **most specific** wins (literal beats `{id}`), independent of deploy order — ADR-0029.
 
 ### Verb properties (the program itself, and more)
 A verb is an object, so its facets are addressed as properties and operated on with ordinary

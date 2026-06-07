@@ -118,7 +118,7 @@ with action and inheritance semantics, following the precedent of OData Actions 
 {{ODATA}} and AIP-136 custom methods {{AIP136}}. This is an intentional design choice, not an
 attempt to be maximally "RESTful."
 
-# Conventions and Terminology
+# Conventions and Terminology {#terminology}
 
 {::boilerplate bcp14-tagged}
 
@@ -328,6 +328,19 @@ it. A verb observes `this` only if it imports the object-access capability ({{ca
 pure-compute verb that imports nothing does not observe `this`. If no definition is found, the
 server MUST return `404`. An **unbound** verb (`/:verb`) is resolved only at the service root, with
 no ancestor walk, and executes with `this` set to the root.
+
+A verb is defined on a **path pattern** whose segments are each either a literal object name or a
+single-segment **wildcard** `{id}` that matches any one concrete segment (a *bound* entity verb; see
+{{terminology}}). One level of the hierarchy MAY therefore hold more than one matching definition:
+for a request on `/counters/2`, both a literal definition on `counters/2` and a wildcard definition
+on `counters/{id}` match at the same level. When several definitions match at the same level, the
+server MUST select the **most specific** — comparing the candidate patterns segment by segment, a
+literal segment is more specific than a wildcard, so the candidate with the most literal segments
+wins (`counters/2` overrides `counters/{id}`). This selection MUST NOT depend on the order in which
+definitions were created or stored. The ancestor walk still dominates the tiebreak: a definition on a
+longer (more deeply nested) path always takes precedence over one on a shorter path, even when the
+deeper definition is a wildcard and the shorter one is a literal; specificity orders only the
+candidates that match at the same level.
 
 Writing a verb property targets the **specific object** in the request path: `PUT /a/b/c:verb/code`
 defines (or overrides) the verb on `c`, shadowing any inherited definition. `GET /a/b/c:verb/code`

@@ -34,6 +34,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0026](0026-frontend-agnostic-identity-seam.md) | Frontend-agnostic identity seam (trusted forwarded identity) | accepted |
 | [0027](0027-caller-identity-capability.md) | Caller-identity capability (the ambient `identity` interface: `subject`/`roles`/`scopes`/`claim`) | accepted |
 | [0028](0028-object-collection-listing.md) | Object collection listing (`GET /v1`, feature `object-listing`; `objects.json` index) | accepted |
+| [0029](0029-resolution-most-specific-match.md) | Verb resolution within a level: most-specific match (literal beats wildcard) | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

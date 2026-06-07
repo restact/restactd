@@ -151,18 +151,19 @@ impl Registry {
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
-    /// up the hierarchy (target object → ancestors → root); first match wins.
-    /// `object_path` is `""` for an unbound verb, which resolves only at root.
+    /// up the hierarchy (target object → ancestors → root); the most-specific
+    /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        // Most specific (full path) first, down to the root (empty prefix).
+        // Deepest path (full path) first, down to the root (empty prefix).
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    return Some(e.dv.clone());
-                }
+            // Within a level, a literal segment beats a `{id}` wildcard, so
+            // `counters/2` overrides `counters/{id}` — independent of insertion
+            // order (see `specificity`).
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                return Some(e.dv.clone());
             }
         }
         None
@@ -176,10 +177,8 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    return Some((e.dv.clone(), render_path(&e.path)));
-                }
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                return Some((e.dv.clone(), render_path(&e.path)));
             }
         }
         None
@@ -203,11 +202,14 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if pattern_matches(&e.path, anc) {
-                    if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
-                        return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
-                    }
+            // Among the verbs declaring `name` at this level, the most-specific
+            // object wins (literal over wildcard), so the choice is deterministic.
+            let declarers = r
+                .iter()
+                .filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
+            if let Some(e) = most_specific(declarers, anc) {
+                if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
+                    return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
                 }
             }
         }
@@ -231,25 +233,23 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                    calls.sort();
-                    return Some(VerbInfo {
-                        route: render_route(&e.path, &e.verb),
-                        name: e.verb.clone(),
-                        kind: e.dv.kind,
-                        binding: binding_of(&e.path),
-                        imports: e.dv.imports.clone(),
-                        allowed_calls: calls,
-                        limits: e.dv.limits,
-                        source_media_type: e.dv.source_media_type.clone(),
-                        granted_compose: e.dv.granted_compose,
-                        granted_data: e.dv.granted_data,
-                        produces: e.dv.produces.clone(),
-                        data_properties: e.dv.data_properties.clone(),
-                    });
-                }
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+                calls.sort();
+                return Some(VerbInfo {
+                    route: render_route(&e.path, &e.verb),
+                    name: e.verb.clone(),
+                    kind: e.dv.kind,
+                    binding: binding_of(&e.path),
+                    imports: e.dv.imports.clone(),
+                    allowed_calls: calls,
+                    limits: e.dv.limits,
+                    source_media_type: e.dv.source_media_type.clone(),
+                    granted_compose: e.dv.granted_compose,
+                    granted_data: e.dv.granted_data,
+                    produces: e.dv.produces.clone(),
+                    data_properties: e.dv.data_properties.clone(),
+                });
             }
         }
         None
@@ -317,6 +317,31 @@ fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
             Seg::Lit(l) => l == c,
             Seg::Wild => true,
         })
+}
+
+/// How specific a definition pattern is: its count of literal segments. Among
+/// equal-length patterns that match the same concrete path, MORE literals = more
+/// specific, so a literal beats a `{id}` wildcard (e.g. `counters/2` overrides
+/// `counters/{id}`). A genuine tie at one level is impossible: two distinct
+/// patterns of equal length that match the same concrete path and have the same
+/// literal count must differ only in literal positions whose values are pinned by
+/// the concrete path — i.e. they would be the same pattern (and `insert` dedups
+/// identical patterns).
+fn specificity(pattern: &[Seg]) -> usize {
+    pattern.iter().filter(|s| matches!(s, Seg::Lit(_))).count()
+}
+
+/// The most-specific entry whose path matches `concrete`, or `None` if none do.
+/// Picking by specificity (not iteration order) makes resolution deterministic
+/// even though the registry is rebuilt from the store's HashMap-ordered manifest
+/// on every process-isolation worker (`FsStore::deployments`).
+fn most_specific<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    concrete: &[&str],
+) -> Option<&'a Entry> {
+    entries
+        .filter(|e| pattern_matches(&e.path, concrete))
+        .max_by_key(|e| specificity(&e.path))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -407,6 +432,30 @@ mod tests {
         assert_eq!(r.resolve("docs/5", "ping").unwrap().kind, VerbKind::Action);
         // docs (collection) only matches the ancestor definition (Function)
         assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Function);
+    }
+
+    #[test]
+    fn resolve_literal_overrides_same_depth_wildcard() {
+        // A concrete entity definition (`counters/2`) must override a same-depth
+        // wildcard (`counters/{id}`) — and the choice must NOT depend on which was
+        // inserted first (the registry is rebuilt from a HashMap-ordered manifest
+        // on every isolation worker). Assert both insertion orders pick `counters/2`.
+        for wildcard_first in [true, false] {
+            let r = Registry::new();
+            if wildcard_first {
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
+                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
+            } else {
+                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
+            }
+            // counters/2 → the specific (Action); any other id → the wildcard (Function).
+            assert_eq!(r.resolve("counters/2", "increment").unwrap().kind, VerbKind::Action);
+            assert_eq!(r.resolve("counters/9", "increment").unwrap().kind, VerbKind::Function);
+            // resolve_def/info agree on the most-specific definition path.
+            assert_eq!(r.resolve_def("counters/2", "increment").unwrap().1, "counters/2");
+            assert_eq!(r.info("counters/2", "increment").unwrap().route, "counters/2:increment");
+        }
     }
 
     #[test]

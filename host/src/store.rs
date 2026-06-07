@@ -231,7 +231,11 @@ impl Store for MemStore {
         Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.deployments.lock_safe().values().cloned().collect())
+        // Sorted by route: a deterministic order so the rebuilt registry is
+        // reproducible (a HashMap iterates in a per-process-random order).
+        let mut v: Vec<DeploymentRecord> = self.deployments.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         self.deployments.lock_safe().remove(route);
@@ -369,7 +373,12 @@ impl Store for FsStore {
         self.write_manifest(&map)
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.manifest.lock_safe().values().cloned().collect())
+        // Sorted by route: a deterministic order so the rebuilt registry is
+        // reproducible across restarts and isolation workers (a HashMap iterates
+        // in a per-process-random order).
+        let mut v: Vec<DeploymentRecord> = self.manifest.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
