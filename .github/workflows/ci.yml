@@ -98,6 +98,12 @@ jobs:
       # black-box coverage of the trusted-header env-var plumbing + precedence.
       - name: auth + authz (HS256 + ADR-0026 trusted header)
         run: bash scripts/auth-test.sh
+      # Object-binding modes (ADR-0030): the implicit/auto-create/strict deploy gate,
+      # the fail-closed DELETE cascade, and the quota-bounded auto-create, across all
+      # three modes on BOTH executor backends (in-process + process-isolation). No
+      # scripting tier required.
+      - name: object-binding modes (ADR-0030)
+        run: bash scripts/object-binding-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)

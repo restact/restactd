@@ -167,4 +167,70 @@ impl WasmtimeExecutor {
             .put_attrs(object_path, &fresh)
             .map_err(|e| InvokeError::Trap(e.to_string()))
     }
+
+    /// The object's owner (`$owner`), or `None` if unset / the object has no data.
+    /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
+    /// `object_put` enforces on undeclared writes (the first writer owns it).
+    pub fn object_owner(&self, object_path: &str) -> Option<String> {
+        self.ctx.store.get_attrs(object_path).ok()?.get("$owner").cloned()
+    }
+
+    /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
+    /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
+    /// entity that owns its verbs, so also remove every verb bound EXACTLY to this
+    /// concrete path (never an inherited `{id}`/ancestor verb — that would orphan
+    /// sibling instances) and the shared state those verbs declared.
+    ///
+    /// **Fail-closed (SEC-2):** the cascade is NOT an authority escalation. Before
+    /// removing anything it verifies `principal` may delete EVERY exactly-bound verb
+    /// — the same `write` authority a direct `DELETE :verb/code` requires — and
+    /// refuses the whole delete (`Forbidden`) if any verb is not the caller's to
+    /// remove. So an object owner cannot cascade away a foreign-owned verb that the
+    /// per-verb policy would otherwise protect. The check + the cascade + the data
+    /// delete all run under the object's per-key lock, so the decision can't race a
+    /// concurrent deploy/mutation (SEC-6 / TOCTOU).
+    pub fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        // Reserved internal keys are not client-addressable objects (a
+        // `DELETE /v1/@shared/<def>` would forge component-private state, review C1).
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let lock = self.ctx.lock_for(object_path);
+        let _held = lock.lock_safe();
+        if cascade {
+            let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+            // Fail-closed precheck: every bound verb must be the caller's to delete.
+            for route in &routes {
+                let (op, v) = split_route(route);
+                if let Some(dv) = self.ctx.registry.resolve(op, v) {
+                    if !dv.policy.allows(crate::policy::Action::Write, principal) {
+                        return Err(InvokeError::Forbidden(format!(
+                            "object '{object_path}' carries a verb ('{route}') you may not remove; \
+                             delete or reassign it before deleting the object"
+                        )));
+                    }
+                }
+            }
+            // Authorized: a verb bound to a concrete object has that object AS its
+            // definition path, so the only shared-state key to prune is `@shared/<object>`.
+            for route in &routes {
+                let (op, v) = split_route(route);
+                if self.ctx.registry.remove_exact(op, v) {
+                    let _ = self.ctx.store.delete_deployment(route);
+                }
+            }
+            let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
+        }
+        self.ctx
+            .store
+            .delete_attrs(object_path)
+            .map_err(|e| InvokeError::Trap(e.to_string()))
+    }
 }

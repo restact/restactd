@@ -583,6 +583,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
             other => Err(format!("invalid consistency level '{other}'")),
         }
     });
+    // Object-binding mode advert. Draft §Object binding (ADR-0030). A server that
+    // advertises the `object-binding` feature MUST carry a valid `service.objectBinding`.
+    r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), |_c| {
+        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
+        let mode =
+            v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).unwrap_or("");
+        match mode {
+            "implicit" | "auto-create" | "strict" => Ok(()),
+            other => Err(format!("invalid objectBinding mode '{other}'")),
+        }
+    });
 
     // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
     r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {

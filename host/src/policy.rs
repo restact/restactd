@@ -52,6 +52,52 @@ pub enum Action {
     Write,
 }
 
+/// Server-wide policy for how deploying a verb relates to the existence of the
+/// object it binds to (ADR-0030). Selected by `RESTACT_OBJECT_BINDING`; advertised
+/// in discovery as `service.objectBinding`. This is a *coupled vs decoupled* axis:
+///
+/// - `Implicit` (default): verbs and object data are independent planes — deploy
+///   neither requires nor creates the object (today's behavior, the FaaS-style
+///   model the protocol has always allowed).
+/// - `AutoCreate`: the object is the primary entity that owns its verbs; deploying
+///   a verb on a not-yet-existing object *materializes* an empty, caller-owned
+///   object record.
+/// - `Strict`: same coupling, but deploying a verb on a missing object is *refused*.
+///
+/// In both coupled modes deleting the object cascades to the verbs bound to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectBinding {
+    Implicit,
+    AutoCreate,
+    Strict,
+}
+
+impl ObjectBinding {
+    /// Parse the `RESTACT_OBJECT_BINDING` value. Unset or unrecognized → the
+    /// backward-compatible `Implicit` (the caller may warn on an unrecognized
+    /// non-empty token rather than silently coercing).
+    pub fn from_env_str(s: Option<&str>) -> Self {
+        match s.map(str::trim) {
+            Some("auto-create") => ObjectBinding::AutoCreate,
+            Some("strict") => ObjectBinding::Strict,
+            _ => ObjectBinding::Implicit,
+        }
+    }
+    /// The discovery / wire token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObjectBinding::Implicit => "implicit",
+            ObjectBinding::AutoCreate => "auto-create",
+            ObjectBinding::Strict => "strict",
+        }
+    }
+    /// Coupled modes treat the object as the entity that owns its verbs: the
+    /// deploy-time gate applies and object DELETE cascades to bound verbs.
+    pub fn is_coupled(self) -> bool {
+        matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+    }
+}
+
 /// A verb's authorization policy (MOO simple-profile subset).
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -361,6 +407,31 @@ mod tests {
         let acl = PropAcl { read: vec![], write: vec![] };
         assert!(!acl.allows_read(&principal(Some("alice"), &[], &[], &[]), "alice"));
         assert!(!acl.allows_write(&principal(Some("alice"), &[], &[], &[]), "alice"));
+    }
+
+    // ---- ObjectBinding (ADR-0030) ----------------------------------------
+
+    #[test]
+    fn object_binding_parse_defaults_to_implicit_and_round_trips() {
+        // The three recognized tokens.
+        assert_eq!(ObjectBinding::from_env_str(Some("implicit")), ObjectBinding::Implicit);
+        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::AutoCreate);
+        assert_eq!(ObjectBinding::from_env_str(Some("strict")), ObjectBinding::Strict);
+        // Surrounding whitespace is tolerated.
+        assert_eq!(ObjectBinding::from_env_str(Some("  strict ")), ObjectBinding::Strict);
+        // Unset, empty, or unrecognized → the backward-compatible default.
+        assert_eq!(ObjectBinding::from_env_str(None), ObjectBinding::Implicit);
+        assert_eq!(ObjectBinding::from_env_str(Some("")), ObjectBinding::Implicit);
+        assert_eq!(ObjectBinding::from_env_str(Some("Strict")), ObjectBinding::Implicit);
+        assert_eq!(ObjectBinding::from_env_str(Some("garbage")), ObjectBinding::Implicit);
+        // Token round-trips for the discovery advert.
+        for m in [ObjectBinding::Implicit, ObjectBinding::AutoCreate, ObjectBinding::Strict] {
+            assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
+        }
+        // Only the two coupled modes gate deploy / cascade DELETE.
+        assert!(!ObjectBinding::Implicit.is_coupled());
+        assert!(ObjectBinding::AutoCreate.is_coupled());
+        assert!(ObjectBinding::Strict.is_coupled());
     }
 
     #[test]

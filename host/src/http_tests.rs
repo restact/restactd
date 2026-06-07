@@ -76,6 +76,18 @@ fn mk_state(
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
 ) -> Arc<AppState> {
+    mk_state_bound(exec, jwt, trusted_headers, crate::policy::ObjectBinding::Implicit)
+}
+
+/// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
+/// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
+/// cascade.
+fn mk_state_bound(
+    exec: Arc<dyn crate::executors::Executor>,
+    jwt: Option<Vec<u8>>,
+    trusted_headers: crate::auth::TrustedHeaders,
+    object_binding: crate::policy::ObjectBinding,
+) -> Arc<AppState> {
     Arc::new(AppState {
         exec,
         jwt_secret: jwt,
@@ -83,6 +95,7 @@ fn mk_state(
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        object_binding,
     })
 }
 
@@ -172,6 +185,32 @@ async fn upload(
 async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
     let (s, body) = upload(state, verb_query, Some("application/wasm"), bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
+}
+
+/// DELETE a bare object path (the data plane); returns the status.
+async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
+    let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
+    send(state, req).await.0
+}
+
+/// Upload a wasm component under `query` as a bearer principal. Returns (status, body).
+async fn upload_as(state: &Arc<AppState>, query: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
+fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    mk_state_bound(Arc::new(exec), None, Default::default(), binding)
 }
 
 // =========================================================================
@@ -1881,4 +1920,392 @@ async fn py_caller_identity() {
     assert_eq!(b, "anon");
     let (_, b) = post(&st, "/v1/pid:who", b"anon").await;
     assert_eq!(b, "True");
+}
+
+// =========================================================================
+// Object-binding modes (ADR-0030)
+// =========================================================================
+
+#[tokio::test]
+async fn object_binding_advertised_in_discovery() {
+    // Default is implicit; the mode + feature token are advertised.
+    let st = fresh_state();
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["objectBinding"], "implicit");
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "object-binding"), "feature token missing: {body}");
+
+    // A coupled server advertises its mode.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["objectBinding"], "strict");
+}
+
+#[tokio::test]
+async fn object_binding_strict_refuses_verb_without_object() {
+    // The deploy gate fires BEFORE the component is compiled, so a missing object
+    // is a 409 even with dummy bytes — no built artifact required.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (s, body) = upload(&st, "verb=zzz:yyy", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::CONFLICT, "strict should refuse a verb on a missing object: {body}");
+    assert!(body.contains("object-binding"), "restact_code should be object-binding: {body}");
+
+    // An unbound (service-root) verb has no concrete object to require → exempt:
+    // it proceeds to compile and fails as an invalid component, NOT a 409.
+    let (s, body) = upload(&st, "verb=:bulk", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unbound verb is exempt from the gate: {body}");
+}
+
+#[tokio::test]
+async fn object_binding_strict_allows_after_object_created() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    // Missing object → refused.
+    let (s, _) = upload(&st, "verb=zzz:yyy&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // Create the object, then the same deploy succeeds, and re-deploys stay green
+    // (the object still exists — the gate never spuriously re-fires).
+    assert_eq!(send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
+    deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
+    // A second verb on the same existing object is fine too.
+    deploy_demo(&st, "verb=zzz:other&kind=action", &demo).await;
+}
+
+#[tokio::test]
+async fn object_binding_autocreate_materializes_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    // Absent before deploy.
+    assert_eq!(get(&st, "/v1/aaa").await.0, StatusCode::NOT_FOUND);
+    deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
+    // GET now returns 200 {} (auto-created, empty, caller-owned).
+    let (s, body) = get(&st, "/v1/aaa").await;
+    assert_eq!(s, StatusCode::OK, "auto-created object should be GETable: {body}");
+    assert_eq!(body.trim(), "{}");
+    // …and is listed in the object collection (anonymous-owned, anonymous caller).
+    let (s, body) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("\"aaa\""), "auto-created object should be listed: {body}");
+}
+
+#[tokio::test]
+async fn object_binding_coupled_delete_cascades_to_verbs() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
+    // The object exists (auto-created) and the verb's code is readable.
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::OK);
+    assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
+    // DELETE the object → 204, cascading to the bound verb (coupled mode).
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "object gone");
+    assert_eq!(
+        get(&st, "/v1/obj:act/code").await.0,
+        StatusCode::NOT_FOUND,
+        "verb cascade-deleted with its object"
+    );
+    // DELETE of a now-missing object → 404.
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn object_binding_implicit_delete_keeps_verbs() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state(); // implicit (default): planes are independent
+    // Deploy a verb (no backing object created) and PUT object data separately.
+    deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "no auto-create in implicit");
+    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // DELETE removes the data only — the verb survives (no cascade).
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&st, "/v1/obj:act/code").await.0,
+        StatusCode::OK,
+        "implicit mode keeps the verb after object DELETE"
+    );
+}
+
+#[tokio::test]
+async fn object_binding_coupled_deploy_requires_object_ownership() {
+    // The fix for cross-owner verb deletion: in a coupled mode, deploying a verb on
+    // an EXISTING object requires authority to write it (you must own it), so every
+    // verb on an object is owned by that object's owner and the DELETE cascade can
+    // only remove verbs that owner controls.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
+    let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
+    let (s, b) = upload_as(&st, "verb=proj:b&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not deploy on alice's object: {b}");
+    // Alice can add another verb to her own object.
+    let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // An unbound (service-root) verb has no owning object → not gated by ownership.
+    let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "unbound verb is exempt: {b}");
+
+    // The UPDATE paths are gated the same way — Bob cannot modify a verb on Alice's
+    // object via the verb-property plane (the gate runs before the verb's own write
+    // policy, so its message names the object).
+    let put_code = |tok: &str| {
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/proj:a/code")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(demo.clone()))
+            .unwrap()
+    };
+    let (s, _, b) = send(&st, put_code(&bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not PUT :code on alice's object");
+    assert!(
+        String::from_utf8_lossy(&b).contains("may not define or modify"),
+        "object-binding gate should fire first: {}",
+        String::from_utf8_lossy(&b)
+    );
+    // Alice (the object owner) still can.
+    assert_eq!(send(&st, put_code(&alice)).await.0, StatusCode::NO_CONTENT);
+    // Bob also can't replace the policy or props of a verb on Alice's object.
+    let put_policy = Request::builder()
+        .method("PUT")
+        .uri("/v1/proj:a/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"owner":"bob"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, put_policy).await.0, StatusCode::FORBIDDEN, "bob must not steal the verb via policy");
+}
+
+#[tokio::test]
+async fn object_binding_strict_blocks_shadow_create_via_put_code() {
+    // PUT :verb/code can shadow-create a verb on the specific object in the path.
+    // In strict mode that path must honor the same gate as deploy — you cannot
+    // define a verb on an object that does not exist, even by shadowing an
+    // inherited one.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    // Create object `coll` and deploy a collection verb on it.
+    assert_eq!(send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    deploy_demo(&st, "verb=coll:do&kind=action", &demo).await;
+    // `coll/9:do` resolves to `coll:do` by inheritance, but object `coll/9` does
+    // not exist — a shadow-create via PUT :code must be refused (409), not slip
+    // past the deploy gate.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/coll/9:do/code")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CONFLICT, "shadow-create on a missing object must 409: {}", String::from_utf8_lossy(&b));
+    // After creating coll/9, the shadow-create is allowed.
+    assert_eq!(send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/coll/9:do/code")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+}
+
+#[tokio::test]
+async fn object_binding_delete_owner_enforced_under_auth() {
+    // Under auth, only the object's owner may delete it (mirrors the PUT ownership
+    // rule). Uses the data plane's first-writer-owns semantics — no verb needed.
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::Implicit,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice creates (owns) the object.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"k":"v"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    // Bob may not delete Alice's object → 403.
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::FORBIDDEN);
+    // Alice can.
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+}
+
+// ---- Regression tests for the Phase-2 security findings (ADR-0030) -------
+
+#[tokio::test]
+async fn object_binding_strict_refuses_wildcard_rooted_verb() {
+    // SEC-1: a wildcard-ROOTED route (`{id}:v`, `{id}/x:v`) binds to every entity
+    // and owns no concrete object, so under a coupled mode it MUST be refused — not
+    // silently exempted (which let it resolve and execute on other principals'
+    // objects). A truly unbound (`:v`) verb stays exempt (it binds to root).
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (s, b) = upload(&st, "verb=%7Bid%7D:wild&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "wildcard-rooted verb must be refused under strict: {b}");
+    assert!(b.contains("object-binding"), "restact_code: {b}");
+    let (s, _) = upload(&st, "verb=%7Bid%7D/cfg:set&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nested leading-wildcard must also be refused");
+    // The exploit is actually closed: the wildcard verb is neither registered nor
+    // invokable on ANY object. A 409 that still inserted the verb would re-open SEC-1
+    // (it would then resolve and execute on every entity), so pin non-execution:
+    // create an object and confirm `<obj>:wild` does not resolve.
+    assert_eq!(send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, _) = post(&st, "/v1/secret:wild", b"echo pwned").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "wildcard verb must not be registered/executable on any object");
+    // Unbound service-root verb is still allowed (binds to root, owns nothing).
+    deploy_demo(&st, "verb=:root&kind=action", &demo).await;
+}
+
+#[tokio::test]
+async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
+    // SEC-2: the object-DELETE cascade must NOT remove a verb the caller could not
+    // delete directly. Build a divergence (a verb on Alice's object owned by Bob via
+    // an owner transfer) and confirm Alice's object DELETE is REFUSED rather than
+    // cascading Bob's verb away.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
+    assert_eq!(upload_as(&st, "verb=proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    // Alice (the object owner) transfers the verb to Bob via PUT :policy.
+    let xfer = Request::builder()
+        .method("PUT")
+        .uri("/v1/proj:v/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"owner":"bob","write":"owner"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, xfer).await.0, StatusCode::NO_CONTENT);
+    // A direct verb delete by Alice is now refused (the verb is Bob's)...
+    let del_verb = Request::builder()
+        .method("DELETE")
+        .uri("/v1/proj:v/code")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, del_verb).await.0, StatusCode::FORBIDDEN);
+    // ...and the object DELETE must NOT cascade it away either (fail-closed → 403).
+    let del_obj = Request::builder()
+        .method("DELETE")
+        .uri("/v1/proj")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&st, del_obj).await.0,
+        StatusCode::FORBIDDEN,
+        "object DELETE must be fail-closed when it would cascade a foreign-owned verb"
+    );
+    // The verb survived.
+    assert_eq!(get_as(&st, "/v1/proj:v/code", &alice).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
+    // Drift guard (A-H1 / T-H3): the coupled-mode object gate must stand on its OWN,
+    // not lean on the verb's per-policy `deny(Write)`. Make Alice's verb world-
+    // writable so `deny(Write)` would admit Bob — then every verb-MUTATING property
+    // write by Bob on Alice's object MUST still be refused by the object gate. If the
+    // gate is ever removed or `is_verb_mutation` drifts (a mutating route added
+    // ungated), one of these assertions flips to success, failing the test.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
+    assert_eq!(upload_as(&st, "verb=ob:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    let open = Request::builder()
+        .method("PUT")
+        .uri("/v1/ob:v/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"write":"public"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, open).await.0, StatusCode::NO_CONTENT);
+    // Each mutating property write by Bob (a non-owner of object `ob`) → 403, even
+    // though the verb's own write policy is now public.
+    let mutating: &[(&str, &str, &[u8], &str)] = &[
+        ("PUT", "code", b"\0asm\x01\0\0\0", "application/wasm"),
+        ("PUT", "policy", br#"{"read":"public"}"#, "application/json"),
+        ("PUT", "props", b"[]", "application/json"),
+        ("DELETE", "code", b"", "application/json"),
+    ];
+    for (method, prop, body, ct) in mutating {
+        let mut rb = Request::builder()
+            .method(*method)
+            .uri(format!("/v1/ob:v/{prop}"))
+            .header(header::AUTHORIZATION, format!("Bearer {bob}"));
+        if *method == "PUT" {
+            rb = rb.header(header::CONTENT_TYPE, *ct);
+        }
+        let req = rb.body(Body::from(body.to_vec())).unwrap();
+        assert_eq!(
+            send(&st, req).await.0,
+            StatusCode::FORBIDDEN,
+            "object gate must block {method} :{prop} on a foreign object regardless of verb policy"
+        );
+    }
+    // A READ is governed by the verb's read policy (public), NOT object ownership.
+    assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
+    // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
+    // (invalid) upload does not mint a permanent squatted object.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let (s, _) = upload(&st, "verb=ghost:do&kind=action", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(get(&st, "/v1/ghost").await.0, StatusCode::NOT_FOUND, "rejected upload must not mint an object");
+    assert!(!get(&st, "/v1").await.1.contains("ghost"), "ghost object must not be listed");
 }

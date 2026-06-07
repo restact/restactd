@@ -402,6 +402,13 @@ check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":1
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
+# DELETE on a bare object (ADR-0030). Default mode is implicit, so this removes
+# only the object's data. Use a dedicated object so the later things/1 checks stand.
+check_header "OPTIONS bare object Allow DELETE" "DELETE" -X OPTIONS "$B/v1/things/1"
+check_code "PUT object to delete -> 204"   204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/things/del"
+check_code "DELETE object data -> 204"     204 -X DELETE "$B/v1/things/del"
+check_code "GET deleted object -> 404"     404 -X GET "$B/v1/things/del"
+check_code "DELETE missing object -> 404"  404 -X DELETE "$B/v1/things/del"
 
 say "Object collection listing (the noun collection; ADR-0028, feature object-listing)"
 # GET /v1 lists the objects with stored data (the one we just PUT shows up); it

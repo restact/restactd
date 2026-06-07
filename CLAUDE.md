@@ -61,6 +61,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/spike-smoke.sh        # ~77 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
+./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -101,7 +102,13 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
 `RESTACT_MAX_INFLIGHT` (global in-flight request cap, default 256; 0 disables),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
 `RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
-subject, status; never object values; off by default, ADR-0028).
+subject, status; never object values; off by default, ADR-0028),
+`RESTACT_OBJECT_BINDING` (object↔verb coupling, ADR-0030: `implicit` (default — verbs and object data
+are independent planes, today's behavior), `auto-create` (deploying a verb on a missing object creates
+an empty caller-owned object), or `strict` (refuses with 409); in the coupled modes deploying a verb on
+an *existing* object requires owning it (so verb-owner ⊆ object-owner; anonymous-open is transparent),
+and `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state; advertised in discovery as
+`service.objectBinding`).
 
 ## Architecture (`host/src/`)
 
@@ -111,7 +118,8 @@ subject, status; never object values; off by default, ADR-0028).
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
-  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT /v1/<obj>` — the noun, ADR-0023), and
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
+  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
   `object-listing`, ADR-0028).
@@ -159,7 +167,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0029); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0030); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

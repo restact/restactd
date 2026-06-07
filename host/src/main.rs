@@ -57,7 +57,7 @@ use serde::Deserialize;
 
 use auth::{AuthError, Principal};
 use executors::Executor;
-use policy::{Policy, Visibility};
+use policy::{ObjectBinding, Policy, Visibility};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
 use sync::LockExt;
@@ -172,6 +172,21 @@ async fn main() -> anyhow::Result<()> {
              only safe behind a trusted proxy that sets/strips it)"
         );
     }
+    // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
+    // existing object is a no-op (`implicit`, the backward-compatible default),
+    // creates an empty caller-owned object (`auto-create`), or is refused
+    // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    let object_binding = ObjectBinding::from_env_str(raw_binding.as_deref());
+    if let Some(raw) = &raw_binding {
+        if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit && raw.trim() != "implicit" {
+            eprintln!(
+                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized \
+                 (expected implicit|auto-create|strict); using implicit"
+            );
+        }
+    }
+    println!("object binding: {} (ADR-0030)", object_binding.as_str());
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
@@ -179,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        object_binding,
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has

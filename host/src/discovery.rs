@@ -35,6 +35,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "data-properties",
         "object-data-access",
         "object-listing",
+        "object-binding",
         "caller-identity",
         "query-input",
     ];
@@ -49,6 +50,9 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
+            // How deploying a verb relates to the object it binds to (ADR-0030):
+            // implicit (independent planes), auto-create, or strict.
+            "objectBinding": state.object_binding.as_str(),
             "features": features,
             "acceptedSourceLanguages": accepted,
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),

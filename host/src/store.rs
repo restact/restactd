@@ -191,6 +191,13 @@ pub trait Store: Send + Sync {
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+    /// Delete an object's stored state and remove it from the object index, so it
+    /// no longer appears in `list_objects` (`GET /v1`). Backs `DELETE /v1/<obj>`
+    /// (ADR-0028 "prune-on-DELETE" / ADR-0030). Deleting a path that was never
+    /// written is a silent no-op. The store is a pure persistence layer and does
+    /// NOT apply the addressability rule (the caller does), so this also removes an
+    /// internal `@shared/<def>` key when the cascade prunes one.
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever
     /// written, plus the internal `@shared/<def>` keys. The store is a pure
@@ -249,6 +256,12 @@ impl Store for MemStore {
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
         self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
+        Ok(())
+    }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        // The `attrs` map IS the `list_objects` source, so removing the key prunes
+        // both the data and the index in one step.
+        self.attrs.lock_safe().remove(object_path);
         Ok(())
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
@@ -431,6 +444,28 @@ impl Store for FsStore {
         }
         Ok(())
     }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        // Remove the per-object state file (a missing file is a no-op — the path
+        // may have been indexed without data, or already deleted).
+        match fs::remove_file(self.state_path(object_path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Prune the on-disk index (disk is authoritative, review OPS-1): read it
+        // fresh, drop the path, write back, and update the per-process cache so a
+        // later `list_objects`/`put_attrs` stays consistent. The state filename is
+        // a hash of the path, so without this prune the path would linger in
+        // `objects.json` and `GET /v1` would list a deleted object.
+        let mut cached = self.objects.lock_safe();
+        let mut idx = read_object_index(&self.objects_path);
+        if idx.remove(object_path) {
+            let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+            write_atomic(&self.objects_path, &json)?;
+        }
+        *cached = idx;
+        Ok(())
+    }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // Disk is the source of truth (review OPS-1): read the index fresh so a
         // parent sees objects an isolation worker created. Sorted (BTreeSet).
@@ -499,6 +534,45 @@ mod tests {
         let mut got = s.list_objects().unwrap();
         got.sort();
         assert_eq!(got, vec!["@shared/counters/{id}", "counters/1", "counters/2"]);
+    }
+
+    #[test]
+    fn memstore_delete_attrs_prunes_data_and_index() {
+        let s = MemStore::new();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        s.put_attrs("things/1", &a).unwrap();
+        s.put_attrs("things/2", &a).unwrap();
+        assert_eq!(s.list_objects().unwrap().len(), 2);
+        s.delete_attrs("things/1").unwrap();
+        // Both the data and the index entry are gone.
+        assert!(s.get_attrs("things/1").unwrap().is_empty());
+        assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+        // Deleting a path that was never written is a silent no-op.
+        s.delete_attrs("never/written").unwrap();
+        assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+    }
+
+    #[test]
+    fn fsstore_delete_attrs_prunes_file_index_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_attrs("things/1", &a).unwrap();
+            s.put_attrs("things/2", &a).unwrap();
+            s.delete_attrs("things/1").unwrap();
+            // Data file gone, index pruned (not just the in-process cache).
+            assert!(s.get_attrs("things/1").unwrap().is_empty());
+            assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+            // Deleting a missing path is a no-op.
+            s.delete_attrs("things/1").unwrap();
+            assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+        }
+        // Reopen: the prune was written to objects.json on disk, not just cached.
+        let s2 = FsStore::open(dir.path()).unwrap();
+        assert_eq!(s2.list_objects().unwrap(), vec!["things/2".to_string()]);
     }
 
     #[test]

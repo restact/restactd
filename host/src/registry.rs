@@ -216,6 +216,23 @@ impl Registry {
         None
     }
 
+    /// Every verb defined EXACTLY on `object_path` (its pattern equals
+    /// `parse_pattern(object_path)`), as full route ids. Unlike `resolve`, this is
+    /// not an ancestor walk and does NOT include verbs inherited from an ancestor
+    /// or a `{id}` pattern — only those bound to this precise path. Drives the
+    /// object-DELETE cascade in a coupled object-binding mode (ADR-0030): deleting
+    /// a concrete object removes the verbs bound to it, never the shared `{id}`
+    /// definition (which would orphan its sibling instances).
+    pub fn verbs_on_exact_path(&self, object_path: &str) -> Vec<String> {
+        let pattern = parse_pattern(object_path);
+        self.inner
+            .read_safe()
+            .iter()
+            .filter(|e| e.path == pattern)
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern).
@@ -296,6 +313,31 @@ fn binding_of(path: &[Seg]) -> Binding {
 /// Split an object-path into non-empty segments. `""` → no segments (root).
 fn split_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// The deepest CONCRETE (wildcard-free) object path a verb route binds to — the
+/// object whose existence the coupled object-binding gate checks (ADR-0030).
+/// Takes the route's object-path (everything before the last colon) and returns
+/// its maximal leading run of literal segments, stopping at the first `{id}`
+/// wildcard. `None` means there is no concrete object to bind to — an unbound
+/// (service-root) verb or one whose path begins with a wildcard — and is treated
+/// as the always-present root (exempt from the gate). Examples: `zzz:yyy`→`zzz`;
+/// `counters/{id}:inc`→`counters`; `docs:render`→`docs`; `a/{x}/b/{y}:v`→`a`;
+/// `:bulkPing`→`None`.
+pub fn concrete_ancestor(route: &str) -> Option<String> {
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    let mut segs: Vec<&str> = Vec::new();
+    for s in split_segments(object_path) {
+        if s.starts_with('{') && s.ends_with('}') {
+            break; // first wildcard ends the concrete prefix
+        }
+        segs.push(s);
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
 }
 
 fn parse_pattern(path: &str) -> Vec<Seg> {
@@ -476,6 +518,44 @@ mod tests {
         // the exact definition pattern removes it
         assert!(r.remove_exact("counters/{id}", "inc"));
         assert!(r.resolve("counters/42", "inc").is_none());
+    }
+
+    // ---- object-binding helpers (ADR-0030) -------------------------------
+
+    #[test]
+    fn concrete_ancestor_takes_literal_prefix_up_to_first_wildcard() {
+        // Fully concrete paths return themselves.
+        assert_eq!(concrete_ancestor("zzz:yyy").as_deref(), Some("zzz"));
+        assert_eq!(concrete_ancestor("docs:render").as_deref(), Some("docs"));
+        assert_eq!(concrete_ancestor("a/b/c:v").as_deref(), Some("a/b/c"));
+        // An entity pattern resolves to its concrete collection ancestor.
+        assert_eq!(concrete_ancestor("counters/{id}:increment").as_deref(), Some("counters"));
+        // Nested wildcards stop at the FIRST wildcard (deeper literals are not
+        // addressable objects and could never satisfy the gate).
+        assert_eq!(concrete_ancestor("a/{x}/b/{y}:v").as_deref(), Some("a"));
+        // No concrete object: unbound (service-root) verb, or a leading wildcard.
+        assert_eq!(concrete_ancestor(":bulkPing"), None);
+        assert_eq!(concrete_ancestor("{id}:v"), None);
+        // A bare verb with no colon is unbound (whole string is the verb name).
+        assert_eq!(concrete_ancestor("noColon"), None);
+    }
+
+    #[test]
+    fn verbs_on_exact_path_excludes_inherited_and_pattern_verbs() {
+        let r = Registry::new();
+        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
+        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
+        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
+        // Exact match on the collection: only its own verb, not the pattern/entity.
+        assert_eq!(r.verbs_on_exact_path("counters"), vec!["counters:list".to_string()]);
+        // Exact match on the concrete entity `counters/2`: only `reset` — NOT the
+        // inherited `counters/{id}:increment` (deleting `counters/2` must not nuke
+        // the shared pattern that every sibling instance relies on).
+        assert_eq!(r.verbs_on_exact_path("counters/2"), vec!["counters/2:reset".to_string()]);
+        // The pattern path itself matches the pattern verb.
+        assert_eq!(r.verbs_on_exact_path("counters/{id}"), vec!["counters/{id}:increment".to_string()]);
+        // A path with nothing bound exactly returns empty.
+        assert!(r.verbs_on_exact_path("counters/9").is_empty());
     }
 
     #[test]

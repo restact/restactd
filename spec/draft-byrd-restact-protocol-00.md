@@ -192,7 +192,8 @@ Everything else is OPTIONAL and independently advertised, including: the object 
 verb **code management** and which non-`application/wasm`
 source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
 triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
-**consistency level** ({{consistency-txn}}); **declared data properties** ({{data-properties}});
+**consistency level** ({{consistency-txn}}); the **object-binding mode** ({{object-binding}});
+**declared data properties** ({{data-properties}});
 the read-only **caller identity** ({{caller-identity}}); collection
 **pagination/filtering/field masks**; and the **JSON:API** representation.
 
@@ -207,7 +208,9 @@ minimum consistency level — are carried by the component's imported interfaces
 and by its verb metadata ({{verb-properties}}); the concrete schema is fixed by the companion
 OpenAPI extension. A minimal or function-as-a-service server MAY omit the object data plane and code
 management entirely and accept only verbs deployed out of band: verb existence (a mapping from path
-to defined verbs) is independent of whether the server stores object data.
+to defined verbs) is independent of whether the server stores object data. This decoupling is the
+default (`implicit`) **object-binding** mode ({{object-binding}}); a server MAY instead couple the
+two planes — treating the object as the entity that owns its verbs — and advertise the coupling.
 
 # Addressing {#addressing}
 
@@ -262,7 +265,10 @@ Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a nou
 The standard HTTP methods on an object path have their usual {{RFC9110}} meanings and follow the
 standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
 lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
-{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes.
+{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. Under a
+coupled object-binding mode ({{object-binding}}), `DELETE` on an object also removes the verbs bound
+to that object (the object owns its verbs); under the default `implicit` mode it removes only the
+object's stored data and leaves its verbs in place.
 
 ## Object collection listing {#object-listing}
 
@@ -351,6 +357,64 @@ By convention, an object's *data properties* MAY also be inherited from ancestor
 semantics of data-property inheritance and overriding are implementation-defined in this version.
 The OPTIONAL **Declared Data Properties** profile ({{data-properties}}) specifies a declaration for
 properties whose value is shared across instances, write-once, or access-controlled.
+
+# Object Binding {#object-binding}
+
+A verb is always *bound to* an object — the object named before the colon in its definition path. How
+that binding relates to the **existence** of the object varies by deployment: in a function-as-a-
+service style, a verb is a free-standing program and the object is merely an addressing handle; in an
+object-oriented style (the MOO lineage, {{terminology}}), the object is a first-class entity that must
+exist before a verb can be defined on it, and it *owns* its verbs. Rather than prescribe one, this
+document defines a vocabulary of **object-binding modes** and requires a server to advertise the one
+it enforces in discovery ({{discovery}}). This is server policy, not a per-verb declaration; a server
+MUST NOT advertise a mode it does not enforce.
+
+The modes are:
+
+* **`implicit`** — the object and the verb plane are independent. Deploying a verb neither requires
+  nor creates the object it binds to, and an object's stored data is independent of the verbs defined
+  on it. This is the default and the only behavior required of a conformant server; it is the model
+  the rest of this document assumes unless stated otherwise.
+* **`auto-create`** — the object is the entity that owns its verbs. Deploying a verb on an object that
+  does not yet exist MUST create that object (an empty, caller-owned record), so it thereafter appears
+  in the object data plane and listing.
+* **`strict`** — the same coupling as `auto-create`, except that deploying a verb on an object that
+  does not yet exist MUST be refused (a `409`), rather than creating it.
+
+The two coupled modes (`auto-create`, `strict`) test existence against the **deepest concrete
+ancestor** of the verb's binding path: the longest prefix of literal (non-wildcard) segments. A verb
+bound to a concrete object (`a/b:verb`) tests `a/b`; a *bound* entity verb whose path ends in a
+wildcard (`counters/{id}:verb`) tests its concrete collection ancestor (`counters`); an **unbound**
+verb (`/:verb`) binds to no concrete object and is exempt. A verb whose binding path *begins* with a
+wildcard (`{id}:verb`) has no concrete ancestor yet binds to every entity; under a coupled mode a
+server MUST refuse it (it owns no object), rather than treat it as exempt. Existence is tested against
+the server's object registry, not against per-property read authorization, so a caller's inability to
+read an object's data does not make it appear absent.
+
+Under a coupled mode, because the object owns its verbs, a server MUST require that the caller is
+authorized to **write** the object before defining, replacing, or removing a verb on an object that
+already exists — whether the verb is created by upload or by writing its `code`/`policy` property
+({{verb-properties}}). Defining a verb on an object owned by another principal MUST be refused
+(`403`), and the existence rule above applies equally to these property writes (a `strict` server MUST
+NOT let `PUT …:verb/code` shadow a verb onto a non-existent object). Creating the first verb on a
+not-yet-existing object under `auto-create` makes the caller its owner. This keeps every verb on an
+object within the authority of that object's owner, so the cascading `DELETE` above can never remove a
+verb the caller could not have removed directly.
+
+Object **deletion** is symmetric with the mode. Under a coupled mode, `DELETE` on an object removes
+the object together with the verbs bound *exactly* to it (not those merely inherited from an ancestor
+or matched through a `{id}` pattern, which belong to other objects) and any object-scoped state those
+verbs declared; under `implicit`, `DELETE` removes only the object's stored data and leaves its verbs
+in place. The cascade MUST be **fail-closed**: a server MUST refuse the object `DELETE` (rather than
+remove anything) unless the caller is authorized to delete *every* verb the cascade would remove — the
+same authority a direct `DELETE /obj:verb/code` requires — so the cascade can never remove a verb the
+caller could not have removed directly. Removing a verb (`DELETE /obj:verb/code`) never deletes the
+object in any mode.
+
+The mode governs **deployment and deletion** only; it does not change **invocation**. A deployed verb
+is still invoked on any concrete object the resolution rules ({{resolution}}) match — including an
+entity instance that does not yet hold data — and the verb's own writes bring that instance into
+existence, exactly as under `implicit`.
 
 # Representations {#representations}
 
@@ -749,10 +813,10 @@ members (the convention of {{JSONAPI}}). For gRPC interoperability a server MAY 
 
 A server MUST support `OPTIONS` on object, verb, and verb-property paths, reporting the methods and
 properties it supports there. A server SHOULD publish a discovery document at
-`/.well-known/restact` describing the **optional features it supports** and its **consistency
-level** ({{conformance}}, {{consistency-txn}}), and the available verbs — their kind
-(function/action), binding, declared capabilities and call graph, applicable limits, and accepted
-source languages.
+`/.well-known/restact` describing the **optional features it supports**, its **consistency
+level** ({{conformance}}, {{consistency-txn}}), and its **object-binding mode** ({{object-binding}}),
+and the available verbs — their kind (function/action), binding, declared capabilities and call
+graph, applicable limits, and accepted source languages.
 
 These channels have defined roles: **`OPTIONS`** is authoritative for the capabilities of a
 specific path (mandatory, evaluated live); the **`/.well-known/restact`** document is the

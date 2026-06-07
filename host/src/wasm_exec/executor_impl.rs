@@ -120,6 +120,17 @@ impl Executor for WasmtimeExecutor {
     fn object_paths(&self) -> Vec<String> {
         WasmtimeExecutor::object_paths(self)
     }
+    fn object_owner(&self, object_path: &str) -> Option<String> {
+        WasmtimeExecutor::object_owner(self, object_path)
+    }
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::object_delete(self, object_path, principal, cascade)
+    }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         WasmtimeExecutor::quota_exceeded(self, tenant)
     }

@@ -70,6 +70,12 @@ pub(crate) struct AppState {
     /// Asynchronous operation resources, by id (F-4, AIP-151).
     pub(crate) operations: Mutex<BoundedMap<Operation>>,
     pub(crate) op_counter: AtomicU64,
+    /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
+    /// not-yet-existing object is a no-op (`Implicit`), creates the object
+    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// advertised in discovery. Drives the deploy-time gate (`management`) and the
+    /// object-DELETE cascade (`data_plane`).
+    pub(crate) object_binding: crate::policy::ObjectBinding,
 }
 
 /// An asynchronous operation resource (AIP-151).

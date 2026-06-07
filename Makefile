@@ -123,6 +123,10 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: object-binding-test
+object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+	./scripts/object-binding-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
@@ -131,6 +135,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 suites: build-runners ## CI 'suites' job: smoke + conformance with the JS + Python tiers required
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
+	./scripts/object-binding-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

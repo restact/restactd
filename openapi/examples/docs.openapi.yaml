@@ -19,9 +19,13 @@ info:
     discovery: /.well-known/restact
     asyncStatusPath: /operations
     consistency: conditional
+    # How verb deployment couples to object existence (ADR-0030). implicit is the
+    # default: verbs and object data are independent planes.
+    objectBinding: implicit
     features:
       - data-plane
       - object-listing
+      - object-binding
       - code-management
       - composition
       - async-operations

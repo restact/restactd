@@ -326,6 +326,17 @@ impl Executor for ProcessExecutor {
     fn object_paths(&self) -> Vec<String> {
         self.inner.object_paths()
     }
+    fn object_owner(&self, object_path: &str) -> Option<String> {
+        self.inner.object_owner(object_path)
+    }
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> Result<(), InvokeError> {
+        self.inner.object_delete(object_path, principal, cascade)
+    }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         self.inner.quota_exceeded(tenant)
     }

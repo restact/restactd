@@ -130,6 +130,22 @@ pub trait Executor: Send + Sync {
     /// (via `object_get`) so a listing never reveals a path GET would not.
     fn object_paths(&self) -> Vec<String>;
 
+    /// The object's owner (`$owner`), or `None` if unset / no data. Host-side ACL
+    /// helper for `DELETE /v1/<obj>` (ADR-0030).
+    fn object_owner(&self, object_path: &str) -> Option<String>;
+
+    /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
+    /// `cascade` (a coupled object-binding mode), also remove the verbs bound
+    /// exactly to this object and their shared state — but ONLY if `principal` may
+    /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
+    /// an authority escalation past the per-verb `:code` DELETE.
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> Result<(), InvokeError>;
+
     /// Whether `tenant` is over its per-tenant quota (for metering data-plane
     /// writes at the HTTP layer; invocation metering is internal to `invoke`).
     fn quota_exceeded(&self, tenant: &str) -> bool;

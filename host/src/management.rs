@@ -45,6 +45,100 @@ pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
     }
 }
 
+/// The decision of [`object_binding_gate`]. A pure data value (no side effects,
+/// no `Response`) so it is `Send` + buildable off the async reactor inside a
+/// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
+pub(crate) enum GateDecision {
+    /// Allowed (exempt, or the object exists and the caller owns it).
+    Proceed,
+    /// Refused; the caller renders these as an RFC 9457 problem.
+    Reject { status: StatusCode, code: &'static str, detail: String },
+    /// `auto-create` mode, the object is absent: the caller should create this
+    /// (empty, caller-owned) object — AFTER its own operation succeeds, so a
+    /// rejected upload leaves no orphan (SEC-3).
+    AutoCreate(String),
+}
+
+/// Coupled-mode object-binding gate (ADR-0030) for ANY verb-defining or
+/// verb-mutating operation on `route` — upload (`POST /v1/modules`) and the
+/// verb-property writes (`PUT/DELETE :verb/{code,policy,props}`), which can each
+/// define, replace, or remove a verb on the specific object in the path. In a
+/// coupled mode the object owns its verbs, so the verb's deepest concrete-ancestor
+/// object must exist (`strict`: refuse; `auto-create`: caller materializes it on
+/// success), and when it already exists the caller must OWN it. This keeps every
+/// verb on an object within that object's owner's authority, so it cannot be
+/// bypassed through a verb-property update.
+///
+/// A TRULY unbound (service-root) verb (`:verb`, empty object path) binds to root,
+/// not a user object, and is exempt. A WILDCARD-ROOTED verb (`{id}:verb`,
+/// `{id}/x:verb`) binds to *every* entity and owns none — it MUST be refused, or it
+/// would inject behavior onto other principals' objects (SEC-1). `implicit` mode is
+/// exempt entirely. Existence + ownership come from a single `object_owner` read
+/// (one small state file), not an O(N) index scan (PERF-2). Under the
+/// anonymous-open default every caller is `anonymous`, so the check is transparent.
+pub(crate) fn object_binding_gate(
+    binding: crate::policy::ObjectBinding,
+    exec: &dyn crate::executors::Executor,
+    principal: &Principal,
+    route: &str,
+) -> GateDecision {
+    if !binding.is_coupled() {
+        return GateDecision::Proceed;
+    }
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    if object_path.is_empty() {
+        // Unbound service-root verb: binds to root, no user object to own — exempt.
+        return GateDecision::Proceed;
+    }
+    let obj = match crate::registry::concrete_ancestor(route) {
+        Some(o) => o,
+        None => {
+            // Non-empty path with no literal prefix => a leading `{id}` wildcard.
+            return GateDecision::Reject {
+                status: StatusCode::CONFLICT,
+                code: "object-binding",
+                detail:
+                    "a wildcard-rooted verb cannot be defined under a coupled object-binding mode; \
+                     bind it to a concrete object"
+                        .to_string(),
+            };
+        }
+    };
+    // `object_owner` is `Some` iff the object exists (every object carries `$owner`),
+    // so one read answers both existence and ownership. The 403 does NOT name the
+    // owner (avoid an owner/existence oracle under auth — SEC-4).
+    match exec.object_owner(&obj) {
+        Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
+        Some(_) => GateDecision::Reject {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
+            detail: format!(
+                "'{}' may not define or modify a verb on object '{obj}'",
+                principal.label()
+            ),
+        },
+        None => match binding {
+            crate::policy::ObjectBinding::Strict => GateDecision::Reject {
+                status: StatusCode::CONFLICT,
+                code: "object-binding",
+                detail: format!(
+                    "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
+                     deploying a verb on it (strict object-binding)"
+                ),
+            },
+            crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
+            crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
+        },
+    }
+}
+
+/// Outcome of the upload `spawn_blocking`: either a deploy error, or a gate
+/// rejection (kept as data so the `Response` is built back on the reactor).
+enum GateOrDeploy {
+    Gate { status: StatusCode, code: &'static str, detail: String },
+    Deploy(DeployError),
+}
+
 /// Management plane: upload + register a verb component.
 pub(crate) async fn upload_module(
     State(state): State<Arc<AppState>>,
@@ -128,17 +222,53 @@ pub(crate) async fn upload_module(
     if !want_wasm && state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(&p.verb, InvokeError::Quota);
     }
+    // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
+    // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
+    // decision (no I/O on the reactor); a `strict`/wildcard/ownership rejection
+    // short-circuits before the component is compiled. `auto-create` materializes
+    // the backing object only AFTER a successful deploy — so a rejected upload
+    // leaves no orphan object (SEC-3) — and meters it like a data-plane write.
     let exec = state.exec.clone();
     let verb = p.verb.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        if want_wasm {
+    let who = principal.clone();
+    let tenant = principal.label().to_string();
+    let binding = state.object_binding;
+    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+        let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb) {
+            GateDecision::Reject { status, code, detail } => {
+                return Err(GateOrDeploy::Gate { status, code, detail })
+            }
+            GateDecision::AutoCreate(obj) => Some(obj),
+            GateDecision::Proceed => None,
+        };
+        // Minting a NEW backing object (auto-create) is metered like a data-plane
+        // write: refuse an over-quota tenant up front, so object creation can't be
+        // squatted unbounded even via valid components (review SEC-3/R-1). Deploys
+        // that do not mint an object (re-deploys, or deploys onto an existing object)
+        // are unaffected, preserving behavior.
+        if auto_obj.is_some() && exec.quota_exceeded(&tenant) {
+            return Err(GateOrDeploy::Gate {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "quota",
+                detail: "per-tenant quota exhausted".to_string(),
+            });
+        }
+        let info = (if want_wasm {
             exec.deploy(&verb, &bytes, opts)
         } else {
             exec.deploy_source(&verb, &bytes, opts)
+        })
+        .map_err(GateOrDeploy::Deploy)?;
+        if let Some(obj) = auto_obj {
+            if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new()) {
+                eprintln!("warning: auto-create object '{obj}' failed: {e}");
+            }
+            exec.quota_debit(&tenant, 0); // one metered op, so creation can't be squatted unbounded
         }
+        Ok(info)
     })
     .await
-    .unwrap_or_else(|j| Err(DeployError::Io(format!("deploy task failed: {j}"))));
+    .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     if !want_wasm && result.is_ok() {
         state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
     }
@@ -152,32 +282,35 @@ pub(crate) async fn upload_module(
                 "imports": info.imports,
             }),
         ),
-        Err(DeployError::InvalidComponent(e)) => problem(
+        Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
             format!("not a valid WebAssembly component: {e}"),
             &p.verb,
         ),
-        Err(DeployError::DisallowedImport(bad)) => problem(
+        Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
             StatusCode::FORBIDDEN,
             "disallowed-import",
             format!("module imports forbidden interface '{bad}'"),
             &p.verb,
         ),
-        Err(DeployError::Io(e)) => problem(
+        Err(GateOrDeploy::Deploy(DeployError::Io(e))) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "store-error",
             format!("could not persist module: {e}"),
             &p.verb,
         ),
-        Err(DeployError::Conflict(m)) => problem(StatusCode::CONFLICT, "conflict", m, &p.verb),
-        Err(DeployError::UnsupportedLanguage(l)) => problem(
+        Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => {
+            problem(StatusCode::CONFLICT, "conflict", m, &p.verb)
+        }
+        Err(GateOrDeploy::Deploy(DeployError::UnsupportedLanguage(l))) => problem(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported-language",
             format!("no runtime for source language '{l}'"),
             &p.verb,
         ),
-        Err(DeployError::InvalidSource(m)) => {
+        Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
     }
@@ -206,6 +339,41 @@ pub(crate) fn property_op(
             )
         }
     };
+    // A verb-MUTATING property write (PUT :code/:policy/:props, DELETE :code)
+    // defines, replaces, or removes a verb on the specific object in the path — so
+    // in a coupled object-binding mode it must clear the same object-ownership gate
+    // as a fresh deploy (ADR-0030), in addition to the verb's own write policy
+    // below. Without this, `PUT :verb/code` could shadow-create or modify a verb on
+    // an object the caller doesn't own, bypassing the deploy gate. Only the real
+    // mutating (prop, method) pairs are gated — reads and non-existent method/prop
+    // combos fall through to their read/404/405 path with no side effect (SEC-5).
+    // Unlike a deploy, an update does NOT auto-create the backing object (deploy via
+    // POST /v1/modules is the only materializing path), so a missing object is
+    // refused rather than created.
+    let is_verb_mutation = matches!(
+        (prop, method),
+        ("code", &Method::PUT)
+            | ("code", &Method::DELETE)
+            | ("policy", &Method::PUT)
+            | ("props", &Method::PUT)
+    );
+    if is_verb_mutation {
+        match object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route) {
+            GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+            GateDecision::AutoCreate(obj) => {
+                return problem(
+                    StatusCode::CONFLICT,
+                    "object-binding",
+                    format!(
+                        "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
+                         to create it (object binding)"
+                    ),
+                    route,
+                )
+            }
+            GateDecision::Proceed => {}
+        }
+    }
     let read_verb = format!("{route}/{prop}"); // for restact_verb context
 
     match (prop, method) {

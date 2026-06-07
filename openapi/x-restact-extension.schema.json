@@ -41,6 +41,11 @@
       "type": "string",
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
+    "objectBindingMode": {
+      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (the default, FaaS-style). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "type": "string",
+      "enum": ["implicit", "auto-create", "strict"]
+    },
     "featureToken": {
       "description": "An independently-advertised optional feature (draft §Conformance, ADR-0015).",
       "type": "string",
@@ -58,6 +63,7 @@
         "data-properties",
         "object-data-access",
         "object-listing",
+        "object-binding",
         "caller-identity",
         "query-input",
         "source-languages"
@@ -428,6 +434,10 @@
         "consistency": {
           "allOf": [{ "$ref": "#/$defs/consistencyLevel" }],
           "description": "The consistency level the service provides. A server MUST NOT claim a level it does not provide."
+        },
+        "objectBinding": {
+          "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
+          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to implicit. Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
         },
         "features": {
           "description": "The optional features this service supports (draft §Conformance). A client MUST NOT assume an unadvertised feature.",

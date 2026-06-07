@@ -110,10 +110,46 @@ pub(crate) fn data_plane_op(
                 Err(e) => invoke_error_to_problem(object_path, e),
             }
         }
+        Method::DELETE => {
+            // `object_owner` is `Some` iff the object exists (every object carries
+            // `$owner`), so one small read answers BOTH existence (404) and the
+            // owner-only delete check (mirroring `object_put`'s first-writer-owns
+            // rule) — no O(N) index scan (PERF-2). The 403 does not name the owner
+            // (SEC-4). Anonymous-open is transparent; ownership bites under auth.
+            let caller = principal.label();
+            match state.exec.object_owner(object_path) {
+                None => {
+                    return problem(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        format!("no object data at /v1/{object_path}"),
+                        object_path,
+                    )
+                }
+                Some(owner) if owner.as_str() != caller => {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        format!("'{caller}' may not delete object '{object_path}'"),
+                        object_path,
+                    )
+                }
+                Some(_) => {}
+            }
+            // A coupled object-binding mode (ADR-0030) treats the object as the
+            // entity that owns its verbs: cascade to the verbs bound exactly here
+            // plus their shared state — fail-closed if any is foreign-owned (the
+            // executor re-checks under the object lock). `implicit` deletes only data.
+            let cascade = state.object_binding.is_coupled();
+            match state.exec.object_delete(object_path, principal, cascade) {
+                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Err(e) => invoke_error_to_problem(object_path, e),
+            }
+        }
         _ => problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed",
-            "the object data plane supports GET (read) and PUT (write)".into(),
+            "the object data plane supports GET (read), PUT (write), and DELETE".into(),
             object_path,
         ),
     }
@@ -123,6 +159,6 @@ pub(crate) fn data_plane_op(
 pub(crate) fn options_data_plane() -> Response {
     let mut resp = empty_response(StatusCode::NO_CONTENT);
     resp.headers_mut()
-        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, PUT, OPTIONS"));
+        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, PUT, DELETE, OPTIONS"));
     resp
 }

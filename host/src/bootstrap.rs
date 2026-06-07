@@ -23,11 +23,38 @@ use crate::AppState;
 const MEDIA_JS: &str = "text/javascript";
 const MEDIA_PY: &str = "text/x-python";
 
+/// In a coupled object-binding mode (ADR-0030) the object owns its verbs, so a
+/// bootstrapped verb needs a backing object to exist — otherwise the demo server
+/// would carry "ghost" verbs the mode itself forbids users from creating. Ensure
+/// the verb's deepest concrete-ancestor object exists (empty, anonymous-owned)
+/// before deploying it, so `docs:renderHTML`, `demo:*`, `counters/{id}:…` and the
+/// rest are all backed by a real, listable object. A no-op in `implicit` mode
+/// (preserving today's behavior). Best-effort: a store hiccup just leaves the
+/// object unmaterialized. Bootstrap deploys go straight through the executor (not
+/// the HTTP gate), so this is the only place the demo honors the mode.
+fn ensure_backing_object(state: &AppState, route: &str) {
+    if !state.object_binding.is_coupled() {
+        return;
+    }
+    if let Some(obj) = crate::registry::concrete_ancestor(route) {
+        // `object_owner` is `Some` iff the object exists — an O(1) state read, not
+        // an O(N) index scan (PERF-2).
+        if state.exec.object_owner(&obj).is_none() {
+            let _ = state.exec.object_put(
+                &obj,
+                &Principal::anonymous(),
+                std::collections::BTreeMap::new(),
+            );
+        }
+    }
+}
+
 pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
     // Deploy is idempotent (content-addressed + write-through), so re-running
     // bootstrap over a durable store just refreshes the same records. The demo
     // verbs are anonymous-owned with the default public-execute policy.
+    ensure_backing_object(state, "demo:run");
     state.exec.deploy(
         "demo:run",
         &bytes,
@@ -42,6 +69,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             produces: None,
         },
     )?;
+    ensure_backing_object(state, "demo:other");
     state.exec.deploy(
         "demo:other",
         &bytes,
@@ -140,6 +168,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
             Ok(b) => b,
             Err(_) => continue,
         };
+        ensure_backing_object(state, route);
         match state.exec.deploy_source(
             route,
             &bytes,
@@ -181,6 +210,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
             Ok(b) => b,
             Err(_) => continue,
         };
+        ensure_backing_object(state, route);
         match state.exec.deploy_source(
             route,
             &bytes,
@@ -229,6 +259,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
             Ok(b) => b,
             Err(_) => return false,
         };
+        ensure_backing_object(state, route);
         match state.exec.deploy(
             route,
             &wasm,
