@@ -40,10 +40,13 @@ full context.
     storage encoding; tracked in [`DEFERRED.md`](DEFERRED.md). The most invasive + lowest-value of the
     three (most data is text/JSON).
 
-- [ ] **4. Object ownership transfer / grant + readable `$policy`**
-  - [ADR-0031](spec/decisions/0031-object-policy-inheritance-accessors.md) added object-level `$policy`,
-    but it's write-only by the owner and there's no way to transfer or grant ownership.
-  - **Where:** add a transfer/grant operation + an owner-visible `$policy` read alongside `$owner`.
+- [x] **4. Object ownership transfer / grant + readable `$policy`** — **DONE**
+    ([ADR-0034](spec/decisions/0034-object-ownership-transfer-and-raw-policy.md)). Ownership **transfer**:
+    `PUT /v1/<obj> {"$owner":"<subject>"}` reassigns `$owner`, gated **owner-only** (a delegated
+    write-manager cannot seize it — *grant* is `$policy.write`, *transfer* is `$owner`). The
+    owner-visible `$policy` read shipped in ADR-0031 (`?meta=policy` returns the effective policy +
+    `$owner`); this adds the **raw** view (`?meta=policy&raw=1`) distinguishing an explicitly-set
+    dimension from a default-by-omission. Tested on both executor backends.
 
 ## Tier 3 — Large optional feature
 

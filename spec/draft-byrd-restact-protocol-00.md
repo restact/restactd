@@ -436,14 +436,16 @@ system fields include:
 | `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
 | `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
-| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization |
-| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as the one writable `$`-member on `PUT`); it is not returned in the representation |
+| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization. A server MAY allow ownership **transfer**: the current owner sets `$owner` on `PUT` (the reference host accepts it as the second writable `$`-member, gated owner-only — a delegated write-manager cannot seize ownership) |
+| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`, alongside `$owner`); it is not returned in the representation |
 
 A server that implements object-level policy advertises the `object-policy` feature. Because `$policy`
 is not part of the representation, a server MAY additionally offer a read-back through a metadata channel
 (feature `object-policy-read`): `GET /v1/<obj>?meta=policy` returns the object's effective policy as
 `{ owner, read, write, delete }` (subject tokens, {{authz}}), so a manager can inspect it before
-replacing it. The read is gated on **manage authority** — the same `write` policy that authorizes
+replacing it; `?meta=policy&raw=1` returns instead only the dimensions explicitly set (unset stay
+empty), distinguishing a default-by-omission from an explicit default. The read is gated on **manage
+authority** — the same `write` policy that authorizes
 *setting* `$policy` — and an unauthorized caller, like a non-existent object, MUST receive a not-found
 response (no existence or authorization oracle), consistent with the object read gate. The
 representation itself remains free of `$`-prefixed fields. Servers MAY

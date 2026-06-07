@@ -490,8 +490,14 @@ check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B
 check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action"
 check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:a/props"
 check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:b/props"
-# Review M-sec2: reserved $-prefixed property names are not client-writable.
-check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$owner":"me"}' "$B/v1/things/1"
+# Review M-sec2: reserved $-prefixed names are not client-writable, EXCEPT the two
+# documented exceptions $policy (ADR-0031) and $owner (transfer, ADR-0034).
+check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$created":"now"}' "$B/v1/things/1"
+# $owner transfer IS allowed for the owner (anonymous owns the object it creates;
+# done on a dedicated object so the transfer doesn't lock anonymous out elsewhere).
+check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
+check_code 'data-plane PUT $owner (transfer) -> 204' 204 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
+check_code 'now non-owner transfer back -> 403'    403 -gX PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/xfer/1"
 # compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
 check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:a&kind=action&calls=dlk:b"
 check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:b&kind=action"

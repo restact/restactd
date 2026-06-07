@@ -194,7 +194,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0033); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0034); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

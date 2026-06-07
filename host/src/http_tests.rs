@@ -754,7 +754,8 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _, _) = send(&st, put_json("/v1/things/1", br#"{"$owner":"me"}"#)).await;
+    // A reserved system field (other than the writable `$policy`/`$owner`) → 400.
+    let (s, _, _) = send(&st, put_json("/v1/things/1", br#"{"$created":"now"}"#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // GET an object with no data → 404; POST a bare path → 405.
@@ -907,6 +908,70 @@ async fn object_policy_read_back_gated_by_manage_authority() {
     assert_eq!(s, StatusCode::OK);
     assert!(rep.contains("teal"), "public read of body: {rep}");
     assert!(!rep.contains("$policy"), "$policy must not leak into the representation: {rep}");
+}
+
+#[tokio::test]
+async fn object_ownership_transfer_owner_only() {
+    // ADR-0034: the CURRENT owner may transfer `$owner` via the data plane; a mere
+    // write-manager (delegated via `$policy.write`) may NOT seize ownership; after a
+    // transfer the new owner gains authority and the old owner loses it.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // alice creates the object (first-writer-owns) and delegates WRITE to bob.
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // bob is a write-manager but NOT the owner → may not transfer ownership; carol
+    // (no authority) certainly cannot.
+    assert_eq!(put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await, StatusCode::FORBIDDEN);
+    // An empty subject is a malformed value → 400 (caught at input validation).
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await, StatusCode::BAD_REQUEST);
+
+    // alice (the owner) transfers ownership to carol.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await, StatusCode::NO_CONTENT);
+
+    // The transfer took effect: carol is now owner (the manage-gated read echoes it),
+    // alice can no longer transfer, and carol can transfer again.
+    let (s, body) = get_as(&st, "/v1/proj?meta=policy", &carol).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"owner\":\"carol\""), "owner is now carol: {body}");
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"alice"}"#).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn object_policy_raw_vs_effective_read() {
+    // ADR-0034: `?meta=policy` returns the EFFECTIVE policy (defaults filled);
+    // `?meta=policy&raw=1` returns only the dimensions the owner explicitly set, so
+    // a manager can tell a default-by-omission from an explicit default.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Set ONLY the read dimension; write/delete left to default (owner).
+    assert_eq!(
+        put_json_as(&st, "/v1/cfg", &alice, br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Effective: read set + write/delete defaults filled.
+    let (s, eff) = get_as(&st, "/v1/cfg?meta=policy", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(eff.contains("role:viewer"), "effective read: {eff}");
+    assert!(
+        eff.contains("\"write\":[\"owner\"]") && eff.contains("\"delete\":[\"owner\"]"),
+        "effective fills defaults: {eff}"
+    );
+    // Raw: only the explicitly-set dimension; unset ones are empty.
+    let (s, raw) = get_as(&st, "/v1/cfg?meta=policy&raw=1", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(raw.contains("role:viewer"), "raw read: {raw}");
+    assert!(
+        raw.contains("\"write\":[]") && raw.contains("\"delete\":[]"),
+        "raw shows unset dimensions empty (default-by-omission): {raw}"
+    );
 }
 
 #[tokio::test]

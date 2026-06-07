@@ -143,10 +143,14 @@ pub trait Executor: Send + Sync {
     /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
+    /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
+    /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
+    /// filled). The manage-authority gate is identical for both.
     fn object_policy(
         &self,
         object_path: &str,
         principal: &Principal,
+        raw: bool,
     ) -> Option<(String, ObjectPolicyRecord)>;
 
     /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When

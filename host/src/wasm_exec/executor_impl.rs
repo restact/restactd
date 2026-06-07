@@ -127,8 +127,9 @@ impl Executor for WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
+        raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
-        WasmtimeExecutor::object_policy(self, object_path, principal)
+        WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
     fn object_delete(
         &self,

@@ -77,6 +77,7 @@ impl WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
+        raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
         if !is_addressable_object_path(object_path) {
             return None;
@@ -88,14 +89,28 @@ impl WasmtimeExecutor {
             return None;
         }
         let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        // Gate on the EFFECTIVE write policy (manage authority) regardless of the
+        // view requested — "if you can change it, you can read it" (ADR-0031).
         let pol = crate::store::object_policy_from_attrs(&attrs);
         if !pol.allows_write(principal, owner) {
             return None;
         }
-        // Render the effective policy back to wire tokens; `from_policy` drops any
-        // `Subject::Never` so a corrupt stored token never surfaces as the literal
-        // non-round-trippable `"never"` (see ObjectPolicyRecord::from_policy).
-        Some((owner.to_string(), crate::store::ObjectPolicyRecord::from_policy(&pol)))
+        let record = if raw {
+            // `raw=1` (ADR-0034): the STORED `$policy` verbatim — only the
+            // dimensions an owner explicitly set; unset ones stay empty. Lets a
+            // manager distinguish a default-by-omission from an explicit default.
+            // Absent/unparseable `$policy` → an all-empty record (everything default).
+            attrs
+                .get("$policy")
+                .and_then(|s| serde_json::from_str::<crate::store::ObjectPolicyRecord>(s).ok())
+                .unwrap_or_default()
+        } else {
+            // The EFFECTIVE policy (defaults filled), rendered back to wire tokens;
+            // `from_policy` drops any `Subject::Never` so a corrupt stored token
+            // never surfaces as the non-round-trippable literal `"never"`.
+            crate::store::ObjectPolicyRecord::from_policy(&pol)
+        };
+        Some((owner.to_string(), record))
     }
 
     /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
@@ -307,6 +322,26 @@ impl ExecCtx {
         let caller = principal.label();
         let object_owner = fresh.get("$owner").cloned();
         let object_policy = crate::store::object_policy_from_attrs(&fresh);
+        // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
+        // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
+        // reassign it (an unowned object's first writer may assign it). A mere
+        // write-manager (admitted by `$policy.write`) cannot seize ownership; this
+        // is the more restrictive default. Verbs can't reach this — `set-at`
+        // rejects all reserved names. The new owner must be a non-empty subject.
+        if incoming.contains_key("$owner") {
+            // The current EFFECTIVE owner: the stored `$owner`, else `"anonymous"`
+            // (the default the `owner` matcher resolves to for an unowned object).
+            // So only the owner may transfer; on an unowned object the anonymous
+            // principal — its de-facto owner under the open default — may assign it.
+            // The new-owner value is validated as a non-empty subject upstream
+            // (`data_plane_op`); `set-at` can't reach here with a `$owner` key.
+            let current_owner = object_owner.as_deref().unwrap_or("anonymous");
+            if current_owner != caller {
+                return Err(InvokeError::Forbidden(format!(
+                    "'{caller}' may not transfer ownership of '{object_path}' (owner only)"
+                )));
+            }
+        }
         for (name, _) in incoming.iter() {
             match self.registry.resolve_property(object_path, name) {
                 Some((p, owner, _def)) => {
@@ -330,19 +365,25 @@ impl ExecCtx {
                     }
                 }
                 None => {
-                    // `$policy` is the ONE reserved field a client may write (the
-                    // object owner sets the object-level policy, ADR-0031). Every
-                    // other `$`-name is a host-managed system field.
-                    if is_reserved_property(name) && name != "$policy" {
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{name}' is a reserved system field"
-                        )));
-                    }
-                    if let Some(o) = &object_owner {
-                        if !object_policy.allows_write(principal, o) {
+                    if name == "$owner" {
+                        // Ownership transfer — gated above (current-owner-only), NOT
+                        // by `$policy.write`, so a write-manager can't seize it.
+                    } else {
+                        // `$policy` and `$owner` are the only reserved fields a
+                        // client may write (ADR-0031/ADR-0034); every other `$`-name
+                        // is a host-managed system field. `$policy` is gated by the
+                        // object's write policy below.
+                        if is_reserved_property(name) && name != "$policy" {
                             return Err(InvokeError::Forbidden(format!(
-                                "'{caller}' may not write property '{name}'"
+                                "'{name}' is a reserved system field"
                             )));
+                        }
+                        if let Some(o) = &object_owner {
+                            if !object_policy.allows_write(principal, o) {
+                                return Err(InvokeError::Forbidden(format!(
+                                    "'{caller}' may not write property '{name}'"
+                                )));
+                            }
                         }
                     }
                 }

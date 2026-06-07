@@ -706,7 +706,14 @@ async fn handle_v1(
                 if let Some(facet) = params.get("meta") {
                     let st = state.clone();
                     let (p2, facet2) = (path.clone(), facet.clone());
-                    let resp = tokio::task::spawn_blocking(move || meta_op(&st, &p2, &facet2, &principal))
+                    // `?meta=policy&raw=1` returns the STORED policy (ADR-0034);
+                    // default returns the effective (defaults-filled) policy.
+                    let raw = params
+                        .get("raw")
+                        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                        .unwrap_or(false);
+                    let resp =
+                        tokio::task::spawn_blocking(move || meta_op(&st, &p2, &facet2, &principal, raw))
                         .await
                         .unwrap_or_else(|j| {
                             problem(

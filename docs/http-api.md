@@ -92,11 +92,22 @@ read and write via the `object` interface.
 Boundaries (ADR-0023):
 
 - **First-writer-owns; undeclared properties are public-read.** The first writer of an object becomes
-  its owner (`$owner`, a host-managed reserved field); an *undeclared* property is then writable only
-  by that owner (transparent under the anonymous-open default, where everyone is `anonymous`) and
-  readable by anyone. Declare a property with an `acl`/`final` to restrict reads or open writes.
-  `$`-prefixed names are reserved system fields — not client-writable or returned. **Do not expose a
-  host beyond localhost without auth** (see [Configuration → Security](configuration.md#security)).
+  its owner (`$owner`); an *undeclared* property is then writable only by that owner (transparent under
+  the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
+  with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
+  without auth** (see [Configuration → Security](configuration.md#security)).
+- **Object policy + ownership (ADR-0031/ADR-0034).** Two `$`-prefixed fields are client-writable
+  through the data plane (every other is a reserved system field — `400`):
+  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
+    current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
+    `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
+    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+  - `$owner` — ownership **transfer**: `PUT /v1/<obj> {"$owner":"<subject>"}` reassigns the owner,
+    permitted **owner-only** (the current owner; a delegated write-manager cannot seize it — *grant*
+    authority via `$policy.write`, *transfer* via `$owner`). An empty subject is `400`. **Transfer is
+    irreversible by the prior owner** and the subject isn't validated (like POSIX `chown`): a typo
+    leaves the object unmanageable. Under the anonymous-open default any client can transfer an
+    anonymous-owned object away — one more reason to enable auth before exposing a host.
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).

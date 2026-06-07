@@ -99,8 +99,27 @@ pub(crate) fn data_plane_op(
                     incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
                     continue;
                 }
-                // Every other `$`-prefixed name is a reserved system field (e.g.
-                // `$owner`), host-managed and not client-writable (ADR-0023 / §13).
+                // `$owner` is the second client-writable reserved field: ownership
+                // TRANSFER (ADR-0034). Its value is a subject string; the authority
+                // (current-owner-only) is enforced in `object_put`/`write_object_props`.
+                if k == "$owner" {
+                    match v.as_str().map(str::trim) {
+                        Some(s) if !s.is_empty() => {
+                            incoming.insert(k.clone(), s.to_string());
+                            continue;
+                        }
+                        _ => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "invalid-input",
+                                "'$owner' must be a non-empty subject string".into(),
+                                object_path,
+                            )
+                        }
+                    }
+                }
+                // Every other `$`-prefixed name is a reserved system field,
+                // host-managed and not client-writable (ADR-0023 / §13).
                 if k.starts_with('$') {
                     return problem(
                         StatusCode::BAD_REQUEST,
@@ -165,9 +184,11 @@ pub(crate) fn data_plane_op(
 
 /// The object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>`. Reads
 /// object-level information that is deliberately NOT part of the representation
-/// (concepts §13). The one facet today is `policy` — the object's effective
-/// `$policy`, gated on manage authority (see [`Executor::object_policy`]);
-/// `$policy` is otherwise write-only, so this is the read-back path. An unknown
+/// (concepts §13). The one facet today is `policy` — the object's `$policy`, gated
+/// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
+/// write-only, so this is the read-back path. `raw` (from `?raw=1`, ADR-0034)
+/// selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
+/// one (defaults filled). An unknown
 /// facet is `400`; a denied or non-existent object is `404`
 /// (absent-indistinguishable; no oracle).
 ///
@@ -182,6 +203,7 @@ pub(crate) fn meta_op(
     object_path: &str,
     facet: &str,
     principal: &Principal,
+    raw: bool,
 ) -> Response {
     // A reserved `@`-namespace / empty path is a malformed request, rejected here
     // with 400 — deliberately the SAME outcome as `data_plane_op`'s own guard, so
@@ -198,7 +220,7 @@ pub(crate) fn meta_op(
         );
     }
     match facet {
-        "policy" => match state.exec.object_policy(object_path, principal) {
+        "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Some((owner, rec)) => json_response(
                 StatusCode::OK,
                 serde_json::json!({

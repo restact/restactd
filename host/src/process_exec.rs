@@ -336,8 +336,9 @@ impl Executor for ProcessExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
+        raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
-        self.inner.object_policy(object_path, principal)
+        self.inner.object_policy(object_path, principal, raw)
     }
     fn object_delete(
         &self,
