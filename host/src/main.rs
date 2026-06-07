@@ -26,6 +26,7 @@ mod http_util;
 mod invoke;
 mod management;
 mod object_list;
+mod oidc;
 mod policy;
 mod process_exec;
 mod quota;
@@ -172,6 +173,18 @@ async fn main() -> anyhow::Result<()> {
              only safe behind a trusted proxy that sets/strips it)"
         );
     }
+    // Generic OIDC / JWKS verification (ADR-0026 Phase 2): cryptographically
+    // verify a forwarded RS256/ES256 bearer JWT against the issuer's JWKS,
+    // consulted between the trusted header and the HS256 path. Enabled only when
+    // issuer + JWKS URL + audience are all set (audience validation is
+    // mandatory); a partial config is refused (fail-safe — never half-on).
+    let oidc = build_oidc_config().map(|cfg| {
+        println!(
+            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
+            cfg.issuer, cfg.audience, cfg.header, cfg.jwks_url
+        );
+        std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
+    });
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
     // existing object is a no-op (`implicit`, the backward-compatible default),
     // creates an empty caller-owned object (`auto-create`), or is refused
@@ -201,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
         exec,
         jwt_secret,
         trusted_headers,
+        oidc,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
@@ -355,6 +369,90 @@ fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
 }
 
+/// Assemble the OIDC verifier config (ADR-0026 Phase 2) from `RESTACT_OIDC_*`.
+/// Returns `None` (feature off) when none of the three required vars are set.
+/// A *partial* config (some-but-not-all of issuer/jwks_url/audience) is refused:
+/// it warns and returns `None` so the host never runs half-configured crypto auth
+/// — audience validation is mandatory, so an absent audience can never be implied.
+fn build_oidc_config() -> Option<oidc::OidcConfig> {
+    let issuer = env_opt("RESTACT_OIDC_ISSUER");
+    let jwks_url = env_opt("RESTACT_OIDC_JWKS_URL");
+    let audience = env_opt("RESTACT_OIDC_AUDIENCE");
+    if issuer.is_none() && jwks_url.is_none() && audience.is_none() {
+        return None; // feature off
+    }
+    match (issuer, jwks_url, audience) {
+        (Some(issuer), Some(jwks_url), Some(audience)) => {
+            // The JWKS is the crypto trust root — a plaintext fetch is MITM-able
+            // (an on-path attacker substitutes signing keys and forges any token).
+            // Require HTTPS, except explicit loopback for the dev/test harness.
+            if !jwks_url_is_secure(&jwks_url) {
+                eprintln!(
+                    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for \
+                     dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the \
+                     crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"
+                );
+                return None;
+            }
+            // The token header must be a syntactically valid HTTP header name, or
+            // it would silently never match → OIDC inert (fail-closed but invisible).
+            let header = env_opt("RESTACT_OIDC_JWT_HEADER")
+                .unwrap_or_else(oidc::OidcConfig::default_header);
+            if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
+                eprintln!(
+                    "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; \
+                     OIDC verification stays OFF"
+                );
+                return None;
+            }
+            Some(oidc::OidcConfig {
+                issuer,
+                jwks_url,
+                audience,
+                header,
+                subject_claim: env_opt("RESTACT_OIDC_SUBJECT_CLAIM")
+                    .unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+                ttl_secs: env_u64("RESTACT_OIDC_JWKS_TTL_SECS", oidc::DEFAULT_JWKS_TTL_SECS),
+            })
+        }
+        _ => {
+            eprintln!(
+                "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + \
+                 RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
+/// only for explicit loopback (so the dev/test harness can serve JWKS locally
+/// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
+fn jwks_url_is_secure(url: &str) -> bool {
+    // URL schemes are case-insensitive (RFC 3986); lowercasing also normalizes the
+    // host for the loopback literal comparison (host names are case-insensitive).
+    // Only scheme + host drive the decision, so lowercasing the whole string is
+    // safe here.
+    let url = url.to_ascii_lowercase();
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        // Authority is up to the first '/'. Strip any userinfo first — the host is
+        // after the LAST '@' (`user@host`) — so a `localhost@evil.com` or
+        // `[::1]@evil.com` smuggle resolves to the real remote host and is refused
+        // (fail-closed). Then drop any `:port`, handling the bracketed IPv6 form.
+        let authority = rest.split('/').next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or("");
+        let host = match hostport.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""), // IPv6: up to ']'
+            None => hostport.split(':').next().unwrap_or(""), // host[:port]
+        };
+        return matches!(host, "127.0.0.1" | "localhost" | "::1");
+    }
+    false
+}
+
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
 /// k8s rollout), so in-flight requests drain instead of being killed mid-flight.
 async fn shutdown_signal() {
@@ -442,15 +540,55 @@ fn run_worker() -> anyhow::Result<()> {
 
 /// Authenticate a request, returning the caller principal or a 401 response.
 ///
-/// An ordered identity chain (ADR-0026): a trusted forwarded-identity header set
-/// by a perimeter proxy wins first (Phase 1, no crypto), else the
-/// `Authorization: Bearer` HS256 token, else anonymous. The trusted path never
-/// errors — an absent/empty header falls through to bearer (so service tokens on
-/// the bearer path still work).
+/// An ordered identity chain (ADR-0026), first non-anonymous source wins:
+/// 1. a trusted forwarded-identity header set by a perimeter proxy (Phase 1, no
+///    crypto);
+/// 2. a cryptographically-verified OIDC/JWKS bearer JWT (Phase 2), if configured;
+/// 3. an `Authorization: Bearer` HS256 token;
+/// 4. anonymous.
+///
+/// The trusted path never errors — an absent/empty header falls through. OIDC,
+/// when configured, owns its header on *success*; on failure it **falls through**
+/// to the HS256 path so an HS256 service token on the same header still
+/// authenticates (and a genuinely-bad token then yields a 401 there or via the
+/// no-secret path — a present-but-invalid token never silently becomes anonymous).
+///
+/// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
+/// reactor via `spawn_blocking`.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
+async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
         return Ok(p);
+    }
+    if let Some(verifier) = &state.oidc {
+        if let Some(token) = verifier.extract_bearer(headers) {
+            let verifier = verifier.clone();
+            let now = store::now_unix();
+            // The verify is sync + may block on a JWKS fetch — run it off the
+            // async reactor.
+            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+                Ok(Ok(p)) => return Ok(p),
+                Ok(Err(e)) => {
+                    // Fall through to HS256/anonymous so an HS256 service token on
+                    // the same header still authenticates. Surface *why* OIDC
+                    // declined for operator forensics (host-side only; the
+                    // `OidcError` Display carries no token internals), but skip the
+                    // benign "wasn't an OIDC token" case (e.g. an HS256 service
+                    // token) so the log isn't noise.
+                    if !e.is_benign_fallthrough() {
+                        eprintln!("auth: OIDC declined token, falling through: {e}");
+                    }
+                }
+                Err(join) => {
+                    return Err(problem(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "host-error",
+                        format!("auth task failed: {join}"),
+                        "",
+                    ))
+                }
+            }
+        }
     }
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -478,7 +616,7 @@ async fn list_objects_handler(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers) {
+    let principal = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -552,7 +690,7 @@ async fn handle_v1(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
-            let principal = match authenticate_request(&state, &headers) {
+            let principal = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
@@ -656,7 +794,7 @@ async fn handle_v1(
         return options_for(&state, &route, property.as_deref());
     }
 
-    let principal = match authenticate_request(&state, &headers) {
+    let principal = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };

@@ -1,0 +1,67 @@
+# TODO
+
+Prioritized deferred work selected for implementation, ranked by importance to a complete,
+production-ready implementation. Sourced from [`DEFERRED.md`](DEFERRED.md); see the linked ADRs for
+full context.
+
+> Note: "Cryptographic signing + transparency log" was intentionally left out for now.
+
+## Tier 1 — Production auth (highest leverage)
+
+- [x] **1. Generic JWT verification (RS256/ES256 + JWKS / OIDC)** — [ADR-0026](spec/decisions/0026-frontend-agnostic-identity-seam.md) Phase 2 — **DONE** (`host/src/oidc.rs`; `jsonwebtoken` + `ureq`/rustls JWKS fetch behind an injectable seam; alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; HTTPS-enforced + throttled JWKS cache; `scripts/oidc-test.sh`)
+  - The auth *model* (identity → principal → MOO policy → runs-as-caller) is built and CI-tested, but
+    only with HS256 + shared secret or a trusted forwarded-identity header. No real IdP can be plugged
+    in today.
+  - **Where:** additive, behind the same ordered identity chain in `authenticate_request` /
+    `auth::authenticate()`. Config `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` /
+    `RESTACT_OIDC_AUDIENCE` (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` /
+    `RESTACT_OIDC_SUBJECT_CLAIM`. Cache JWKS (TTL + refetch on unknown `kid`, fail-closed), pin
+    RS256/ES256 per JWK, verify `iss`/`aud`/`exp`/`nbf`/`iat` (fail-closed on zero clock), reuse
+    `auth.rs:scalar_claims`. Adds an RS256/JWKS verifier + an HTTPS client. Supersedes Phase 1's trust
+    assumption (config-only switch).
+
+- [ ] **2. Canonical verb-policy matchers (`role:`/`scope:`/`claim:`/`group:`)**
+  - Per-property ACLs already understand these matchers, but verb-level authorization is still the MOO
+    `public`/`owner` subset only. Pairs directly with #1: OIDC delivers real roles/scopes; these
+    matchers let verb policy actually use them.
+  - **Where:** behind the same `Policy::allows()` API in `host/src/policy.rs`.
+
+## Tier 2 — Complete the object / capability model
+
+- [ ] **3. Object-data capability: `list` + `set-at` + binary values** — [ADR-0023](spec/decisions/0023-object-data-capability.md) increment
+  - The `object` capability ships `get`/`set`/`get-at`. Remaining: `list` (enumerate an object's
+    children/properties), `set-at` (arbitrary-path write — the confused-deputy case, needs cross-object
+    write-policy intersection), and binary (non-UTF-8) property values.
+  - **Where:** `set-at` needs cross-object write-policy intersection; `get-at` already uses
+    `registry.resolve_property`.
+
+- [ ] **4. Object ownership transfer / grant + readable `$policy`**
+  - [ADR-0031](spec/decisions/0031-object-policy-inheritance-accessors.md) added object-level `$policy`,
+    but it's write-only by the owner and there's no way to transfer or grant ownership.
+  - **Where:** add a transfer/grant operation + an owner-visible `$policy` read alongside `$owner`.
+
+## Tier 3 — Large optional feature
+
+- [ ] **5. Events / triggers / scheduling** — [ADR-0014](spec/decisions/0014-events-triggers-scheduling.md)
+  - Server-initiated invocation: lifecycle hooks, subscriptions, schedules. Unlocks the flagship
+    `profile-interaction` demo. **Optional in the draft** — its wire format is reserved for a future
+    profile; a conformant server need not implement it.
+  - **Where:** new `event` capability interface (publish) + subscription/schedule resources; runs
+    through the existing invocation path with the registrant's attenuated authority.
+  - Follow-on: **`profile-interaction` example** — `onEnter`/`onPoke` lifecycle hook + a visitor-facing
+    verb, once events land. (Authority mechanics already proven by `scripts/auth-test.sh`.)
+
+## Tier 4 — Ecosystem & ergonomics
+
+- [ ] **7. Reusable `restact-sdk` guest crate**
+  - A `Verb` trait + `log`/`compose` helpers + an `export_verb!` macro. Authoring works today via the
+    `cargo-component` examples; this lowers the barrier. Blocked on a `wit-bindgen` 0.44 snag
+    (`pub_export_macro` double-defines the world cabi macro) — a focused integration task.
+  - **Where:** `sdk/rust/` using `wit-bindgen`'s reusable cross-crate export.
+
+- [ ] **8. Remaining accessors (`:set`, `:list`) + Collections / JSON:API representation**
+  - [ADR-0031](spec/decisions/0031-object-policy-inheritance-accessors.md) shipped
+    `:get`/`:update`/`:create`/`:delete`. Remaining: single-property `:set` and
+    collection-enumeration `:list` accessors, plus the broader Collections / JSON:API representation
+    feature (draft §Collections, §Representations).
+  - **Where:** new advertised `featureToken`s + handlers.

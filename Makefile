@@ -111,6 +111,10 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 auth-test: ## Auth + authorization (HS256 bearer, MOO public/owner, runs-as-caller)
 	./scripts/auth-test.sh
 
+.PHONY: oidc-test
+oidc-test: ## Generic OIDC/JWKS verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
+	./scripts/oidc-test.sh
+
 .PHONY: persistence-test
 persistence-test: ## Durable store: an uploaded verb survives a host restart
 	./scripts/persistence-test.sh
@@ -136,9 +140,11 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance with the JS + Python tiers required
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
+	./scripts/auth-test.sh
+	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
 

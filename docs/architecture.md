@@ -63,7 +63,8 @@ The reference server has two planes — a **management plane** (deploy and confi
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script), `imports`, `allowed_calls`, and the `PropertyDef` declarations. |
 | **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/`; `@shared/<def-path>` keys hold `shared`-scoped properties). |
 | **`policy.rs`** | Verb policy as the MOO `public`/`owner` subset, backed by canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) for per-property ACLs. |
-| **`auth.rs`** | HS256 JWT → `Principal`. Absent secret → anonymous-only. |
+| **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header (ADR-0026 Phase 1) + HS256 JWT. Absent secret → anonymous-only. |
+| **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT ([ADR-0026](../spec/decisions/0026-frontend-agnostic-identity-seam.md) Phase 2): alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
 | **`quota.rs`** | Per-tenant cumulative fuel/call quotas, fail-closed. |
 | **`executors.rs`** | The `Executor` trait — the seam that lets the same verb run in-process or via process isolation (and, in principle, on a cloud sandbox). |
 | **`process_exec.rs`** | The process-isolation backend: a worker subprocess carrying the full principal (`RESTACT_ISOLATION=process`). |

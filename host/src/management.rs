@@ -147,7 +147,7 @@ pub(crate) async fn upload_module(
     body: Bytes,
 ) -> Response {
     // The uploader becomes the verb's owner (anonymous if unauthenticated).
-    let principal = match authenticate_request(&state, &headers) {
+    let principal = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };

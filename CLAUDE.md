@@ -61,6 +61,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/spike-smoke.sh        # ~77 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
+./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:update/:create/:delete), both backends (ADR-0031)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
@@ -83,7 +84,14 @@ Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, 
 header as `Principal.subject`, consulted *before* the bearer path; no signature, so only safe when
 restact is reachable solely via that proxy; absent → off) /
 `RESTACT_TRUSTED_ROLES_HEADER` (optional → `Principal.roles`) /
-`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`), `RESTACT_ISOLATION=process`
+`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`),
+`RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE` (ADR-0026 Phase 2: enable
+generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT — all three required together or
+OIDC stays off; consulted between the trusted header and HS256; alg pinned from the JWK, audience
+mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls through to HS256;
+`oidc.rs`) / `RESTACT_OIDC_JWT_HEADER` (optional, default `Authorization`) /
+`RESTACT_OIDC_SUBJECT_CLAIM` (optional, default `sub`) / `RESTACT_OIDC_JWKS_TTL_SECS` (optional,
+default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR`), `RESTACT_DEMO_WASM` (demo bootstrap path),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
@@ -161,9 +169,12 @@ inheritance up the object ancestry (feature `property-inheritance`)).
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
 - **`policy.rs`** — verb policy is the MOO `public`/`owner` subset; **canonical subject matchers**
-  (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) back per-property ACLs. `auth.rs` = HS256 JWT →
-  `Principal`. `quota.rs` = per-tenant quotas. `executors.rs` = the `Executor` trait seam.
-  `process_exec.rs` = the process-isolation backend (worker subprocess; carries the full principal).
+  (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) back per-property ACLs. `auth.rs` = the identity
+  chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` + a `ureq` HTTPS JWKS fetch behind an
+  injectable seam, run off-reactor via `spawn_blocking`). `quota.rs` = per-tenant quotas.
+  `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
+  (worker subprocess; carries the full principal).
 
 **`conformance/`** is a black-box suite that gates each check on the discovery document's advertised
 features and runs against any compliant server.

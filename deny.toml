@@ -52,6 +52,10 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "OpenSSL",
+    # The Mozilla CA root bundle shipped by `webpki-roots` (pulled in by `ureq`'s
+    # rustls TLS for the OIDC/JWKS HTTPS fetch, ADR-0026 Phase 2). CDLA-Permissive
+    # is a permissive *data* license for the certificate set — not code.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 # Per-crate exceptions go here, e.g.:

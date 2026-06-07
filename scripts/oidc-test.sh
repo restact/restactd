@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Generic OIDC / JWKS verification test (ADR-0026 Phase 2).
+#
+# Exercises the *live* JWKS-fetch path that the in-process unit tests mock: a
+# local Node process generates an RSA keypair, serves the public JWKS over HTTP,
+# and mints RS256 tokens; the host is started with RESTACT_OIDC_* pointing at
+# that JWKS URL and we check that a valid forwarded token establishes the
+# principal (subject/roles/scopes flow through to the ambient identity + MOO
+# ownership), while expired / wrong-audience / bad-signature / unknown-kid tokens
+# all fail closed (401). No HS256 secret is set, so a present-but-invalid token
+# can never silently become anonymous.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+command -v node >/dev/null 2>&1 || { echo "this test needs node to serve JWKS + mint RS256 tokens"; exit 2; }
+
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
+DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-oidc.XXXXXX")"
+LOG="${TMPDIR:-/tmp}/restact-oidc.log"
+NODELOG="${TMPDIR:-/tmp}/restact-oidc-jwks.log"
+TOK_FILE="$(mktemp "${TMPDIR:-/tmp}/restact-oidc-tok.XXXXXX")"
+SERVE_JS="$(mktemp "${TMPDIR:-/tmp}/restact-oidc-serve.XXXXXX.js")"
+JWKS_PORT=   # chosen by the OS (node listens on :0) and reported back via $TOK_FILE
+OIDC_ISS="https://issuer.oidc.test/"
+OIDC_AUD="restact-oidc-test"
+PASS=0; FAIL=0; HOST=; NODE=
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+cleanup() {
+  [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }
+  [ -n "$NODE" ] && { kill "$NODE" 2>/dev/null; wait "$NODE" 2>/dev/null; }
+  pkill -f "$SERVE_JS" 2>/dev/null   # backstop: targeted to this run's unique script path
+  rm -rf "$DATA" "$TOK_FILE" "$SERVE_JS"
+}
+trap cleanup EXIT
+
+# A Node helper: generate the signing key, mint the token matrix to $TOK_FILE,
+# and serve the public JWKS at /jwks until killed.
+cat >"$SERVE_JS" <<'NODE_EOF'
+const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const b64 = (b) => Buffer.from(b).toString('base64url');
+const ISS = process.env.OIDC_ISS, AUD = process.env.OIDC_AUD, TOK = process.env.TOK_FILE;
+
+const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const attacker = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = rsa.publicKey.export({ format: 'jwk' });
+jwk.kid = 'oidc-rsa-1'; jwk.alg = 'RS256'; jwk.use = 'sig';
+const jwks = JSON.stringify({ keys: [jwk] });
+
+function sign(claims, kid, key) {
+  const h = b64(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid }));
+  const p = b64(JSON.stringify(claims));
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), key);
+  return `${h}.${p}.${b64(sig)}`;
+}
+const now = Math.floor(Date.now() / 1000);
+const base = (sub) => ({ sub, iss: ISS, aud: AUD, iat: now - 10, nbf: now - 10,
+                         scope: 'read write', roles: ['editor', 'admin'], dept: 'eng' });
+const tokens = {
+  VALID:      sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  VALID_BOB:  sign({ ...base('bob@corp.example'),   exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  EXPIRED:    sign({ ...base('alice@corp.example'), exp: now - 10 },   'oidc-rsa-1', rsa.privateKey),
+  WRONGAUD:   sign({ ...base('alice@corp.example'), aud: 'someone-else', exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  BADSIG:     sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'oidc-rsa-1', attacker.privateKey),
+  UNKNOWNKID: sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'no-such-kid', rsa.privateKey),
+};
+const server = http.createServer((req, res) => {
+  if (req.url === '/jwks') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(jwks); }
+  else { res.writeHead(404); res.end('no'); }
+});
+// Listen on an OS-chosen free port, then publish the port + token matrix
+// atomically so the shell never reads a half-written file or a stale server.
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port;
+  const lines = ['JWKS_PORT=' + port, ...Object.entries(tokens).map(([k, v]) => `${k}=${v}`)];
+  fs.writeFileSync(TOK + '.tmp', lines.join('\n') + '\n');
+  fs.renameSync(TOK + '.tmp', TOK);
+  console.log('jwks up on ' + port);
+});
+NODE_EOF
+
+start_jwks() {
+  : >"$TOK_FILE"   # truncate; node rewrites it atomically once it has bound a port
+  OIDC_ISS="$OIDC_ISS" OIDC_AUD="$OIDC_AUD" TOK_FILE="$TOK_FILE" \
+    node "$SERVE_JS" >"$NODELOG" 2>&1 &
+  NODE=$!
+  # Wait for node to publish the port + tokens (it writes the file only after bind).
+  for _ in $(seq 1 100); do
+    if grep -q '^JWKS_PORT=' "$TOK_FILE" 2>/dev/null; then
+      JWKS_PORT="$(sed -n 's/^JWKS_PORT=//p' "$TOK_FILE")"
+      curl -sf "127.0.0.1:$JWKS_PORT/jwks" >/dev/null 2>&1 && return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+start_host() {
+  RESTACT_OIDC_ISSUER="$OIDC_ISS" \
+  RESTACT_OIDC_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" \
+  RESTACT_OIDC_AUDIENCE="$OIDC_AUD" \
+  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+    ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  return 1
+}
+
+# code <desc> <want> <curl-args...>
+code() {
+  local desc="$1" want="$2"; shift 2
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
+  [ "$c" = "$want" ] && ok "$desc (HTTP $c)" || bad "$desc — wanted $want, got $c"
+}
+# body <desc> <want-substr> <curl-args...>
+body() {
+  local desc="$1" want="$2"; shift 2
+  local out; out="$(curl -gs "$@")"
+  case "$out" in *"$want"*) ok "$desc (body ~ '$want')";; *) bad "$desc — body '$out' lacks '$want'";; esac
+}
+
+B=localhost:8080
+
+say "Build host + example verbs"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
+
+say "Start local JWKS server (node) + host (RESTACT_OIDC_*, no HS256 secret)"
+start_jwks || { echo "jwks server did not start; see $NODELOG"; exit 2; }
+# shellcheck disable=SC1090
+. "$TOK_FILE"   # sets VALID / VALID_BOB / EXPIRED / WRONGAUD / BADSIG / UNKNOWNKID
+start_host || { echo "host did not start; see $LOG"; exit 2; }
+
+AH=(-H "Authorization: Bearer $VALID")
+BOBH=(-H "Authorization: Bearer $VALID_BOB")
+
+say "Valid OIDC token establishes the principal (subject/roles/scopes)"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me"
+body "alice sees her subject"   "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
+body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
+body "alice sees her scopes"    "write"  "${AH[@]}" -X POST --data-binary 'scopes' "$B/v1/who:me"
+body "alice sees a scalar claim" "eng"   "${AH[@]}" -X POST --data-binary 'claim dept' "$B/v1/who:me"
+body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
+
+say "MOO ownership: the verified subject owns its uploads"
+code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner"
+code "alice (owner) -> 200"           200 "${AH[@]}"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "bob (verified, not owner) -> 403" 403 "${BOBH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "anonymous (no token) -> 401"    401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+say "Invalid tokens all fail closed (401), never anonymous"
+code "expired token -> 401"      401 -H "Authorization: Bearer $EXPIRED"    -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "wrong-audience -> 401"     401 -H "Authorization: Bearer $WRONGAUD"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "bad-signature -> 401"      401 -H "Authorization: Bearer $BADSIG"     -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "unknown-kid -> 401"        401 -H "Authorization: Bearer $UNKNOWNKID" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+echo
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

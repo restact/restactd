@@ -92,6 +92,7 @@ fn mk_state_bound(
         exec,
         jwt_secret: jwt,
         trusted_headers,
+        oidc: None,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
@@ -1848,6 +1849,151 @@ async fn trusted_header_wins_over_bearer() {
         .unwrap();
     let (s, _, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+// =========================================================================
+// OIDC / JWKS verification (ADR-0026 Phase 2)
+// =========================================================================
+
+/// Auth state with HS256 bearer + OIDC/JWKS verification (static test keys) both
+/// enabled, sharing the default `Authorization` header — so these tests exercise
+/// the full chain including the OIDC→HS256 fall-through.
+fn oidc_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let cfg = crate::oidc::OidcConfig {
+        issuer: "https://issuer.test/".into(),
+        jwks_url: "https://issuer.test/unused".into(),
+        audience: "restact-test".into(),
+        header: crate::oidc::OidcConfig::default_header(),
+        subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+        ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+    };
+    let provider =
+        Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
+    let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
+    Arc::new(AppState {
+        exec: Arc::new(exec),
+        jwt_secret: Some(TEST_SECRET.to_vec()),
+        trusted_headers: Default::default(),
+        oidc: Some(verifier),
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+        op_counter: AtomicU64::new(0),
+        object_binding: crate::policy::ObjectBinding::Implicit,
+        accessor_dispatch: true,
+    })
+}
+
+#[tokio::test]
+async fn oidc_token_establishes_full_principal() {
+    // ADR-0026 Phase 2: a cryptographically-verified RS256 OIDC token establishes
+    // the full principal (subject/roles/scopes/claims), observed end-to-end via
+    // the ambient identity-probe verb. The token's exp is in 2033, so it is valid
+    // against the real wall clock.
+    let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
+    let st = oidc_state();
+    let tok = crate::oidc::TEST_RS256_TOKEN;
+
+    // The OIDC subject becomes the owner on upload (default public execute).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=oidc:me")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(ident.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+
+    let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "alice@example.com");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"anon").await;
+    assert_eq!(b, "false");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"roles").await;
+    assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"scopes").await;
+    assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"claim dept").await;
+    assert_eq!(b, "eng");
+}
+
+#[tokio::test]
+async fn oidc_es256_token_authenticates() {
+    // ES256 (EC P-256) is verified just like RS256 — alg pinned from the JWK.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = oidc_state();
+    let tok = crate::oidc::TEST_ES256_TOKEN;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=ec:op&exec=owner")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    let (s, b) = post_as(&st, "/v1/ec:op", tok, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("hi"), "body: {b}");
+}
+
+#[tokio::test]
+async fn oidc_configured_falls_through_to_hs256_and_rejects_bad_tokens() {
+    // With OIDC on, an HS256 service token on the SAME Authorization header still
+    // authenticates (OIDC can't select a key → falls through to HS256), and a
+    // garbage bearer is rejected (never silently anonymous).
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = oidc_state();
+    let svc = mint(r#"{"sub":"svc","exp":9999999999}"#);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=svc:op&exec=owner")
+        .header(header::AUTHORIZATION, format!("Bearer {svc}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    let (s, _) = post_as(&st, "/v1/svc:op", &svc, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A garbage bearer → OIDC fails, HS256 fails → 401 (not anonymous).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=x:y")
+        .header(header::AUTHORIZATION, "Bearer not.a.jwt")
+        .body(Body::from(&b"x"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn oidc_jwks_url_scheme_gate() {
+    // https:// always ok; loopback http allowed for the dev/test harness; a
+    // remote plaintext URL is refused (MITM of the crypto trust root).
+    use crate::jwks_url_is_secure as ok;
+    assert!(ok("https://issuer.example.com/jwks"));
+    assert!(ok("https://127.0.0.1:8443/jwks"));
+    assert!(ok("HTTPS://issuer.example.com/jwks")); // scheme is case-insensitive (RFC 3986)
+    assert!(ok("http://127.0.0.1:8088/jwks"));
+    assert!(ok("http://localhost/jwks"));
+    assert!(ok("http://[::1]:9000/jwks"));
+    assert!(ok("HTTP://127.0.0.1/jwks")); // uppercase loopback scheme
+    assert!(!ok("http://issuer.example.com/jwks")); // remote plaintext → refused
+    assert!(!ok("http://evil.test:80/jwks"));
+    assert!(!ok("ftp://issuer.example.com/jwks"));
+    assert!(!ok("issuer.example.com/jwks"));
+    // Authority-smuggle attempts: the real host is remote, so all must be refused
+    // (fail-closed) — these are the classic hand-rolled-parser bypass vectors.
+    assert!(!ok("http://127.0.0.1.evil.com/jwks")); // suffix smuggle
+    assert!(!ok("http://localhost@evil.com/jwks")); // userinfo smuggle
+    assert!(!ok("http://127.0.0.1@evil.com/jwks"));
+    assert!(!ok("http://[::1]@evil.com/jwks"));
 }
 
 // =========================================================================

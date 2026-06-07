@@ -25,8 +25,9 @@ step, while leaving a clean path to add cryptographic verification later.
 principal wins:
 
 1. **Trusted forwarded identity** (this ADR, Phase 1 — no crypto).
-2. **HS256 bearer** ([ADR-0017], unchanged).
-3. **Anonymous** (existing fallback).
+2. **OIDC/JWKS-verified bearer JWT** (this ADR, Phase 2 — RS256/ES256; see Consequences).
+3. **HS256 bearer** ([ADR-0017], unchanged).
+4. **Anonymous** (existing fallback).
 
 **Precedence is deliberate: trusted header first.** A configured trusted header represents an
 already-authenticated user from the perimeter, so it is consulted before the bearer path and wins even
@@ -76,15 +77,53 @@ advertised in the discovery document / `service.features`, and there is no confo
   (`HeaderMap::get`); restact does not concatenate or prefer the last. A correctly-configured proxy must
   therefore strip any client-supplied copy and set its own — duplication is out-of-contract and only
   arises when the strip half of the trust assumption is misconfigured.
-- **Deferred — Phase 2: generic cryptographic JWT verification.** Verify a forwarded JWT, still
+- **Phase 2: generic cryptographic JWT verification — shipped.** Verify a forwarded JWT, still
   vendor-neutral: config `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE`
-  (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` / `RESTACT_OIDC_SUBJECT_CLAIM`; fetch +
-  cache JWKS (TTL + refetch on unknown `kid`, fail-closed on fetch failure), pin RS256/ES256 per the
-  JWK, verify `iss`/`aud`/`exp`/`nbf`/`iat` (fail-closed on a zero clock, mirroring SEC-M3), map the
-  subject claim → `Principal.subject`, and flatten scalar claims via `auth.rs:scalar_claims`. Phase 2
-  **supersedes** Phase 1's trust assumption: a deployment runs header-trust for a demo and switches to
-  verification for production by changing config only. It is a separate change (adds an RS256/JWKS
-  verifier + an HTTPS client for JWKS); tracked in `DEFERRED.md`.
+  (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` / `RESTACT_OIDC_SUBJECT_CLAIM`
+  (+ `RESTACT_OIDC_JWKS_TTL_SECS`). Phase 2 **supersedes** Phase 1's trust assumption: a deployment
+  runs header-trust for a demo and switches to verification for production by changing config only.
+
+  Implemented in `host/src/oidc.rs` (`jsonwebtoken` for signature + JWK decode, `ureq`/rustls for the
+  HTTPS JWKS fetch), wired into `authenticate_request` between the trusted-header and HS256 steps.
+  Design decisions:
+
+  - **Algorithm pinned from the JWK, never the token header** (`RSA`→RS256, `EC P-256`→ES256). Only
+    RS256/ES256 are accepted; `jsonwebtoken` then rejects a header `alg` disagreeing with the pinned
+    one — so alg-confusion and `alg:none` cannot bypass verification.
+  - **Audience validation is mandatory** — the verifier cannot be built without an audience, and a
+    *partial* `RESTACT_OIDC_*` config is refused at startup (never half-on). `iss`/`aud` are checked
+    by `jsonwebtoken`; `exp`/`nbf`/`iat` are checked here against an injected `now` so the logic is
+    deterministic + unit-testable and reproduces **SEC-M3** (a zero/unavailable clock rejects an
+    `exp`-bearing token). The subject claim → `Principal.subject`; scalar claims reuse
+    `auth.rs:scalar_claims_from_value` (shared with the HS256 path).
+  - **JWKS fetch is fail-closed, size-capped, TTL-cached, and throttled** — a flood of bogus-`kid`
+    tokens can't amplify into a JWKS-fetch DoS (a minimum interval bounds refetches). The blocking
+    fetch sits behind a `JwksProvider` seam (so the crypto + claim logic is unit-tested offline) and
+    runs via `spawn_blocking`, so it never stalls the async reactor.
+  - **Precedence + fall-through.** OIDC, when configured, owns its header on *success*; on failure it
+    falls through to the HS256 path (so HS256 service tokens on the same header still authenticate),
+    and a present-but-invalid token never silently becomes anonymous (it yields a 401).
+
+  Like the other auth modes it is **deployment config, not a protocol capability**: not advertised in
+  discovery, no conformance change. Covered by `host/src/oidc.rs` unit tests + `http_tests.rs`
+  integration tests (real RS256/ES256 vectors) and the black-box `scripts/oidc-test.sh` (live JWKS
+  server).
+
+  Known tradeoffs + follow-ups (from the Phase 2 multi-agent review):
+  - **JWKS URL must be HTTPS.** A remote plaintext `RESTACT_OIDC_JWKS_URL` is refused at startup
+    (`jwks_url_is_secure` in `main.rs`); only loopback `http://` is allowed (the test harness). The
+    JWKS is the trust root — a plaintext fetch is MITM-able into a full auth bypass. Likewise an
+    invalid `RESTACT_OIDC_JWT_HEADER` is refused (would silently never match → OIDC inert).
+  - **Key-rotation window.** The unknown-`kid` refetch is throttled (≥60s between fetches) to bound a
+    bogus-`kid` DoS; the cost is that a token signed with a freshly-rotated key can `401` for up to
+    ~60s until the cache refreshes (fails closed, self-heals). Documented in `docs/configuration.md`.
+  - **Flat subject namespace.** OIDC and HS256 subjects are not issuer-namespaced, so running both on
+    overlapping subject spaces lets a (leaked) HS256 token impersonate an OIDC subject. Documented as
+    a one-source-per-namespace deployment rule rather than enforced in code.
+  - **Deferred (perf):** the parsed `DecodingKey` is re-derived from the JWK on every verify; caching
+    a parsed `Arc<DecodingKey>` + pinned alg in the JWKS cache would remove that redundant key parse
+    on the hot path. Not done now (changes the `JwksProvider` seam; the path is not perf-critical at
+    this scale). Tracked in `DEFERRED.md`.
 
 [ADR-0008]: 0008-execution-identity-runs-as-caller.md
 [ADR-0017]: 0017-auth-depth-reference-host.md

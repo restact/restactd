@@ -98,6 +98,13 @@ jobs:
       # black-box coverage of the trusted-header env-var plumbing + precedence.
       - name: auth + authz (HS256 + ADR-0026 trusted header)
         run: bash scripts/auth-test.sh
+      # Generic OIDC/JWKS verification (ADR-0026 Phase 2): a local node process
+      # serves a JWKS + mints RS256 tokens; the host verifies them over the live
+      # HTTPS-client fetch path (the in-process tests mock the JWKS source). node
+      # is preinstalled on ubuntu-latest. The ONLY black-box coverage of the live
+      # JWKS fetch + RESTACT_OIDC_* plumbing + fail-closed token rejection.
+      - name: OIDC/JWKS verification (ADR-0026 Phase 2)
+        run: bash scripts/oidc-test.sh
       # Object-binding modes (ADR-0030): the implicit/auto-create/strict deploy gate,
       # the fail-closed DELETE cascade, and the quota-bounded auto-create, across all
       # three modes on BOTH executor backends (in-process + process-isolation). No

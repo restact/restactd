@@ -91,7 +91,8 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
 Phases 1–6 are substantially complete: a security-aware reference spike, the Internet-Draft, the
 frozen WIT contract (`rest-act:plugin@0.1.0`) and `x-restact` OpenAPI extension, a feature-complete
 reference host (addressing/resolution, RFC 9457 errors, discovery, durable content-addressed
-storage, OAuth2/OIDC bearer auth with a MOO policy + runs-as-caller, per-call capability
+storage, OIDC/JWKS bearer-token verification (RS256/ES256, plus HS256 + trusted-header) with a MOO
+policy + runs-as-caller, per-call capability
 attenuation, per-tenant quotas, the `:verb/{code,policy,meta}` management plane, conditional
 requests, idempotency, async operations, and a pluggable `Executor` seam with a process-isolation
 backend), a black-box conformance suite that passes on **both** executor backends, a server-side

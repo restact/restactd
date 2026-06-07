@@ -2,14 +2,15 @@
 //!
 //! An ordered identity chain produces the `Principal`: first a **trusted
 //! forwarded-identity header** set by a perimeter proxy (Phase 1, no crypto —
-//! `principal_from_trusted_headers`, ADR-0026), then an `Authorization: Bearer
-//! <jwt>` token validated as HS256 against a configured shared secret
-//! (`authenticate`). The HS256 verifier ALWAYS checks HS256 and never trusts the
-//! token header's `alg` (no alg-confusion / `none` bypass). With neither source
-//! the host is anonymous-only. The forwarded header is trusted at face value
-//! *because the deployment guarantees restact is only reachable through that
-//! proxy*; cryptographic JWT/JWKS verification (RS256/ES256) is a later extension
-//! behind this same seam.
+//! `principal_from_trusted_headers`, ADR-0026), then a **cryptographically-
+//! verified OIDC/JWKS bearer JWT** (Phase 2, RS256/ES256 — see `oidc.rs`), then
+//! an `Authorization: Bearer <jwt>` token validated as HS256 against a configured
+//! shared secret (`authenticate`). The HS256 verifier ALWAYS checks HS256 and
+//! never trusts the token header's `alg` (no alg-confusion / `none` bypass). With
+//! none of these sources the host is anonymous-only. The forwarded header is
+//! trusted at face value *because the deployment guarantees restact is only
+//! reachable through that proxy*; the OIDC path (`oidc.rs`) needs no such
+//! assumption and supersedes it for production.
 
 use std::collections::BTreeMap;
 
@@ -147,16 +148,27 @@ pub fn authenticate(
 /// `name → string` map for `claim:<k>=<v>` matching. Arrays/objects are skipped
 /// (the typed `scope`/`roles` claims are handled separately).
 fn scalar_claims(payload: &[u8]) -> BTreeMap<String, String> {
+    match serde_json::from_slice::<serde_json::Value>(payload) {
+        Ok(v) => scalar_claims_from_value(&v),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+/// Flatten an already-decoded JWT payload's scalar members (string/number/bool)
+/// into a `name → string` map for `claim:<k>=<v>` matching. Arrays/objects are
+/// skipped. Shared by the HS256 path and the OIDC/JWKS verifier (ADR-0026
+/// Phase 2), which holds the claims as a parsed `serde_json::Value`.
+pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(payload) {
-        for (k, v) in map {
-            let s = match v {
-                serde_json::Value::String(s) => s,
+    if let serde_json::Value::Object(map) = v {
+        for (k, val) in map {
+            let s = match val {
+                serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),
                 serde_json::Value::Bool(b) => b.to_string(),
                 _ => continue,
             };
-            out.insert(k, s);
+            out.insert(k.clone(), s);
         }
     }
     out
