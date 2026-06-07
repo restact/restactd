@@ -302,6 +302,18 @@ if [ -f "$RUNNER" ]; then
   check_code "js object write denied -> 403"         403 -X POST --data 'x' "$B/v1/jo:noobj"
   check_body "js object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/jo:noobj"
 
+  # ADR-0033: object introspection (obj.shape) + cross-object write (obj.setAt).
+  JA='Content-Type: application/json'
+  check_code "deploy cat:probe (js obj.shape)"       201 -X POST -H "$JS" --data-binary 'function invoke(i){ return JSON.stringify(obj.shape()); }' "$M?verb=cat:probe&kind=action&lang=text/javascript"
+  check_code "seed object cat"                       204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/cat"
+  check_code "seed child cat/sub"                    204 -X PUT -H "$JA" -d '{"y":"1"}' "$B/v1/cat/sub"
+  check_body "js shape lists a property"             "title"   -X POST --data 'x' "$B/v1/cat:probe"
+  check_body "js shape lists a child object"         "cat/sub" -X POST --data 'x' "$B/v1/cat:probe"
+  check_body "js shape lists a verb name"            "probe"   -X POST --data 'x' "$B/v1/cat:probe"
+  check_code "deploy jsa:writer (js obj.setAt)"      201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.setAt("tgt","note", i); return "ok"; }' "$M?verb=jsa:writer&kind=action&lang=text/javascript"
+  check_code "js setAt writes a foreign object -> 200" 200 -X POST --data 'hello' "$B/v1/jsa:writer"
+  check_body "the foreign object got the value"      "hello" "$B/v1/tgt"
+
   # Resource bounds: the host fuel/epoch/stack limits bound a hostile script the
   # same as any wasm verb (the compile-only upload check does NOT run the script).
   # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
@@ -369,6 +381,17 @@ if [ -f "$PYRUNNER" ]; then
     return "ok"' "$M?verb=po:noobj&kind=action&object=deny&lang=text/x-python"
   check_code "py object write denied -> 403"         403 -X POST --data 'x' "$B/v1/po:noobj"
   check_body "py object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/po:noobj"
+
+  # ADR-0033: obj.shape() (dataclass with .properties/.children/.verbs) + obj.set_at.
+  JA='Content-Type: application/json'
+  check_code "deploy pcat:probe (py obj.shape)"      201 -X POST -H "$PY" --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$M?verb=pcat:probe&kind=action&lang=text/x-python"
+  check_code "seed object pcat"                      204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/pcat"
+  check_body "py shape exposes verb names"           "probe" -X POST --data 'x' "$B/v1/pcat:probe"
+  check_code "deploy psa:writer (py obj.set_at)"     201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set_at("ptgt", "note", i)
+    return "ok"' "$M?verb=psa:writer&kind=action&lang=text/x-python"
+  check_code "py set_at writes a foreign object -> 200" 200 -X POST --data 'hi' "$B/v1/psa:writer"
+  check_body "the foreign object got the value (py)" "hi" "$B/v1/ptgt"
 
   # Resource bounds: the host fuel/epoch limits bound a hostile script. A tight
   # infinite loop trips the fuel cap (429) or the wall-clock deadline (408).

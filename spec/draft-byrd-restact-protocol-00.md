@@ -511,6 +511,15 @@ bound to, through a gated `object` capability interface the verb imports:
 * `get-at(path, name) -> option<string>` reads a property of another object (an ancestor on the
   inheritance chain, or any other path), gated by that object's per-property read ACL. As with
   `get`, a read-denied property is indistinguishable from an absent one.
+* `set-at(path, name, value) -> result<_, error>` writes a property of another object by path. The
+  write is permitted only where the **runs-as-caller** principal could have written it directly (the
+  cross-object write-policy intersection), so a verb is never a confused deputy; the same
+  `forbidden`/`property-final` rules as `set` apply, and the reserved (`@`/`$`) namespaces and
+  `shared`-scoped properties are refused.
+* `shape() -> object-shape` and `shape-at(path) -> object-shape` enumerate an object's shape — the
+  `properties` it exposes (readable property names), its direct `children` (readable child object
+  paths), and the `verbs` invokable on it — each ACL-filtered against the runs-as-caller principal
+  (verb names follow the public discovery document). `shape` reflects committed state.
 
 Access is evaluated against the **runs-as-caller** principal ({{authz}}): a verb can read or write a
 property only where the caller could, intersected with the property's ACL. The capability is gated
@@ -521,8 +530,9 @@ encoding in this increment is a UTF-8 string.
 
 Whether mutations are durable, and their consistency across a composition tree, follow the server's
 advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
-verb's writes as last-writer-wins per property rather than as one atomic invocation. Arbitrary-path
-writes (`set-at`) and child enumeration are reserved increments of the same interface.
+verb's writes as last-writer-wins per property rather than as one atomic invocation. A `set-at` write
+to a foreign object commits at the call rather than as part of the verb's bound-object transaction.
+Binary (non-UTF-8) property values are a reserved increment of the same interface.
 
 ## Caller Identity {#caller-identity}
 

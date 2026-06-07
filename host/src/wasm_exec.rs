@@ -471,6 +471,73 @@ impl rest_act::plugin::object::Host for HostState {
             None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),
         }
     }
+
+    fn set_at(
+        &mut self,
+        path: String,
+        name: String,
+        value: String,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // A `set-at` targeting the verb's OWN bound object routes to the buffered
+        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
+        // same key never has divergent in-invocation views; only writes to a
+        // FOREIGN object commit synchronously (ADR-0033).
+        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+        if is_bound {
+            return self.set(name, value);
+        }
+        // The foreign write runs as the caller and is gated exactly as a data-plane
+        // PUT by that caller (cross-object write-policy intersection; ADR-0033) — a
+        // verb is never a confused deputy.
+        self.ctx.object_set_at(&path, &name, value, &self.principal).map_err(invoke_error_to_ie)
+    }
+
+    fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
+        if !self.effective.data {
+            return empty_object_shape();
+        }
+        // `this` is the concrete object the verb was invoked on — always present
+        // once `effective.data` holds (the `None` arm is unreachable given that
+        // invariant; defensive, mirroring `set`).
+        let object_path = match self.data.as_ref() {
+            Some(d) => d.object_path.clone(),
+            None => return empty_object_shape(),
+        };
+        object_shape_to_wit(self.ctx.object_shape(&object_path, &self.principal))
+    }
+
+    fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
+        if !self.effective.data || !is_addressable_object_path(&path) {
+            return empty_object_shape();
+        }
+        object_shape_to_wit(self.ctx.object_shape(&path, &self.principal))
+    }
+}
+
+/// The empty object shape (no readable properties/children/verbs) — returned when
+/// the capability is not granted or the path is unaddressable (deny-by-default).
+fn empty_object_shape() -> rest_act::plugin::object::ObjectShape {
+    rest_act::plugin::object::ObjectShape {
+        properties: Vec::new(),
+        children: Vec::new(),
+        verbs: Vec::new(),
+    }
+}
+
+/// Map the host-side [`data::ObjShape`] to the WIT `object-shape` record.
+fn object_shape_to_wit(s: data::ObjShape) -> rest_act::plugin::object::ObjectShape {
+    rest_act::plugin::object::ObjectShape {
+        properties: s.properties,
+        children: s.children,
+        verbs: s.verbs,
+    }
 }
 
 fn ie(code: &str, message: String) -> InvocationError {

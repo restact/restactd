@@ -8,8 +8,9 @@ Guidance for working in this repo. See [`README.md`](README.md) for the pitch an
 **REST/ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
 sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
-compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023) —
-**act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`, ACL- and
+compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
+extended by ADR-0033 with `set-at`/`shape`/`shape-at`) —
+**act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
 `roles`/`scopes`/`claim` — ungated, like `log`, since it grants no authority). Every verb is a wasip2
@@ -145,8 +146,10 @@ inheritance up the object ancestry (feature `property-inheritance`)).
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
-  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023:
-  `get`/`set`/`get-at`, deadlock-safe snapshot+merge), the ambient `identity` capability (ADR-0027:
+  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023 +
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
+  core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
+  and the capability), the ambient `identity` capability (ADR-0027:
   `subject`/`is-anonymous`/`roles`/`scopes`/`claim` — a trivial `identity::Host` reading
   `HostState.principal`, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
@@ -191,7 +194,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0032); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0033); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

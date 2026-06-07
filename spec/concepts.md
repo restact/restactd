@@ -169,9 +169,11 @@ authority*. Capabilities are **layered interfaces** an implementation grants per
   tier is **specified and implemented** as the gated `object` interface **[ADR-0023]** — a verb
   reads (`get`) and writes (`set`) the bound object's declared data properties, and reads another
   object's by path (`get-at`, up the parent chain or any ACL-permitted path), ACL- and scope-aware
-  (`instance`/`shared`, `final`; ADR-0020), evaluated against the runs-as-caller principal.
-  Arbitrary-path writes (`set-at`) and listing children are the next increments. `invoke` is the
-  separate `compose` interface (§8).
+  (`instance`/`shared`, `final`; ADR-0020), evaluated against the runs-as-caller principal. It also
+  **writes** another object by path (`set-at`, gated as the caller — the cross-object write-policy
+  intersection) and **introspects** an object's shape (`shape`/`shape-at`: readable properties +
+  readable children + invokable verbs) **[ADR-0033]**. Binary (non-UTF-8) values are the next
+  increment. `invoke` is the separate `compose` interface (§8).
 - **domain-specific** — additional host interfaces (key-value, allow-listed egress, …).
 
 This is what makes a verb more than a pure input→output function: a verb **acts on server-side

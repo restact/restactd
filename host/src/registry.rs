@@ -267,6 +267,32 @@ impl Registry {
             .collect()
     }
 
+    /// Distinct verb names invokable on the concrete `object_path` — every verb
+    /// whose definition resolves up the path ancestry (`{id}` patterns and literal
+    /// ancestors), as bare verb tails, sorted. Unlike `verbs_on_exact_path` this is
+    /// the ancestor/wildcard walk `resolve` performs, so an entity instance
+    /// (`things/1`) sees the verbs bound to its `things/{id}` pattern. Drives the
+    /// `verbs` axis of `object.shape` (ADR-0033). Listed regardless of execute
+    /// policy, mirroring the public discovery document.
+    pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        let mut names: Vec<String> = Vec::new();
+        for e in r.iter() {
+            // The entry's pattern must match the concrete path at the entry's depth
+            // — i.e. it is deployed on an ancestor level this path resolves through.
+            let depth = e.path.len();
+            if depth <= concrete.len()
+                && pattern_matches(&e.path, &concrete[..depth])
+                && !names.contains(&e.verb)
+            {
+                names.push(e.verb.clone());
+            }
+        }
+        names.sort();
+        names
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern).
@@ -590,6 +616,38 @@ mod tests {
         assert_eq!(r.verbs_on_exact_path("counters/{id}"), vec!["counters/{id}:increment".to_string()]);
         // A path with nothing bound exactly returns empty.
         assert!(r.verbs_on_exact_path("counters/9").is_empty());
+    }
+
+    #[test]
+    fn resolvable_verbs_walks_ancestors_and_wildcards() {
+        // ADR-0033: the `shape` verbs axis lists every verb INVOKABLE on the
+        // concrete path — the ancestor + `{id}`-wildcard walk `resolve` performs.
+        let r = Registry::new();
+        r.insert("", "ping", dv(VerbKind::Action)); // root/unbound — applies everywhere
+        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
+        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
+        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
+        r.insert("counters/2", "ping", dv(VerbKind::Action)); // dup name (literal + root)
+
+        // The concrete entity `counters/2` can invoke everything resolvable up its
+        // ancestry: its own `reset` + `ping`, the `{id}`-pattern `increment`, the
+        // ancestor collection's `list`, and the root `ping` — deduped, sorted,
+        // tails only. (An ancestor/collection verb IS invokable on a descendant via
+        // the same ancestor walk `resolve` performs.)
+        assert_eq!(
+            r.resolvable_verbs("counters/2"),
+            vec!["increment".to_string(), "list".to_string(), "ping".to_string(), "reset".to_string()]
+        );
+        // A pattern-covered but unbound instance still sees the inherited verbs
+        // (the `{id}` pattern, the collection, and root) — but not the concrete
+        // `counters/2`'s own `reset`.
+        assert_eq!(
+            r.resolvable_verbs("counters/9"),
+            vec!["increment".to_string(), "list".to_string(), "ping".to_string()]
+        );
+        // The collection sees its own `list` + the root `ping` (not the deeper
+        // pattern/entity verbs).
+        assert_eq!(r.resolvable_verbs("counters"), vec!["list".to_string(), "ping".to_string()]);
     }
 
     fn dv_with_props(kind: VerbKind, props: Vec<PropertyDef>) -> DeployedVerb {

@@ -29,12 +29,16 @@ full context.
 
 ## Tier 2 — Complete the object / capability model
 
-- [ ] **3. Object-data capability: `list` + `set-at` + binary values** — [ADR-0023](spec/decisions/0023-object-data-capability.md) increment
-  - The `object` capability ships `get`/`set`/`get-at`. Remaining: `list` (enumerate an object's
-    children/properties), `set-at` (arbitrary-path write — the confused-deputy case, needs cross-object
-    write-policy intersection), and binary (non-UTF-8) property values.
-  - **Where:** `set-at` needs cross-object write-policy intersection; `get-at` already uses
-    `registry.resolve_property`.
+- [x] **3. Object-data capability: `list` + `set-at` + binary values** — [ADR-0033](spec/decisions/0033-object-capability-shape-and-set-at.md) (ADR-0023 increment)
+  - **DONE (list + set-at):** `shape`/`shape-at` enumerate an object's full shape — readable
+    **properties** + readable direct **children** + invokable **verbs** (`list` is a reserved WIT
+    keyword, so the funcs are `shape`/`shape-at` over an `object-shape` record); `set-at` does the
+    arbitrary-path write with cross-object write-policy intersection (reuses the data-plane write core
+    extracted onto `ExecCtx` — confused-deputy-safe, runs-as-caller). Exposed in the Rust component +
+    JS + Python tiers; tested on both executor backends.
+  - **Deferred:** binary (non-UTF-8) property values — needs new `*-bytes` WIT methods + a binary
+    storage encoding; tracked in [`DEFERRED.md`](DEFERRED.md). The most invasive + lowest-value of the
+    three (most data is text/JSON).
 
 - [ ] **4. Object ownership transfer / grant + readable `$policy`**
   - [ADR-0031](spec/decisions/0031-object-policy-inheritance-accessors.md) added object-level `$policy`,

@@ -1035,6 +1035,138 @@ async fn property_conflict_across_verbs_is_409() {
 }
 
 #[tokio::test]
+async fn object_capability_shape_lists_properties_children_and_verbs() {
+    // ADR-0033: object::shape()/shape-at return an object's readable property
+    // names + readable direct children + invokable verb names.
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=lib:probe&kind=action", &obj).await;
+    // Seed the bound object and two direct children via the data plane.
+    assert_eq!(send(&st, put_json("/v1/lib", br#"{"title":"root"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0, StatusCode::NO_CONTENT);
+
+    // shape of `this` (lib): properties {title}, children {lib/a,lib/b}, verbs {probe}.
+    let (s, body) = post(&st, "/v1/lib:probe", b"shape").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("props=[title]"), "props: {body}");
+    assert!(body.contains("lib/a") && body.contains("lib/b"), "children: {body}");
+    assert!(body.contains("verbs=[probe]"), "verbs: {body}");
+
+    // shape-at another object by path.
+    let (_, body) = post(&st, "/v1/lib:probe", b"shapeat lib/a").await;
+    assert!(body.contains("props=[x]"), "shape-at: {body}");
+}
+
+#[tokio::test]
+async fn object_capability_set_at_intersects_caller_authority() {
+    // ADR-0033: object::set-at writes a property on ANOTHER object, gated exactly
+    // as a data-plane PUT by the runs-as-caller — the cross-object write-policy
+    // intersection (confused-deputy mitigation). A verb can't write what its
+    // caller couldn't.
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // A public-execute probe bound to object "tool".
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=tool:probe&kind=action")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(obj.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
+
+    // alice creates target object "data" (first-writer-owns → alice; default
+    // object $policy.write = owner-only).
+    assert_eq!(put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await, StatusCode::NO_CONTENT);
+
+    // bob invokes the probe (running as bob) and tries to write data.field →
+    // forbidden (bob couldn't write alice's owner-only object via the data plane).
+    let (_, body) = post_as(&st, "/v1/tool:probe", &bob, b"setat data field B").await;
+    assert!(body.contains("forbidden"), "bob's set-at must be forbidden: {body}");
+    let (_, d) = get_as(&st, "/v1/data", &alice).await;
+    assert!(!d.contains("field"), "bob's denied set-at must not persist: {d}");
+
+    // alice invokes the probe (running as alice) and writes data.field → ok,
+    // commits synchronously, visible via the data plane.
+    let (s, body) = post_as(&st, "/v1/tool:probe", &alice, b"setat data field A").await;
+    assert_eq!(s, StatusCode::OK, "alice's set-at: {body}");
+    let (_, d) = get_as(&st, "/v1/data", &alice).await;
+    assert!(d.contains("field") && d.contains('A'), "alice's set-at must persist: {d}");
+
+    // set-at targeting the verb's OWN bound object ("tool") routes to the buffered
+    // `set` (ADR-0033) and still persists on success — verify it lands.
+    let (s, _) = post_as(&st, "/v1/tool:probe", &alice, b"setat tool selfkey S").await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, t) = get_as(&st, "/v1/tool", &alice).await;
+    assert!(t.contains("selfkey") && t.contains('S'), "self set-at must persist: {t}");
+}
+
+#[tokio::test]
+async fn object_capability_shape_read_filters_properties_and_children() {
+    // ADR-0033 security: shape/shape-at apply the SAME read gate as GET /v1 — a
+    // caller who can't read a property does NOT see its name, and a child object
+    // with no caller-readable property is OMITTED (no existence oracle).
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // A probe on vault + vault/{id} declaring a public-read prop and an alice-only
+    // prop (both publicly writable so alice can seed).
+    deploy_demo(&st, "verb=vault:probe&kind=action", &obj).await;
+    deploy_demo(&st, "verb=vault/{id}:probe&kind=action", &obj).await;
+    let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
+    assert_eq!(send(&st, put_json("/v1/vault:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/vault/{id}:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
+
+    // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
+    assert_eq!(put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await, StatusCode::NO_CONTENT);
+
+    // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
+    let (_, b) = post_as(&st, "/v1/vault:probe", &bob, b"shape").await;
+    assert!(b.contains("pub"), "bob must see the public prop: {b}");
+    assert!(!b.contains("sec"), "bob must NOT see the alice-only prop in shape: {b}");
+    let (_, a) = post_as(&st, "/v1/vault:probe", &alice, b"shape").await;
+    assert!(a.contains("pub") && a.contains("sec"), "alice sees both props: {a}");
+
+    // CHILD filter: vault/1's only prop is alice-only, so bob (non-owner, no
+    // readable property there) must NOT see it as a child; alice does.
+    assert!(a.contains("vault/1"), "alice's shape lists the readable child: {a}");
+    assert!(!b.contains("vault/1"), "bob must NOT see the unreadable child: {b}");
+
+    // shape-at applies the same property filter on a foreign path.
+    let (_, bsa) = post_as(&st, "/v1/vault:probe", &bob, b"shapeat vault").await;
+    assert!(bsa.contains("pub") && !bsa.contains("sec"), "shape-at filters props: {bsa}");
+}
+
+#[tokio::test]
+async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
+    // ADR-0033 confinement: set-at may not forge another object's $policy/$owner
+    // nor name an internal @shared/<def> key (would bypass a property ACL).
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=tool:probe&kind=action", &obj).await;
+    assert_eq!(send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+
+    // Reserved property names ($owner / $policy) → rejected, no persistence.
+    let (_, b1) = post(&st, "/v1/tool:probe", b"setat data $owner mallory").await;
+    assert!(b1.contains("forbidden") || b1.contains("reserved"), "$owner set-at must be rejected: {b1}");
+    let (_, b2) = post(&st, "/v1/tool:probe", b"setat data $policy x").await;
+    assert!(b2.contains("forbidden") || b2.contains("reserved"), "$policy set-at must be rejected: {b2}");
+    // The internal @shared/<def> namespace is unaddressable → rejected.
+    let (_, b3) = post(&st, "/v1/tool:probe", b"setat @shared/tool:probe note x").await;
+    assert!(b3.contains("forbidden"), "@shared path set-at must be rejected: {b3}");
+    // None of the above wrote anything to `data`.
+    let (_, d) = get(&st, "/v1/data").await;
+    assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
+}
+
+#[tokio::test]
 async fn verb_descriptor_renders_world_produces_and_props() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let wc = require!(read_artifact(WC), "word_count.wasm");

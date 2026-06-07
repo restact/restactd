@@ -100,6 +100,15 @@ suite() {
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
   code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/cfg:init/props"
 
+  # ADR-0033: object capability shape (properties+children+verbs) + cross-object
+  # set-at on BOTH backends — under process isolation these run in the worker,
+  # proving backend parity for the new capability methods.
+  code "[$m] seed child cfg/5/sub"              204 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/cfg/5/sub"
+  body "[$m] VERB: shape lists a child"         'cfg/5/sub' -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: shape lists a verb"          'probe'     -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
+  code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/v1/cfg/5:probe"
+  body "[$m] foreign object got set-at value"   'hi' -X GET "$B/v1/cfgtgt"
+
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/v1/acc/1"
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/v1/acc/1"
