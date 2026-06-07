@@ -163,6 +163,30 @@ function enterEditMode(info) {
   $("d-new").style.display = info ? "" : "none";
 }
 
+// The verb currently loaded from discovery (source OR wasm) for management —
+// policy edit, data-property edit, delete. Distinct from `editing`, which is the
+// in-place SOURCE-edit state (set only for editable source verbs); a wasm verb
+// can't be edited as text but its policy/props/lifecycle are still manageable.
+// `null` while authoring a fresh example.
+let loadedVerb = null;
+
+// Reveal the policy editor + Delete button and aim the Properties panel at a
+// loaded verb. Called from loadVerb — any deployed verb is manageable.
+function showManage(route) {
+  loadedVerb = { route };
+  if ($("policy-box")) $("policy-box").style.display = "";
+  if ($("d-delete")) $("d-delete").style.display = "";
+  if ($("p-route")) $("p-route").value = route;
+}
+
+// Hide the manage UI — we're authoring a fresh verb, not managing a deployed one.
+function hideManage() {
+  loadedVerb = null;
+  if ($("policy-box")) $("policy-box").style.display = "none";
+  if ($("d-delete")) $("d-delete").style.display = "none";
+  if ($("pol-out")) $("pol-out").textContent = "";
+}
+
 // Leave edit mode and reset the editor to a fresh example.
 function newVerb() {
   enterEditMode(null);
@@ -190,10 +214,16 @@ async function loadVerb(route) {
   // Prefill the invoke panel: a concrete instance for an {id} pattern.
   $("i-route").value = route.replace(/\{[^}]*\}/g, "1");
   setSelect("i-method", meta.kind === "action" ? "POST" : "GET");
+  // Any deployed verb (wasm or source) is manageable: surface its policy editor,
+  // the Delete button, point the Properties panel at it, and load both its policy
+  // and its declared data properties so the whole verb is ready to manage.
+  showManage(route);
+  loadPolicy(route);
+  loadProps();
   if (lang === "application/wasm") {
     enterEditMode(null);
     status.innerHTML =
-      `<span class="dim">${esc(route)} is a binary (wasm) verb — not editable as text; invoke it above</span>`;
+      `<span class="dim">${esc(route)} is a binary (wasm) verb — not editable as text. Invoke it above; its policy, data properties, and Delete are below.</span>`;
     return;
   }
   $("d-route").value = route;
@@ -267,6 +297,72 @@ async function authorAndDeploy() {
   if (r.status === 201) refresh();
 }
 
+// ---- verb lifecycle: delete + policy -----------------------------------------
+
+// Delete the loaded verb. `DELETE /v1/<verb>/code` removes the deployment whole —
+// its code, policy, and declared properties — not just the source blob.
+async function deleteVerb() {
+  const route = (loadedVerb && loadedVerb.route) || (editing && editing.route);
+  if (!route) return;
+  if (typeof confirm === "function" &&
+      !confirm(`Delete verb "${route}"? This removes its code, policy, and declared properties.`)) {
+    return;
+  }
+  const out = $("d-out");
+  out.textContent = "deleting…";
+  let r;
+  try { r = await api("DELETE", "/v1/" + encPath(route) + "/code"); }
+  catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
+  out.innerHTML = fmtResponse(r);
+  if (r.status === 204) {
+    $("d-status").innerHTML = `deleted <b>${esc(route)}</b>`;
+    enterEditMode(null);
+    hideManage();
+    refresh();
+  }
+}
+
+// Load a verb's policy (GET /v1/<verb>/policy) into the policy editor: the owner
+// label plus the read/execute/write visibility selects (MOO simple profile).
+async function loadPolicy(route) {
+  const owner = $("pol-owner");
+  let r;
+  try { r = await api("GET", "/v1/" + encPath(route) + "/policy"); }
+  catch (_) { if (owner) owner.textContent = ""; return; }
+  if (r.status !== 200) { if (owner) owner.textContent = ""; return; }
+  let p;
+  try { p = JSON.parse(r.text); } catch (_) { return; }
+  // textContent (not innerHTML) — the owner is server-controlled, so never parse it as HTML.
+  if (owner) owner.textContent = p.owner ? "· owner: " + p.owner : "";
+  setSelect("pol-read", p.read === "owner" ? "owner" : "public");
+  setSelect("pol-exec", p.execute === "owner" ? "owner" : "public");
+  setSelect("pol-write", p.write === "owner" ? "owner" : "public");
+  if ($("pol-out")) $("pol-out").textContent = "";
+}
+
+// Save the policy editor back (PUT /v1/<verb>/policy). Omitted fields keep their
+// current value server-side; we send all three.
+async function savePolicy() {
+  const route = loadedVerb && loadedVerb.route;
+  const out = $("pol-out");
+  if (!route) { out.innerHTML = `<span class="bad">load a verb first</span>`; return; }
+  const body = JSON.stringify({
+    read: $("pol-read").dataset.value,
+    execute: $("pol-exec").dataset.value,
+    write: $("pol-write").dataset.value,
+  });
+  out.textContent = "saving policy…";
+  let r;
+  try {
+    r = await api("PUT", "/v1/" + encPath(route) + "/policy", {
+      headers: { "content-type": "application/json" },
+      body,
+    });
+  } catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
+  out.innerHTML = fmtResponse(r);
+  if (r.status === 204) refresh();
+}
+
 // Programmatically set a custom dropdown's value (label + dataset + aria).
 function setSelect(id, value) {
   const sel = $(id);
@@ -304,12 +400,18 @@ async function loadExample(name) {
   const ex = EXAMPLES[name];
   if (!ex) return;
   currentExample = name;
+  // Loading an example means authoring a fresh verb — leave both source-edit mode
+  // (so Deploy creates via POST /v1/modules instead of updating the last-loaded
+  // verb in place) and the manage UI for that loaded verb.
+  enterEditMode(null);
+  hideManage();
   const lang = ($("d-lang") && $("d-lang").dataset.value) || "text/javascript";
   const file = ex.files[lang] || ex.files["text/javascript"];
   $("code").value = "loading…";
   const r = await fetch(base() + "/examples/" + file);
   $("code").value = await r.text();
   $("d-route").value = ex.route;
+  if ($("p-route")) $("p-route").value = ex.route;
   setSelect("d-kind", ex.kind);
   $("i-route").value = ex.invokeRoute;
   setSelect("i-method", ex.method);
@@ -351,6 +453,121 @@ async function quick(cmd) {
   out.innerHTML = `<span class="hint">demo:run «${esc(cmd)}»</span>\n` + fmtResponse(r);
 }
 
+// ---- data properties (declarations on a verb) --------------------------------
+
+// Build one editable property-definition row. `def` is a record from
+// GET …/props ({ name, scope, final, type, default, inherit, acl:{read,write} }),
+// or undefined for a blank row. Every server-supplied value is esc()'d into its
+// value="" attribute — the same break-out defense the discovery/object rows use
+// (SEC-F1) — and the remove control carries a data-action read by a delegated
+// listener, never an inline onclick interpolating a value.
+function propRowHtml(def) {
+  const d = def || {};
+  const acl = d.acl || {};
+  const v = (x) => esc(x == null ? "" : String(x));
+  const scope = d.scope === "shared" ? "shared" : "instance";
+  const sel = (s) => (scope === s ? " selected" : "");
+  // Each cell carries an aria-label: the column headers are visual-only, so a
+  // screen reader needs the control's role spelled out on the control itself.
+  return (
+    `<tr data-prop-row>` +
+    `<td class="c-name"><input type="text" class="p-name" value="${v(d.name)}" placeholder="count" aria-label="property name" spellcheck="false" autocapitalize="off"></td>` +
+    `<td><select class="p-scope" aria-label="scope">` +
+      `<option value="instance"${sel("instance")}>instance</option>` +
+      `<option value="shared"${sel("shared")}>shared</option>` +
+    `</select></td>` +
+    `<td class="c-flag ctr"><input type="checkbox" class="p-final" aria-label="final (write-once)"${d.final ? " checked" : ""}></td>` +
+    `<td class="c-type"><input type="text" class="p-type" value="${v(d.type)}" placeholder="string" aria-label="type" spellcheck="false" autocapitalize="off"></td>` +
+    `<td class="c-default"><input type="text" class="p-default" value="${v(d.default)}" aria-label="default value" spellcheck="false" autocapitalize="off"></td>` +
+    `<td class="c-flag ctr"><input type="checkbox" class="p-inherit" aria-label="inherit (instance scope only)"${d.inherit ? " checked" : ""}></td>` +
+    `<td><input type="text" class="p-read" value="${v((acl.read || []).join(", "))}" placeholder="public" aria-label="read ACL tokens" spellcheck="false" autocapitalize="off"></td>` +
+    `<td><input type="text" class="p-write" value="${v((acl.write || []).join(", "))}" placeholder="owner" aria-label="write ACL tokens" spellcheck="false" autocapitalize="off"></td>` +
+    `<td class="c-rm ctr"><button type="button" class="rm" data-action="rm-prop" aria-label="remove this property" title="remove this property">✕</button></td>` +
+    `</tr>`
+  );
+}
+
+// Append a property row (blank, or prefilled from a declaration record).
+function addPropRow(def) {
+  const tb = $("p-rows");
+  if (tb) tb.insertAdjacentHTML("beforeend", propRowHtml(def));
+}
+
+// Read a verb's declared data properties (GET /v1/<verb>/props) into the grid.
+async function loadProps() {
+  const route = $("p-route").value.trim().replace(/^\//, "");
+  const out = $("p-out");
+  if (!route) { out.innerHTML = `<span class="bad">enter a verb route</span>`; return; }
+  out.textContent = "loading…";
+  let r;
+  try { r = await api("GET", "/v1/" + encPath(route) + "/props"); }
+  catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
+  $("p-rows").innerHTML = "";
+  if (r.status === 200) {
+    let props = [];
+    try { props = JSON.parse(r.text).dataProperties || []; } catch (_) { /* ignore */ }
+    props.forEach(addPropRow);
+    const n = props.length;
+    out.innerHTML = `<span class="ok">HTTP 200</span> ${n} declared propert${n === 1 ? "y" : "ies"}` +
+      (n ? "" : ` — <span class="dim">none yet; add one below</span>`);
+  } else {
+    out.innerHTML = fmtResponse(r);
+  }
+}
+
+// Replace a verb's data-property declarations with the grid's contents
+// (PUT /v1/<verb>/props). The PUT is a whole-set replace, so removing a row and
+// saving deletes that property; blank-named rows are skipped.
+async function saveProps() {
+  const route = $("p-route").value.trim().replace(/^\//, "");
+  const out = $("p-out");
+  if (!route) { out.innerHTML = `<span class="bad">enter a verb route</span>`; return; }
+  const tokens = (s) => s.split(",").map((t) => t.trim()).filter(Boolean);
+  const props = [];
+  for (const tr of $("p-rows").querySelectorAll("tr[data-prop-row]")) {
+    const name = tr.querySelector(".p-name").value.trim();
+    if (!name) continue; // skip blank rows
+    const scope = tr.querySelector(".p-scope").value;
+    const inherit = tr.querySelector(".p-inherit").checked;
+    // inherit is value inheritance up the object ancestry — instance scope only
+    // (a shared property has a single value on its definition object). The host
+    // 400s this combination; catch it here with a friendlier message.
+    if (inherit && scope === "shared") {
+      out.innerHTML = `<span class="bad">property "${esc(name)}": inherit applies only to instance scope</span>`;
+      return;
+    }
+    const rec = {
+      name,
+      scope,
+      final: tr.querySelector(".p-final").checked,
+      inherit,
+      acl: {
+        read: tokens(tr.querySelector(".p-read").value),
+        write: tokens(tr.querySelector(".p-write").value),
+      },
+    };
+    const ty = tr.querySelector(".p-type").value.trim();
+    const dflt = tr.querySelector(".p-default").value;
+    if (ty) rec.type = ty;
+    if (dflt !== "") rec.default = dflt;
+    props.push(rec);
+  }
+  out.textContent = "saving…";
+  let r;
+  try {
+    r = await api("PUT", "/v1/" + encPath(route) + "/props", {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dataProperties: props }),
+    });
+  } catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
+  out.innerHTML = fmtResponse(r);
+  if (r.status === 204) {
+    const n = props.length;
+    $("p-status").innerHTML = `saved <b>${n}</b> propert${n === 1 ? "y" : "ies"} on ${esc(route)}`;
+    refresh();
+  }
+}
+
 // ---- objects (the data plane / noun) -----------------------------------------
 
 // Read & validate the object-path field; show a hint and return null if empty.
@@ -371,15 +588,21 @@ async function objectGet() {
   catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
   out.innerHTML = fmtResponse(r);
   if (r.status === 200) {
+    // The representation is data values only — the host omits reserved system
+    // fields (`$owner`, `$policy`) from reads (concepts §13), so `$policy` is
+    // write-only here: set it via Save, but a Get never echoes it back.
     try { $("o-body").value = JSON.stringify(JSON.parse(r.text), null, 2); } catch (_) { /* keep raw */ }
   } else if (r.status === 404) {
     $("o-body").value = "{\n  \n}";
   }
 }
 
-// Save the JSON editor to an object (PUT /v1/<obj>). Validates locally that it's
-// a JSON object of string values — the v1 property model — before sending, so
-// mistakes get a friendly message instead of a 400 round-trip.
+// Save the JSON editor to an object (PUT /v1/<obj>). Validates locally before
+// sending so mistakes get a friendly message instead of a 400 round-trip:
+// ordinary properties must be string values (the v1 model); the reserved
+// `$policy` may be an object (read/write/delete token arrays, ADR-0031); other
+// `$`-prefixed fields (e.g. `$owner`) are host-managed, so they are dropped
+// rather than rejected — letting a GET'd object round-trip cleanly.
 async function objectSave() {
   const out = $("o-out");
   const path = objPath(out);
@@ -395,17 +618,34 @@ async function objectSave() {
     out.innerHTML = `<span class="bad">body must be a JSON object</span>`;
     return;
   }
-  const bad = Object.entries(parsed).find(([, v]) => typeof v !== "string");
-  if (bad) {
-    out.innerHTML = `<span class="bad">property "${esc(bad[0])}" must be a string value (v1 model)</span>`;
-    return;
+  const outgoing = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (k === "$policy") {
+      // Accept either an object (preferred) or a JSON string (as GET returns it).
+      let pol = v;
+      if (typeof pol === "string") {
+        try { pol = JSON.parse(pol); } catch (_) { /* fall through to the type check */ }
+      }
+      if (pol === null || typeof pol !== "object" || Array.isArray(pol)) {
+        out.innerHTML = `<span class="bad">"$policy" must be an object of read/write/delete token arrays</span>`;
+        return;
+      }
+      outgoing.$policy = pol;
+      continue;
+    }
+    if (k.startsWith("$")) continue; // host-managed system field (e.g. $owner) — not client-writable
+    if (typeof v !== "string") {
+      out.innerHTML = `<span class="bad">property "${esc(k)}" must be a string value (v1 model)</span>`;
+      return;
+    }
+    outgoing[k] = v;
   }
   out.textContent = "saving…";
   let r;
   try {
     r = await api("PUT", "/v1/" + encPath(path), {
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(parsed),
+      body: JSON.stringify(outgoing),
     });
   } catch (e) {
     out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`;
@@ -413,6 +653,28 @@ async function objectSave() {
   }
   out.innerHTML = fmtResponse(r);
   if (r.status === 204) listObjects();
+}
+
+// Delete an object's stored data (DELETE /v1/<obj>). In a coupled object-binding
+// mode the host also cascades to the verbs bound here (ADR-0030); here it's just
+// the data plane.
+async function objectDelete() {
+  const out = $("o-out");
+  const path = objPath(out);
+  if (!path) return;
+  if (typeof confirm === "function" &&
+      !confirm(`Delete object "/v1/${path}"? This removes its stored data.`)) {
+    return;
+  }
+  out.textContent = "deleting…";
+  let r;
+  try { r = await api("DELETE", "/v1/" + encPath(path)); }
+  catch (e) { out.innerHTML = `<span class="bad">request failed: ${esc(e.message)}</span>`; return; }
+  out.innerHTML = fmtResponse(r);
+  if (r.status === 204) {
+    $("o-body").value = "{\n  \n}";
+    listObjects();
+  }
 }
 
 // Populate the object browser from GET /v1 (the object-listing feature). Hidden
@@ -497,6 +759,19 @@ window.addEventListener("DOMContentLoaded", () => {
     objBody.addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-path]");
       if (tr) loadObject(tr.dataset.path);
+    });
+  }
+  // Delegated remove for property rows. The button carries a data-action (never
+  // an inline onclick with an interpolated value); the row it sits in is found
+  // via closest(), so a server-supplied property name can't reach a JS string.
+  const propRows = $("p-rows");
+  if (propRows) {
+    propRows.addEventListener("click", (e) => {
+      const btn = e.target.closest('button[data-action="rm-prop"]');
+      if (btn) {
+        const tr = btn.closest("tr[data-prop-row]");
+        if (tr) tr.remove();
+      }
     });
   }
   refresh();

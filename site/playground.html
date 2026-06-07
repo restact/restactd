@@ -35,8 +35,10 @@
       <div class="eyebrow">live console</div>
       <h1>Playground</h1>
       <p class="lede">Write a verb in <em>JavaScript</em> or <em>Python</em>, deploy it to the running host,
-        and invoke it, watching the sandbox enforce its limits in real time. The host interprets your script
-        in a WebAssembly sandbox &mdash; no build step. Served same-origin, so it talks to the API with no CORS.</p>
+        and invoke it, watching the sandbox enforce its limits in real time. Edit its <em>policy</em>, declare
+        <em>data properties</em>, read and write the object's stored values, and delete any of it &mdash; full
+        CRUD over plain HTTP. The host interprets your script in a WebAssembly sandbox &mdash; no build step.
+        Served same-origin, so it talks to the API with no CORS.</p>
     </div>
 
     <div class="panel reveal d1" data-n="01 · server">
@@ -104,9 +106,58 @@
       <div class="row" style="margin-top:14px;">
         <button class="btn primary narrow" id="d-deploy" onclick="authorAndDeploy()">Deploy</button>
         <button class="btn ghost narrow" id="d-new" onclick="newVerb()" style="display:none;">New verb</button>
+        <button class="btn danger narrow" id="d-delete" onclick="deleteVerb()" style="display:none;">Delete</button>
         <span id="d-status" class="hint" style="margin:0;align-self:center;flex:1;"></span>
       </div>
       <div id="d-out" class="out"></div>
+      <!-- Verb policy editor (MOO simple profile). Shown once a deployed verb is
+           loaded from discovery; GET/PUT /v1/<verb>/policy. read/execute/write are
+           each public (anyone) or owner (the uploader). -->
+      <div id="policy-box" class="subform" style="display:none;">
+        <label>policy <span id="pol-owner" class="dim" style="text-transform:none;letter-spacing:0;font-weight:400;"></span></label>
+        <p class="hint" style="margin:0 0 12px;"><code>read</code> guards the source &amp; metadata,
+          <code>execute</code> guards invoking, <code>write</code> guards updating/deleting it.</p>
+        <div class="row">
+          <div class="narrow"><label>read</label>
+            <div class="select" id="pol-read" data-value="public">
+              <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+                <span class="select-label">public</span>
+                <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <ul class="select-menu" role="listbox">
+                <li role="option" data-value="public" aria-selected="true">public</li>
+                <li role="option" data-value="owner" aria-selected="false">owner</li>
+              </ul>
+            </div>
+          </div>
+          <div class="narrow"><label>execute</label>
+            <div class="select" id="pol-exec" data-value="public">
+              <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+                <span class="select-label">public</span>
+                <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <ul class="select-menu" role="listbox">
+                <li role="option" data-value="public" aria-selected="true">public</li>
+                <li role="option" data-value="owner" aria-selected="false">owner</li>
+              </ul>
+            </div>
+          </div>
+          <div class="narrow"><label>write</label>
+            <div class="select" id="pol-write" data-value="owner">
+              <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+                <span class="select-label">owner</span>
+                <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <ul class="select-menu" role="listbox">
+                <li role="option" data-value="public" aria-selected="false">public</li>
+                <li role="option" data-value="owner" aria-selected="true">owner</li>
+              </ul>
+            </div>
+          </div>
+          <button class="btn primary narrow" onclick="savePolicy()">Save policy</button>
+        </div>
+        <div id="pol-out" class="out"></div>
+      </div>
     </div>
 
     <div class="panel reveal d4" data-n="04 · invoke">
@@ -135,16 +186,52 @@
       <div id="i-out" class="out"></div>
     </div>
 
-    <div class="panel reveal d5" data-n="05 · objects">
+    <div class="panel reveal d5" data-n="05 · properties">
+      <h2>Data properties</h2>
+      <p class="hint">A verb declares the <b>data properties</b> it owns on its object (ADR-0020).
+        <code>GET /v1/&lt;verb&gt;/props</code> reads the declarations; <code>PUT</code> replaces the
+        whole set. Each has a <code>scope</code> (<code>instance</code> per-object, or
+        <code>shared</code> across the collection), a <code>final</code> write-once flag, an advisory
+        <code>type</code>, a <code>default</code>, an <code>inherit</code> flag (value inheritance up the
+        object hierarchy &mdash; instance scope only), and per-property read/write <b>ACLs</b> (tokens:
+        <code>public</code>, <code>owner</code>, <code>role:…</code>, <code>scope:…</code>, blank = the
+        world-read / owner-write default).</p>
+      <div class="row">
+        <div><label>verb route</label><input type="text" id="p-route" value="counters/{id}:increment" placeholder="counters/{id}:increment"></div>
+        <button class="btn ghost narrow" onclick="loadProps()">Load</button>
+      </div>
+      <div class="prop-scroll">
+        <table class="verbs-table prop-table">
+          <thead><tr>
+            <th class="c-name">name</th><th>scope</th><th class="c-flag">final</th>
+            <th class="c-type">type</th><th class="c-default">default</th><th class="c-flag">inherit</th>
+            <th>read ACL</th><th>write ACL</th><th class="c-rm"></th>
+          </tr></thead>
+          <tbody id="p-rows"></tbody>
+        </table>
+      </div>
+      <div class="row prop-actions" style="margin-top:14px;">
+        <button class="btn ghost" onclick="addPropRow()">+ Add property</button>
+        <button class="btn primary" onclick="saveProps()">Save properties</button>
+        <span id="p-status" class="hint" style="margin:0;align-self:center;flex:1;"></span>
+      </div>
+      <div id="p-out" class="out"></div>
+    </div>
+
+    <div class="panel reveal d6" data-n="06 · objects">
       <h2>Objects</h2>
       <p class="hint">The data plane &mdash; an object's stored data is a plain noun.
         <code>GET /v1/&lt;obj&gt;</code> reads it; <code>PUT /v1/&lt;obj&gt;</code> merges a JSON object
-        of <b>string</b> values. Seed an object here, then invoke a verb against it above and watch its
-        data change.</p>
+        of <b>string</b> values; <code>DELETE</code> removes it. Set the reserved <code>$policy</code>
+        key (an object of <code>read</code>/<code>write</code>/<code>delete</code> token arrays) to govern
+        object-level access (ADR-0031); it's <b>write-only</b> here &mdash; the host omits system fields
+        from reads, so a restrictive <code>$policy.read</code> just makes the object 404 for everyone else.
+        Seed an object here, then invoke a verb against it above and watch its data change.</p>
       <div class="row">
         <div><label>object path</label><input type="text" id="o-path" value="counters/1" placeholder="counters/1"></div>
         <button class="btn ghost narrow" onclick="objectGet()">Get</button>
         <button class="btn primary narrow" onclick="objectSave()">Save</button>
+        <button class="btn danger narrow" onclick="objectDelete()">Delete</button>
       </div>
       <label>data (JSON object of string values)</label>
       <textarea id="o-body" class="code" spellcheck="false" autocapitalize="off" autocomplete="off">{
@@ -158,7 +245,7 @@
       </div>
     </div>
 
-    <div class="panel reveal d6" data-n="06 · limits">
+    <div class="panel reveal d7" data-n="07 · limits">
       <h2>Watch the limits</h2>
       <p class="hint">These invoke the bootstrapped <code>demo:run</code> action and show the sandbox
         refusing each one, in real time.</p>

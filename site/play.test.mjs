@@ -29,7 +29,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox);
-const { esc } = sandbox;
+const { esc, propRowHtml } = sandbox;
 
 test("esc encodes all five HTML break-out characters", () => {
   assert.strictEqual(typeof esc, "function", "esc must load from play.js");
@@ -48,4 +48,31 @@ test("clickable rows use data-* attributes + delegated listeners, not inline onc
   // … and must NOT interpolate values into inline onclick handlers (the SEC-F1 sink).
   assert.ok(!/onclick="loadVerb\(/.test(src), "no inline onclick=loadVerb(");
   assert.ok(!/onclick="loadObject\(/.test(src), "no inline onclick=loadObject(");
+});
+
+test("property-definition rows escape server-supplied values (no attribute break-out)", () => {
+  // The property editor renders server-controlled declaration values (name,
+  // type, default, ACL tokens) into value="" attributes; each must pass through
+  // esc() so a hostile value can't close the attribute and inject a handler.
+  assert.strictEqual(typeof propRowHtml, "function", "propRowHtml must load from play.js");
+  const html = propRowHtml({
+    name: 'x" onerror="alert(1)',
+    type: "<script>",
+    default: "a'b",
+    inherit: true,
+    acl: { read: ['pub"lic'], write: ["owner"] },
+  });
+  assert.ok(!html.includes('" onerror='), "the break-out quote must not survive into the markup");
+  assert.ok(!html.includes("<script>"), "angle brackets must be escaped");
+  assert.ok(html.includes("&quot;"), "double-quotes must be escaped to &quot;");
+  assert.ok(html.includes("&lt;script&gt;"), "the type value must be HTML-escaped");
+});
+
+test("property rows use data-action + delegated listeners, not inline onclick", () => {
+  // The per-row remove control carries a data-action read by a delegated
+  // listener — never an inline onclick interpolating the (server-supplied)
+  // property identity. And no generated handler interpolates a value at all.
+  assert.ok(src.includes('data-action="rm-prop"'), "prop rows must render data-action=rm-prop");
+  assert.ok(src.includes("data-prop-row"), "prop rows must be tagged data-prop-row for delegation");
+  assert.ok(!/onclick="[^"]*\$\{/.test(src), "play.js must not build inline onclick handlers with interpolation");
 });
