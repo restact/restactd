@@ -164,14 +164,25 @@ methods. The conventional (RECOMMENDED, not required) names:
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
-| `…/policy` | read the authorization policy | replace (fail-closed validation → `400`) | — | MOO `public`/`owner` profile |
+| `…/policy` | read the authorization policy | replace (fail-closed validation → `400`) | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | owner, kind, limits, signature, declared caps + call graph | — | — | read-only |
 | `…/props` | declared data properties | — | — | the data-property profile |
+
+Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
+`public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (ADR-0007; the
+same vocabulary as per-property ACLs and object `$policy`). A single matcher may be written as a bare
+string and reads back as one; a list reads back as an array. `public`/`owner` remain the default
+(`read`/`execute` = `public`, `write` = `owner`). An unrecognized matcher or an empty list → `400`.
 
 ```sh
 curl localhost:8080/v1/docs:summarize/meta
 curl -i -X OPTIONS localhost:8080/v1/docs:summarize/code     # the Allow set for this property
+# simple (string) form — owner-only execute:
 curl -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"owner"}' \
+     localhost:8080/v1/docs:summarize/policy                  # -> 204
+# rich form — execute admits either role (OR-list):
+curl -X PUT -H 'Content-Type: application/json' \
+     --data-binary '{"execute":["role:editor","role:admin"]}' \
      localhost:8080/v1/docs:summarize/policy                  # -> 204
 curl -X DELETE localhost:8080/v1/docs:summarize/code          # -> 204
 ```

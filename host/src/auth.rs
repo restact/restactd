@@ -28,9 +28,14 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct Principal {
     pub subject: Option<String>,
     // Populated from the token; consumed by the canonical subject matchers
-    // (scope:/role:/claim:) used by per-property ACLs (ADR-0007/ADR-0020).
+    // (scope:/role:/group:/claim:) used by verb policy (ADR-0007) and per-property
+    // ACLs (ADR-0020).
     pub scopes: Vec<String>,
     pub roles: Vec<String>,
+    /// Groups the caller belongs to (`groups` claim / trusted groups header), for
+    /// the `group:<g>` matcher. A multi-valued claim, so it gets its own field
+    /// rather than the scalar `claims` map.
+    pub groups: Vec<String>,
     /// Other scalar token claims (string/number/bool), for `claim:<k>=<v>`.
     pub claims: BTreeMap<String, String>,
 }
@@ -60,6 +65,8 @@ pub struct TrustedHeaders {
     pub roles_header: Option<String>,
     /// Optional header with whitespace-separated scopes → `Principal.scopes`.
     pub scopes_header: Option<String>,
+    /// Optional header with comma/whitespace-separated groups → `Principal.groups`.
+    pub groups_header: Option<String>,
 }
 
 /// Build a `Principal` from a trusted proxy's forwarded-identity headers, taking
@@ -102,7 +109,20 @@ pub fn principal_from_trusted_headers(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split_whitespace().map(String::from).collect())
         .unwrap_or_default();
-    Some(Principal { subject: Some(subject), scopes, roles, claims: BTreeMap::new() })
+    // Groups: comma- and/or whitespace-separated, mirroring roles.
+    let groups = cfg
+        .groups_header
+        .as_deref()
+        .and_then(|name| headers.get(name))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new() })
 }
 
 #[derive(Debug)]
@@ -116,6 +136,7 @@ struct Claims {
     exp: Option<u64>,
     scope: Option<String>,
     roles: Option<Vec<String>>,
+    groups: Option<Vec<String>>,
 }
 
 /// Authenticate a request. `bearer` is the token after "Bearer "; `secret` is
@@ -140,6 +161,7 @@ pub fn authenticate(
             .map(|s| s.split_whitespace().map(String::from).collect())
             .unwrap_or_default(),
         roles: claims.roles.unwrap_or_default(),
+        groups: claims.groups.unwrap_or_default(),
         claims: extra,
     })
 }
@@ -295,13 +317,14 @@ mod tests {
     }
 
     #[test]
-    fn scopes_roles_and_scalar_claims_are_extracted() {
+    fn scopes_roles_groups_and_scalar_claims_are_extracted() {
         let t = hs256(
-            r#"{"sub":"bob","exp":9999999999,"scope":"read write","roles":["editor","admin"],"dept":"eng","level":7,"active":true}"#,
+            r#"{"sub":"bob","exp":9999999999,"scope":"read write","roles":["editor","admin"],"groups":["eng","oncall"],"dept":"eng","level":7,"active":true}"#,
         );
         let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
         assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
         assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
+        assert_eq!(p.groups, vec!["eng".to_string(), "oncall".to_string()]);
         // scalar claims flattened to strings for claim:<k>=<v> matching
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
@@ -333,7 +356,7 @@ mod tests {
         let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
         assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
         assert!(!p.is_anonymous());
-        assert!(p.roles.is_empty() && p.scopes.is_empty() && p.claims.is_empty());
+        assert!(p.roles.is_empty() && p.scopes.is_empty() && p.groups.is_empty() && p.claims.is_empty());
     }
 
     #[test]
@@ -366,17 +389,20 @@ mod tests {
             subject_header: Some("X-User".into()),
             roles_header: Some("X-Roles".into()),
             scopes_header: Some("X-Scopes".into()),
+            groups_header: Some("X-Groups".into()),
         };
         let h = headers(&[
             ("X-User", "bob"),
             // mixed comma + whitespace separators, with empties to drop
             ("X-Roles", "editor, admin  viewer,"),
             ("X-Scopes", "read write"),
+            ("X-Groups", "eng, oncall"),
         ]);
         let p = principal_from_trusted_headers(&h, &cfg).expect("principal");
         assert_eq!(p.subject.as_deref(), Some("bob"));
         assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string(), "viewer".to_string()]);
         assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(p.groups, vec!["eng".to_string(), "oncall".to_string()]);
     }
 
     #[test]
@@ -414,6 +440,7 @@ mod tests {
             subject_header: None,
             roles_header: Some("X-Roles".into()),
             scopes_header: Some("X-Scopes".into()),
+            groups_header: None,
         };
         let h = headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]);
         assert!(principal_from_trusted_headers(&h, &cfg).is_none());

@@ -84,7 +84,8 @@ Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, 
 header as `Principal.subject`, consulted *before* the bearer path; no signature, so only safe when
 restact is reachable solely via that proxy; absent → off) /
 `RESTACT_TRUSTED_ROLES_HEADER` (optional → `Principal.roles`) /
-`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`),
+`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`) /
+`RESTACT_TRUSTED_GROUPS_HEADER` (optional → `Principal.groups`, for the `group:` matcher; ADR-0032),
 `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE` (ADR-0026 Phase 2: enable
 generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT — all three required together or
 OIDC stays off; consulted between the trusted header and HS256; alg pinned from the JWK, audience
@@ -168,8 +169,11 @@ inheritance up the object ancestry (feature `property-inheritance`)).
   `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
-- **`policy.rs`** — verb policy is the MOO `public`/`owner` subset; **canonical subject matchers**
-  (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) back per-property ACLs. `auth.rs` = the identity
+- **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
+  (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032): each verb-policy
+  action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows` grants if any match),
+  with `public`/`owner` the defaults; the stored record accepts a single string or an array
+  (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` + a `ureq` HTTPS JWKS fetch behind an
   injectable seam, run off-reactor via `spawn_blocking`). `quota.rs` = per-tenant quotas.
@@ -187,7 +191,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0030); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0032); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

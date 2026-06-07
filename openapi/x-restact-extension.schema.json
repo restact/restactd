@@ -83,9 +83,9 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "subjectMatcher": {
-      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `scope:<s>`, or `claim:<k>=<v>`.",
+      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, or `claim:<k>=<v>`. Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032).",
       "type": "string",
-      "pattern": "^(public|owner|(sub|role|scope):.+|claim:[^=]+=.*)$"
+      "pattern": "^(public|owner|(sub|role|group|scope):.+|claim:[^=]+=.*)$"
     },
     "propertyAcl": {
       "description": "Per-property access list: any matching subject is admitted (ADR-0020). Omitted lists default to read=[public], write=[owner].",

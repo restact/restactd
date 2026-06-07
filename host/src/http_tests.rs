@@ -1851,6 +1851,75 @@ async fn trusted_header_wins_over_bearer() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn verb_policy_canonical_matchers() {
+    // ADR-0007/ADR-0032: verb policy understands the full canonical matcher
+    // vocabulary (role:/group:/scope:/claim:/sub:), as OR-lists, behind the same
+    // Policy::allows API — not just the MOO public/owner subset.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#); // owner, no roles
+    let editor = mint(r#"{"sub":"ed","exp":9999999999,"roles":["editor"]}"#);
+    let admin = mint(r#"{"sub":"adm","exp":9999999999,"roles":["admin"]}"#);
+    let viewer = mint(r#"{"sub":"vw","exp":9999999999,"roles":["viewer"]}"#);
+    let grp = mint(r#"{"sub":"gp","exp":9999999999,"groups":["platform"]}"#);
+
+    // Alice uploads (and owns) a public verb.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=rich:op")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
+
+    // Re-policy execute to an OR-list of role matchers (alice owns write).
+    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["role:editor","role:admin"]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // editor OR admin may invoke; viewer + owner-without-role → 403; anon → 401.
+    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, "/v1/rich:op", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
+
+    // GET policy round-trips: a single matcher renders as a string, a list as an array.
+    let (_, b) = get(&st, "/v1/rich:op/policy").await;
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["read"], "public"); // single → string (backward compatible)
+    assert_eq!(v["execute"], serde_json::json!(["role:editor", "role:admin"])); // list → array
+
+    // group: matcher — re-policy execute to a group; a group member invokes.
+    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"group:platform"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::FORBIDDEN);
+
+    // Strict parse on the management path: an unknown matcher or empty list → 400.
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["team:x"]}"#).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":[]}"#).await,
+        StatusCode::BAD_REQUEST
+    );
+    // A bare string body still works (backward compatible).
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"public"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // An over-long matcher list is rejected (input hygiene → 400).
+    let huge: Vec<String> = (0..65).map(|i| format!("\"role:r{i}\"")).collect();
+    let body = format!(r#"{{"execute":[{}]}}"#, huge.join(","));
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, body.as_bytes()).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 // =========================================================================
 // OIDC / JWKS verification (ADR-0026 Phase 2)
 // =========================================================================

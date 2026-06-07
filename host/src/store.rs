@@ -16,7 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::policy::{ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject};
+use crate::policy::{
+    parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject,
+};
 use crate::sync::LockExt;
 
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
@@ -53,15 +55,19 @@ pub struct DeploymentRecord {
     pub source_media_type: String,
     #[serde(default)]
     pub created_at_unix: u64,
-    // Authorization (MOO subset; values "public" | "owner"). ADR-0017.
+    // Authorization (ADR-0017/ADR-0007/ADR-0032): each action is an OR-list of
+    // canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/
+    // `scope:`/`claim:`). A pre-ADR-0032 record stored a single string ("public" |
+    // "owner"); `de_string_or_vec` still loads that as a one-element list, so old
+    // manifests upgrade transparently.
     #[serde(default = "anon_owner")]
     pub owner: String,
-    #[serde(default = "vis_public")]
-    pub read: String,
-    #[serde(default = "vis_public")]
-    pub execute: String,
-    #[serde(default = "vis_owner")]
-    pub write: String,
+    #[serde(default = "default_read_acl", deserialize_with = "de_string_or_vec")]
+    pub read: Vec<String>,
+    #[serde(default = "default_read_acl", deserialize_with = "de_string_or_vec")]
+    pub execute: Vec<String>,
+    #[serde(default = "default_write_acl", deserialize_with = "de_string_or_vec")]
+    pub write: Vec<String>,
     // Capability grant (E-3): whether the host grants compose (⊆ declared).
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
@@ -124,11 +130,14 @@ impl PropertyDefRecord {
     /// Resolve into the in-memory model, applying ACL defaults (world-read,
     /// owner-write) when a list is omitted.
     pub fn to_def(&self) -> PropertyDef {
-        let parse = |v: &[String]| -> Vec<Subject> { v.iter().map(|s| Subject::parse(s)).collect() };
         let defaults = PropAcl::default_acl();
         let acl = PropAcl {
-            read: if self.acl.read.is_empty() { defaults.read } else { parse(&self.acl.read) },
-            write: if self.acl.write.is_empty() { defaults.write } else { parse(&self.acl.write) },
+            read: if self.acl.read.is_empty() { defaults.read } else { parse_subjects(&self.acl.read) },
+            write: if self.acl.write.is_empty() {
+                defaults.write
+            } else {
+                parse_subjects(&self.acl.write)
+            },
         };
         PropertyDef {
             name: self.name.clone(),
@@ -150,8 +159,8 @@ impl PropertyDefRecord {
             default: d.default.clone(),
             inherit: d.inherit,
             acl: AclRecord {
-                read: d.acl.read.iter().map(|s| s.as_token()).collect(),
-                write: d.acl.write.iter().map(|s| s.as_token()).collect(),
+                read: render_subjects(&d.acl.read),
+                write: render_subjects(&d.acl.write),
             },
         }
     }
@@ -177,12 +186,11 @@ impl ObjectPolicyRecord {
     /// back to that action's default (`ObjectPolicy::default`), so a caller can set
     /// just the dimension they care about.
     pub fn to_policy(&self) -> ObjectPolicy {
-        let parse = |v: &[String]| -> Vec<Subject> { v.iter().map(|s| Subject::parse(s)).collect() };
         let d = ObjectPolicy::default();
         ObjectPolicy {
-            read: if self.read.is_empty() { d.read } else { parse(&self.read) },
-            write: if self.write.is_empty() { d.write } else { parse(&self.write) },
-            delete: if self.delete.is_empty() { d.delete } else { parse(&self.delete) },
+            read: if self.read.is_empty() { d.read } else { parse_subjects(&self.read) },
+            write: if self.write.is_empty() { d.write } else { parse_subjects(&self.write) },
+            delete: if self.delete.is_empty() { d.delete } else { parse_subjects(&self.delete) },
         }
     }
 
@@ -202,10 +210,11 @@ impl ObjectPolicyRecord {
     /// corrupt dimension reads back as the surviving valid tokens (possibly empty)
     /// rather than surfacing a sentinel a client could not re-`PUT`.
     pub fn from_policy(p: &ObjectPolicy) -> Self {
-        let render = |subs: &[Subject]| -> Vec<String> {
-            subs.iter().filter(|s| **s != Subject::Never).map(|s| s.as_token()).collect()
-        };
-        Self { read: render(&p.read), write: render(&p.write), delete: render(&p.delete) }
+        Self {
+            read: render_subjects(&p.read),
+            write: render_subjects(&p.write),
+            delete: render_subjects(&p.delete),
+        }
     }
 }
 
@@ -228,11 +237,32 @@ fn default_media_type() -> String {
 fn anon_owner() -> String {
     "anonymous".to_string()
 }
-fn vis_public() -> String {
-    "public".to_string()
+fn default_read_acl() -> Vec<String> {
+    vec!["public".to_string()]
 }
-fn vis_owner() -> String {
-    "owner".to_string()
+fn default_write_acl() -> Vec<String> {
+    vec!["owner".to_string()]
+}
+
+/// Deserialize a policy action that may be a single matcher string (the
+/// pre-ADR-0032 on-disk form, e.g. `"public"`) OR an array of matcher strings
+/// (the current form, e.g. `["role:editor","role:admin"]`). A bare string loads
+/// as a one-element list, so old deployment manifests upgrade with no migration
+/// step.
+fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match StringOrVec::deserialize(d)? {
+        StringOrVec::One(s) => vec![s],
+        StringOrVec::Many(v) => v,
+    })
 }
 fn grant_true() -> bool {
     true
@@ -556,6 +586,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deployment_record_loads_legacy_single_string_and_array_policy() {
+        // Backward-compat contract of `de_string_or_vec` (ADR-0032): a pre-ADR-0032
+        // on-disk record stored read/execute/write as bare strings; it must still
+        // load (as one-element lists) with no migration step.
+        let legacy = r#"{"route":"a:b","kind":"action","sha256":"h","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"anonymous",
+            "read":"public","execute":"owner","write":"owner"}"#;
+        let rec: DeploymentRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.read, vec!["public".to_string()]);
+        assert_eq!(rec.execute, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+
+        // The current array form (incl. a multi-matcher OR-list + group:) loads verbatim.
+        let modern = r#"{"route":"c:d","kind":"action","sha256":"h2","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"alice","read":["public"],
+            "execute":["role:editor","role:admin"],"write":["group:platform"]}"#;
+        let rec: DeploymentRecord = serde_json::from_str(modern).unwrap();
+        assert_eq!(rec.execute, vec!["role:editor".to_string(), "role:admin".to_string()]);
+        assert_eq!(rec.write, vec!["group:platform".to_string()]);
+
+        // Absent policy keys fall back to the public/public/owner defaults.
+        let bare = r#"{"route":"e:f","kind":"action","sha256":"h3","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"x"}"#;
+        let rec: DeploymentRecord = serde_json::from_str(bare).unwrap();
+        assert_eq!(rec.read, vec!["public".to_string()]);
+        assert_eq!(rec.execute, vec!["public".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+
+        // A non-string/array shape fails closed (record refused → verb won't load).
+        assert!(serde_json::from_str::<DeploymentRecord>(
+            r#"{"route":"g:h","kind":"action","sha256":"h4","fuel":1,"memory_bytes":2,
+                "wall_clock_ms":3,"owner":"x","read":5}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn sha256_hex_is_deterministic_content_address() {
         // Same bytes → same key (the content-address invariant); different bytes
         // → different key.
@@ -712,9 +779,9 @@ mod tests {
             source_media_type: "application/wasm".to_string(),
             created_at_unix: 42,
             owner: "anonymous".to_string(),
-            read: "public".to_string(),
-            execute: "public".to_string(),
-            write: "owner".to_string(),
+            read: vec!["public".to_string()],
+            execute: vec!["public".to_string()],
+            write: vec!["owner".to_string()],
             granted_compose: true,
             granted_data: true,
             produces: Some("text/html".to_string()),
@@ -845,8 +912,10 @@ mod tests {
         assert_eq!(pp.delete, ObjectPolicy::default().delete);
 
         // A malformed token is detected (fail-closed → caller returns 400).
+        // (`group:admins` is now a valid matcher — ADR-0032 — so use a genuinely
+        // unknown prefix here.)
         let bad: ObjectPolicyRecord =
-            serde_json::from_str(r#"{"read":["group:admins"]}"#).unwrap();
+            serde_json::from_str(r#"{"read":["team:admins"]}"#).unwrap();
         assert!(!bad.all_tokens_valid());
 
         // object_policy_from_attrs: absent/empty → default; present → parsed.

@@ -58,7 +58,7 @@ use serde::Deserialize;
 
 use auth::{AuthError, Principal};
 use executors::Executor;
-use policy::{ObjectBinding, Policy, Visibility};
+use policy::{ObjectBinding, Policy};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
 use sync::LockExt;
@@ -166,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
         subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
         roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
         scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
+        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
     };
     if let Some(h) = &trusted_headers.subject_header {
         println!(
@@ -499,6 +500,7 @@ fn run_worker() -> anyhow::Result<()> {
             subject: req.principal,
             scopes: req.scopes,
             roles: req.roles,
+            groups: req.groups,
             claims: req.claims,
         };
         let required = req.required.as_deref().map(VerbKind::from_str);

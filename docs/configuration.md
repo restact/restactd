@@ -25,6 +25,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | **Enable switch** for trusted forwarded-identity (ADR-0026, Phase 1 — no signature check). Name of the request header carrying the subject (an email or user id) → `Principal.subject`. Trusted **at face value**; see the caveat below. Absent → feature off. |
 | `RESTACT_TRUSTED_ROLES_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated roles → `Principal.roles`. |
 | `RESTACT_TRUSTED_SCOPES_HEADER` | *(unset)* | Optional. Header with whitespace-separated scopes → `Principal.scopes`. |
+| `RESTACT_TRUSTED_GROUPS_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated groups → `Principal.groups` (for the `group:` policy matcher; ADR-0032). |
 | `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three vars that **enable OIDC/JWKS verification** (ADR-0026, Phase 2); all three are required together or OIDC stays off (a partial config is refused). |
 | `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). **Must be `https://`** (a remote plaintext URL is refused — the JWKS is the crypto trust root and a plaintext fetch is MITM-able; only `http://localhost`/`127.0.0.1`/`[::1]` is allowed, for dev/test). Fetched size-capped, cached (TTL + throttled refetch on unknown `kid`), **fail-closed** on fetch failure. |
 | `RESTACT_OIDC_AUDIENCE` | *(unset)* | Expected `aud` claim. **Audience validation is mandatory** — there is no way to disable it. |
@@ -77,6 +78,15 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 >
 > An operator plugs in whatever header their proxy emits, e.g. `Cf-Access-Authenticated-User-Email`
 > (Cloudflare Access), `X-Auth-Request-Email` (oauth2-proxy), or `Remote-User` (Authelia).
+
+> **Verb policy matchers (ADR-0032).** A verb's policy (`GET`/`PUT /v1/<obj>:<verb>/policy`) gates
+> `read`/`execute`/`write`, each an OR-list of canonical matchers — `public`, `owner`, `sub:<id>`,
+> `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the same vocabulary as per-property ACLs and
+> object `$policy`). A single matcher may be written/read as a bare string; a list is a JSON array.
+> `public`/`owner` remain the defaults. **Durable-store note:** a multi-matcher policy is persisted as
+> a JSON array, so **once any verb uses one, downgrading restact to a pre-ADR-0032 build is unsupported**
+> (the old build can't read the array and refuses that record — the safe direction); re-policy to a
+> single matcher before downgrading, or roll forward.
 
 ### Isolation
 

@@ -38,6 +38,14 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
+mint_claims() { # mint_claims <extra-json> -> HS256 JWT with {sub:"svc",exp,<extra>}
+  local extra="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"svc\",\"exp\":$exp,$extra}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
 
 start_host() {
   RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -93,6 +101,33 @@ code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO
 code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+say "Canonical verb-policy matchers (ADR-0007 / ADR-0032): role:/group: OR-lists"
+EDITOR="$(mint_claims '"roles":["editor"]')"
+ADMIN="$(mint_claims '"roles":["admin"]')"
+VIEWER="$(mint_claims '"roles":["viewer"]')"
+GROUP="$(mint_claims '"groups":["platform"]')"
+EDH=(-H "Authorization: Bearer $EDITOR"); ADH=(-H "Authorization: Bearer $ADMIN")
+VWH=(-H "Authorization: Bearer $VIEWER"); GPH=(-H "Authorization: Bearer $GROUP")
+code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rich:op"
+# Re-policy execute to an OR-list of role matchers (alice owns write).
+code "PUT policy execute=[role:editor,role:admin] -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":["role:editor","role:admin"]}' "$B/v1/rich:op/policy"
+code "editor invokes -> 200"        200 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "admin invokes -> 200"         200 "${ADH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "viewer (wrong role) -> 403"   403 "${VWH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "owner w/o role -> 403"        403 "${AH[@]}"  -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+body "GET policy shows the list"    "role:editor" "${AH[@]}" -X GET "$B/v1/rich:op/policy"
+# group: matcher — a group member may invoke.
+code "PUT policy execute=group:platform -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":"group:platform"}' "$B/v1/rich:op/policy"
+code "group member invokes -> 200"  200 "${GPH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "non-member (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+# Strict parse: an unknown matcher or empty list is a 400.
+code "PUT policy bad matcher -> 400" 400 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":["team:x"]}' "$B/v1/rich:op/policy"
+code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/v1/rich:op/policy"
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
 code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me"

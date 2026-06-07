@@ -108,7 +108,7 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 	./scripts/conformance-test.sh
 
 .PHONY: auth-test
-auth-test: ## Auth + authorization (HS256 bearer, MOO public/owner, runs-as-caller)
+auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, runs-as-caller)
 	./scripts/auth-test.sh
 
 .PHONY: oidc-test

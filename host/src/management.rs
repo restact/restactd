@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::discovery::verb_descriptor_json;
+use crate::policy::{render_subjects, Subject};
 
 #[derive(Deserialize)]
 pub(crate) struct UploadParams {
@@ -179,7 +180,7 @@ pub(crate) async fn upload_module(
     // Owner = uploader; execute visibility from the `exec` param (default public).
     let mut policy = Policy::default_for(principal.label());
     if p.exec.as_deref() == Some("owner") {
-        policy.execute = Visibility::Owner;
+        policy.execute = vec![Subject::Owner];
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
@@ -631,36 +632,88 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
     }
 }
 
-/// Render a policy as the MOO simple profile.
+/// Render one policy action's matcher list: a single matcher as a bare string
+/// (the common case, backward-compatible with the pre-list wire form), a
+/// multi-matcher list as an array. `render_subjects` drops any `Subject::Never`
+/// (a corrupt-record-only sentinel with no re-PUT-able token).
+fn render_action(list: &[Subject]) -> serde_json::Value {
+    let tokens = render_subjects(list);
+    match tokens.as_slice() {
+        [one] => serde_json::Value::String(one.clone()),
+        many => serde_json::Value::Array(many.iter().map(|t| t.clone().into()).collect()),
+    }
+}
+
+/// Render a verb policy: each action is its OR-list of canonical matchers.
 fn policy_json(p: &Policy) -> serde_json::Value {
     serde_json::json!({
         "owner": p.owner,
-        "read": p.read.as_str(),
-        "execute": p.execute.as_str(),
-        "write": p.write.as_str(),
+        "read": render_action(&p.read),
+        "execute": render_action(&p.execute),
+        "write": render_action(&p.write),
     })
 }
 
-/// Parse a MOO-profile policy body; missing fields keep the current values.
+/// Bounds on a single policy action's matcher list (input hygiene on the
+/// untrusted management path; the body size is already capped, these keep the
+/// list sane). An action almost never needs more than a handful of matchers.
+const MAX_MATCHERS_PER_ACTION: usize = 64;
+const MAX_MATCHER_LEN: usize = 512;
+
+/// Parse one action: a single matcher string OR an array of matcher strings, into
+/// an OR-list. Fails CLOSED — an unrecognized matcher (`"Owner"`, `"private"`,
+/// `claim:` without `=`) is a 400, and an empty list is rejected (it would deny
+/// everyone, including the owner — almost certainly a mistake).
+fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result<Vec<Subject>, String> {
+    let raw = match v.get(key) {
+        None => return Ok(default.to_vec()), // absent → keep current
+        Some(x) => x,
+    };
+    let tokens: Vec<String> = match raw {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(a) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| format!("'{key}' matchers must be strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        _ => return Err(format!("'{key}' must be a matcher string or an array of matcher strings")),
+    };
+    if tokens.is_empty() {
+        return Err(format!("'{key}' must list at least one matcher (an empty list denies everyone)"));
+    }
+    if tokens.len() > MAX_MATCHERS_PER_ACTION {
+        return Err(format!(
+            "'{key}' has {} matchers; the limit is {MAX_MATCHERS_PER_ACTION}",
+            tokens.len()
+        ));
+    }
+    if let Some(t) = tokens.iter().find(|t| t.len() > MAX_MATCHER_LEN) {
+        return Err(format!("'{key}' matcher is {} bytes; the limit is {MAX_MATCHER_LEN}", t.len()));
+    }
+    tokens
+        .iter()
+        .map(|t| {
+            Subject::try_parse(t).ok_or_else(|| {
+                format!(
+                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v)"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Parse a verb-policy body; missing action keys keep the current values.
 fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
-    // Fail CLOSED on the untrusted management path: an absent key keeps the
-    // current value, but an unrecognized token (e.g. "Owner", "private") is a
-    // 400 rather than silently coercing to Public (which would open the verb up).
-    let vis = |key: &str, default: Visibility| -> Result<Visibility, String> {
-        match v.get(key).and_then(|x| x.as_str()) {
-            None => Ok(default),
-            Some(s) => Visibility::try_parse(s).ok_or_else(|| {
-                format!("invalid visibility '{s}' for '{key}' (expected \"public\" or \"owner\")")
-            }),
-        }
-    };
     Ok(Policy {
         owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
-        read: vis("read", current.read)?,
-        execute: vis("execute", current.execute)?,
-        write: vis("write", current.write)?,
+        read: parse_action(&v, "read", &current.read)?,
+        execute: parse_action(&v, "execute", &current.execute)?,
+        write: parse_action(&v, "write", &current.write)?,
     })
 }
 

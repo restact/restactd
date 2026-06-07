@@ -486,7 +486,7 @@ check_code "GET priv/1 read-denied -> 404"      404 -X GET "$B/v1/priv/1"
 check_code 'reopen $policy read=public -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/priv/1"
 PRIV="$(curl -gs "$B/v1/priv/1")"
 case "$PRIV" in *'$policy'*|*'$owner'*) bad "repr leaks a system field: $PRIV" ;; *'"x"'*) ok "repr excludes \$policy/\$owner (got: $PRIV)" ;; *) bad "GET priv/1 unexpected: $PRIV" ;; esac
-check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["group:x"]}}' "$B/v1/priv/1"
+check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["team:x"]}}' "$B/v1/priv/1"
 # --- Object-level write + delete gates ----------------------------------------
 check_code "PUT wg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
 check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"

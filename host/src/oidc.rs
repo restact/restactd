@@ -343,7 +343,17 @@ impl OidcVerifier {
         let claims = data.claims;
 
         verify_time(&claims, now)?;
+        self.principal_from_claims(&claims)
+    }
 
+    /// Map the verified claims to a `Principal`: the configured subject claim →
+    /// subject (rejecting an absent/empty one), `scope` (space-split), `roles`/
+    /// `groups` (top-level JSON string arrays), and the scalar claims. Split out
+    /// from `verify` so the claim→principal mapping is unit-testable without
+    /// minting a signed token. `roles`/`groups` emitted as a delimited string or
+    /// under a nested path (e.g. Keycloak `realm_access.roles`) are not mapped — a
+    /// deliberate vendor-neutral scope cut (claim-mapping config is future work).
+    fn principal_from_claims(&self, claims: &serde_json::Value) -> Result<Principal, OidcError> {
         let subject = claims
             .get(&self.subject_claim)
             .and_then(scalar_string)
@@ -355,19 +365,17 @@ impl OidcVerifier {
             .and_then(|v| v.as_str())
             .map(|s| s.split_whitespace().map(String::from).collect())
             .unwrap_or_default();
-        // `roles` is read as a top-level JSON string array (the OIDC convention
-        // mirrored by the HS256 path). IdPs that emit roles as a delimited string
-        // or under a nested path (e.g. Keycloak `realm_access.roles`) are not
-        // mapped here — a deliberate vendor-neutral scope cut (claim-mapping
-        // config is future work); such roles simply come through empty.
-        let roles = claims
-            .get("roles")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let extra = crate::auth::scalar_claims_from_value(&claims);
-
-        Ok(Principal { subject: Some(subject), scopes, roles, claims: extra })
+        let string_array = |key: &str| -> Vec<String> {
+            claims
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        };
+        let roles = string_array("roles");
+        let groups = string_array("groups");
+        let extra = crate::auth::scalar_claims_from_value(claims);
+        Ok(Principal { subject: Some(subject), scopes, roles, groups, claims: extra })
     }
 }
 
@@ -635,6 +643,30 @@ mod tests {
         let mut hc = HeaderMap::new();
         hc.insert("x-id-token", "raw.jwt.token".parse().unwrap());
         assert_eq!(v2.extract_bearer(&hc).as_deref(), Some("raw.jwt.token"));
+    }
+
+    #[test]
+    fn principal_from_claims_extracts_roles_groups_scopes() {
+        // The claim→principal mapping, exercised directly (no signed token needed)
+        // — guards the `groups` extraction the signed fixtures don't carry.
+        let v = verifier();
+        let claims = serde_json::json!({
+            "sub": "alice@example.com",
+            "scope": "read write",
+            "roles": ["editor", "admin"],
+            "groups": ["platform", "oncall"],
+            "dept": "eng"
+        });
+        let p = v.principal_from_claims(&claims).expect("principal");
+        assert_eq!(p.subject.as_deref(), Some("alice@example.com"));
+        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
+        assert_eq!(p.groups, vec!["platform".to_string(), "oncall".to_string()]);
+        assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
+        // absent roles/groups → empty (not an error).
+        let minimal = serde_json::json!({"sub": "bob"});
+        let p2 = v.principal_from_claims(&minimal).expect("principal");
+        assert!(p2.roles.is_empty() && p2.groups.is_empty() && p2.scopes.is_empty());
     }
 
     #[test]

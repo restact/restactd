@@ -654,7 +654,7 @@ the following modifiers:
   the property's read `acl` exactly as a local read is, so it never reveals more than a direct read.
 
 - **`acl`** — an optional `{ read, write }` pair, each a list of authorization subjects ({{authz}}:
-  `public`, `owner`, `sub:`, `role:`, `scope:`, `claim:`). A read or write is permitted only if the
+  `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`). A read or write is permitted only if the
   caller (the runs-as-caller principal, {{authz}}) matches a listed subject; an omitted list defaults
   to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the verb's
   own `execute` policy — it can only further restrict. A denied read behaves as if the property is

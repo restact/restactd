@@ -20,11 +20,12 @@ full context.
     `auth.rs:scalar_claims`. Adds an RS256/JWKS verifier + an HTTPS client. Supersedes Phase 1's trust
     assumption (config-only switch).
 
-- [ ] **2. Canonical verb-policy matchers (`role:`/`scope:`/`claim:`/`group:`)**
-  - Per-property ACLs already understand these matchers, but verb-level authorization is still the MOO
-    `public`/`owner` subset only. Pairs directly with #1: OIDC delivers real roles/scopes; these
-    matchers let verb policy actually use them.
-  - **Where:** behind the same `Policy::allows()` API in `host/src/policy.rs`.
+- [x] **2. Canonical verb-policy matchers (`role:`/`scope:`/`claim:`/`group:`)** — **DONE**
+    ([ADR-0032](spec/decisions/0032-canonical-verb-policy-matchers.md)). Verb policy generalized from
+    the MOO `public`/`owner` subset to `Vec<Subject>` OR-lists over the full canonical vocabulary
+    (shared with per-property ACLs + object `$policy`), behind the unchanged `Policy::allows()` API;
+    new `group:` matcher + `Principal.groups` (HS256/OIDC `groups` claim + `RESTACT_TRUSTED_GROUPS_HEADER`).
+    Backward-compatible wire/storage (single matcher = string, list = array), fail-closed parse.
 
 ## Tier 2 — Complete the object / capability model
 
