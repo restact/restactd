@@ -96,6 +96,7 @@ fn mk_state_bound(
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         object_binding,
+        accessor_dispatch: true,
     })
 }
 

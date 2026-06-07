@@ -76,6 +76,13 @@ pub(crate) struct AppState {
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
     /// object-DELETE cascade (`data_plane`).
     pub(crate) object_binding: crate::policy::ObjectBinding,
+    /// Whether a bare-object CRUD request dispatches to a defined accessor verb
+    /// (`:get`/`:update`/`:create`/`:delete`; ADR-0031). On by default (the
+    /// "verbs are the CRUD path" model); a deployment can disable it with
+    /// `RESTACT_ACCESSOR_DISPATCH=off` to always serve stored data. When on but no
+    /// accessor resolves, CRUD still serves stored data unchanged — dispatch only
+    /// activates once an accessor is deployed.
+    pub(crate) accessor_dispatch: bool,
 }
 
 /// An asynchronous operation resource (AIP-151).

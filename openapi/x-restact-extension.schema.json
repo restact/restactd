@@ -64,6 +64,8 @@
         "object-data-access",
         "object-listing",
         "object-binding",
+        "object-policy",
+        "property-inheritance",
         "caller-identity",
         "query-input",
         "source-languages"
@@ -94,7 +96,7 @@
       }
     },
     "dataProperty": {
-      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `acl` gates per-property read/write.",
+      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `inherit` opts into value inheritance up the object ancestry (ADR-0031); `acl` gates per-property read/write.",
       "type": "object",
       "additionalProperties": false,
       "required": ["name"],
@@ -110,11 +112,16 @@
           "default": "instance"
         },
         "final": { "type": "boolean", "default": false },
+        "inherit": {
+          "description": "Value inheritance (ADR-0031). When true, reading a concrete object that lacks this property falls back to the nearest ancestor's stored value (walking the path hierarchy), then to `default`. When false (the default) the property never inherits a value, so plain REST is unaffected. Meaningful only for `instance` scope (a `shared` property already has a single value); declaring `inherit` on a `shared` property is rejected.",
+          "type": "boolean",
+          "default": false
+        },
         "type": {
           "description": "Advisory declared type, e.g. `integer`, `string`.",
           "type": "string"
         },
-        "default": { "description": "Optional default value (advisory)." },
+        "default": { "description": "Optional default value; also the base-case fallback when `inherit` is set and no ancestor holds a value (ADR-0031)." },
         "acl": { "$ref": "#/$defs/propertyAcl" }
       }
     },
@@ -438,6 +445,11 @@
         "objectBinding": {
           "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
           "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to implicit. Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
+        },
+        "accessorDispatch": {
+          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
+          "type": "boolean",
+          "default": true
         },
         "features": {
           "description": "The optional features this service supports (draft §Conformance). A client MUST NOT assume an unadvertised feature.",

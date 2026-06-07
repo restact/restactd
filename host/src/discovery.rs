@@ -36,11 +36,22 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "object-data-access",
         "object-listing",
         "object-binding",
+        // Object-level authorization policy + opt-in value inheritance (ADR-0031);
+        // both ship unconditionally.
+        "object-policy",
+        "property-inheritance",
         "caller-identity",
         "query-input",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
+    }
+    // Accessor verbs + bare-path CRUD dispatch (ADR-0031), advertised only when the
+    // server actually dispatches (RESTACT_ACCESSOR_DISPATCH); the reserved accessor
+    // names are always validated at deploy regardless.
+    if state.accessor_dispatch {
+        features.push("active-properties");
+        features.push("bare-path-accessor-dispatch");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
@@ -53,6 +64,9 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
             // How deploying a verb relates to the object it binds to (ADR-0030):
             // implicit (independent planes), auto-create, or strict.
             "objectBinding": state.object_binding.as_str(),
+            // Whether a bare-object CRUD request dispatches to a defined accessor
+            // verb (ADR-0031). When false, CRUD always serves stored object data.
+            "accessorDispatch": state.accessor_dispatch,
             "features": features,
             "acceptedSourceLanguages": accepted,
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
@@ -130,6 +144,13 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
+    // A verb whose name is a reserved data-method is a representation accessor
+    // (ADR-0012/ADR-0031); tag its `role` so the descriptor satisfies the schema's
+    // accessor branch (the application branch forbids reserved names). Application
+    // verbs default to `application` (role omitted).
+    if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
+        desc["role"] = serde_json::Value::String("accessor".into());
+    }
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());

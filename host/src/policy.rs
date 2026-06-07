@@ -282,9 +282,55 @@ pub struct PropertyDef {
     pub final_: bool,
     /// Optional declared type (advisory; e.g. "integer", "string").
     pub ty: Option<String>,
-    /// Optional default value (string-encoded).
+    /// Optional default value (string-encoded). When `inherit` is set this is the
+    /// base-case fallback if no ancestor holds a value (ADR-0031).
     pub default: Option<String>,
+    /// Value inheritance (ADR-0031). When true, reading a concrete object that
+    /// lacks this property falls back to the nearest ANCESTOR object's stored
+    /// value (walking the path hierarchy), then to `default`. When false (the
+    /// default) the property never inherits a value — exactly today's behavior,
+    /// so plain REST is unaffected. Only meaningful for `instance` scope.
+    pub inherit: bool,
     pub acl: PropAcl,
+}
+
+/// A baseline object-level authorization policy (ADR-0031). Gates the bare-object
+/// data plane (`GET`/`PUT`/`DELETE /v1/<obj>`) at the OBJECT level, layered under
+/// the per-property ACLs (ADR-0020) and, when a CRUD request dispatches to an
+/// accessor verb, under that verb's `execute` policy. Stored as the reserved
+/// `$policy` attribute; absent → [`ObjectPolicy::default`], which reproduces the
+/// pre-ADR-0031 behavior exactly (public read; owner write/delete, with
+/// first-writer-owns). The `owner` matcher resolves against the object's `$owner`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectPolicy {
+    pub read: Vec<Subject>,
+    pub write: Vec<Subject>,
+    pub delete: Vec<Subject>,
+}
+
+impl Default for ObjectPolicy {
+    /// Today's behavior: world-readable, owner-writable, owner-deletable. With the
+    /// default, the object-level gate is transparent (public read passes everyone;
+    /// owner write/delete reproduces the first-writer-owns rule against `$owner`).
+    fn default() -> Self {
+        Self {
+            read: vec![Subject::Public],
+            write: vec![Subject::Owner],
+            delete: vec![Subject::Owner],
+        }
+    }
+}
+
+impl ObjectPolicy {
+    pub fn allows_read(&self, p: &Principal, owner: &str) -> bool {
+        self.read.iter().any(|s| s.matches(p, owner))
+    }
+    pub fn allows_write(&self, p: &Principal, owner: &str) -> bool {
+        self.write.iter().any(|s| s.matches(p, owner))
+    }
+    pub fn allows_delete(&self, p: &Principal, owner: &str) -> bool {
+        self.delete.iter().any(|s| s.matches(p, owner))
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +478,43 @@ mod tests {
         assert!(!ObjectBinding::Implicit.is_coupled());
         assert!(ObjectBinding::AutoCreate.is_coupled());
         assert!(ObjectBinding::Strict.is_coupled());
+    }
+
+    // ---- ObjectPolicy (ADR-0031) -----------------------------------------
+
+    #[test]
+    fn object_policy_default_reproduces_todays_behavior() {
+        // Default = public read, owner write, owner delete — so the object-level
+        // gate is transparent until someone sets a restrictive $policy.
+        let pol = ObjectPolicy::default();
+        let alice = principal(Some("alice"), &[], &[], &[]);
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        // read: anyone (incl. anonymous)
+        assert!(pol.allows_read(&anon(), "alice"));
+        assert!(pol.allows_read(&bob, "alice"));
+        // write/delete: only the owner
+        assert!(pol.allows_write(&alice, "alice"));
+        assert!(!pol.allows_write(&bob, "alice"));
+        assert!(pol.allows_delete(&alice, "alice"));
+        assert!(!pol.allows_delete(&anon(), "alice"));
+    }
+
+    #[test]
+    fn object_policy_restrictive_read_and_role_write() {
+        let pol = ObjectPolicy {
+            read: vec![Subject::Owner],
+            write: vec![Subject::parse("role:editor")],
+            delete: vec![Subject::Public],
+        };
+        let alice = principal(Some("alice"), &[], &[], &[]);
+        // read:owner — owner sees it, others (incl. anon) do not
+        assert!(pol.allows_read(&alice, "alice"));
+        assert!(!pol.allows_read(&anon(), "alice"));
+        // write:role:editor — admits any caller carrying the role
+        assert!(pol.allows_write(&principal(Some("bob"), &["editor"], &[], &[]), "alice"));
+        assert!(!pol.allows_write(&principal(Some("bob"), &["viewer"], &[], &[]), "alice"));
+        // delete:public — anyone may delete
+        assert!(pol.allows_delete(&anon(), "alice"));
     }
 
     #[test]

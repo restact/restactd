@@ -265,10 +265,14 @@ Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a nou
 The standard HTTP methods on an object path have their usual {{RFC9110}} meanings and follow the
 standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
 lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
-{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. Under a
-coupled object-binding mode ({{object-binding}}), `DELETE` on an object also removes the verbs bound
-to that object (the object owns its verbs); under the default `implicit` mode it removes only the
-object's stored data and leaves its verbs in place.
+{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. These
+operations are gated by the object's authorization policy ({{representations}}, the `$policy`
+system field): `GET` by `read`, `PUT`/`PATCH`/`POST` by `write` (for undeclared members; a declared
+member additionally follows its own ACL, {{data-properties}}), and `DELETE` by `delete`. A server MAY
+instead mediate any of these methods through a defined accessor verb ({{active-properties}}), in which
+case the accessor's `execute` policy governs. Under a coupled object-binding mode ({{object-binding}}),
+`DELETE` on an object also removes the verbs bound to that object (the object owns its verbs); under
+the default `implicit` mode it removes only the object's stored data and leaves its verbs in place.
 
 ## Object collection listing {#object-listing}
 
@@ -432,9 +436,12 @@ system fields include:
 | `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
 | `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
+| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization |
+| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as the one writable `$`-member on `PUT`); it is not returned in the representation |
 
-Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency
-metadata (e.g. `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
+A server that implements object-level policy advertises the `object-policy` feature. Servers MAY
+additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
+`ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 
 ## Optional JSON:API representation
 
@@ -578,20 +585,34 @@ is ordinary composition ({{composition}}); the shared budget, cycle detection, d
 bounds, and authority attenuation all apply unchanged.
 
 A `get` or `list` accessor is a function (no observable side effects), so it is safe and cacheable
-per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions).
-When a server dispatches a data-method request to an accessor, a read method (`GET`) dispatches to a
-function accessor and a mutating method (`PUT`/`PATCH`/`POST`/`DELETE`) to an action accessor; the
-accessor's result and errors propagate to the outer response.
-Accessor verbs resolve up the inheritance chain ({{resolution}}), so a base type MAY define default
-accessors that a subtype overrides and MAY invoke explicitly (a "super" call). A server MAY use a
-`read_mask` ({{collections}}) to limit which child accessors a `get` composes.
+per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions). A
+server MUST reject an accessor deployed with a kind inconsistent with this (a non-function `get`/`list`
+or a non-action `create`/`update`/`set`/`delete`). When a server dispatches a bare-object data-method
+request to an accessor, it maps the HTTP method to the accessor as follows:
+
+| Method | Accessor |
+|--------|----------|
+| `GET`  | `get` (function) |
+| `PUT`, `PATCH` | `update` (action) |
+| `POST` | `create` (action) |
+| `DELETE` | `delete` (action) |
+
+The accessor's result and errors propagate to the outer response. Because the dispatched verb is
+invoked through the ordinary invocation path, its own `execute` policy governs the request — so an
+accessor's policy is the object-level authorization for that operation, layered above the baseline
+object policy ({{representations}}) that applies when no accessor is defined. Accessor verbs resolve
+up the inheritance chain ({{resolution}}), so a base type MAY define default accessors that a subtype
+overrides and MAY invoke explicitly (a "super" call). A server MAY use a `read_mask` ({{collections}})
+to limit which child accessors a `get` composes.
 
 Whether a request to an object's data path (for example, `GET /pet/dog`) is served from storage or
-dispatched to a defined accessor verb is an OPTIONAL, server-selected behavior; the default is to
-serve the stored representation. A server that performs such dispatch SHOULD advertise it in
-discovery ({{discovery}}). Whether an accessor wraps underlying storage or computes a purely virtual
-representation is determined solely by the capabilities granted to the verb ({{capabilities}}); this
-document defines no separate mechanism for it.
+dispatched to a defined accessor verb is a server-selected behavior: a server MAY dispatch by default,
+MAY serve stored representations by default, or MAY make it configurable, and a server that dispatches
+MUST advertise it in discovery ({{discovery}}, the `bare-path-accessor-dispatch` feature and the
+`accessorDispatch` flag). When dispatch is enabled but no accessor is defined for the request, the
+server serves the stored representation unchanged. Whether an accessor wraps underlying storage or
+computes a purely virtual representation is determined solely by the capabilities granted to the verb
+({{capabilities}}); this document defines no separate mechanism for it.
 
 # Declared Data Properties {#data-properties}
 
@@ -602,7 +623,8 @@ below). A server that does SHOULD advertise `data-properties` in discovery, and 
 object's declarations.
 
 A **declaration** has a `name` (a data-property name; user data MUST NOT use a `$`-prefixed name,
-which is reserved for system fields), an optional advisory `type`, and three modifiers:
+which is reserved for system fields), an optional advisory `type`, an optional `default` value, and
+the following modifiers:
 
 - **`scope`** — `instance` (default) or `shared`. An `instance` property's value is stored on the
   concrete object the verb is invoked on, so sibling instances under one bound-verb definition (for
@@ -613,6 +635,16 @@ which is reserved for system fields), an optional advisory `type`, and three mod
 
 - **`final`** — when true, the property is write-once: a write to a value that is already set MUST
   fail with `property-final` (409) and MUST NOT mutate state.
+
+- **`inherit`** — when true (default false), value inheritance is enabled: reading a concrete object
+  that has no locally-stored value for the property returns the value stored on the **nearest
+  ancestor** object on the inheritance chain ({{resolution}}), and if no ancestor holds one, the
+  declared `default`. When false the property never inherits a value (an absent value reads as absent),
+  preserving plain stored-representation behavior. `inherit` applies only to `instance` scope — a
+  `shared` property already resolves to a single value — and a server SHOULD reject `inherit` on a
+  `shared` declaration. Inheritance MUST be applied identically whether the property is read through
+  the object data plane or through a verb's object-data capability ({{capabilities}}), and is gated by
+  the property's read `acl` exactly as a local read is, so it never reveals more than a direct read.
 
 - **`acl`** — an optional `{ read, write }` pair, each a list of authorization subjects ({{authz}}:
   `public`, `owner`, `sub:`, `role:`, `scope:`, `claim:`). A read or write is permitted only if the

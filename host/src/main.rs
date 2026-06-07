@@ -187,6 +187,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     println!("object binding: {} (ADR-0030)", object_binding.as_str());
+    // Accessor dispatch (ADR-0031): a bare-object CRUD request dispatches to a
+    // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
+    // forces stored-data serving even when an accessor is deployed.
+    let accessor_dispatch = env_opt("RESTACT_ACCESSOR_DISPATCH")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(true);
+    println!(
+        "accessor dispatch: {} (ADR-0031)",
+        if accessor_dispatch { "on" } else { "off" }
+    );
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
@@ -195,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         object_binding,
+        accessor_dispatch,
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -313,7 +324,12 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
         .route(
             "/v1/{*path}",
-            get(handle_v1).post(handle_v1).put(handle_v1).delete(handle_v1).options(handle_v1),
+            get(handle_v1)
+                .post(handle_v1)
+                .put(handle_v1)
+                .patch(handle_v1)
+                .delete(handle_v1)
+                .options(handle_v1),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
@@ -530,17 +546,57 @@ async fn handle_v1(
         Some(x) => x,
         None => {
             // No `:verb` → the bare object path is the data plane (the noun;
-            // ADR-0023): GET reads the object's representation, PUT stores it.
+            // ADR-0023). With accessor dispatch (ADR-0031) a CRUD request may be
+            // mediated by a defined accessor verb; otherwise GET reads the object's
+            // stored representation, PUT stores it, etc.
             if method == Method::OPTIONS {
-                return options_data_plane();
+                return options_data_plane(&state, &path);
             }
             let principal = match authenticate_request(&state, &headers) {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            // The data plane does synchronous FsStore I/O; run it off the async
-            // runtime thread, like the invoke handlers (review M1).
             let who = principal.label().to_string();
+            // Accessor dispatch (ADR-0031): if enabled AND a representation accessor
+            // for this method resolves on the object (or an ancestor), invoke it
+            // through the ordinary verb path — inheriting its policy, capabilities,
+            // composition, budget, and idempotency. The accessor's own `execute`
+            // policy governs (the object-level override). Dispatch fires only when an
+            // accessor is actually deployed, so default deployments are unchanged.
+            if state.accessor_dispatch {
+                if let Some((accessor, kind)) = accessor_for_method(&method) {
+                    let route = format!("{path}:{accessor}");
+                    if state.exec.resolve_kind(&route).is_some() {
+                        let resp = match kind {
+                            VerbKind::Function => {
+                                // Mirror the verb GET input rule: body, else `?input=`.
+                                let input = if !body.is_empty() {
+                                    body
+                                } else if let Some(v) = params.get("input") {
+                                    Bytes::copy_from_slice(v.as_bytes())
+                                } else {
+                                    body
+                                };
+                                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm)
+                                    .await
+                            }
+                            VerbKind::Action => {
+                                let idem = headers
+                                    .get("idempotency-key")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(String::from);
+                                invoke_action(&state, &route, principal, idem, body).await
+                            }
+                        };
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        return resp;
+                    }
+                }
+            }
+            // No accessor (or dispatch off): serve stored object data. The data
+            // plane does synchronous FsStore I/O; run it off the async runtime
+            // thread, like the invoke handlers (review M1).
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
             let resp = tokio::task::spawn_blocking(move || {
@@ -650,6 +706,21 @@ async fn handle_v1(
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The representation accessor a bare-object HTTP method dispatches to, and the
+/// kind it must be (ADR-0031, draft §Active Properties): `GET`→`get` (function),
+/// `PUT`/`PATCH`→`update`, `POST`→`create`, `DELETE`→`delete` (actions). Other
+/// methods have no accessor mapping. (`set`/`list` are reserved but not yet
+/// dispatched — single-property set and collection listing are follow-ups.)
+fn accessor_for_method(method: &Method) -> Option<(&'static str, VerbKind)> {
+    match *method {
+        Method::GET => Some(("get", VerbKind::Function)),
+        Method::PUT | Method::PATCH => Some(("update", VerbKind::Action)),
+        Method::POST => Some(("create", VerbKind::Action)),
+        Method::DELETE => Some(("delete", VerbKind::Action)),
+        _ => None,
+    }
 }
 
 

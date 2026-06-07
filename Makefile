@@ -127,6 +127,10 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
+.PHONY: accessor-test
+accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
+	./scripts/accessor-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
@@ -136,6 +140,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance with the JS + Pyth
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/object-binding-test.sh
+	./scripts/accessor-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

@@ -450,12 +450,22 @@ impl rest_act::plugin::object::Host for HostState {
                 if !p.acl.allows_read(principal, &owner) {
                     return None;
                 }
-                let key = if p.scope == PropScope::Shared {
-                    format!("@shared/{def_path}")
-                } else {
-                    path
-                };
-                self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned()
+                if p.scope == PropScope::Shared {
+                    let key = format!("@shared/{def_path}");
+                    return self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned();
+                }
+                // Instance scope: the target's own value, else — when the property
+                // declares `inherit` — the nearest ancestor's value / default
+                // (ADR-0031), so `get-at` inherits exactly as `get` and the data
+                // plane do.
+                let local = self.ctx.store.get_attrs(&path).ok().and_then(|a| a.get(&name).cloned());
+                match local {
+                    Some(v) => Some(v),
+                    None if p.inherit => {
+                        data::inherited_value(self.ctx.store.as_ref(), &path, &name, &p.default)
+                    }
+                    None => None,
+                }
             }
             // Undeclared → instance-scoped, public-read (same default as `get`).
             None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),
@@ -647,12 +657,30 @@ fn invoke_core(
                 keys.sort();
                 let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
                 let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-                let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+                let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
                 let shared_attrs = if needs_shared {
                     ctx.store.get_attrs(&shared_key).unwrap_or_default()
                 } else {
                     BTreeMap::new()
                 };
+                // Value inheritance (ADR-0031): seed each `inherit` property the verb
+                // declares that this concrete object lacks locally from the nearest
+                // ancestor's value (then the declared default), so `object.get`
+                // returns it exactly as the data plane would. The ancestor reads touch
+                // DIFFERENT keys and no lock is held across the guest run — the
+                // snapshot-phase load preserves the deadlock-safety rule (ADR-0023).
+                for p in &dv.data_properties {
+                    if p.inherit
+                        && p.scope != PropScope::Shared
+                        && !instance_attrs.contains_key(&p.name)
+                    {
+                        if let Some(v) =
+                            data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
+                        {
+                            instance_attrs.insert(p.name.clone(), v);
+                        }
+                    }
+                }
                 drop(guards);
                 Some(ObjData {
                     object_path: instance_key,

@@ -282,7 +282,7 @@ Host-mediated, deny-by-default:
 6. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is recursive)
    — the "verb calls a verb on a remote MCP service" / federation case.
 
-### Active properties (accessor verbs) **[ADR-0012]**
+### Active properties (accessor verbs) **[ADR-0012, ADR-0031]**
 Resource *data* MAY also be backed by code — computed/virtual properties, read-time redaction,
 write-time validation/triggers — without any new mechanism. The standard data-method names
 (`get`/`list`/`create`/`update`/`set`/`delete`, which AIP-136 already bars as custom-verb names)
@@ -292,9 +292,14 @@ all of composition's safety (shared budget, cycle detection, attenuation). Gette
 (pure → cacheable); setters are actions; accessors resolve up the inheritance chain (so a base type
 can define defaults a subtype overrides, including a "super" call). This is GraphQL-resolver-like
 but REST-native and recursive. It is **entirely optional and pay-for-what-you-use**: plain data
-stays plain. Whether a bare `GET /obj` dispatches to a defined `:get` (vs. serving stored data) is
-an **opt-in, server-selected** behavior, default off; "wrapping vs. virtual" and computed-`ETag`
-are decided by the accessor's granted capabilities, not by new core rules.
+stays plain. **Now implemented [ADR-0031]:** a bare `GET`/`PUT`/`PATCH`/`POST`/`DELETE /obj`
+dispatches to a defined `:get`/`:update`/`:create`/`:delete` accessor when one resolves (else serves
+stored data); the reference host has this **on by default** (server-selected, `RESTACT_ACCESSOR_DISPATCH`
+is the kill-switch, advertised as `accessorDispatch`). Because dispatch goes through the ordinary
+invoke path, the accessor's own `execute` policy *is* the object-level authorization for that
+operation — layered above the baseline object policy (`$policy`, §7/§13) that applies when no accessor
+is defined. "Wrapping vs. virtual" and computed-`ETag` are decided by the accessor's granted
+capabilities, not by new core rules.
 
 ## 9. Language-agnostic verbs **[ADR-0010]**
 
@@ -391,8 +396,17 @@ AIP-193's gRPC `Status` is *not* adopted (a `restact_grpc_code` extension docume
 wanting `relationships` + `included` HATEOAS. HAL is not adopted. When serving JSON:API, avoid
 its `:`-prefixed extension-member mechanism — `:` is REST/ACT's verb separator.
 
+**Object-level policy + inheritance [ADR-0031].** An object carries a baseline authorization policy
+`$policy` (`{read, write, delete}`, canonical matchers) layered under any accessor verb's `execute`
+policy — gating CRUD at the object level (`read` denials read as not-found; default = public-read,
+owner-write/delete, first-writer-owns). Declared data properties may opt into **value inheritance**
+(`inherit`): a concrete object that lacks a value falls back to the nearest ancestor's value, then the
+declared `default` — applied identically via REST or via a verb's `object` capability, gated by the
+property's read ACL. Both default to today's behavior, so plain REST is unaffected.
+
 **Reserved/system fields** in the native representation are prefixed **`$`** (`$name`, `$uid`,
-`$create_time`, `$update_time`, `$links`, `$verbs`), clearly distinct from user data. `$` is
+`$create_time`, `$update_time`, `$links`, `$verbs`, `$owner`, `$policy`), clearly distinct from user
+data. `$` is
 chosen over a leading `_` because JSON:API forbids leading underscore (so `$` preserves JSON:API
 compatibility; HAL's `_links` is the outlier). **User data MUST NOT use `$`-prefixed keys.**
 

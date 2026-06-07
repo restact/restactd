@@ -313,6 +313,9 @@ pub(crate) async fn upload_module(
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
+        Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m))) => {
+            problem(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb)
+        }
     }
 }
 
@@ -482,6 +485,9 @@ pub(crate) fn property_op(
                 ),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
+                }
+                Some(Err(DeployError::InvalidAccessor(m))) => {
+                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
                 }
                 None => problem(
                     StatusCode::NOT_FOUND,
@@ -667,5 +673,19 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
         Some(a) => a.clone(),
         None => v,
     };
-    serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))
+    let props: Vec<store::PropertyDefRecord> =
+        serde_json::from_value(arr).map_err(|e| format!("invalid data properties: {e}"))?;
+    // `inherit` (ADR-0031) is value inheritance up the concrete-object ancestry; it
+    // is meaningful only for `instance` scope. A `shared` property already has one
+    // value on its definition object, so `inherit` on it is contradictory — reject
+    // it deterministically rather than silently ignore.
+    for p in &props {
+        if p.inherit && p.scope == "shared" {
+            return Err(format!(
+                "property '{}' declares inherit on a shared scope; inherit applies only to instance scope",
+                p.name
+            ));
+        }
+    }
+    Ok(props)
 }

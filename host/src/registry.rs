@@ -216,6 +216,40 @@ impl Registry {
         None
     }
 
+    /// Every data property IN EFFECT on `object_path`: the most-specific
+    /// declaration of each declared name resolvable up the ancestry (the same
+    /// resolution `resolve_property` applies per name; ADR-0020 / ADR-0029).
+    /// Returns `(def, declaring_owner, def_path)` per distinct name. Lets the data
+    /// plane and the snapshot loader apply value inheritance (ADR-0031) without
+    /// knowing in advance which names a path declares.
+    pub fn effective_properties(&self, object_path: &str) -> Vec<(PropertyDef, String, String)> {
+        let concrete = split_segments(object_path);
+        // Gather candidate names: any property declared by an entry whose pattern
+        // matches some ancestor level of the concrete path.
+        let names: Vec<String> = {
+            let r = self.inner.read_safe();
+            let mut names: Vec<String> = Vec::new();
+            for e in r.iter() {
+                let matches_ancestor =
+                    (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
+                if matches_ancestor {
+                    for p in &e.dv.data_properties {
+                        if !names.contains(&p.name) {
+                            names.push(p.name.clone());
+                        }
+                    }
+                }
+            }
+            names
+        };
+        // Resolve each name to its most-specific declaration (read lock released
+        // above, so this re-locks per name without nesting).
+        names
+            .into_iter()
+            .filter_map(|n| self.resolve_property(object_path, &n))
+            .collect()
+    }
+
     /// Every verb defined EXACTLY on `object_path` (its pattern equals
     /// `parse_pattern(object_path)`), as full route ids. Unlike `resolve`, this is
     /// not an ancestor walk and does NOT include verbs inherited from an ancestor
@@ -556,6 +590,40 @@ mod tests {
         assert_eq!(r.verbs_on_exact_path("counters/{id}"), vec!["counters/{id}:increment".to_string()]);
         // A path with nothing bound exactly returns empty.
         assert!(r.verbs_on_exact_path("counters/9").is_empty());
+    }
+
+    fn dv_with_props(kind: VerbKind, props: Vec<PropertyDef>) -> DeployedVerb {
+        DeployedVerb { data_properties: props, ..dv(kind) }
+    }
+
+    fn pdef(name: &str) -> PropertyDef {
+        PropertyDef {
+            name: name.to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: true,
+            acl: crate::policy::PropAcl::default_acl(),
+        }
+    }
+
+    #[test]
+    fn effective_properties_collects_ancestry_declarations() {
+        let r = Registry::new();
+        // A property declared on the collection ancestor and one on the entity pattern.
+        r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
+        r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+        let mut names: Vec<String> =
+            r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name).collect();
+        names.sort();
+        assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
+        // On the bare collection, only the collection-level declaration is in effect.
+        let names: Vec<String> =
+            r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name).collect();
+        assert_eq!(names, vec!["theme".to_string()]);
+        // A path with no declarations resolves to nothing.
+        assert!(r.effective_properties("widgets/9").is_empty());
     }
 
     #[test]

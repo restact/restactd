@@ -28,23 +28,67 @@ impl WasmtimeExecutor {
             return None;
         }
         let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
-        if attrs.is_empty() {
+        // Object-level read gate (ADR-0031): the baseline `$policy.read` gates the
+        // WHOLE object, layered above the per-property ACLs below. The default
+        // policy is public-read, so this is transparent until an owner sets a
+        // restrictive `$policy`. A denial reads as `None` → 404 (and the object is
+        // omitted from `GET /v1` listing, which is built on `object_get`), matching
+        // the absent-indistinguishable convention — no existence oracle. Evaluated
+        // even when the object has no local data, so an inherited-only representation
+        // is gated too (an empty attrs map → default public-read → proceeds).
+        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        if !crate::store::object_policy_from_attrs(&attrs).allows_read(principal, owner) {
             return None;
         }
-        let readable: BTreeMap<String, String> = attrs
-            .into_iter()
-            // Reserved system fields (e.g. `$owner`) are never part of the
-            // representation (concepts §13 / ADR-0023).
-            .filter(|(name, _)| !is_reserved_property(name))
-            .filter(|(name, _)| match self.ctx.registry.resolve_property(object_path, name) {
+        // Per-property read filter. We resolve each name's declaration individually
+        // (rather than via the verb path's single-owner `prop_read`) because a
+        // concrete object's stored keys may be declared by DIFFERENT verbs, each
+        // with its own owner for the `owner` matcher; the atomic read decision
+        // (`PropAcl::allows_read`, `PropScope`) is the same primitive both paths use.
+        let mut readable: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in &attrs {
+            // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
+            // the representation (concepts §13 / ADR-0023 / ADR-0031).
+            if is_reserved_property(name) {
+                continue;
+            }
+            let permitted = match self.ctx.registry.resolve_property(object_path, name) {
                 // Read-permitted, and not a shared property (those aren't part of
                 // this concrete object's representation).
                 Some((p, owner, _def)) => {
                     p.scope != PropScope::Shared && p.acl.allows_read(principal, &owner)
                 }
                 None => true, // undeclared → instance-scoped, public read
-            })
-            .collect();
+            };
+            if permitted {
+                readable.insert(name.clone(), value.clone());
+            }
+        }
+        // Value inheritance (ADR-0031): a declared property with `inherit` set that
+        // this concrete object does NOT store locally takes the nearest ancestor's
+        // stored value, then the declared `default`. Gated by the property's own
+        // read ACL, so inheritance never reveals more than a direct read would. A
+        // property with a LOCAL value (even one hidden by its read ACL) does not
+        // inherit. Undeclared and non-`inherit` properties are untouched, so plain
+        // REST is unaffected.
+        for (p, decl_owner, _def) in self.ctx.registry.effective_properties(object_path) {
+            if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
+                continue;
+            }
+            if !p.acl.allows_read(principal, &decl_owner) {
+                continue;
+            }
+            if let Some(v) = inherited_value(self.ctx.store.as_ref(), object_path, &p.name, &p.default) {
+                readable.insert(p.name.clone(), v);
+            }
+        }
+        // 404 only when the object has neither local data nor any inherited value.
+        // An object that exists (has stored attrs) but exposes no readable member
+        // still returns an empty representation (as before); an object that exists
+        // *only* by inheriting an ancestor's value returns that value (ADR-0031).
+        if readable.is_empty() && attrs.is_empty() {
+            return None;
+        }
         Some(readable)
     }
 
@@ -96,13 +140,19 @@ impl WasmtimeExecutor {
             Err(e) => return Err(InvokeError::Trap(format!("object reload failed: {e}"))),
         };
         // Object-level ownership (review M-sec2): the first writer owns the object
-        // (`$owner`, a host-managed reserved field). An *undeclared* property may
-        // be written only by the owner — so undeclared object data is no longer
-        // world-writable once owned. (Under the anonymous-open default every
-        // principal is `anonymous`, so this is transparent; it bites under auth.)
-        // A *declared* property follows its own write ACL, which is authoritative.
+        // (`$owner`, a host-managed reserved field). An *undeclared* property is
+        // governed by the object-level write policy (`$policy.write`, ADR-0031),
+        // which defaults to owner-only — so undeclared object data is not
+        // world-writable once owned (transparent under the anonymous-open default;
+        // it bites under auth), and an owner MAY widen it (e.g. `write:[role:editor]`)
+        // or set it via `$policy`. A *declared* property follows its own write ACL,
+        // which is authoritative (ADR-0023) and independent of the object policy, so
+        // role/scope delegation still works regardless of object ownership.
         let caller = principal.label();
         let object_owner = fresh.get("$owner").cloned();
+        // Read from the reloaded `fresh`, so a `$policy` written earlier in THIS
+        // request only takes effect on subsequent requests (no intra-request quirk).
+        let object_policy = crate::store::object_policy_from_attrs(&fresh);
         for (name, _) in incoming.iter() {
             match self.ctx.registry.resolve_property(object_path, name) {
                 Some((p, owner, _def)) => {
@@ -127,15 +177,21 @@ impl WasmtimeExecutor {
                     }
                 }
                 None => {
-                    if is_reserved_property(name) {
+                    // `$policy` is the ONE reserved field a client may write — the
+                    // object owner sets the object-level policy (ADR-0031). Every
+                    // other `$`-name is a host-managed system field.
+                    if is_reserved_property(name) && name != "$policy" {
                         return Err(InvokeError::Forbidden(format!(
                             "'{name}' is a reserved system field"
                         )));
                     }
+                    // Undeclared properties (and `$policy` itself) are gated by the
+                    // object-level write policy. The first write to an UNOWNED object
+                    // is always allowed and stamps `$owner` below (first-writer-owns).
                     if let Some(o) = &object_owner {
-                        if o != caller {
+                        if !object_policy.allows_write(principal, o) {
                             return Err(InvokeError::Forbidden(format!(
-                                "object is owned by '{o}'; '{caller}' may not write '{name}'"
+                                "'{caller}' may not write property '{name}'"
                             )));
                         }
                     }
@@ -204,6 +260,23 @@ impl WasmtimeExecutor {
         }
         let lock = self.ctx.lock_for(object_path);
         let _held = lock.lock_safe();
+        // Existence + object-level delete gate (ADR-0031), under the lock so the
+        // decision can't race a concurrent write/delete (TOCTOU). `$owner` is
+        // present iff the object exists; the default `$policy.delete` is owner-only
+        // (today's behavior), and an owner MAY open it (e.g. `delete:[role:admin]`).
+        // A denial does not name the owner (SEC-4); not-found is distinct from
+        // forbidden so the HTTP layer can map 404 vs 403.
+        let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+        if attrs.is_empty() {
+            return Err(InvokeError::NotFound);
+        }
+        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        if !crate::store::object_policy_from_attrs(&attrs).allows_delete(principal, owner) {
+            return Err(InvokeError::Forbidden(format!(
+                "'{}' may not delete object '{object_path}'",
+                principal.label()
+            )));
+        }
         if cascade {
             let routes = self.ctx.registry.verbs_on_exact_path(object_path);
             // Fail-closed precheck: every bound verb must be the caller's to delete.
@@ -232,5 +305,57 @@ impl WasmtimeExecutor {
             .store
             .delete_attrs(object_path)
             .map_err(|e| InvokeError::Trap(e.to_string()))
+    }
+}
+
+/// The strict ancestor object paths of `object_path`, nearest first, excluding the
+/// object itself and the (non-writable) service root. `docs/123` → `["docs"]`;
+/// `a/b/c` → `["a/b", "a"]`; a single-segment path → `[]`. Backs value inheritance
+/// (ADR-0031), which reads the nearest ancestor that holds the property.
+pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
+    let mut segs: Vec<&str> = object_path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.pop(); // drop the object itself
+    let mut out = Vec::new();
+    while !segs.is_empty() {
+        out.push(segs.join("/"));
+        segs.pop();
+    }
+    out
+}
+
+/// The nearest ANCESTOR object's stored value for `name` (walking the path
+/// hierarchy, nearest first), or the declared `default` if no ancestor holds one
+/// (ADR-0031 value inheritance). The object itself is excluded — the caller has
+/// already determined it holds no local value. Shared with the verb snapshot path
+/// (`invoke_core`) so REST and verb reads inherit identically.
+pub(crate) fn inherited_value(
+    store: &dyn VerbStore,
+    object_path: &str,
+    name: &str,
+    default: &Option<String>,
+) -> Option<String> {
+    for ancestor in ancestor_paths(object_path) {
+        if let Ok(attrs) = store.get_attrs(&ancestor) {
+            if let Some(v) = attrs.get(name) {
+                return Some(v.clone());
+            }
+        }
+    }
+    default.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ancestor_paths;
+
+    #[test]
+    fn ancestor_paths_walks_strict_ancestors_nearest_first() {
+        assert_eq!(ancestor_paths("docs/123"), vec!["docs".to_string()]);
+        assert_eq!(ancestor_paths("a/b/c"), vec!["a/b".to_string(), "a".to_string()]);
+        // A single-segment object inherits only from the (non-writable) root → none.
+        assert!(ancestor_paths("docs").is_empty());
+        assert!(ancestor_paths("").is_empty());
+        // Leading/trailing/internal empty segments are ignored.
+        assert_eq!(ancestor_paths("/x/y/"), vec!["x".to_string()]);
     }
 }

@@ -62,6 +62,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:update/:create/:delete), both backends (ADR-0031)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -108,7 +109,15 @@ are independent planes, today's behavior), `auto-create` (deploying a verb on a 
 an empty caller-owned object), or `strict` (refuses with 409); in the coupled modes deploying a verb on
 an *existing* object requires owning it (so verb-owner ⊆ object-owner; anonymous-open is transparent),
 and `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state; advertised in discovery as
-`service.objectBinding`).
+`service.objectBinding`),
+`RESTACT_ACCESSOR_DISPATCH` (ADR-0031: whether a bare-object CRUD request dispatches to a defined
+representation **accessor verb** — `GET`→`:get`, `PUT`/`PATCH`→`:update`, `POST`→`:create`,
+`DELETE`→`:delete`; **on by default**, set `off`/`0`/`false` to always serve stored data. When on but no
+accessor resolves, CRUD serves stored data unchanged. Advertised as `service.accessorDispatch` + the
+`active-properties`/`bare-path-accessor-dispatch` features. Also ADR-0031: an owner-settable baseline
+object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
+owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
+inheritance up the object ancestry (feature `property-inheritance`)).
 
 ## Architecture (`host/src/`)
 

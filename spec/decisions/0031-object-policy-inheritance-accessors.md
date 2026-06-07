@@ -1,0 +1,161 @@
+# ADR-0031 — Object-level policy, property value inheritance, and accessor-verb dispatch
+
+- Status: accepted
+- Date: 2026-06-07
+
+## Context
+
+CRUD on the bare-object data plane ([ADR-0023](0023-object-data-capability.md)) had three gaps that
+made permissions inconsistent and kept REST access and verb-mediated access on slightly different
+rails:
+
+1. **No object-level read gate.** `PUT`/`DELETE /v1/<obj>` enforced ownership (`$owner`,
+   first-writer-owns) plus per-property write ACLs, but **`GET` had no object-level gate** — every
+   public-read property was world-readable and there was no way to make an *object* private. The only
+   system field was `$owner`; there was no object policy at all. The "full object-level policy" was
+   the named remaining increment in `DEFERRED.md`.
+2. **No value inheritance.** `registry.resolve_property` already inherits a property's *declaration*
+   (scope/`final`/ACL) down the path hierarchy ([ADR-0020](0020-declared-data-properties.md)), but
+   **values never inherited** — `GET /v1/docs/123` returned only `docs/123`'s own stored keys. The
+   `default` field on a property declaration was round-tripped on the wire and **never read back** —
+   dead metadata.
+3. **Accessor verbs were specified but unbuilt.** The draft (§Active Properties,
+   [ADR-0012](0012-active-properties-accessor-verbs.md)) and the `x-restact` schema already **reserve**
+   `get`/`list`/`create`/`update`/`set`/`delete` with a `role`/name/kind contract, and say bare-path
+   dispatch to a defined `:get` is "OPTIONAL, server-selected, default off." The host never dispatched
+   to them and never enforced the reserved-name/kind rules; `handle_v1` routed every bare object path
+   straight to stored data.
+
+The data plane (`data.rs`) and the `object` capability (`props.rs`) also each enforced
+scope/ACL/`final`, so "the same behavior whether you touch an object via REST or via a verb" was a
+goal, not a guarantee.
+
+## Decision
+
+Add three layered, optional, backward-compatible capabilities. The unifying idea: **the object is
+the entity, and a small number of *standard verbs* (accessors) are the canonical CRUD path** — but
+when no accessor is deployed, the same object-level policy and property semantics apply to the stored
+representation, so REST and verb access agree by construction.
+
+### 1. Object-level policy (`$policy`) — feature `object-policy`
+
+A reserved object attribute **`$policy`** holds a baseline authorization policy
+`{ read, write, delete }`, each a list of the canonical subject matchers
+([ADR-0007](0007-authorization-policy-with-moo-profile.md)): `public`/`owner`/`sub:`/`role:`/`scope:`/
+`claim:`. It is stored next to `$owner`, never appears in the representation, and is set by the object
+owner through the data plane — `$policy` is the **one** `$`-prefixed field a client may write (a
+documented exception to the reserved-field rule), gated by the object's current `write` policy (or the
+first-writer rule on an unowned object). A malformed policy (unrecognized matcher) is a `400`,
+fail-closed (`Subject::Never`).
+
+`ObjectPolicy::default()` reproduces **today's behavior exactly**: `read=[public]`, `write=[owner]`,
+`delete=[owner]`, with `owner` resolving against `$owner`. So the object-level gate is transparent
+until an owner sets a restrictive `$policy`. Enforcement:
+
+- **read** gates `GET` (and the `GET /v1` listing, which is built on `object_get`); a denial reads as
+  `404` (absent-indistinguishable — no existence oracle, consistent with per-property read denials).
+- **write** governs *undeclared* properties (and `$policy` itself); the default reproduces
+  first-writer-owns. **Declared** properties keep their own authoritative write ACL (ADR-0023), so
+  role/scope delegation works independent of object ownership.
+- **delete** gates `DELETE`, enforced inside `object_delete` under the object lock (atomic with the
+  delete; the coupled-mode verb cascade, ADR-0030, is unchanged).
+
+The read gate is a **hard outer gate** (object must allow *and* the per-property ACL must allow), so
+making an object private hides every property; the write gate is the **baseline for undeclared
+state**, which a declared property's ACL overrides — reads default-expose (so you need a gate to
+hide), writes default-restrict (so declaration is how you open up).
+
+### 2. Property value inheritance (`inherit`) — feature `property-inheritance`
+
+A new per-property boolean **`inherit`** (default false). When set, reading a concrete object that
+lacks the property locally falls back to the **nearest ancestor's stored value** (walking the path
+hierarchy `docs/123 → docs`), then to the declared **`default`** — promoting the formerly-dead
+`default` field to the base case. When false (the default) nothing inherits, so plain REST is
+unaffected; undeclared properties never inherit. `inherit` is meaningful only for `instance` scope
+(a `shared` property already has one value) and is rejected on a `shared` declaration.
+
+Inheritance is applied identically on both read paths because both go through one store-aware helper
+(`data::inherited_value`): the REST data plane fills inherited values in `object_get` (no guest lock
+held), and the verb path **seeds them into the snapshot** in `invoke_core` — during the brief
+snapshot phase, before the guest runs — so `object.get`/`get-at` return the same values without making
+the pure `prop_read` decision logic store-aware. This preserves ADR-0023's deadlock-safety rule (no
+store lock across a guest run or nested compose).
+
+### 3. Accessor-verb dispatch — features `active-properties` + `bare-path-accessor-dispatch`
+
+A bare-object CRUD request dispatches to a defined accessor verb, **on by default**
+(`RESTACT_ACCESSOR_DISPATCH=off` disables it as a kill-switch; advertised as `service.accessorDispatch`):
+
+| Method | Accessor | Kind |
+|---|---|---|
+| `GET` | `get` | function |
+| `PUT` / `PATCH` | `update` | action |
+| `POST` | `create` | action |
+| `DELETE` | `delete` | action |
+
+(`set` = single-property write and `list` = collection enumeration are reserved but not yet
+dispatched.) If the accessor resolves (ancestry walk, like any verb), the request is invoked through
+the **ordinary verb path** (`invoke_op`/`invoke_action`) — inheriting its `execute` policy,
+capabilities, composition, shared budget, cycle/depth bounds, idempotency, and async — and its result
+becomes the response. If no accessor resolves, the request falls through to the stored-data engine
+unchanged. So "on by default" is safe: dispatch only activates once an accessor is *deployed*, and the
+reserved names were never usable as application verbs.
+
+This is where the **layering** closes: object-level authorization is the baseline `$policy` with no
+code, **or** the accessor verb's own `execute` policy with code — when a CRUD request dispatches to an
+accessor, that verb's policy governs (it is the verb being invoked), overriding the baseline gate.
+
+The host now **enforces** the reserved-name/kind contract the schema already specified: deploying
+`get`/`list` requires a function, `create`/`update`/`set`/`delete` an action, else `400`
+(`DeployError::InvalidAccessor`). This is what makes on-by-default dispatch safe — a `get` verb is
+guaranteed to be the GET-safe function the dispatcher invokes.
+
+## Rationale
+
+- **One engine, two front doors.** The atomic decision primitives (`PropAcl`/`PropScope`/`final`/
+  `ObjectPolicy`/`inherited_value`) are shared, so REST and verb access enforce the same semantics.
+  The data plane resolves each stored key's declaration individually (a concrete object's keys may be
+  declared by *different* verbs with different owners), which `prop_read`'s single-owner aggregate
+  can't express — but both compose the same primitives, so behavior matches.
+- **Safe by default, powerful by declaration.** `$policy`/`inherit`/accessors all default to exactly
+  today's behavior; opting in is an explicit, discoverable act (a policy doc, an `inherit` flag, a
+  deployed accessor). The conformance core and existing deployments are unchanged.
+- **No new core machinery for accessors.** Routing dispatch through the existing invoke path means
+  composition, budget, attenuation, idempotency, and async are inherited for free — the central
+  elegance over a bespoke handler.
+
+## Consequences
+
+- `policy.rs` gains `ObjectPolicy` + `PropertyDef.inherit`; `store.rs` gains
+  `PropertyDefRecord.inherit`, `ObjectPolicyRecord`, and `object_policy_from_attrs`; `registry.rs`
+  gains `effective_properties`; `data.rs`/`data_plane.rs` gain the three gates, the `$policy`
+  carve-out, and the inheritance read; `wasm_exec.rs` seeds inherited values in the snapshot and
+  honors `inherit` in `get-at`; `deploy.rs` validates accessor name/kind; `main.rs` dispatches +
+  `RESTACT_ACCESSOR_DISPATCH`; `discovery.rs` advertises the features + `accessorDispatch`.
+- **Process-isolation parity is automatic, no wire change.** `$policy` rides in the same per-object
+  attrs map as `$owner`, read parent-side by `object_get`/`put`/`delete` (which `ProcessExecutor`
+  delegates to `inner`); an accessor verb runs in the worker like any verb, reaching storage via its
+  granted `object` capability. `WireRequest`/`WireResponse` are untouched.
+- **Frozen WIT untouched.** This is host policy/resolution/dispatch + a new `dataProperty` field and
+  feature tokens — no guest-facing capability change. `wit/` is byte-unchanged.
+- **`x-restact` schema** adds `dataProperty.inherit`, the `object-policy`/`property-inheritance`
+  feature tokens (the `active-properties`/`bare-path-accessor-dispatch` tokens and the accessor
+  `role`/name/kind validation were already present), and `serviceConfig.accessorDispatch`.
+
+## Still deferred
+
+`set` (single-property) and `list` (collection-enumeration) accessor dispatch; ownership
+transfer/grant and a richer canonical *object* policy beyond `{read,write,delete}`; reading `$policy`
+back through the representation (it is currently write-only by the owner); cross-verb-ancestor-declared
+inheritance in the verb path (the verb path keys inheritance off the resolved verb's own
+declarations, matching the existing `ObjData.props` model). Tracked in `DEFERRED.md`.
+
+## Verification
+
+`spike-smoke.sh` and a new `accessor-test.sh` exercise the object read gate (`$policy.read` → `404`),
+`$policy` write authority + malformed-policy `400`, delete via `$policy.delete`, value inheritance
+(ancestor value, local override, `default` base case, non-`inherit` untouched), accessor dispatch
+(`:get` serves a computed body, `:create` makes `POST` work, fall-through serves stored data), and the
+deploy-time accessor name/kind `400` — green on **both** executor backends (in-process +
+`RESTACT_ISOLATION=process`). Unit tests cover `ObjectPolicy` (default-equals-today), the `inherit`
+round-trip, `$policy` parse/fail-closed, `effective_properties`, and `ancestor_paths`.

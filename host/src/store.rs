@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+use crate::policy::{ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject};
 use crate::sync::LockExt;
 
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
@@ -108,6 +108,10 @@ pub struct PropertyDefRecord {
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Value inheritance (ADR-0031). Absent in older manifests → false, so
+    /// behavior is unchanged unless the declaration opts in.
+    #[serde(default)]
+    pub inherit: bool,
     #[serde(default)]
     pub acl: AclRecord,
 }
@@ -132,6 +136,7 @@ impl PropertyDefRecord {
             final_: self.final_,
             ty: self.ty.clone(),
             default: self.default.clone(),
+            inherit: self.inherit,
             acl,
         }
     }
@@ -143,11 +148,62 @@ impl PropertyDefRecord {
             final_: d.final_,
             ty: d.ty.clone(),
             default: d.default.clone(),
+            inherit: d.inherit,
             acl: AclRecord {
                 read: d.acl.read.iter().map(|s| s.as_token()).collect(),
                 write: d.acl.write.iter().map(|s| s.as_token()).collect(),
             },
         }
+    }
+}
+
+/// Persisted form of an object-level policy (ADR-0031), stored as the JSON value
+/// of the reserved `$policy` attribute. Subjects are wire tokens (`public`,
+/// `owner`, `role:x`, …). An empty list for a field means "use the default for
+/// that action" — so a partial `$policy` (e.g. only `read`) leaves write/delete
+/// at today's behavior rather than denying everyone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ObjectPolicyRecord {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+impl ObjectPolicyRecord {
+    /// Resolve into the in-memory [`ObjectPolicy`]; an omitted (empty) field falls
+    /// back to that action's default (`ObjectPolicy::default`), so a caller can set
+    /// just the dimension they care about.
+    pub fn to_policy(&self) -> ObjectPolicy {
+        let parse = |v: &[String]| -> Vec<Subject> { v.iter().map(|s| Subject::parse(s)).collect() };
+        let d = ObjectPolicy::default();
+        ObjectPolicy {
+            read: if self.read.is_empty() { d.read } else { parse(&self.read) },
+            write: if self.write.is_empty() { d.write } else { parse(&self.write) },
+            delete: if self.delete.is_empty() { d.delete } else { parse(&self.delete) },
+        }
+    }
+
+    /// True if every supplied token parses to a recognized matcher (no
+    /// `Subject::Never`). The management/data-plane path uses this to reject a
+    /// malformed `$policy` with `400` rather than silently denying everyone.
+    pub fn all_tokens_valid(&self) -> bool {
+        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
+    }
+}
+
+/// The object's effective policy from its attribute map: parse the reserved
+/// `$policy` attribute, or [`ObjectPolicy::default`] when absent/unparseable
+/// (fail-safe to today's behavior). Defined here so both the data plane and the
+/// executor read `$policy` identically.
+pub fn object_policy_from_attrs(attrs: &BTreeMap<String, String>) -> ObjectPolicy {
+    match attrs.get("$policy") {
+        Some(raw) => serde_json::from_str::<ObjectPolicyRecord>(raw)
+            .map(|r| r.to_policy())
+            .unwrap_or_default(),
+        None => ObjectPolicy::default(),
     }
 }
 
@@ -712,6 +768,7 @@ mod tests {
             final_: true,
             ty: Some("string".to_string()),
             default: Some("d".to_string()),
+            inherit: true,
             acl: AclRecord {
                 read: vec!["public".to_string()],
                 write: vec!["owner".to_string(), "role:admin".to_string()],
@@ -720,22 +777,70 @@ mod tests {
         let def = r.to_def();
         assert_eq!(def.name, "tag");
         assert!(def.final_);
+        assert!(def.inherit);
         let back = PropertyDefRecord::from_def(&def);
         assert_eq!(back.scope, "shared");
+        assert!(back.inherit);
         assert_eq!(back.acl.write, vec!["owner".to_string(), "role:admin".to_string()]);
 
-        // An omitted ACL falls back to the world-read / owner-write defaults.
+        // An omitted ACL falls back to the world-read / owner-write defaults;
+        // `inherit` defaults to false (no value inheritance unless opted in).
         let bare = PropertyDefRecord {
             name: "n".to_string(),
             scope: "instance".to_string(),
             final_: false,
             ty: None,
             default: None,
+            inherit: false,
             acl: AclRecord::default(),
         };
         let bdef = bare.to_def();
+        assert!(!bdef.inherit);
         let bdefaults = PropAcl::default_acl();
         assert_eq!(bdef.acl.read.len(), bdefaults.read.len());
         assert_eq!(bdef.acl.write.len(), bdefaults.write.len());
+    }
+
+    #[test]
+    fn inherit_defaults_false_in_older_manifests() {
+        // A serialized record without `inherit` (older manifest) deserializes to
+        // false — backward compatible.
+        let r: PropertyDefRecord =
+            serde_json::from_str(r#"{"name":"x","scope":"instance"}"#).unwrap();
+        assert!(!r.inherit);
+    }
+
+    #[test]
+    fn object_policy_record_parses_and_fails_closed() {
+        // A full, valid policy resolves to its matchers.
+        let rec: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["owner"],"write":["role:editor"],"delete":["public"]}"#)
+                .unwrap();
+        assert!(rec.all_tokens_valid());
+        let pol = rec.to_policy();
+        assert_eq!(pol.read, vec![Subject::Owner]);
+        assert_eq!(pol.delete, vec![Subject::Public]);
+
+        // A partial policy leaves omitted dimensions at the default.
+        let partial: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["owner"]}"#).unwrap();
+        let pp = partial.to_policy();
+        assert_eq!(pp.read, vec![Subject::Owner]);
+        assert_eq!(pp.write, ObjectPolicy::default().write); // unchanged
+        assert_eq!(pp.delete, ObjectPolicy::default().delete);
+
+        // A malformed token is detected (fail-closed → caller returns 400).
+        let bad: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["group:admins"]}"#).unwrap();
+        assert!(!bad.all_tokens_valid());
+
+        // object_policy_from_attrs: absent/empty → default; present → parsed.
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+        attrs.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Owner]);
+        // Unparseable $policy fails safe to the default (never deny-all).
+        attrs.insert("$policy".to_string(), "{not json".to_string());
+        assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
     }
 }

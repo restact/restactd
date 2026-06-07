@@ -469,6 +469,61 @@ check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-b
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
 
+say "Object policy + inheritance + accessor dispatch (ADR-0031)"
+# --- Object-level read gate via $policy (the one client-writable $-field) ------
+check_code "PUT priv/1 data -> 204"             204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
+check_body "GET priv/1 public-read shows x"     '"x"' -X GET "$B/v1/priv/1"
+check_code 'set $policy read=nobody -> 204'     204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/priv/1"
+check_code "GET priv/1 read-denied -> 404"      404 -X GET "$B/v1/priv/1"
+# $policy is never part of the representation (reopen read, confirm it's hidden).
+check_code 'reopen $policy read=public -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/priv/1"
+PRIV="$(curl -gs "$B/v1/priv/1")"
+case "$PRIV" in *'$policy'*|*'$owner'*) bad "repr leaks a system field: $PRIV" ;; *'"x"'*) ok "repr excludes \$policy/\$owner (got: $PRIV)" ;; *) bad "GET priv/1 unexpected: $PRIV" ;; esac
+check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["group:x"]}}' "$B/v1/priv/1"
+# --- Object-level write + delete gates ----------------------------------------
+check_code "PUT wg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
+check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"
+check_code "undeclared write now denied -> 403" 403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/v1/wg/1"
+check_code "PUT dg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
+check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
+check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
+# --- Property value inheritance (declared on the collection; instances inherit) -
+check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
+check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]' "$B/v1/cfg:init/props"
+check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
+check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/v1/cfg:init"
+check_body "child cfg/1 inherits theme=blue"    'blue' -X GET "$B/v1/cfg/1"
+check_body "child cfg/1 inherits lang default"  'en'   -X GET "$B/v1/cfg/1"
+CFG1="$(curl -gs "$B/v1/cfg/1")"
+case "$CFG1" in *'plain'*) bad "non-inherit 'plain' leaked to child: $CFG1" ;; *) ok "non-inherit property does not inherit (got: $CFG1)" ;; esac
+check_code "PUT cfg/2 local theme=red -> 204"   204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
+check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
+check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
+check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action"
+check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
+# --- Accessor dispatch (on by default): GET->get, POST->create ----------------
+check_code "GET acc/1 (no accessor, no data) -> 404" 404 -X GET "$B/v1/acc/1"
+check_code "POST acc/1 (no create accessor) -> 405"  405 -X POST -d 'x' "$B/v1/acc/1"
+check_code "deploy acc/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function"
+check_body "GET acc/1 dispatches to :get"       '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
+check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
+check_body "POST acc/1 dispatches to :create"   'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
+check_header "OPTIONS acc/1 Allow includes POST" "POST" -X OPTIONS "$B/v1/acc/1"
+# Accessor's execute policy OVERRIDES the baseline $policy read gate (layering).
+check_code "PUT ovr/1 data -> 204"              204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
+check_code 'ovr/1 $policy read=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
+check_code "GET ovr/1 stored read gated -> 404" 404 -X GET "$B/v1/ovr/1"
+check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function"
+check_body "GET ovr/1 accessor overrides gate"  '2' -X GET "$B/v1/ovr/1?input=a%20b"
+# --- Deploy-time accessor name/kind validation --------------------------------
+check_code "deploy x:get as action -> 400"      400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
+check_code "deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
+# --- Discovery advertises the new features ------------------------------------
+check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
+check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
+check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
+check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
+
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/v1/modules?verb=who:me&kind=action"

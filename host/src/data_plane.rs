@@ -70,8 +70,37 @@ pub(crate) fn data_plane_op(
             };
             let mut incoming = std::collections::BTreeMap::new();
             for (k, v) in obj {
-                // `$`-prefixed names are reserved system fields (e.g. `$owner`),
-                // host-managed and not client-writable (ADR-0023 / concepts §13).
+                // `$policy` is the one reserved field a client may write: the object
+                // owner setting the object-level authorization policy (ADR-0031).
+                // Validate it here (well-formed doc, recognized matcher tokens) so a
+                // typo is a 400, then store it canonicalized as a JSON string. The
+                // authority to set it is enforced as the object's write policy in
+                // `object_put`.
+                if k == "$policy" {
+                    let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "invalid-input",
+                                format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
+                                object_path,
+                            )
+                        }
+                    };
+                    if !rec.all_tokens_valid() {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)".into(),
+                            object_path,
+                        );
+                    }
+                    incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
+                    continue;
+                }
+                // Every other `$`-prefixed name is a reserved system field (e.g.
+                // `$owner`), host-managed and not client-writable (ADR-0023 / §13).
                 if k.starts_with('$') {
                     return problem(
                         StatusCode::BAD_REQUEST,
@@ -111,35 +140,14 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::DELETE => {
-            // `object_owner` is `Some` iff the object exists (every object carries
-            // `$owner`), so one small read answers BOTH existence (404) and the
-            // owner-only delete check (mirroring `object_put`'s first-writer-owns
-            // rule) — no O(N) index scan (PERF-2). The 403 does not name the owner
-            // (SEC-4). Anonymous-open is transparent; ownership bites under auth.
-            let caller = principal.label();
-            match state.exec.object_owner(object_path) {
-                None => {
-                    return problem(
-                        StatusCode::NOT_FOUND,
-                        "not-found",
-                        format!("no object data at /v1/{object_path}"),
-                        object_path,
-                    )
-                }
-                Some(owner) if owner.as_str() != caller => {
-                    return problem(
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        format!("'{caller}' may not delete object '{object_path}'"),
-                        object_path,
-                    )
-                }
-                Some(_) => {}
-            }
-            // A coupled object-binding mode (ADR-0030) treats the object as the
-            // entity that owns its verbs: cascade to the verbs bound exactly here
-            // plus their shared state — fail-closed if any is foreign-owned (the
-            // executor re-checks under the object lock). `implicit` deletes only data.
+            // Existence (404) and the object-level delete gate (403, default
+            // owner-only via `$policy.delete`; ADR-0031) are enforced inside
+            // `object_delete` under the object lock — atomic with the delete, so the
+            // decision can't race a concurrent write (TOCTOU). The 403 does not name
+            // the owner (SEC-4). Anonymous-open is transparent; ownership bites under
+            // auth. A coupled object-binding mode (ADR-0030) additionally cascades to
+            // the verbs bound exactly here plus their shared state, fail-closed if any
+            // is foreign-owned; `implicit` deletes only data.
             let cascade = state.object_binding.is_coupled();
             match state.exec.object_delete(object_path, principal, cascade) {
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
@@ -155,10 +163,29 @@ pub(crate) fn data_plane_op(
     }
 }
 
-/// `OPTIONS` for a bare object path: advertise the data-plane methods.
-pub(crate) fn options_data_plane() -> Response {
+/// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
+/// accessor-only methods that a deployed accessor makes valid (ADR-0031). `GET`,
+/// `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor); `POST`
+/// and `PATCH` are advertised only when a `create` / `update` accessor resolves,
+/// since without one they `405`.
+pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
+    let resolves = |verb: &str| {
+        state.accessor_dispatch
+            && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
+    };
+    let mut methods: Vec<&str> = vec!["GET"];
+    if resolves("create") {
+        methods.push("POST");
+    }
+    methods.push("PUT");
+    if resolves("update") {
+        methods.push("PATCH");
+    }
+    methods.push("DELETE");
+    methods.push("OPTIONS");
     let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut()
-        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, PUT, DELETE, OPTIONS"));
+    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
+        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+    }
     resp
 }

@@ -108,6 +108,7 @@ mod tests {
             final_,
             ty: None,
             default: None,
+            inherit: false,
             acl: PropAcl { read: vec![read], write: vec![write] },
         }
     }

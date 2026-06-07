@@ -7,6 +7,25 @@
 
 use super::*;
 
+/// Reject a reserved representation-accessor name deployed with the wrong kind
+/// (ADR-0031): `get`/`list` must be functions, `create`/`update`/`set`/`delete`
+/// actions. A non-accessor (application) verb name is unconstrained. This is what
+/// makes on-by-default accessor dispatch safe — a `get` verb is guaranteed to be
+/// the GET-safe function the dispatcher invokes.
+fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<(), DeployError> {
+    let (_object_path, verb) = split_route(route);
+    if let Some(required) = accessor_required_kind(verb) {
+        if kind != required {
+            return Err(DeployError::InvalidAccessor(format!(
+                "accessor '{verb}' must be a {} (got {})",
+                required.as_str(),
+                kind.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -27,6 +46,7 @@ impl WasmtimeExecutor {
             grant_data,
             produces,
         } = opts;
+        validate_accessor_kind(route, kind)?;
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -159,6 +179,7 @@ impl WasmtimeExecutor {
             grant_data,
             produces,
         } = opts;
+        validate_accessor_kind(route, kind)?;
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)
