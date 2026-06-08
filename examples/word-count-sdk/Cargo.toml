@@ -1,0 +1,20 @@
+[package]
+name = "word-count-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+# A pure FUNCTION authored with `restact-sdk` instead of the raw `bindings`
+# module — the SDK counterpart to `examples/word-count`. No features → the
+# minimal `plugin` world (host/log only); composes nothing. Build with plain
+# `cargo build --target wasm32-wasip2` (the wasip2 target componentizes it; no
+# cargo-component needed because the SDK carries the wit-bindgen export).
+[dependencies]
+restact-sdk = { path = "../../sdk/rust" }
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]

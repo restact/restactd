@@ -17,6 +17,7 @@ DATA_VOL   ?= restact-data
 CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
+SDK_MANIFEST := sdk/rust/Cargo.toml
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -90,13 +91,22 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny check
 	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
 	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
+
+.PHONY: check-sdk-wit
+check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
+	@for p in wit/*.wit; do \
+	  f="$$(basename "$$p")"; \
+	  diff -u "$$p" "sdk/rust/wit/$$f" || { echo "ERROR: sdk/rust/wit/$$f drifted from (or is missing vs) wit/$$f — re-copy it"; exit 1; }; \
+	done
+	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
 .PHONY: ci
-ci: clippy test test-runners openapi-validate js-test deny ## Run the full CI gate set (lint-test + supply-chain) locally
+ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny ## Run the full CI gate set (lint-test + supply-chain) locally
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

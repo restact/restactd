@@ -52,6 +52,14 @@ reference:
 - [`examples/summarize`](../examples/summarize) — a side-effecting **action** on `plugin-compose`
   that **composes** `word-count` (`POST /…:summarize`).
 
+> **Prefer the SDK for new verbs.** The [`restact-sdk`](../sdk/rust) crate (ADR-0036) wraps all of the
+> below: a verb becomes a `cdylib` depending on `restact-sdk`, a `Verb` impl, and one `export_verb!`
+> line — no hand-managed `bindings` module, and it builds with plain `cargo build --target
+> wasm32-wasip2` (no `cargo-component`). The world is chosen by Cargo feature (`compose`/`object`), so
+> the capability manifest stays exact. See [`sdk/README.md`](../sdk/README.md) and
+> [`examples/word-count-sdk`](../examples/word-count-sdk) / [`examples/summarize-sdk`](../examples/summarize-sdk).
+> The sections below show the underlying raw `bindings` path, which the SDK is a thin wrapper over.
+
 ### 1. Crate setup
 
 A verb crate is a `cdylib` that picks its world in `Cargo.toml`:

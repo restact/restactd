@@ -45,6 +45,10 @@ const SUM: &str = "examples/summarize/target/wasm32-wasip1/release/summarize.was
 const OBJ: &str = "examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const IDENT: &str = "examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm";
 const LIFECYCLE: &str = "examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm";
+// `restact-sdk` (ADR-0036) examples build with plain `cargo build --target
+// wasm32-wasip2`, so their artifacts live under wasm32-wasip2/, not wasip1/.
+const SDK_WC: &str = "examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm";
+const SDK_SUM: &str = "examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm";
 const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -1251,6 +1255,62 @@ async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
     // None of the above wrote anything to `data`.
     let (_, d) = get(&st, "/v1/data").await;
     assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
+}
+
+// =========================================================================
+// restact-sdk authored verbs (ADR-0036)
+// =========================================================================
+
+#[tokio::test]
+async fn restact_sdk_function_deploys_and_invokes() {
+    // ADR-0036: a verb authored with `restact-sdk` (a `Verb` impl + `export_verb!`,
+    // built with plain `cargo build --target wasm32-wasip2`) is an ordinary
+    // `plugin`-world component — it deploys + invokes exactly like a hand-written
+    // one. Verifies the SDK's pub_export_macro wiring produces a valid `invoke`.
+    let wc = require!(read_artifact(SDK_WC), "word_count_sdk.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
+    let (s, body) = get(&st, "/v1/wcsdk:count?input=alpha%20beta%20gamma%20delta").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "4", "word-count-sdk should count 4 words: {body}");
+    // The SDK's default (no-feature) build targets the minimal `plugin` world.
+    let (_, meta) = get(&st, "/v1/wcsdk:count/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin");
+
+    // Error path: the SDK verb returns `Error::invalid_input` on non-UTF-8 input
+    // (exercises `ErrorExt` + the host's guest-code→status mapping → 422).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/wcsdk:count")
+        .body(Body::from(vec![0xff, 0xfe]))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("invalid-input"),
+        "problem+json carries the code: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn restact_sdk_compose_action_composes_callee() {
+    // ADR-0036: the `compose` feature selects the `plugin-compose` world and
+    // exposes `restact_sdk::compose`. A composing SDK action invokes a declared
+    // callee under the shared budget, exactly like the hand-written `summarize`.
+    let wc = require!(read_artifact(SDK_WC), "word_count_sdk.wasm");
+    let sum = require!(read_artifact(SDK_SUM), "summarize_sdk.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
+    deploy_demo(&st, "verb=ssdk:run&kind=action&calls=wcsdk:count", &sum).await;
+    let (s, body) = post(&st, "/v1/ssdk:run", b"alpha beta gamma").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "words=3", "summarize-sdk should compose the count: {body}");
+    // The compose-feature build targets plugin-compose (advertises the compose cap).
+    let (_, meta) = get(&st, "/v1/ssdk:run/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin-compose");
 }
 
 // =========================================================================

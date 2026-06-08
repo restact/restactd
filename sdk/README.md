@@ -48,13 +48,69 @@ bindings::export!(Component with_types_in bindings);
 Build: `cargo component build --release`, then upload via the management plane
 (`PUT /v1/<obj>:<verb>/code`, `Content-Type: application/wasm`).
 
+## The `restact-sdk` crate ([`rust/`](rust), ADR-0036)
+
+The reusable wrapper. A verb crate depends on `restact-sdk` (not `wit-bindgen`/`cargo-component`),
+implements a `Verb` trait, and calls one macro — no hand-managed `bindings` module:
+
+```toml
+[dependencies]
+restact-sdk = { path = "…/sdk/rust" }       # add features = ["compose"] to compose other verbs
+[lib]
+crate-type = ["cdylib"]
+```
+
+```rust
+use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
+
+struct WordCount;
+impl Verb for WordCount {
+    fn invoke(input: Payload) -> Result<Payload, Error> {
+        let text = String::from_utf8(input).map_err(|_| Error::invalid_input("not UTF-8"))?;
+        log(LogLevel::Debug, "counting");
+        Ok(text.split_whitespace().count().to_string().into_bytes())
+    }
+}
+export_verb!(WordCount);
+```
+
+Build with **plain cargo** (the SDK carries the wit-bindgen export; the wasip2 target componentizes
+it — no `cargo-component`):
+
+```sh
+cargo build --release --target wasm32-wasip2
+# -> target/wasm32-wasip2/release/<crate>.wasm ; upload via PUT /v1/<obj>:<verb>/code
+```
+
+**World selection is by Cargo feature**, so a verb imports exactly the capabilities it declares
+(deny-by-default, ADR-0009):
+
+| features | world | reachable host capabilities |
+|---|---|---|
+| *(none)* | `plugin` | `log` |
+| `compose` | `plugin-compose` | `log`, `compose` (`restact_sdk::compose`) |
+| `object` | `plugin-object` | `log`, `object`, `identity` (raw, via `restact_sdk::bindings`) |
+| `compose,object` | `plugin-object-compose` | all of the above |
+
+World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).
+Cargo features unify across a build, so a transitive dependency that enabled `compose` would widen
+the world — this is reported accurately and still grant-gated by the host (which derives capabilities
+from the binary's real imports, not any guest claim), so it is never a silent escalation, but keep
+verb crates lean to keep the manifest minimal.
+
+The crate is **self-contained**: it vendors the frozen WIT under `sdk/rust/wit/` (kept in sync with
+the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. It is not
+yet published to crates.io (the examples use a `path` dependency); that is a noted follow-up.
+
+Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
+[`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature).
+
 ## Status
 
-- **Tier 1 (Rust):** the authoring pattern above is verified end-to-end by the examples and the
-  conformance smoke suite. A reusable **`restact-sdk` wrapper crate** (a `Verb` trait + `log`/
-  `compose` helpers + an `export_verb!` macro, so verb crates avoid the raw `bindings` module) is
-  planned; it needs the `wit-bindgen` reusable cross-crate export setup (`pub_export_macro`), which
-  is a focused follow-up.
+- **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper
+  (ADR-0036) are verified end-to-end by the examples and the host integration tests. Ergonomic
+  wrappers for the `object`/`identity` capabilities (reachable raw via `restact_sdk::bindings` under
+  the `object` feature) and a published-crate release are noted follow-ups.
 - **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as
   `text/javascript` and the reference host *interprets* it through a shared embedded-QuickJS runner
   component — no toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm

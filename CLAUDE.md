@@ -26,6 +26,13 @@ one.
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is just `host` + `conformance`).
+- **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
+  `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
+  one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
+  verbs build with **plain `cargo build --target wasm32-wasip2`** (the SDK carries the wit-bindgen
+  export — no cargo-component); their artifacts land under `wasm32-wasip2/release/`, not the cargo-
+  component examples' `wasm32-wasip1/`. The wit-bindgen 0.44 `pub_export_macro` snag is dodged by
+  wrapping `generate!` in a `bindings` module.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
   component (`examples/js-runner/`) is built once by the maintainer with `scripts/build-js-runner.sh`
   (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
@@ -66,7 +73,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:update/:create/:delete), both backends (ADR-0031)
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035)
-./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
+./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML

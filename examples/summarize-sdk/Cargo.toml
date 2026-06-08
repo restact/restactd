@@ -1,0 +1,19 @@
+[package]
+name = "summarize-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+# A side-effecting ACTION that COMPOSES another verb, authored with `restact-sdk`.
+# The `compose` feature selects the `plugin-compose` world (adds the gated
+# `compose` import); the SDK exposes it as `restact_sdk::compose`. Build with
+# `cargo build --target wasm32-wasip2`.
+[dependencies]
+restact-sdk = { path = "../../sdk/rust", features = ["compose"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]
