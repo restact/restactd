@@ -607,16 +607,21 @@ A `get` or `list` accessor is a function (no observable side effects), so it is 
 per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions). A
 server MUST reject an accessor deployed with a kind inconsistent with this (a non-function `get`/`list`
 or a non-action `create`/`update`/`set`/`delete`). When a server dispatches a bare-object data-method
-request to an accessor, it maps the HTTP method to the accessor as follows:
+request to an accessor, it maps the HTTP method to the accessor as follows, trying each candidate in
+order and dispatching to the first one defined:
 
-| Method | Accessor |
+| Method | Accessor (preference order) |
 |--------|----------|
-| `GET`  | `get` (function) |
-| `PUT`, `PATCH` | `update` (action) |
+| `GET`  | `get` (own representation), else `list` (collection enumeration) — both functions |
+| `PUT`  | `update` (full replace, action) |
+| `PATCH` | `set` (partial/property write), else `update` — both actions |
 | `POST` | `create` (action) |
 | `DELETE` | `delete` (action) |
 
-The accessor's result and errors propagate to the outer response. Because the dispatched verb is
+A server that dispatches the `set` (`PATCH`) and `list` (`GET`-collection) accessors in addition to
+`get`/`update`/`create`/`delete` advertises the `set-list-accessors` feature; the `get`→`list` and
+`set`→`update` fall-throughs make the extension backward-compatible (an object defining only the latter
+four behaves unchanged). The accessor's result and errors propagate to the outer response. Because the dispatched verb is
 invoked through the ordinary invocation path, its own `execute` policy governs the request — so an
 accessor's policy is the object-level authorization for that operation, layered above the baseline
 object policy ({{representations}}) that applies when no accessor is defined. Accessor verbs resolve

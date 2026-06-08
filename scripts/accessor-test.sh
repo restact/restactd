@@ -131,6 +131,17 @@ suite() {
   code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
   body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
   hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/v1/acc/1"
+  # :list (collection enumeration) on GET, :set (partial/property write) on PATCH,
+  # and PATCH's back-compat fall-through to :update (ADR-0037).
+  code "[$m] deploy lst/{id}:list (function)"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=lst/{id}:list&kind=function"
+  body "[$m] GET lst/1 dispatches to :list"     '3' -X GET "$B/v1/lst/1?input=a%20b%20c"
+  code "[$m] deploy st/{id}:set (action)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=st/{id}:set&kind=action"
+  body "[$m] PATCH st/1 dispatches to :set"     'ok' -X PATCH --data-binary 'set k v' "$B/v1/st/1"
+  hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/v1/st/1"
+  code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=up/{id}:update&kind=action"
+  body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/v1/up/1"
+  code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:list&kind=action"
+  code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:set&kind=function"
   code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
   code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
   # The accessor's execute policy OVERRIDES the baseline object read gate.
@@ -144,6 +155,7 @@ suite() {
   body "[$m] object-policy"        '"object-policy"' -X GET "$B/.well-known/restact"
   body "[$m] property-inheritance" '"property-inheritance"' -X GET "$B/.well-known/restact"
   body "[$m] bare-path-accessor"   '"bare-path-accessor-dispatch"' -X GET "$B/.well-known/restact"
+  body "[$m] set-list-accessors"   '"set-list-accessors"' -X GET "$B/.well-known/restact"
   body "[$m] accessorDispatch flag" '"accessorDispatch":true' -X GET "$B/.well-known/restact"
 }
 
@@ -166,6 +178,7 @@ code "[off] PUT nodisp/1 data -> 204"          204 -X PUT -H "$JA" -d '{"z":"9"}
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/v1/nodisp/1"
 body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
 nbody "[off] no bare-path-accessor feature"    'bare-path-accessor-dispatch' -X GET "$B/.well-known/restact"
+nbody "[off] no set-list-accessors feature"    'set-list-accessors' -X GET "$B/.well-known/restact"
 
 printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

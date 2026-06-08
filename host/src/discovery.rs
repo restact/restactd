@@ -54,6 +54,10 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     if state.accessor_dispatch {
         features.push("active-properties");
         features.push("bare-path-accessor-dispatch");
+        // The `:set` (PATCH, partial/property write) + `:list` (GET, collection
+        // enumeration) accessors complete the dispatch set (ADR-0037); advertised
+        // with the same on-by-default kill-switch as the base accessors.
+        features.push("set-list-accessors");
     }
     // Lifecycle hooks (ADR-0035): a data-plane mutation fires the object's
     // `onCreate`/`onChange`/`onDelete` hook verb. Advertised only when enabled

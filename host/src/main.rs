@@ -744,9 +744,18 @@ async fn handle_v1(
             // policy governs (the object-level override). Dispatch fires only when an
             // accessor is actually deployed, so default deployments are unchanged.
             if state.accessor_dispatch {
-                if let Some((accessor, kind)) = accessor_for_method(&method) {
-                    let route = format!("{path}:{accessor}");
-                    if state.exec.resolve_kind(&route).is_some() {
+                if let Some((kind, candidates)) = accessor_for_method(&method) {
+                    // Try each candidate accessor in preference order; the first one
+                    // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
+                    // GET prefers `:get` (the object's own representation) then `:list`
+                    // (collection enumeration); PATCH prefers `:set` (partial/property
+                    // write) then `:update` (full replace — back-compat). All candidates
+                    // for a method share `kind`, so the response handling is uniform.
+                    let resolved = candidates.iter().find_map(|name| {
+                        let route = format!("{path}:{name}");
+                        state.exec.resolve_kind(&route).map(|_| route)
+                    });
+                    if let Some(route) = resolved {
                         let resp = match kind {
                             VerbKind::Function => {
                                 // Mirror the verb GET input rule: body, else `?input=`.
@@ -895,17 +904,26 @@ fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Opti
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// The representation accessor a bare-object HTTP method dispatches to, and the
-/// kind it must be (ADR-0031, draft §Active Properties): `GET`→`get` (function),
-/// `PUT`/`PATCH`→`update`, `POST`→`create`, `DELETE`→`delete` (actions). Other
-/// methods have no accessor mapping. (`set`/`list` are reserved but not yet
-/// dispatched — single-property set and collection listing are follow-ups.)
-fn accessor_for_method(method: &Method) -> Option<(&'static str, VerbKind)> {
+/// The representation accessors a bare-object HTTP method may dispatch to, in
+/// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
+/// §Active Properties). The first candidate actually deployed handles the request:
+///
+/// - `GET` → `get` (the object's own representation) then `list` (collection
+///   enumeration) — both functions.
+/// - `PUT` → `update` (full replace).
+/// - `PATCH` → `set` (single-property / partial write) then `update` (full replace,
+///   so a PATCH still reaches a `:update`-only object — back-compatible).
+/// - `POST` → `create`; `DELETE` → `delete`.
+///
+/// Other methods have no accessor mapping. All candidates for a given method share
+/// the returned `VerbKind`, so the caller's response handling is uniform.
+fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
     match *method {
-        Method::GET => Some(("get", VerbKind::Function)),
-        Method::PUT | Method::PATCH => Some(("update", VerbKind::Action)),
-        Method::POST => Some(("create", VerbKind::Action)),
-        Method::DELETE => Some(("delete", VerbKind::Action)),
+        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::PUT => Some((VerbKind::Action, &["update"])),
+        Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
+        Method::POST => Some((VerbKind::Action, &["create"])),
+        Method::DELETE => Some((VerbKind::Action, &["delete"])),
         _ => None,
     }
 }

@@ -112,7 +112,9 @@ A bare-object CRUD request dispatches to a defined accessor verb, **on by defaul
 | `DELETE` | `delete` | action |
 
 (`set` = single-property write and `list` = collection enumeration are reserved but not yet
-dispatched.) If the accessor resolves (ancestry walk, like any verb), the request is invoked through
+dispatched — **now dispatched in [ADR-0037](0037-set-list-accessors.md)**: `PATCH`→`:set` (generalized
+to a partial/property write) then `:update`, and `GET`→`:get` then `:list`.) If the accessor resolves
+(ancestry walk, like any verb), the request is invoked through
 the **ordinary verb path** (`invoke_op`/`invoke_action`) — inheriting its `execute` policy,
 capabilities, composition, shared budget, cycle/depth bounds, idempotency, and async — and its result
 becomes the response. If no accessor resolves, the request falls through to the stored-data engine

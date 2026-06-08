@@ -71,7 +71,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
-./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:update/:create/:delete), both backends (ADR-0031)
+./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
@@ -128,11 +128,13 @@ an empty caller-owned object), or `strict` (refuses with 409); in the coupled mo
 an *existing* object requires owning it (so verb-owner ⊆ object-owner; anonymous-open is transparent),
 and `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state; advertised in discovery as
 `service.objectBinding`),
-`RESTACT_ACCESSOR_DISPATCH` (ADR-0031: whether a bare-object CRUD request dispatches to a defined
-representation **accessor verb** — `GET`→`:get`, `PUT`/`PATCH`→`:update`, `POST`→`:create`,
-`DELETE`→`:delete`; **on by default**, set `off`/`0`/`false` to always serve stored data. When on but no
-accessor resolves, CRUD serves stored data unchanged. Advertised as `service.accessorDispatch` + the
-`active-properties`/`bare-path-accessor-dispatch` features. Also ADR-0031: an owner-settable baseline
+`RESTACT_ACCESSOR_DISPATCH` (ADR-0031 + ADR-0037: whether a bare-object CRUD request dispatches to a
+defined representation **accessor verb**, trying candidates in preference order and dispatching to the
+first deployed — `GET`→`:get` then `:list` (collection enumeration), `PUT`→`:update`, `PATCH`→`:set`
+(partial/property write) then `:update`, `POST`→`:create`, `DELETE`→`:delete`; **on by default**, set
+`off`/`0`/`false` to always serve stored data. When on but no accessor resolves, CRUD serves stored
+data unchanged. Advertised as `service.accessorDispatch` + the `active-properties`/
+`bare-path-accessor-dispatch`/`set-list-accessors` features. Also ADR-0031: an owner-settable baseline
 object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
 owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
 inheritance up the object ancestry (feature `property-inheritance`)),

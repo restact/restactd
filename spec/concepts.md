@@ -302,10 +302,12 @@ all of composition's safety (shared budget, cycle detection, attenuation). Gette
 (pure → cacheable); setters are actions; accessors resolve up the inheritance chain (so a base type
 can define defaults a subtype overrides, including a "super" call). This is GraphQL-resolver-like
 but REST-native and recursive. It is **entirely optional and pay-for-what-you-use**: plain data
-stays plain. **Now implemented [ADR-0031]:** a bare `GET`/`PUT`/`PATCH`/`POST`/`DELETE /obj`
-dispatches to a defined `:get`/`:update`/`:create`/`:delete` accessor when one resolves (else serves
-stored data); the reference host has this **on by default** (server-selected, `RESTACT_ACCESSOR_DISPATCH`
-is the kill-switch, advertised as `accessorDispatch`). Because dispatch goes through the ordinary
+stays plain. **Now implemented [ADR-0031], [ADR-0037]:** a bare `GET`/`PUT`/`PATCH`/`POST`/`DELETE /obj`
+dispatches to a defined accessor when one resolves (else serves stored data), trying candidates in
+preference order — `GET`→`:get` then `:list` (collection enumeration), `PUT`→`:update`, `PATCH`→`:set`
+(partial/property write) then `:update`, `POST`→`:create`, `DELETE`→`:delete`; the reference host has
+this **on by default** (server-selected, `RESTACT_ACCESSOR_DISPATCH` is the kill-switch, advertised as
+`accessorDispatch` + `set-list-accessors`). Because dispatch goes through the ordinary
 invoke path, the accessor's own `execute` policy *is* the object-level authorization for that
 operation — layered above the baseline object policy (`$policy`, §7/§13) that applies when no accessor
 is defined. "Wrapping vs. virtual" and computed-`ETag` are decided by the accessor's granted

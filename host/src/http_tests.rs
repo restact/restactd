@@ -1314,6 +1314,135 @@ async fn restact_sdk_compose_action_composes_callee() {
 }
 
 // =========================================================================
+// Accessor dispatch: :set + :list (ADR-0037)
+// =========================================================================
+
+#[tokio::test]
+async fn accessor_list_dispatches_on_get_when_no_get() {
+    // ADR-0037: GET prefers :get (own representation) then :list (collection
+    // enumeration). With only :list deployed, GET dispatches to it.
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=things:list&kind=function", &wc).await;
+    let (s, body) = get(&st, "/v1/things?input=a%20b%20c").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "3", ":list (word-count over 'a b c') dispatched: {body}");
+}
+
+#[tokio::test]
+async fn accessor_get_precedes_list() {
+    // ADR-0037: when BOTH :get and :list resolve, :get (own representation) wins.
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // Deploy :list FIRST so the assertion proves preference is name-driven, not
+    // deploy-order-driven.
+    deploy_demo(&st, "verb=dual:list&kind=function", &wc).await;
+    deploy_demo(&st, "verb=dual:get&kind=function", &demo).await;
+    // :get = demo echo → returns the marker; :list = word-count → would return "2".
+    let (s, body) = get(&st, "/v1/dual?input=echo%20getwins").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("getwins"), ":get must win over :list: {body}");
+}
+
+#[tokio::test]
+async fn accessor_name_preference_beats_ancestry_specificity() {
+    // ADR-0037: within a method, candidate-NAME preference is applied before
+    // ancestry specificity — each candidate resolves through the full ancestry walk,
+    // and the first candidate that resolves ANYWHERE wins. So a less-specific `:set`
+    // on the parent preempts a more-specific `:update` on the `{id}` for a PATCH.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+    // Distinguishable handlers: parent `:set` = word-count (returns the word COUNT);
+    // more-specific `{id}:update` = demo echo (returns the input verbatim). Both are
+    // actions (the kind `:set`/`:update` require).
+    deploy_demo(&st, "verb=cfg:set&kind=action", &wc).await; // parent (wildcard ancestor)
+    deploy_demo(&st, "verb=cfg/{id}:update&kind=action", &demo).await; // more specific
+    // PATCH /v1/cfg/1 "echo HIT": candidates [set, update]; `cfg:set` resolves first
+    // and wins despite being less specific → word-count returns "2" (not demo's "HIT").
+    let req = Request::builder().method("PATCH").uri("/v1/cfg/1").body(Body::from(&b"echo HIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let out = String::from_utf8_lossy(&body);
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out.trim(), "2", "parent :set (word-count) preempted the more-specific :update (demo echo): {out}");
+}
+
+#[tokio::test]
+async fn accessor_set_dispatches_on_patch() {
+    // ADR-0037: PATCH prefers :set (partial/property write) then :update.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget:set&kind=action", &demo).await;
+    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo SETHIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("SETHIT"), ":set dispatched on PATCH");
+}
+
+#[tokio::test]
+async fn accessor_patch_falls_back_to_update_when_no_set() {
+    // ADR-0037 back-compat: a PATCH still reaches a `:update`-only object.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget:update&kind=action", &demo).await;
+    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo UPDHIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("UPDHIT"), "PATCH fell back to :update");
+}
+
+#[tokio::test]
+async fn accessor_put_does_not_dispatch_to_set() {
+    // ADR-0037: PUT → :update only, never :set. With only :set deployed, PUT bypasses
+    // it and serves the data plane (stored write) — :set is PATCH-only.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=gadget:set&kind=action", &demo).await;
+    assert_eq!(send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // The stored data is what a PUT wrote — not demo's echo output.
+    let (s, body) = get(&st, "/v1/gadget").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("\"k\":\"v\""), "PUT stored data, did not invoke :set: {body}");
+}
+
+#[tokio::test]
+async fn discovery_advertises_set_list_accessor_feature() {
+    // ADR-0037: the set-list-accessors feature is advertised when dispatch is on.
+    let st = fresh_state();
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "set-list-accessors"), "feature advertised");
+    // OPTIONS advertises PATCH once a :set resolves.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    deploy_demo(&st, "verb=gizmo:set&kind=action", &demo).await;
+    let req = Request::builder().method("OPTIONS").uri("/v1/gizmo").body(Body::empty()).unwrap();
+    let (s, headers, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let allow = headers.get(axum::http::header::ALLOW).unwrap().to_str().unwrap();
+    assert!(allow.contains("PATCH"), "OPTIONS advertises PATCH for :set: {allow}");
+}
+
+#[tokio::test]
+async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
+    // ADR-0037 × ADR-0035: a write SERVED BY AN ACCESSOR returns before the data
+    // plane, so the object's lifecycle hook does NOT fire — the accessor IS the
+    // write now and owns any side effects (it could invoke the hook itself via
+    // composition). Here a `:update` accessor handles the PATCH; `onChange` is inert.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=acct/{id}:update&kind=action", &demo).await;
+    deploy_demo(&st, "verb=acct/{id}:onChange&kind=action&object=allow", &hook).await;
+    let req = Request::builder().method("PATCH").uri("/v1/acct/1").body(Body::from(&b"echo X"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    // The accessor handled the write; onChange did not fire → no hooklog object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "accessor-mediated write must not fire onChange");
+}
+
+// =========================================================================
 // Lifecycle hooks (ADR-0035)
 // =========================================================================
 

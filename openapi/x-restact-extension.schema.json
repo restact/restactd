@@ -61,6 +61,7 @@
         "collections",
         "jsonapi",
         "bare-path-accessor-dispatch",
+        "set-list-accessors",
         "data-properties",
         "object-data-access",
         "object-listing",

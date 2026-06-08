@@ -301,10 +301,10 @@ pub(crate) fn meta_op(
 }
 
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
-/// accessor-only methods that a deployed accessor makes valid (ADR-0031). `GET`,
-/// `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor); `POST`
-/// and `PATCH` are advertised only when a `create` / `update` accessor resolves,
-/// since without one they `405`.
+/// accessor-only methods that a deployed accessor makes valid (ADR-0031/ADR-0037).
+/// `GET`, `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor);
+/// `POST` is advertised only when a `create` accessor resolves, and `PATCH` only
+/// when a `set` or `update` accessor resolves, since without one they `405`.
 pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
     let resolves = |verb: &str| {
         state.accessor_dispatch
@@ -315,7 +315,9 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
         methods.push("POST");
     }
     methods.push("PUT");
-    if resolves("update") {
+    // PATCH dispatches to `:set` (partial/property write) then `:update` (ADR-0037),
+    // so advertise it if either resolves.
+    if resolves("set") || resolves("update") {
         methods.push("PATCH");
     }
     methods.push("DELETE");
