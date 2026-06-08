@@ -55,6 +55,7 @@
         "composition",
         "active-properties",
         "events",
+        "lifecycle-hooks",
         "async-operations",
         "conditional-requests",
         "collections",
@@ -327,14 +328,15 @@
           "then": { "properties": { "kind": { "const": "action" } } }
         },
         {
-          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events).",
+          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
           "if": {
             "required": ["role"],
             "properties": { "role": { "const": "lifecycle-hook" } }
           },
           "then": {
             "properties": {
-              "name": { "pattern": "^on[A-Z][A-Za-z0-9]*$" }
+              "name": { "pattern": "^on[A-Z][A-Za-z0-9]*$" },
+              "kind": { "const": "action" }
             }
           }
         },
@@ -449,6 +451,11 @@
         },
         "accessorDispatch": {
           "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
+          "type": "boolean",
+          "default": true
+        },
+        "lifecycleHooks": {
+          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; draft §Events, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
           "type": "boolean",
           "default": true
         },

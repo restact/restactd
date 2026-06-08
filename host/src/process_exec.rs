@@ -323,7 +323,7 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-    ) -> Result<(), InvokeError> {
+    ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming)
     }
     fn object_paths(&self) -> Vec<String> {

@@ -211,6 +211,15 @@ async fn main() -> anyhow::Result<()> {
         "accessor dispatch: {} (ADR-0031)",
         if accessor_dispatch { "on" } else { "off" }
     );
+    // Lifecycle hooks (ADR-0035): a successful bare-object data-plane mutation
+    // fires the object's `on{Create,Change,Delete}` hook verb (if deployed), run
+    // as the mutating caller, best-effort. On by default (inert until a hook is
+    // deployed); `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated
+    // invocation entirely.
+    let lifecycle_hooks = env_opt("RESTACT_LIFECYCLE_HOOKS")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(true);
+    println!("lifecycle hooks: {} (ADR-0035)", if lifecycle_hooks { "on" } else { "off" });
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
@@ -221,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
         op_counter: AtomicU64::new(0),
         object_binding,
         accessor_dispatch,
+        lifecycle_hooks,
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -760,6 +770,13 @@ async fn handle_v1(
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        // Returning HERE (an accessor served the CRUD request) is also
+                        // what keeps lifecycle hooks (ADR-0035) from firing on
+                        // accessor-mediated writes — `fire_lifecycle_hook` lives only in
+                        // `data_plane_op` below, which this early return bypasses. That
+                        // (plus capability writes going through `object`, not the data
+                        // plane) is the structural recursion bound: a hook can't trigger
+                        // a hook. Do not move hook firing above this return.
                         return resp;
                     }
                 }

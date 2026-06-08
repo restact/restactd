@@ -307,7 +307,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
         attrs.insert("document".to_string(), content);
         attrs.insert("title".to_string(), title);
         match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs) {
-            Ok(()) => loaded.push(stem),
+            Ok(_) => loaded.push(stem),
             Err(e) => eprintln!("warning: could not seed docs/{stem}: {e:?}"),
         }
     }

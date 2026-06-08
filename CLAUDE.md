@@ -65,6 +65,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:update/:create/:delete), both backends (ADR-0031)
+./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -127,7 +128,14 @@ accessor resolves, CRUD serves stored data unchanged. Advertised as `service.acc
 `active-properties`/`bare-path-accessor-dispatch` features. Also ADR-0031: an owner-settable baseline
 object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
 owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
-inheritance up the object ancestry (feature `property-inheritance`)).
+inheritance up the object ancestry (feature `property-inheritance`)),
+`RESTACT_LIFECYCLE_HOOKS` (ADR-0035: whether a data-plane mutation fires the bound object's
+**lifecycle-hook** verb if deployed — `PUT`→`onCreate` (new object) / `onChange` (existing), `DELETE`→
+`onDelete`; reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, run-as-caller
+through the normal invoke path (limits/quota/execute-policy enforced), **synchronous + best-effort** (a
+hook error is logged and the mutation is kept), and non-recursive (hooks fire only on the HTTP data
+plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; advertised as
+`service.lifecycleHooks` + the `lifecycle-hooks` feature)).
 
 ## Architecture (`host/src/`)
 
@@ -138,7 +146,8 @@ inheritance up the object ancestry (feature `property-inheritance`)).
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
-  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030), and
+  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; `fire_lifecycle_hook` fires the
+  bound object's `onCreate`/`onChange`/`onDelete` hook after a successful mutation, ADR-0035), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
   `object-listing`, ADR-0028).
@@ -194,7 +203,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0034); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0035); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

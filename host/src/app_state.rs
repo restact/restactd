@@ -88,6 +88,12 @@ pub(crate) struct AppState {
     /// accessor resolves, CRUD still serves stored data unchanged — dispatch only
     /// activates once an accessor is deployed.
     pub(crate) accessor_dispatch: bool,
+    /// Whether a successful bare-object data-plane mutation fires the object's
+    /// reserved lifecycle-hook verb (`onCreate`/`onChange`/`onDelete`; ADR-0035).
+    /// On by default — inert until a hook verb is deployed; a deployment may
+    /// disable server-initiated invocation entirely with `RESTACT_LIFECYCLE_HOOKS=off`
+    /// (a denial-of-wallet / amplification surface). Advertised in discovery.
+    pub(crate) lifecycle_hooks: bool,
 }
 
 /// An asynchronous operation resource (AIP-151).

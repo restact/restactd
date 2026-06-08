@@ -811,7 +811,17 @@ reusing existing constructs:
 * **Lifecycle hooks** are reserved verb names beginning with `on` (for example `onCreate`,
   `onDelete`, `onChange`, `onEnter`). When a server performs the corresponding operation on an
   object, it invokes that object's hook verb if one is defined, resolved up the inheritance chain
-  ({{resolution}}) — exactly as accessor verbs ({{active-properties}}) mediate data access.
+  ({{resolution}}) — exactly as accessor verbs ({{active-properties}}) mediate data access. A server
+  MAY support the **data-plane CRUD subset** of lifecycle hooks independently of the rest of this
+  section, advertised by the `lifecycle-hooks` feature token. A server that advertises it MUST treat
+  `onCreate`, `onChange`, and `onDelete` as reserved verb names that MUST be actions ({{taxonomy}}), and
+  MUST, after a data-plane mutation on an object path commits, invoke that object's matching hook if
+  one resolves: `PUT` fires `onCreate` when the object did not previously exist and `onChange` when it
+  did, and `DELETE` fires `onDelete` (after the delete). The hook runs through the ordinary invocation
+  path — as the mutating caller, bound by the same limits, quota, and the hook's own `execute` policy.
+  Firing is **best-effort**: a hook error or trap does not roll back or fail the mutation (the mutation
+  is the client's authoritative intent). To bound fan-out, a server MAY restrict this subset to fire
+  only on the data plane and not on accessor-mediated or capability-mediated writes.
 * **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
   and removed with the standard methods; a server that supports eventing invokes the target verb
   when a matching event is published.

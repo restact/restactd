@@ -213,6 +213,14 @@ limits and composition rules. Client push is a transport concern (SHOULD: Server
 topic path). This makes "your code runs when others interact with you," NPC heartbeats, lifecycle
 triggers, and webhooks expressible with no new core machinery.
 
+The **lifecycle-hook CRUD subset is implemented [ADR-0035]** (feature `lifecycle-hooks`): a data-plane
+`PUT` fires the bound object's `onCreate` (new) / `onChange` (existing) verb and a `DELETE` fires
+`onDelete`, after the mutation commits. These hooks are reserved **actions**, run as the mutating
+caller through the ordinary invocation path (limits/quota/`execute`-policy enforced), and fire
+**best-effort** — a hook error never rolls back the mutation. Firing only on the bare data plane (not
+on accessor- or capability-mediated writes) keeps fan-out bounded with no recursion. The rest of
+eventing (the `publish` capability, subscriptions, schedules, SSE) stays deferred.
+
 ## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 
 **Authentication** uses standard OAuth 2.0 / OIDC bearer tokens (RFC 6749/6750) carrying a

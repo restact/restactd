@@ -110,6 +110,19 @@ pub fn accessor_required_kind(verb: &str) -> Option<VerbKind> {
     }
 }
 
+/// The reserved lifecycle-hook verb names (ADR-0035): the host invokes one after a
+/// data-plane mutation of the bound object. All are side-effecting → actions.
+pub const HOOK_ON_CREATE: &str = "onCreate";
+pub const HOOK_ON_CHANGE: &str = "onChange";
+pub const HOOK_ON_DELETE: &str = "onDelete";
+
+/// Is `verb` a reserved lifecycle-hook name (ADR-0035)? A hook must be deployed as
+/// an action (enforced at deploy); the data plane invokes it on the matching
+/// `onCreate`/`onChange`/`onDelete` event.
+pub fn is_lifecycle_hook(verb: &str) -> bool {
+    matches!(verb, HOOK_ON_CREATE | HOOK_ON_CHANGE | HOOK_ON_DELETE)
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {

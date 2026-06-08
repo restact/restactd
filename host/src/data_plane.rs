@@ -6,6 +6,45 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
+use crate::wasm_exec::{HOOK_ON_CHANGE, HOOK_ON_CREATE, HOOK_ON_DELETE};
+
+/// Fire an object's lifecycle hook (ADR-0035) after a successful data-plane
+/// mutation: resolve `<object_path>:<event>` up the ancestry and, if a hook verb
+/// is deployed, invoke it as an **action**, run as the mutating `principal`, under
+/// the usual limits + that principal's quota (`Executor::invoke` enforces all of
+/// these, incl. the hook's OWN execute policy — so the hook author can gate who
+/// triggers it). **Synchronous + best-effort:** a hook error/trap is logged to
+/// stderr and the mutation is kept (a buggy hook can't brick writes). No
+/// recursion: hooks fire only on the HTTP data plane, and a hook's own object
+/// writes go through the `object` capability (not the data plane), so invoking a
+/// hook never dispatches further hooks.
+///
+/// A hook is also an ordinary action: `POST /v1/<obj>:onChange` invokes it
+/// directly (subject to its `execute` policy), so the host-supplied event payload
+/// is NOT a trust signal — a hook must not treat the `event` field as proof a
+/// mutation occurred (ADR-0035 Security considerations).
+fn fire_lifecycle_hook(state: &Arc<AppState>, object_path: &str, event: &str, principal: &Principal) {
+    if !state.lifecycle_hooks {
+        return;
+    }
+    let route = format!("{object_path}:{event}");
+    // Inert unless a hook verb actually resolves on the object (or an ancestor).
+    if state.exec.resolve_kind(&route).is_none() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "event": event,
+        "path": object_path,
+        "subject": principal.subject,
+    })
+    .to_string()
+    .into_bytes();
+    if let Err(e) = state.exec.invoke(&route, Some(VerbKind::Action), principal, payload) {
+        // Best-effort: the mutation already succeeded; never propagate. Worker
+        // stdout is sacred — diagnostics go to stderr.
+        eprintln!("lifecycle hook '{route}' declined/failed (best-effort; mutation kept): {e:?}");
+    }
+}
 
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
@@ -151,8 +190,15 @@ pub(crate) fn data_plane_op(
                 return invoke_error_to_problem(object_path, InvokeError::Quota);
             }
             match state.exec.object_put(object_path, principal, incoming) {
-                Ok(()) => {
+                // `object_put` reports whether the object was newly created (it had
+                // no stored data before this write), decided under the object lock —
+                // so the create-vs-change classification can't race a concurrent
+                // first PUT, and we avoid a second store read.
+                Ok(was_created) => {
                     state.exec.quota_debit(tenant, 0);
+                    // Lifecycle hook (ADR-0035), best-effort, after the commit.
+                    let event = if was_created { HOOK_ON_CREATE } else { HOOK_ON_CHANGE };
+                    fire_lifecycle_hook(state, object_path, event, principal);
                     empty_response(StatusCode::NO_CONTENT)
                 }
                 Err(e) => invoke_error_to_problem(object_path, e),
@@ -169,7 +215,15 @@ pub(crate) fn data_plane_op(
             // is foreign-owned; `implicit` deletes only data.
             let cascade = state.object_binding.is_coupled();
             match state.exec.object_delete(object_path, principal, cascade) {
-                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Ok(()) => {
+                    // Lifecycle hook (ADR-0035): onDelete fires AFTER the delete
+                    // (and any coupled-mode cascade), so it can't read the gone
+                    // data — it acts on `path`/elsewhere. A hook bound EXACTLY to a
+                    // cascaded object won't resolve (it was removed); a `{id}`/
+                    // ancestor hook survives and fires.
+                    fire_lifecycle_hook(state, object_path, HOOK_ON_DELETE, principal);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
                 Err(e) => invoke_error_to_problem(object_path, e),
             }
         }

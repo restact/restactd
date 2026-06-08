@@ -38,7 +38,7 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<bool, InvokeError> {
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
         // shared state, bypassing the declaring property's ACL/`final`).
@@ -295,12 +295,15 @@ impl ExecCtx {
     /// Held under the object's per-key lock so the read-modify-write is atomic and
     /// the deadlock-safety rule (no lock across a nested invocation) is preserved.
     /// Backs both the data plane (`object_put`) and `object.set-at`.
+    /// Returns whether the object was **newly created** by this write (no prior
+    /// stored data), decided under the object lock — the data plane uses it to fire
+    /// the right lifecycle hook (ADR-0035) without a racy pre-read.
     pub(crate) fn write_object_props(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<bool, InvokeError> {
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
@@ -321,6 +324,15 @@ impl ExecCtx {
         // policy, so role/scope delegation works regardless of object ownership.
         let caller = principal.label();
         let object_owner = fresh.get("$owner").cloned();
+        // Was-created (ADR-0035): true iff the object had NO stored data before this
+        // write — the same notion of existence the object listing (`GET /v1`) uses, so
+        // a `PUT` to an object that already exists (however it was first written —
+        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which does
+        // NOT stamp `$owner`) is correctly an `onChange`, not an `onCreate`. Decided
+        // HERE, under the per-object lock that serializes the write, so the
+        // classification can't race a concurrent first PUT (a pre-read outside the
+        // lock could mis-fire `onCreate` twice).
+        let was_created = fresh.is_empty();
         let object_policy = crate::store::object_policy_from_attrs(&fresh);
         // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
         // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
@@ -405,7 +417,8 @@ impl ExecCtx {
                 "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
             )));
         }
-        self.store.put_attrs(object_path, &fresh).map_err(|e| InvokeError::Trap(e.to_string()))
+        self.store.put_attrs(object_path, &fresh).map_err(|e| InvokeError::Trap(e.to_string()))?;
+        Ok(was_created)
     }
 
     /// The shape of `object_path` for the `object.shape`/`shape-at` capability
@@ -470,7 +483,8 @@ impl ExecCtx {
         }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
-        self.write_object_props(path, principal, incoming)
+        // The capability write does not surface create-vs-change; discard the flag.
+        self.write_object_props(path, principal, incoming).map(|_| ())
     }
 }
 

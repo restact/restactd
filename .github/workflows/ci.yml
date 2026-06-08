@@ -118,6 +118,13 @@ jobs:
       # scripting tier required). Mirror of `make suites`.
       - name: object policy + inheritance + accessors (ADR-0031)
         run: bash scripts/accessor-test.sh
+      # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
+      # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
+      # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete
+      # × coupled-cascade interaction, on BOTH executor backends. Builds its own host
+      # + demo/lifecycle-hook guests (no scripting tier required). Mirror of `make suites`.
+      - name: lifecycle hooks (ADR-0035)
+        run: bash scripts/lifecycle-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)

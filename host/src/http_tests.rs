@@ -44,6 +44,7 @@ const WC: &str = "examples/word-count/target/wasm32-wasip1/release/word_count.wa
 const SUM: &str = "examples/summarize/target/wasm32-wasip1/release/summarize.wasm";
 const OBJ: &str = "examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const IDENT: &str = "examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm";
+const LIFECYCLE: &str = "examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm";
 const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -98,6 +99,7 @@ fn mk_state_bound(
         op_counter: AtomicU64::new(0),
         object_binding,
         accessor_dispatch: true,
+        lifecycle_hooks: true,
     })
 }
 
@@ -213,6 +215,26 @@ fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     mk_state_bound(Arc::new(exec), None, Default::default(), binding)
+}
+
+/// A fresh ephemeral state with lifecycle hooks DISABLED (ADR-0035,
+/// `RESTACT_LIFECYCLE_HOOKS=off`) — a deployed hook verb never fires on a
+/// data-plane mutation and discovery omits the `lifecycle-hooks` feature.
+fn fresh_state_no_hooks() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    Arc::new(AppState {
+        exec: Arc::new(exec),
+        jwt_secret: None,
+        trusted_headers: Default::default(),
+        oidc: None,
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+        op_counter: AtomicU64::new(0),
+        object_binding: crate::policy::ObjectBinding::Implicit,
+        accessor_dispatch: true,
+        lifecycle_hooks: false,
+    })
 }
 
 // =========================================================================
@@ -1231,6 +1253,143 @@ async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
     assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
 }
 
+// =========================================================================
+// Lifecycle hooks (ADR-0035)
+// =========================================================================
+
+#[tokio::test]
+async fn lifecycle_hooks_fire_on_create_change_and_delete() {
+    // ADR-0035: a data-plane PUT/DELETE fires the bound object's
+    // onCreate/onChange/onDelete hook verb (an action, run as the mutating
+    // caller). The example hook records the event payload on a SEPARATE `hooklog`
+    // object (via set-at), so the firing is observable without writing back to the
+    // mutated object.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
+    deploy_demo(&st, "verb=widget/{id}:onChange&kind=action", &hook).await;
+    deploy_demo(&st, "verb=widget/{id}:onDelete&kind=action", &hook).await;
+
+    // First PUT creates widget/1 → onCreate fires.
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "hooklog after create: {log}");
+    assert!(log.contains("onCreate") && log.contains("widget/1"), "onCreate fired for widget/1: {log}");
+
+    // Second PUT mutates the existing object → onChange fires (it has a stored
+    // `$owner` now, so `existed` is true).
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (_, log) = get(&st, "/v1/hooklog").await;
+    assert!(log.contains("onChange"), "onChange fired on re-PUT: {log}");
+
+    // DELETE → onDelete fires AFTER the delete (acts on `path`, not the gone data).
+    assert_eq!(delete(&st, "/v1/widget/1").await, StatusCode::NO_CONTENT);
+    let (_, log) = get(&st, "/v1/hooklog").await;
+    assert!(log.contains("onDelete"), "onDelete fired on delete: {log}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_onchange_after_nonput_creation() {
+    // ADR-0035: `was_created` is "no `$owner` before THIS write", decided under the
+    // object lock — independent of HOW the object first appeared. An object
+    // materialized via the `object` capability (a verb's `set`, which does NOT fire
+    // a hook), then mutated via the data plane, must fire onChange — not onCreate.
+    // Guards against a regression that keyed create/change off "did this PUT body
+    // introduce $owner" instead of the prior-existence check.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=gizmo/{id}:probe&kind=action", &obj).await;
+    deploy_demo(&st, "verb=gizmo/{id}:onCreate&kind=action", &hook).await;
+    deploy_demo(&st, "verb=gizmo/{id}:onChange&kind=action", &hook).await;
+
+    // Create gizmo/1 via the object capability (NOT the data plane → no hook fires).
+    let (_, b) = post(&st, "/v1/gizmo/1:probe", b"set k v").await;
+    assert!(b.contains("ok"), "{b}");
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "capability write fires no hook");
+
+    // A data-plane PUT to the already-existing object → onChange, never onCreate.
+    assert_eq!(send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "{log}");
+    assert!(log.contains("onChange"), "must be onChange after prior capability creation: {log}");
+    assert!(!log.contains("onCreate"), "onCreate must NOT fire on a pre-existing object: {log}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_must_be_an_action() {
+    // ADR-0035: a reserved hook name (onCreate/onChange/onDelete) deployed as a
+    // function is rejected at deploy — the host invokes it as the side-effecting
+    // action it is. (Mirrors the accessor kind gate, ADR-0031.)
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    let (s, body) = upload(&st, "verb=widget:onChange&kind=function", Some("application/wasm"), &hook).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "function-kind hook must be rejected: {body}");
+    assert!(body.contains("must be an action"), "{body}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_failure_keeps_the_mutation() {
+    // ADR-0035: hooks are best-effort — a hook that errors/traps is logged and the
+    // data-plane mutation is KEPT (a buggy hook can't brick writes). Deploy the
+    // hook with `object=deny` so its set-at is forbidden and it returns an error.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=flaky/{id}:onCreate&kind=action&object=deny", &hook).await;
+
+    // PUT succeeds (204) even though the hook fails; the object is persisted.
+    assert_eq!(send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, body) = get(&st, "/v1/flaky/1").await;
+    assert_eq!(s, StatusCode::OK, "mutation kept despite failing hook: {body}");
+    assert!(body.contains("\"k\":\"v\""), "{body}");
+    // The denied hook never wrote its log object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
+    // ADR-0035: with RESTACT_LIFECYCLE_HOOKS=off a deployed hook verb is inert and
+    // discovery does not advertise the `lifecycle-hooks` feature.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state_no_hooks();
+    deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    // The hook never AUTO-fired → no log object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
+
+    // ...but the flag disables only AUTO-firing: the hook is still an ordinary
+    // action, directly invocable as a plain verb (ADR-0035). A regression that
+    // unregistered hooks when off would fail here.
+    let (s, _) = post(&st, "/v1/widget/1:onCreate", b"onCreate").await;
+    assert_eq!(s, StatusCode::OK, "a disabled hook is still directly invocable");
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "direct invocation wrote the log: {log}");
+    assert!(log.contains("onCreate"), "{log}");
+
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["lifecycleHooks"], false);
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(!feats.iter().any(|f| f == "lifecycle-hooks"), "feature must be omitted when off");
+}
+
+#[tokio::test]
+async fn discovery_advertises_lifecycle_hook_role_and_feature() {
+    // ADR-0035: a deployed hook verb is tagged role="lifecycle-hook" in its
+    // descriptor, and the feature + service flag are advertised when enabled.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget/{id}:onChange&kind=action", &hook).await;
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["lifecycleHooks"], true);
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "lifecycle-hooks"), "feature advertised when on");
+    let verbs = v["verbs"].as_array().unwrap();
+    let entry = verbs.iter().find(|e| e["route"] == "widget/{id}:onChange").expect("hook in discovery");
+    assert_eq!(entry["verb"]["role"], "lifecycle-hook");
+}
+
 #[tokio::test]
 async fn verb_descriptor_renders_world_produces_and_props() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
@@ -2148,6 +2307,7 @@ fn oidc_state() -> Arc<AppState> {
         op_counter: AtomicU64::new(0),
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
+        lifecycle_hooks: true,
     })
 }
 

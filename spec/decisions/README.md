@@ -40,6 +40,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0032](0032-canonical-verb-policy-matchers.md) | Canonical verb-policy matchers (`role:`/`group:`/`scope:`/`claim:`, OR-lists) + `Principal.groups`/`group:` matcher | accepted |
 | [0033](0033-object-capability-shape-and-set-at.md) | Object-data capability increment: `set-at` (cross-object write) + `shape`/`shape-at` (properties/children/verbs introspection) | accepted |
 | [0034](0034-object-ownership-transfer-and-raw-policy.md) | Object ownership transfer (`$owner`, owner-only) + raw `$policy` read (`?meta=policy&raw=1`) | accepted |
+| [0035](0035-lifecycle-hooks-on-crud.md) | Lifecycle hooks on the data plane (`onCreate`/`onChange`/`onDelete`; feature `lifecycle-hooks`, ADR-0014 MVP slice) | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

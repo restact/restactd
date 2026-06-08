@@ -116,13 +116,15 @@ pub trait Executor: Send + Sync {
     ) -> Option<std::collections::BTreeMap<String, String>>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
-    /// per-property write ACL and `final` (ADR-0023).
+    /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
+    /// **newly created** by this write (no prior stored data), decided under the
+    /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
     fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-    ) -> Result<(), InvokeError>;
+    ) -> Result<bool, InvokeError>;
 
     /// Every client-addressable object path that has stored data, sorted. Excludes
     /// the internal `@shared/<def>` keys. Backs the object-listing endpoint

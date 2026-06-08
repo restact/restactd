@@ -114,7 +114,7 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming)
     }
     fn object_paths(&self) -> Vec<String> {

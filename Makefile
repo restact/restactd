@@ -135,18 +135,23 @@ object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DEL
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
 
+.PHONY: lifecycle-test
+lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
+	./scripts/lifecycle-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
 	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
+	./scripts/lifecycle-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

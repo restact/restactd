@@ -23,6 +23,14 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
             )));
         }
     }
+    // Lifecycle hooks (ADR-0035) are side-effecting → must be actions, so the
+    // host can invoke `onCreate`/`onChange`/`onDelete` as the action they are.
+    if is_lifecycle_hook(verb) && kind != VerbKind::Action {
+        return Err(DeployError::InvalidAccessor(format!(
+            "lifecycle hook '{verb}' must be an action (got {})",
+            kind.as_str()
+        )));
+    }
     Ok(())
 }
 

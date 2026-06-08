@@ -55,6 +55,12 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         features.push("active-properties");
         features.push("bare-path-accessor-dispatch");
     }
+    // Lifecycle hooks (ADR-0035): a data-plane mutation fires the object's
+    // `onCreate`/`onChange`/`onDelete` hook verb. Advertised only when enabled
+    // (RESTACT_LIFECYCLE_HOOKS); inert until a hook verb is deployed.
+    if state.lifecycle_hooks {
+        features.push("lifecycle-hooks");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     Json(serde_json::json!({
@@ -69,6 +75,9 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
             // Whether a bare-object CRUD request dispatches to a defined accessor
             // verb (ADR-0031). When false, CRUD always serves stored object data.
             "accessorDispatch": state.accessor_dispatch,
+            // Whether a data-plane mutation fires the object's lifecycle hook
+            // (onCreate/onChange/onDelete) verb, if deployed (ADR-0035).
+            "lifecycleHooks": state.lifecycle_hooks,
             "features": features,
             "acceptedSourceLanguages": accepted,
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
@@ -152,6 +161,10 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
     // verbs default to `application` (role omitted).
     if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
         desc["role"] = serde_json::Value::String("accessor".into());
+    } else if crate::wasm_exec::is_lifecycle_hook(&vi.name) {
+        // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
+        // matching data-plane mutation of the bound object.
+        desc["role"] = serde_json::Value::String("lifecycle-hook".into());
     }
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {
