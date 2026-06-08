@@ -34,9 +34,13 @@ sha2 = "0.10"
 # + JWKS / OIDC verification (ADR-0026 Phase 2) is layered on top via
 # `jsonwebtoken` (signature + JWK decode) and `ureq` (blocking HTTPS JWKS fetch,
 # behind an injectable seam + spawn_blocking so it never stalls the reactor).
+# v10 made the crypto backend pluggable: pick the pure-Rust `rust_crypto` provider
+# (RustCrypto p256/p384/rsa/sha2/hmac — no vendored C, unlike v9's `ring` or the
+# `aws_lc_rs` alternative) and drop the default `use_pem` (we decode keys from JWK
+# components, never PEM). Keeps the auth TCB C-free.
 hmac = "0.12"
 base64 = "0.22"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
 
 [dev-dependencies]

@@ -196,8 +196,15 @@ plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; 
   with `public`/`owner` the defaults; the stored record accepts a single string or an array
   (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
-  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` + a `ureq` HTTPS JWKS fetch behind an
-  injectable seam, run off-reactor via `spawn_blocking`). `quota.rs` = per-tenant quotas.
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 10 on its pure-Rust `rust_crypto` backend
+  — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
+  injectable seam, run off-reactor via `spawn_blocking`).
+  **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
+  Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
+  decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
+  it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
+  a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
+  `quota.rs` = per-tenant quotas.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal).
 
