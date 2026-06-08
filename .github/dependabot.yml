@@ -1,0 +1,101 @@
+# Dependabot configuration for REST/ACT.
+#
+# Goals: keep dependencies (and the CI / container supply chain) current and let
+# SECURITY updates open PRs reliably, WITHOUT (a) churning the deliberately-pinned
+# TCBs / SDK or (b) auto-merging freshly-published versions before they have had
+# time to be vetted.
+#
+# Why this file exists: the workspace `Cargo.lock` lives at the repo ROOT (the
+# `[workspace]` in `/Cargo.toml` = host + conformance), NOT under `host/`. Without
+# this config, Dependabot guessed the `/host` directory, found no lockfile there,
+# and security updates failed ("currently installed version isn't known"). The
+# `directory: "/"` cargo entry points it at the workspace root where the lock is.
+#
+# Minimum release age (supply-chain hygiene): every ecosystem sets a `cooldown` so
+# a version must have been published for at least 3 days (longer for minor/major)
+# before Dependabot will propose it — this blunts the "compromised brand-new
+# release" attack window. Security updates for KNOWN advisories are still raised
+# promptly (the cooldown governs routine version bumps).
+version: 2
+updates:
+  # --- Rust: the host workspace (host + conformance) -----------------------
+  # Where jsonwebtoken/ureq/wasmtime/axum etc. live. Full version + security
+  # updates; minor/patch grouped into a single PR to cut noise.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    cooldown:
+      default-days: 3
+      semver-patch-days: 3
+      semver-minor-days: 5
+      semver-major-days: 7
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+
+  # --- Rust: the pinned TCBs + guest SDK -----------------------------------
+  # The JS runner (rquickjs/QuickJS), the Python runner (monty, a git pin
+  # Dependabot does not auto-bump), and `restact-sdk` are deliberately pinned —
+  # `wit-bindgen`/`wit-bindgen-rt` are frozen at 0.44 (the WIT ABI + the
+  # `pub_export_macro` fix, ADR-0036), and a bump is a conscious TCB change. Ignore
+  # version updates for those crates here (security updates still flow); everything
+  # else (e.g. rquickjs) gets normal, cooled-down PRs the maintainer reviews.
+  - package-ecosystem: "cargo"
+    directories:
+      - "/examples/js-runner"
+      - "/examples/py-runner"
+      - "/sdk/rust"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    cooldown:
+      default-days: 3
+      semver-patch-days: 3
+      semver-minor-days: 5
+      semver-major-days: 7
+    ignore:
+      - dependency-name: "wit-bindgen"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "wit-bindgen-rt"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # --- GitHub Actions: pin the CI/Docker workflow actions ------------------
+  # Supply-chain hygiene for actions/checkout, dtolnay/rust-toolchain,
+  # taiki-e/install-action, docker/*, etc. Grouped into one PR.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    cooldown:
+      default-days: 3
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # --- Docker: the host image base layers ----------------------------------
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    cooldown:
+      default-days: 3
+      semver-patch-days: 3
+      semver-minor-days: 5
+      semver-major-days: 7
