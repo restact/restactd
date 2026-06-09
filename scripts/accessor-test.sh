@@ -102,8 +102,14 @@ suite() {
   code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
   code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]' "$B/v1/cfg:init/props"
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
-  body "[$m] REST: child cfg/1 inherits theme"  'blue' -X GET "$B/v1/cfg/1"
-  body "[$m] REST: child cfg/1 default lang"    'en'   -X GET "$B/v1/cfg/1"
+  # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
+  # existence == own stored data; inheritance only ENRICHES an existing object
+  # (ADR-0031), consistent with GET /v1. (The verb snapshot below differs — a verb
+  # invoked on a path is a deliberate act, not a data-plane existence probe.)
+  code "[$m] phantom cfg/1 (no data) -> 404"    404 -X GET "$B/v1/cfg/1"
+  code "[$m] PUT cfg/1 local data -> 204"       204 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
+  body "[$m] REST: existing cfg/1 inherits theme" 'blue' -X GET "$B/v1/cfg/1"
+  body "[$m] REST: existing cfg/1 default lang" 'en'   -X GET "$B/v1/cfg/1"
   code "[$m] PUT cfg/2 local theme=red -> 204"  204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
   # Via a verb's object capability: the inherited value is seeded in the snapshot —

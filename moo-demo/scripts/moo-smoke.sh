@@ -110,11 +110,11 @@ hasc "$SSE" 'onEnter' "movement publishes onEnter, delivered over SSE (ADR-0039)
 hasc "$SSE" 'moo/u/player1' "onEnter event names who entered"
 
 say "events — SSE read-ACL gate"
-# Use a topic OUTSIDE the `moo` subtree: every `moo/*` path inherits the declared
-# `aura` default (ADR-0031), so it reads as a (non-empty) representation and is a
-# valid topic. A path under no prototype has nothing to inherit -> unreadable -> 404.
-# `--max-time` is a safety net so a misfiring gate can never hang the suite on a stream.
-hasc "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H 'Accept: text/event-stream' "$B/v1/void/does-not-exist")" '404' "SSE on an unreadable/absent topic -> 404"
+# A never-created object is ABSENT even though `moo/*` declares an inheritable `aura`
+# default: existence is "has its own stored data" (ADR-0031), so the SSE gate (which
+# reuses the data-plane read) returns 404 and never opens a stream. `--max-time` is a
+# belt-and-suspenders guard so a future regression can't hang the suite on a stream.
+hasc "$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' -H 'Accept: text/event-stream' "$B/v1/moo/does-not-exist")" '404' "SSE on an unreadable/absent topic -> 404"
 
 say "concurrency — conditional requests on the data plane (If-Match -> 412)"
 ETAG="$(curl -s -D - -o /dev/null -H "Authorization: Bearer $WIZ" "$B/v1/$SPAWN" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"

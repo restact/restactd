@@ -99,6 +99,26 @@ snapshot phase, before the guest runs — so `object.get`/`get-at` return the sa
 the pure `prop_read` decision logic store-aware. This preserves ADR-0023's deadlock-safety rule (no
 store lock across a guest run or nested compose).
 
+**Existence is "has its own stored data"; inheritance only *enriches* an existing object.** An object
+exists on the data plane iff it has its own stored attributes (the same notion the `GET /v1` listing
+uses — `Store::list_objects` enumerates only objects with stored state). Inheritance fills in *unset
+declared properties on objects that already exist*; it must **never** make a never-created path
+readable just because some ancestor/prototype declares an `inherit` property with a `default`.
+`ExecCtx::read_object` enforces this with an early `attrs.is_empty() → None` guard *before* the
+inheritance loop, so `GET /v1/<phantom>` is a `404` (and an `Accept: text/event-stream` subscribe on it
+`404`s too — the SSE gate runs through the same `object_get`), consistent with the listing. The same
+existence gate applies to the **`object` capability** for FOREIGN paths: `object.get-at` resolves an
+inherited value only when the target has its own stored data (`!attrs.is_empty()`), and
+`object.shape`/`shape-at` derive their `properties` from `read_object`, so neither exposes an
+inheritance/existence oracle the data plane would not. **Asymmetry by design:** a verb reading its OWN
+bound `this` via `object.get` still sees inherited defaults even on a never-stored path, because the
+snapshot is built for a *deliberate invocation on that path* (`GET /v1/<path>:verb`), not an existence
+probe — the data plane and the run-as-caller capability draw the existence line at the same place
+(stored data) for everything except the verb's own bound object, which is in scope by virtue of being
+invoked. *(This corrected an earlier regression where the merge of the local + inherited maps dropped
+the original `attrs.is_empty()` short-circuit, making `GET /v1/<any-descendant-of-a-prototype>` return
+`200` for never-created paths.)*
+
 ### 3. Accessor-verb dispatch — features `active-properties` + `bare-path-accessor-dispatch`
 
 A bare-object CRUD request dispatches to a defined accessor verb, **on by default**

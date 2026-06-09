@@ -583,46 +583,14 @@ impl rest_act::plugin::object::Host for HostState {
     }
 
     fn get_at(&mut self, path: String, name: String) -> Option<String> {
-        // Attenuation + deny-by-default, same as get/set.
+        // Attenuation + deny-by-default, same as get/set. The read core (resolve +
+        // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
+        // `object_set_at`, so it is the single source of truth shared with any other
+        // caller and is unit-testable without a full `HostState`.
         if !self.effective.data {
             return None;
         }
-        // A verb may not name an internal storage key (e.g. `@shared/<def>`)
-        // directly and read it ACL-free — that would bypass the declaring
-        // property's read ACL (review C1/C2). Shared properties are reachable
-        // only by their declared name on an addressable object (handled below).
-        if !is_addressable_object_path(&path) || is_reserved_property(&name) {
-            return None;
-        }
-        let principal = &self.principal;
-        // Resolve the property's declaration at the TARGET path (which may be an
-        // ancestor or any other object), apply its read ACL against the
-        // runs-as-caller principal, and read the value from the right scope.
-        match self.ctx.registry.resolve_property(&path, &name) {
-            Some((p, owner, def_path)) => {
-                if !p.acl.allows_read(principal, &owner) {
-                    return None;
-                }
-                if p.scope == PropScope::Shared {
-                    let key = format!("@shared/{def_path}");
-                    return self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned();
-                }
-                // Instance scope: the target's own value, else — when the property
-                // declares `inherit` — the nearest ancestor's value / default
-                // (ADR-0031), so `get-at` inherits exactly as `get` and the data
-                // plane do.
-                let local = self.ctx.store.get_attrs(&path).ok().and_then(|a| a.get(&name).cloned());
-                match local {
-                    Some(v) => Some(v),
-                    None if p.inherit => {
-                        data::inherited_value(self.ctx.store.as_ref(), &path, &name, &p.default)
-                    }
-                    None => None,
-                }
-            }
-            // Undeclared → instance-scoped, public-read (same default as `get`).
-            None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),
-        }
+        self.ctx.object_get_at(&path, &name, &self.principal)
     }
 
     fn set_at(

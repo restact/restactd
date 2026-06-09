@@ -215,8 +215,11 @@ impl ExecCtx {
     /// Read a bare object's instance-scoped representation as a name→value map,
     /// filtered to what `principal` may read (object-level `$policy.read` gate +
     /// per-property read ACL + value inheritance, ADR-0023/ADR-0031). `None` when
-    /// the path is unaddressable, the object-level read is denied, or the object
-    /// has neither local data nor any inherited value.
+    /// the path is unaddressable, the object **does not exist** (has no local stored
+    /// data), or the object-level read is denied. Value inheritance only *enriches*
+    /// an existing object's unset declared properties — it never resurrects a
+    /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
+    /// with the `GET /v1` listing on what exists.
     pub(crate) fn read_object(
         &self,
         object_path: &str,
@@ -229,6 +232,17 @@ impl ExecCtx {
             return None;
         }
         let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+        // Existence is "has its own stored data" (ADR-0031). An object with NO local
+        // attrs has never been created, so it is absent — `None` → 404, consistent
+        // with the `GET /v1` listing (`list_objects`, which only enumerates objects
+        // that hold stored data). This guard MUST precede the value-inheritance loop
+        // below: inheritance only *enriches* an existing object's unset declared
+        // properties; it must never make a never-created path readable just because
+        // some ancestor/prototype declares an `inherit` default. (`object_policy`
+        // and `object_delete` apply the same `attrs.is_empty()` existence test.)
+        if attrs.is_empty() {
+            return None;
+        }
         // Object-level read gate (ADR-0031): the baseline `$policy.read` gates the
         // WHOLE object, layered above the per-property ACLs below. The default
         // policy is public-read, so this is transparent until an owner sets a
@@ -273,10 +287,12 @@ impl ExecCtx {
                 readable.insert(p.name.clone(), v);
             }
         }
-        // 404 only when the object has neither local data nor any inherited value.
-        if readable.is_empty() && attrs.is_empty() {
-            return None;
-        }
+        // The object exists (the `attrs.is_empty()` guard above already returned for a
+        // never-created path), so it is always `Some` here — even when `readable` is
+        // empty because every property was ACL-filtered or is `shared`-scoped. That
+        // matches the listing convention: an object you own but can read no property
+        // of still exists (a `{}` representation), it is just omitted from `GET /v1`
+        // (which requires a non-empty readable map).
         Some(readable)
     }
 
@@ -481,6 +497,57 @@ impl ExecCtx {
         ObjShape { properties, children, verbs }
     }
 
+    /// `object.get-at` (ADR-0033): read one property on a (possibly FOREIGN) object
+    /// `path`, gated by the property's read ACL against the runs-as-caller
+    /// `principal` and read from the right scope. The read CORE for the capability
+    /// (`HostState::get_at` only adds the `effective.data` attenuation), symmetric
+    /// with `object_set_at`, so the resolve/ACL/scope/inheritance logic is the
+    /// single source of truth and unit-testable.
+    ///
+    /// Rejects the reserved `@`/`$` namespaces (a verb may not name an internal
+    /// `@shared/<def>` key directly and read it ACL-free — review C1/C2). A declared
+    /// `inherit` property the target does not store locally takes the nearest
+    /// ancestor's value / default ONLY when the target object EXISTS (has its own
+    /// stored data): inheritance enriches an existing object, it never reads a value
+    /// off a FOREIGN phantom path that the data plane (`GET /v1/<path>`) would 404
+    /// (ADR-0031 existence semantics — no inheritance oracle past the existence gate).
+    pub(crate) fn object_get_at(
+        &self,
+        path: &str,
+        name: &str,
+        principal: &Principal,
+    ) -> Option<String> {
+        if !is_addressable_object_path(path) || is_reserved_property(name) {
+            return None;
+        }
+        match self.registry.resolve_property(path, name) {
+            Some((p, owner, def_path)) => {
+                if !p.acl.allows_read(principal, &owner) {
+                    return None;
+                }
+                if p.scope == PropScope::Shared {
+                    let key = format!("@shared/{def_path}");
+                    return self.store.get_attrs(&key).ok()?.get(name).cloned();
+                }
+                // Instance scope: the target's own value, else — for an `inherit`
+                // property on an object that EXISTS — the nearest ancestor's value /
+                // default. `!attrs.is_empty()` is the existence gate (see doc above).
+                let attrs = self.store.get_attrs(path).ok()?;
+                match attrs.get(name) {
+                    Some(v) => Some(v.clone()),
+                    None if p.inherit && !attrs.is_empty() => {
+                        inherited_value(self.store.as_ref(), path, name, &p.default)
+                    }
+                    None => None,
+                }
+            }
+            // Undeclared → instance-scoped, public-read (same default as `get`). A
+            // phantom path stores nothing, so this is `None` — no inheritance for an
+            // undeclared property, hence no existence oracle here either.
+            None => self.store.get_attrs(path).ok()?.get(name).cloned(),
+        }
+    }
+
     /// `object.set-at` (ADR-0033): write one declared property on a FOREIGN object
     /// `path`, gated exactly as a data-plane `PUT /v1/<path>` by the same caller
     /// (cross-object write-policy intersection — the confused-deputy mitigation).
@@ -547,7 +614,9 @@ pub(crate) fn inherited_value(
 
 #[cfg(test)]
 mod tests {
-    use super::ancestor_paths;
+    use super::*;
+    use crate::policy::PropAcl;
+    use crate::store::MemStore;
 
     #[test]
     fn ancestor_paths_walks_strict_ancestors_nearest_first() {
@@ -558,5 +627,96 @@ mod tests {
         assert!(ancestor_paths("").is_empty());
         // Leading/trailing/internal empty segments are ignored.
         assert_eq!(ancestor_paths("/x/y/"), vec!["x".to_string()]);
+    }
+
+    /// An `inherit`-declared property with a default, like moo's `aura` on the root
+    /// `moo:examine` verb — the shape that surfaced the phantom-existence bug.
+    fn inherit_pdef(name: &str, default: &str) -> PropertyDef {
+        PropertyDef {
+            name: name.to_string(),
+            scope: PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: Some(default.to_string()),
+            inherit: true,
+            acl: PropAcl::default_acl(),
+        }
+    }
+
+    fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
+        DeployedVerb {
+            sha256: "deadbeef".into(),
+            kind: VerbKind::Function,
+            limits: Limits::default(),
+            imports: vec![],
+            allowed_calls: HashSet::new(),
+            policy: Policy::default_for("anonymous"),
+            granted_compose: false,
+            granted_data: false,
+            granted_event: false,
+            source_media_type: "application/wasm".into(),
+            source_sha256: None,
+            produces: None,
+            data_properties: vec![prop],
+        }
+    }
+
+    /// Regression (ADR-0031 existence semantics): a never-created path under a
+    /// prototype that declares an `inherit` default must be ABSENT (`read_object`
+    /// → `None`, the data plane 404 and the SSE gate's `object_get` denial), while
+    /// an object that DOES have stored data still inherits the unset default. This
+    /// is the bug where `GET /v1/moo/anything` returned 200 `{"aura": …}` for a
+    /// path that was never created.
+    #[test]
+    fn inherited_default_never_resurrects_a_phantom_path() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        // Declare `aura` (inherit + default) on the `things` collection — no wasm
+        // needed; inject straight into the registry the same way the registry tests
+        // build verbs. Instances of `things` would inherit `aura` if they existed.
+        exec.ctx.registry.insert("things", "examine", verb_with_prop(inherit_pdef("aura", "an unremarkable presence.")));
+        let anon = Principal::anonymous();
+
+        // A never-created child is absent despite the inheritable default.
+        assert!(
+            exec.object_get("things/phantom", &anon).is_none(),
+            "a never-created path must be 404, not resurrected by an inherited default"
+        );
+        // `object.get-at` into the same foreign phantom must agree (no inheritance
+        // oracle that the data plane would 404 on).
+        assert!(
+            exec.ctx.object_get_at("things/phantom", "aura", &anon).is_none(),
+            "get-at must not read an inherited default off a foreign phantom path"
+        );
+
+        // An object with its OWN stored data exists, and inheritance enriches its
+        // unset declared property with the default.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("note".to_string(), "n".to_string());
+        exec.object_put("things/real", &anon, attrs).expect("put");
+        let repr = exec.object_get("things/real", &anon).expect("existing object is readable");
+        assert_eq!(
+            repr.get("aura").map(String::as_str),
+            Some("an unremarkable presence."),
+            "an existing object still inherits the declared default"
+        );
+        assert_eq!(repr.get("note").map(String::as_str), Some("n"), "own stored data is present");
+    }
+
+    /// An object that exists but stores a LOCAL value for the inheriting property
+    /// keeps its own value (inheritance is enrichment of UNSET properties only),
+    /// and an object with no readable properties still exists (empty `{}`, not 404).
+    #[test]
+    fn local_value_wins_and_empty_object_still_exists() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert("things", "examine", verb_with_prop(inherit_pdef("aura", "default")));
+        let anon = Principal::anonymous();
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("aura".to_string(), "a haunting chill.".to_string());
+        exec.object_put("things/haunted", &anon, attrs).expect("put");
+        let repr = exec.object_get("things/haunted", &anon).expect("exists");
+        assert_eq!(repr.get("aura").map(String::as_str), Some("a haunting chill."), "local value overrides the default");
     }
 }
