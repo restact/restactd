@@ -479,91 +479,6 @@ fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
     Some(layer)
 }
 
-#[cfg(test)]
-mod cors_tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{header, Request, StatusCode};
-    use axum::routing::get;
-    use tower::ServiceExt;
-
-    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
-    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
-    #[test]
-    fn cors_layer_env_gated() {
-        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
-        // single test (set → assert → unset) to avoid cross-test env races. This
-        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
-        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
-
-        // 1. Unset → no layer.
-        std::env::remove_var(VAR);
-        assert!(cors_layer().is_none(), "unset env var → CORS off");
-
-        // 2. Empty → still no layer.
-        std::env::set_var(VAR, "  ");
-        assert!(cors_layer().is_none(), "empty/whitespace env var → CORS off");
-
-        // 3. A specific origin → a layer that emits the allow-origin header on a
-        //    preflight. Drive it through a tiny router via `oneshot`.
-        std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer().expect("set env var → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let resp = rt.block_on(async {
-            app.oneshot(
-                Request::builder()
-                    .method("OPTIONS")
-                    .uri("/v1")
-                    .header(header::ORIGIN, "http://localhost:8090")
-                    .header("access-control-request-method", "POST")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-        });
-        // tower-http auto-handles the preflight (200/204) and reflects the origin.
-        assert!(
-            resp.status() == StatusCode::OK || resp.status() == StatusCode::NO_CONTENT,
-            "preflight handled, got {}",
-            resp.status()
-        );
-        let allow_origin = resp
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        assert_eq!(allow_origin.as_deref(), Some("http://localhost:8090"), "allow-origin reflects the configured origin");
-
-        // 4. `*` → wildcard allow-origin.
-        std::env::set_var(VAR, "*");
-        let layer = cors_layer().expect("`*` → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
-        let resp = rt.block_on(async {
-            app.oneshot(
-                Request::builder()
-                    .method("OPTIONS")
-                    .uri("/v1")
-                    .header(header::ORIGIN, "http://anywhere.example")
-                    .header("access-control-request-method", "POST")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-        });
-        assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
-            Some("*"),
-            "`*` → wildcard allow-origin"
-        );
-
-        // Clean up so other tests see the var unset.
-        std::env::remove_var(VAR);
-    }
-}
-
 /// Read an optional string env var, treating unset *or* empty as absent.
 fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
@@ -1205,6 +1120,91 @@ fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static 
         Method::POST => Some((VerbKind::Action, &["create"])),
         Method::DELETE => Some((VerbKind::Action, &["delete"])),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
+    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    #[test]
+    fn cors_layer_env_gated() {
+        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
+        // single test (set → assert → unset) to avoid cross-test env races. This
+        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
+        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+
+        // 1. Unset → no layer.
+        std::env::remove_var(VAR);
+        assert!(cors_layer().is_none(), "unset env var → CORS off");
+
+        // 2. Empty → still no layer.
+        std::env::set_var(VAR, "  ");
+        assert!(cors_layer().is_none(), "empty/whitespace env var → CORS off");
+
+        // 3. A specific origin → a layer that emits the allow-origin header on a
+        //    preflight. Drive it through a tiny router via `oneshot`.
+        std::env::set_var(VAR, "http://localhost:8090");
+        let layer = cors_layer().expect("set env var → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        // tower-http auto-handles the preflight (200/204) and reflects the origin.
+        assert!(
+            resp.status() == StatusCode::OK || resp.status() == StatusCode::NO_CONTENT,
+            "preflight handled, got {}",
+            resp.status()
+        );
+        let allow_origin = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert_eq!(allow_origin.as_deref(), Some("http://localhost:8090"), "allow-origin reflects the configured origin");
+
+        // 4. `*` → wildcard allow-origin.
+        std::env::set_var(VAR, "*");
+        let layer = cors_layer().expect("`*` → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://anywhere.example")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "`*` → wildcard allow-origin"
+        );
+
+        // Clean up so other tests see the var unset.
+        std::env::remove_var(VAR);
     }
 }
 
