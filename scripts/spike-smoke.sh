@@ -523,17 +523,24 @@ check_code "undeclared write now denied -> 403" 403 -X PUT -H "$JA" -d '{"b":"2"
 check_code "PUT dg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
 check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
 check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
-# --- Property value inheritance (declared on the collection; instances inherit) -
+# --- Property value inheritance (ADR-0031): inheritance ENRICHES an existing
+#     object's unset declared properties; it must NOT make a never-created path
+#     readable (existence == has its own stored data, consistent with GET /v1) ----
 check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
 check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]' "$B/v1/cfg:init/props"
 check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
 check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/v1/cfg:init"
-check_body "child cfg/1 inherits theme=blue"    'blue' -X GET "$B/v1/cfg/1"
-check_body "child cfg/1 inherits lang default"  'en'   -X GET "$B/v1/cfg/1"
+# A never-created instance is ABSENT even though `theme`/`lang` would inherit — an
+# inheritable default/ancestor value must not resurrect a phantom path (the bug).
+check_code "phantom cfg/1 (no data) -> 404 despite inherit" 404 -X GET "$B/v1/cfg/1"
+check_code "PUT cfg/1 local data -> 204"        204 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
+check_body "existing cfg/1 inherits theme=blue" 'blue' -X GET "$B/v1/cfg/1"
+check_body "existing cfg/1 inherits lang default" 'en'  -X GET "$B/v1/cfg/1"
 CFG1="$(curl -gs "$B/v1/cfg/1")"
 case "$CFG1" in *'plain'*) bad "non-inherit 'plain' leaked to child: $CFG1" ;; *) ok "non-inherit property does not inherit (got: $CFG1)" ;; esac
 check_code "PUT cfg/2 local theme=red -> 204"   204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
 check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
+check_code "PUT cfg/9 local data -> 204"        204 -X PUT -H "$JA" -d '{"own":"y"}' "$B/v1/cfg/9"
 check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
 check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action"
 check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
