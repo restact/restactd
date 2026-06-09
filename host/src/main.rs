@@ -280,6 +280,18 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
 
+    // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
+    // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
+    // same-origin-only posture (the bundled site + playground call the API
+    // same-origin, so they never need it). Enable it ONLY when a browser client
+    // served from another origin must call the API directly. Safe to enable
+    // because the host authenticates with bearer tokens, not ambient cookies: we
+    // never set `allow_credentials`, so no credentials are reflected and CORS
+    // grants no new authority (an attacker page could already make these requests
+    // from a non-browser client — CORS only governs whether a *browser* lets the
+    // page read the response). `*` therefore stays legal.
+    let app = if let Some(cors) = cors_layer() { app.layer(cors) } else { app };
+
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
     // applied OUTERMOST so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
@@ -360,14 +372,6 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
         .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
         .route("/reference.js", get(|| site_asset("reference.js", "application/javascript; charset=utf-8")))
-        // The MOO demo SPA (moo-demo/): a programmable world over REST/ACT. Served
-        // same-origin so the client's verb invocations need no CORS. Point
-        // RESTACT_SITE_DIR at moo-demo/web (moo-demo/scripts/run.sh does this);
-        // moo-lib.js + moo-tokens.json are written by moo-demo/scripts/seed.sh.
-        .route("/moo", get(|| site_asset("moo.html", "text/html; charset=utf-8")))
-        .route("/moo.html", get(|| site_asset("moo.html", "text/html; charset=utf-8")))
-        .route("/moo-lib.js", get(|| site_asset("moo-lib.js", "text/javascript; charset=utf-8")))
-        .route("/moo-tokens.json", get(|| site_asset("moo-tokens.json", "application/json; charset=utf-8")))
         // The example verb sources, served so the playground editor's "load
         // example" can fetch them — the same files the host bootstraps as the JS
         // example verbs (ADR-0024).
@@ -413,6 +417,151 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Build the env-gated CORS layer (ADR-0041), or `None` when CORS is off.
+///
+/// Returns `None` (CORS disabled, same-origin-only) when `RESTACT_CORS_ALLOW_ORIGIN`
+/// is unset or empty. When set:
+/// - `*` → allow **any** origin (`Any`).
+/// - one or more origins (comma-separated) → allow exactly those (each parsed to a
+///   `HeaderValue`; unparseable entries are dropped). An all-unparseable list still
+///   yields a layer that simply matches no origin.
+///
+/// The method + request-header + exposed-header allowlists are fixed (they cover the
+/// REST/ACT surface). `allow_credentials` is intentionally NEVER set: auth is by
+/// bearer token, not cookies, so no credentials are reflected — which is what keeps
+/// `*` legal (the CORS spec forbids `*` together with credentials).
+fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
+    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION};
+    use axum::http::HeaderName;
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+
+    let raw = std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let origin = if raw == "*" {
+        AllowOrigin::any()
+    } else {
+        let origins: Vec<HeaderValue> =
+            raw.split(',').map(str::trim).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        AllowOrigin::list(origins)
+    };
+
+    let layer = CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        // Request headers a browser client may send on a REST/ACT call: bearer
+        // auth, the body type, the idempotency key, and the conditional/prefer
+        // headers the data + invocation planes honor.
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HeaderName::from_static("idempotency-key"),
+            IF_MATCH,
+            IF_NONE_MATCH,
+            HeaderName::from_static("prefer"),
+        ])
+        // Response headers a browser client must be able to read.
+        .expose_headers([ETAG, LOCATION]);
+    // NB: no `.allow_credentials(true)` — see the call site in `run()`.
+
+    Some(layer)
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
+    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    #[test]
+    fn cors_layer_env_gated() {
+        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
+        // single test (set → assert → unset) to avoid cross-test env races. This
+        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
+        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+
+        // 1. Unset → no layer.
+        std::env::remove_var(VAR);
+        assert!(cors_layer().is_none(), "unset env var → CORS off");
+
+        // 2. Empty → still no layer.
+        std::env::set_var(VAR, "  ");
+        assert!(cors_layer().is_none(), "empty/whitespace env var → CORS off");
+
+        // 3. A specific origin → a layer that emits the allow-origin header on a
+        //    preflight. Drive it through a tiny router via `oneshot`.
+        std::env::set_var(VAR, "http://localhost:8090");
+        let layer = cors_layer().expect("set env var → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        // tower-http auto-handles the preflight (200/204) and reflects the origin.
+        assert!(
+            resp.status() == StatusCode::OK || resp.status() == StatusCode::NO_CONTENT,
+            "preflight handled, got {}",
+            resp.status()
+        );
+        let allow_origin = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert_eq!(allow_origin.as_deref(), Some("http://localhost:8090"), "allow-origin reflects the configured origin");
+
+        // 4. `*` → wildcard allow-origin.
+        std::env::set_var(VAR, "*");
+        let layer = cors_layer().expect("`*` → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://anywhere.example")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "`*` → wildcard allow-origin"
+        );
+
+        // Clean up so other tests see the var unset.
+        std::env::remove_var(VAR);
+    }
 }
 
 /// Read an optional string env var, treating unset *or* empty as absent.

@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["full"] }
 # Middleware: an outer request timeout + a global in-flight concurrency cap so a
 # flood of slow verbs can't saturate the blocking pool (BP-M1).
 tower = { version = "0.5", features = ["limit"] }
-tower-http = { version = "0.6", features = ["timeout"] }
+tower-http = { version = "0.6", features = ["timeout", "cors"] }
 # Server-Sent Events (ADR-0030): wrap the per-topic broadcast receiver as a
 # Stream for axum's SSE response, and chain the ring-buffer replay before it.
 tokio-stream = { version = "0.1", features = ["sync"] }

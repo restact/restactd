@@ -13,8 +13,8 @@
   data plane or the `object` capability). The MOO-specific `onEnter`/`onLeave`/`onLook`
   described in the original draft below are **NOT host concepts** — the host stays
   general for REST/ACT; domain-specific reactions are built at the verb layer with
-  ordinary verbs + the gated `event.publish` capability (see `moo-demo/`, where
-  movement publishes room presence itself).
+  ordinary verbs + the gated `event.publish` capability (see the separate MOO demo,
+  where movement publishes room presence itself).
 
 ## Context
 
@@ -23,7 +23,8 @@ events on topics, lifecycle hooks as reserved `on…` verbs, registrant authorit
 deferred the wire format and implementation to "Phase 4". It remained reserved, with zero code; the
 `events` feature token was a placeholder.
 
-The gap became load-bearing while building the REST/ACT MOO demo (`moo-demo/`). The single most
+The gap became load-bearing while building a world-building application on REST/ACT (a multiplayer
+MOO, now maintained as a separate demo repo). The single most
 characteristic MOO behavior — *"when you enter my room / look at my object, **my** code runs"* — is
 exactly an event/trigger, and is the founding motivating example of the whole project ("code runs when
 others interact with your profile"). With no host support, the demo had to **fake** it: every action

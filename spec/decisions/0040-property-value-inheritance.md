@@ -24,7 +24,8 @@ default on the prototype; every instance inherits it until it sets its own" — 
 characteristic MOO behavior (`$thing.description` defined once, overridden per object) and a natural
 consequence of REST/ACT's ancestor-walk resolution — did not actually work.
 
-This gap became load-bearing while building the REST/ACT MOO demo (`moo-demo/`), whose objects now
+This gap became load-bearing while building a world-building application on REST/ACT (a multiplayer
+MOO, now maintained as a separate demo repo), whose objects now
 live under prototype subtrees (`moo/room/{id}`, `moo/thing/{id}`, players at `moo/u/<subject>`) so the
 ancestor walk does real work. Property-value inheritance is the data-side twin of verb override:
 a value set on a prototype should be the default for every child, and a child storing its own value

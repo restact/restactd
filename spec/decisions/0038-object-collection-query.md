@@ -12,7 +12,8 @@ enumeration of the caller's readable objects as `{ "objects": [ { "path", "prope
 path plus a property *count*, nothing more. That ADR explicitly anticipated this follow-on: *"A future
 filtered variant ([AIP-160](https://google.aip.dev/160)) can narrow it further."*
 
-The gap became load-bearing while building the REST/ACT MOO demo (`moo-demo/`). To be idiomatic, each
+The gap became load-bearing while building a world-building application on REST/ACT (a multiplayer
+MOO, now maintained as a separate demo repo). To be idiomatic, each
 MOO object (room, thing, exit, player) is a real REST/ACT object at `moo/{id}` with its own data and
 ACLs, instead of the whole graph being stuffed into one central object's JSON-blob properties. But
 the most common question an object-graph app asks — *"what objects are contained in room `moo/7`?"*

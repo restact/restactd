@@ -46,6 +46,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0038](0038-object-collection-query.md) | Object collection query: `filter=`/`read_mask=` on `GET /v1` (feature `object-query`; renumbered from 0029 on merge) | accepted |
 | [0039](0039-lifecycle-hooks-and-events.md) | Lifecycle hooks (general `onCreate`/`onChange`/`onDelete`, registrant authority, depth-capped, auto-publish) + the gated `event.publish` capability + SSE (features `lifecycle-hooks`/`event-subscriptions`; renumbered from 0030; supersedes 0035's authority model; domain hooks like enter/leave/look stay in the demo) | accepted |
 | [0040](0040-property-value-inheritance.md) | Property-value inheritance via a declared `default` — folded into ADR-0031's `inherit` superset (renumbered from 0031) | superseded |
+| [0041](0041-cors-for-browser-clients.md) | Env-gated CORS (`RESTACT_CORS_ALLOW_ORIGIN`) for browser clients on another origin — off by default, no credentials | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

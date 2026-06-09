@@ -629,8 +629,9 @@ mod tests {
         assert_eq!(ancestor_paths("/x/y/"), vec!["x".to_string()]);
     }
 
-    /// An `inherit`-declared property with a default, like moo's `aura` on the root
-    /// `moo:examine` verb — the shape that surfaced the phantom-existence bug.
+    /// An `inherit`-declared property with a default, like an `aura` declared on a
+    /// prototype verb such as `things:show` — the shape that surfaced the
+    /// phantom-existence bug.
     fn inherit_pdef(name: &str, default: &str) -> PropertyDef {
         PropertyDef {
             name: name.to_string(),
@@ -665,7 +666,7 @@ mod tests {
     /// prototype that declares an `inherit` default must be ABSENT (`read_object`
     /// → `None`, the data plane 404 and the SSE gate's `object_get` denial), while
     /// an object that DOES have stored data still inherits the unset default. This
-    /// is the bug where `GET /v1/moo/anything` returned 200 `{"aura": …}` for a
+    /// is the bug where `GET /v1/things/anything` returned 200 `{"aura": …}` for a
     /// path that was never created.
     #[test]
     fn inherited_default_never_resurrects_a_phantom_path() {
