@@ -138,16 +138,18 @@ const type = async (page, text) => {
     await type(ari.page, '@show events:post');
     (await transcript(ari.page)).includes('policy:') ? ok('@show prints a verb\'s meta + policy') : bad('@show did not render verb properties');
 
-    // Reactive profile (ADR-0030): Bex authors an onLook hook on her OWN object;
-    // when Ari looks at Bex, Bex's code runs (as Bex) and leaves a greeting Ari
-    // then sees on a second look — "your code runs when I look at you".
-    await bex.page.fill('#pv', 'moo/u/player2:onLook');
-    await bex.page.fill('#ps', 'function invoke(input){ var ev={}; try{ev=JSON.parse(input);}catch(e){} sp("greeting","Last admired by "+(ev.subject||"someone")+"."); return {ok:true}; }');
+    // Reactive profile (ADR-0039): Bex authors a GENERAL onChange hook on her OWN
+    // object; it runs as Bex (registrant authority) whenever her object is written
+    // and leaves a greeting Ari then sees — "your code runs when your object
+    // changes". Bex moving self-writes her `location`, which fires the hook.
+    await bex.page.fill('#pv', 'moo/u/player2:onChange');
+    await bex.page.fill('#ps', 'function invoke(input){ sp("greeting","Bex was here, and her code ran."); return {ok:true}; }');
     await bex.page.click('#deploy');
     await bex.page.waitForTimeout(700);
-    await type(ari.page, 'look bex');   // fires onLook (sets the greeting)
-    await type(ari.page, 'look bex');   // shows the greeting left by the hook
-    (await transcript(ari.page)).includes('Last admired by player1') ? ok('onLook reactive profile ran as the owner') : bad('onLook profile greeting not shown');
+    await type(bex.page, 'north');      // self-writes location -> fires Bex's onChange (sets greeting)
+    await bex.page.waitForTimeout(400);
+    await type(ari.page, 'look bex');   // shows the greeting the hook left
+    (await transcript(ari.page)).includes('Bex was here') ? ok('onChange reactive profile ran as the owner') : bad('onChange profile greeting not shown');
 
     // Presence is pushed over SSE (C): the live indicator connects.
     const live = await ari.page.evaluate(() => document.querySelector('#live')?.classList.contains('on'));

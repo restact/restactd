@@ -41,6 +41,11 @@
       "type": "string",
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
+    "objectBindingMode": {
+      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (the default, FaaS-style). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "type": "string",
+      "enum": ["implicit", "auto-create", "strict"]
+    },
     "featureToken": {
       "description": "An independently-advertised optional feature (draft §Conformance, ADR-0015).",
       "type": "string",
@@ -57,20 +62,25 @@
         "collections",
         "jsonapi",
         "bare-path-accessor-dispatch",
+        "set-list-accessors",
         "data-properties",
         "property-defaults",
         "object-data-access",
         "object-listing",
         "object-query",
+        "object-binding",
+        "object-policy",
+        "object-policy-read",
+        "property-inheritance",
         "caller-identity",
         "query-input",
         "source-languages"
       ]
     },
     "world": {
-      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose"]
+      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST/ACT Verb Property Names registry (e.g. code, policy, meta).",
@@ -78,9 +88,9 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "subjectMatcher": {
-      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `scope:<s>`, or `claim:<k>=<v>`.",
+      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, or `claim:<k>=<v>`. Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032).",
       "type": "string",
-      "pattern": "^(public|owner|(sub|role|scope):.+|claim:[^=]+=.*)$"
+      "pattern": "^(public|owner|(sub|role|group|scope):.+|claim:[^=]+=.*)$"
     },
     "propertyAcl": {
       "description": "Per-property access list: any matching subject is admitted (ADR-0020). Omitted lists default to read=[public], write=[owner].",
@@ -92,7 +102,7 @@
       }
     },
     "dataProperty": {
-      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `acl` gates per-property read/write.",
+      "description": "A declared data property on an object (ADR-0020, the Declared Data Properties profile). `shared` stores one value on the defining object; `final` is write-once; `inherit` opts into value inheritance up the object ancestry (ADR-0031); `acl` gates per-property read/write.",
       "type": "object",
       "additionalProperties": false,
       "required": ["name"],
@@ -108,11 +118,16 @@
           "default": "instance"
         },
         "final": { "type": "boolean", "default": false },
+        "inherit": {
+          "description": "Value inheritance (ADR-0031). When true, reading a concrete object that lacks this property falls back to the nearest ancestor's stored value (walking the path hierarchy), then to `default`. When false (the default) the property never inherits a value, so plain REST is unaffected. Meaningful only for `instance` scope (a `shared` property already has a single value); declaring `inherit` on a `shared` property is rejected.",
+          "type": "boolean",
+          "default": false
+        },
         "type": {
           "description": "Advisory declared type, e.g. `integer`, `string`.",
           "type": "string"
         },
-        "default": { "description": "Optional default value (advisory)." },
+        "default": { "description": "Optional default value; also the base-case fallback when `inherit` is set and no ancestor holds a value (ADR-0031)." },
         "acl": { "$ref": "#/$defs/propertyAcl" }
       }
     },
@@ -317,14 +332,15 @@
           "then": { "properties": { "kind": { "const": "action" } } }
         },
         {
-          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events).",
+          "$comment": "Lifecycle hooks are reserved verb names beginning with `on` (draft §Events). The `on[A-Z]…` pattern is the reserved-for-future namespace (ADR-0014); the CRUD slice implemented today (ADR-0035) fires only onCreate/onChange/onDelete. Hooks are side-effecting → MUST be actions, mirroring mutating accessors.",
           "if": {
             "required": ["role"],
             "properties": { "role": { "const": "lifecycle-hook" } }
           },
           "then": {
             "properties": {
-              "name": { "pattern": "^on[A-Z][A-Za-z0-9]*$" }
+              "name": { "pattern": "^on[A-Z][A-Za-z0-9]*$" },
+              "kind": { "const": "action" }
             }
           }
         },
@@ -432,6 +448,20 @@
         "consistency": {
           "allOf": [{ "$ref": "#/$defs/consistencyLevel" }],
           "description": "The consistency level the service provides. A server MUST NOT claim a level it does not provide."
+        },
+        "objectBinding": {
+          "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
+          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to implicit. Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
+        },
+        "accessorDispatch": {
+          "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",
+          "type": "boolean",
+          "default": true
+        },
+        "lifecycleHooks": {
+          "description": "Whether a data-plane mutation (PUT/DELETE on an object path) fires the bound object's lifecycle-hook verb if deployed (onCreate/onChange/onDelete; draft §Events, ADR-0035). When false a deployed hook verb is inert. Advertised together with the lifecycle-hooks feature.",
+          "type": "boolean",
+          "default": true
         },
         "features": {
           "description": "The optional features this service supports (draft §Conformance). A client MUST NOT assume an unadvertised feature.",

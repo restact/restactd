@@ -18,8 +18,8 @@ function invoke(input) {
     description: gp('description') || 'You see nothing special.',
     class: gp('class') || 'object',
     location: gp('location') || null,
-    // A reactive-profile property an owner's onLook hook may set (ADR-0030): your
-    // code runs when someone looks at your object, and can leave a greeting here.
+    // A profile greeting the owner set — statically (PUT) or via a reactive
+    // onChange hook (ADR-0039) that runs as them when their object changes.
     greeting: gp('greeting') || null,
     viewer: sub(),
   };

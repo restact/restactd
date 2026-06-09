@@ -95,8 +95,56 @@ pub(crate) fn data_plane_op(
             };
             let mut incoming = std::collections::BTreeMap::new();
             for (k, v) in obj {
-                // `$`-prefixed names are reserved system fields (e.g. `$owner`),
-                // host-managed and not client-writable (ADR-0023 / concepts §13).
+                // `$policy` is the one reserved field a client may write: the object
+                // owner setting the object-level authorization policy (ADR-0031).
+                // Validate it here (well-formed doc, recognized matcher tokens) so a
+                // typo is a 400, then store it canonicalized as a JSON string. The
+                // authority to set it is enforced as the object's write policy in
+                // `object_put`.
+                if k == "$policy" {
+                    let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "invalid-input",
+                                format!("'$policy' must be an object with read/write/delete arrays of subject tokens: {e}"),
+                                object_path,
+                            )
+                        }
+                    };
+                    if !rec.all_tokens_valid() {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            "'$policy' contains an unrecognized subject matcher (use public/owner/sub:/role:/scope:/claim:)".into(),
+                            object_path,
+                        );
+                    }
+                    incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
+                    continue;
+                }
+                // `$owner` is the second client-writable reserved field: ownership
+                // TRANSFER (ADR-0034). Its value is a subject string; the authority
+                // (current-owner-only) is enforced in `object_put`/`write_object_props`.
+                if k == "$owner" {
+                    match v.as_str().map(str::trim) {
+                        Some(s) if !s.is_empty() => {
+                            incoming.insert(k.clone(), s.to_string());
+                            continue;
+                        }
+                        _ => {
+                            return problem(
+                                StatusCode::BAD_REQUEST,
+                                "invalid-input",
+                                "'$owner' must be a non-empty subject string".into(),
+                                object_path,
+                            )
+                        }
+                    }
+                }
+                // Every other `$`-prefixed name is a reserved system field,
+                // host-managed and not client-writable (ADR-0023 / §13).
                 if k.starts_with('$') {
                     return problem(
                         StatusCode::BAD_REQUEST,
@@ -150,26 +198,137 @@ pub(crate) fn data_plane_op(
                 return invoke_error_to_problem(object_path, InvokeError::Quota);
             }
             match state.exec.object_put(object_path, principal, incoming) {
-                Ok(()) => {
+                // The create-vs-change classification and the `on{Create,Change}`
+                // hook (registrant authority + event auto-publish, ADR-0035/0039)
+                // both happen INSIDE the executor's write path, under the object
+                // lock — so they can't race a concurrent first PUT and behave
+                // identically on both executor backends. The returned flag is unused
+                // here.
+                Ok(_was_created) => {
                     state.exec.quota_debit(tenant, 0);
                     empty_response(StatusCode::NO_CONTENT)
                 }
                 Err(e) => invoke_error_to_problem(object_path, e),
             }
         }
+        Method::DELETE => {
+            // Existence (404) and the object-level delete gate (403, default
+            // owner-only via `$policy.delete`; ADR-0031) are enforced inside
+            // `object_delete` under the object lock — atomic with the delete, so the
+            // decision can't race a concurrent write (TOCTOU). The 403 does not name
+            // the owner (SEC-4). Anonymous-open is transparent; ownership bites under
+            // auth. A coupled object-binding mode (ADR-0030) additionally cascades to
+            // the verbs bound exactly here plus their shared state, fail-closed if any
+            // is foreign-owned; `implicit` deletes only data.
+            let cascade = state.object_binding.is_coupled();
+            match state.exec.object_delete(object_path, principal, cascade) {
+                // The `onDelete` hook (registrant authority + event auto-publish,
+                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
+                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // cascaded object won't resolve (it was removed) while a `{id}`/
+                // ancestor hook survives and fires.
+                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Err(e) => invoke_error_to_problem(object_path, e),
+            }
+        }
         _ => problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed",
-            "the object data plane supports GET (read) and PUT (write)".into(),
+            "the object data plane supports GET (read), PUT (write), and DELETE".into(),
             object_path,
         ),
     }
 }
 
-/// `OPTIONS` for a bare object path: advertise the data-plane methods.
-pub(crate) fn options_data_plane() -> Response {
+/// The object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>`. Reads
+/// object-level information that is deliberately NOT part of the representation
+/// (concepts §13). The one facet today is `policy` — the object's `$policy`, gated
+/// on manage authority (see [`Executor::object_policy`]); `$policy` is otherwise
+/// write-only, so this is the read-back path. `raw` (from `?raw=1`, ADR-0034)
+/// selects the STORED policy (only explicitly-set dimensions) over the EFFECTIVE
+/// one (defaults filled). An unknown
+/// facet is `400`; a denied or non-existent object is `404`
+/// (absent-indistinguishable; no oracle).
+///
+/// This is structurally like the verb `:policy`/`:meta` sub-resources (metadata on
+/// a side channel), but **deliberately NOT a verbatim mirror**: the verb `:policy`
+/// GET is a *read* gate returning `401`/`403` on denial, whereas this object
+/// channel is a *manage (write)* gate returning `404` — object existence is not
+/// otherwise discoverable, so a `403` here would be an existence oracle. Keep the
+/// `404`; do not "harmonize" it to the verb plane's `403`.
+pub(crate) fn meta_op(
+    state: &Arc<AppState>,
+    object_path: &str,
+    facet: &str,
+    principal: &Principal,
+    raw: bool,
+) -> Response {
+    // A reserved `@`-namespace / empty path is a malformed request, rejected here
+    // with 400 — deliberately the SAME outcome as `data_plane_op`'s own guard, so
+    // `?meta=policy` and a plain read agree on what a non-addressable path means.
+    // `object_policy` re-checks this too (returning `None`), but that branch is
+    // unreachable via `meta_op` — it is defense-in-depth for any direct caller of
+    // the executor method.
+    if !is_addressable_object_path(object_path) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path is empty or uses the reserved '@' namespace".into(),
+            object_path,
+        );
+    }
+    match facet {
+        "policy" => match state.exec.object_policy(object_path, principal, raw) {
+            Some((owner, rec)) => json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "owner": owner,
+                    "read": rec.read,
+                    "write": rec.write,
+                    "delete": rec.delete,
+                }),
+            ),
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no readable object policy at /v1/{object_path}"),
+                object_path,
+            ),
+        },
+        other => problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("unknown meta facet '{other}' (try 'policy')"),
+            object_path,
+        ),
+    }
+}
+
+/// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any
+/// accessor-only methods that a deployed accessor makes valid (ADR-0031/ADR-0037).
+/// `GET`, `PUT`, `DELETE`, and `OPTIONS` always apply (stored data or accessor);
+/// `POST` is advertised only when a `create` accessor resolves, and `PATCH` only
+/// when a `set` or `update` accessor resolves, since without one they `405`.
+pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
+    let resolves = |verb: &str| {
+        state.accessor_dispatch
+            && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
+    };
+    let mut methods: Vec<&str> = vec!["GET"];
+    if resolves("create") {
+        methods.push("POST");
+    }
+    methods.push("PUT");
+    // PATCH dispatches to `:set` (partial/property write) then `:update` (ADR-0037),
+    // so advertise it if either resolves.
+    if resolves("set") || resolves("update") {
+        methods.push("PATCH");
+    }
+    methods.push("DELETE");
+    methods.push("OPTIONS");
     let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut()
-        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, PUT, OPTIONS"));
+    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
+        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+    }
     resp
 }

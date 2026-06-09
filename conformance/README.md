@@ -20,7 +20,9 @@ on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composi
 ## Coverage
 
 - **Core:** addressing grammar + `404` resolution; **verb resolution** up the hierarchy, `{id}`
-  bound-verb patterns, and unbound `/:verb` at the root; the function/action method taxonomy (`405`
+  bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
+  deterministically on every call ([ADR-0029](../spec/decisions/0029-resolution-most-specific-match.md)),
+  and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
   `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
@@ -50,9 +52,9 @@ and pass `RESTACT_CONFORMANCE_NO_SETUP=1`.
 
 ## Status / next
 
-44 checks across the core, the `SHOULD`s, authorization, and every advertised optional feature —
-green on both the in-process and process-isolation backends. This covers the black-box-testable
-normative surface for what the reference host advertises.
+Checks across the core, the `SHOULD`s, authorization, and every advertised optional feature — green
+on both the in-process and process-isolation backends. This covers the black-box-testable normative
+surface for what the reference host advertises.
 
 What is left is, by nature, not testable against this host with an HTTP black-box suite:
 - features the reference host does not advertise (the higher consistency levels

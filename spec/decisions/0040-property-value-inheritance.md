@@ -1,7 +1,13 @@
-# ADR-0031 — Property-value inheritance (declared `default` is read down the ancestry)
+# ADR-0040 — Property-value inheritance (declared `default` is read down the ancestry)
 
-- Status: accepted
+- Status: accepted, superseded-by ADR-0031
 - Date: 2026-06-05
+- Note: renumbered from ADR-0031 (which on `main` is "object-policy, property
+  inheritance, accessor dispatch") when this branch merged — and **folded into that
+  ADR-0031**, which is the canonical superset. `main`'s mechanism inherits an
+  ancestor's stored value (and then the `default`) when a property declares
+  `inherit: true`; this ADR's bare-`default` fallback is the special case of it.
+  Retained for history; new work follows ADR-0031.
 
 ## Context
 

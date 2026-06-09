@@ -28,7 +28,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
-use crate::policy::{Action, Policy, PropScope, PropertyDef, Visibility};
+use crate::policy::{parse_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
@@ -117,9 +117,18 @@ struct ExecCtx {
     /// server-initiated invocations (lifecycle hooks, ADR-0030) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
     quotas: Arc<Quotas>,
-    /// The in-memory event bus (ADR-0030): the `event.publish` capability and the
+    /// The in-memory event bus (ADR-0039): the `event.publish` capability and the
     /// host's lifecycle auto-publish both feed it; the SSE endpoint tails it.
     event_bus: Arc<crate::events::EventBus>,
+    /// Lifecycle-hook firing kill-switch (ADR-0035/0039). When false
+    /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
+    /// — closing the denial-of-wallet / amplification surface. Default on.
+    hooks_enabled: bool,
+    /// Event auto-publish kill-switch (ADR-0039). When false
+    /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
+    /// to the bus (the SSE route + discovery token are withheld in parallel). The
+    /// gated guest `event.publish` capability is unaffected. Default on.
+    events_enabled: bool,
 }
 
 impl ExecCtx {
@@ -195,8 +204,8 @@ impl ExecCtx {
 const MAX_DEPTH: usize = 8;
 const MAX_FANOUT: u32 = 16;
 
-/// Cross-firing loop bound for lifecycle hooks (ADR-0030). A hook may trigger
-/// further object writes that fire more hooks (`onEnter` → write → `onChange` →
+/// Cross-firing loop bound for lifecycle hooks (ADR-0039). A hook may trigger
+/// further object writes that fire more hooks (`onChange` → write → `onChange` →
 /// …); the per-firing composition bounds reset each firing and so do not catch a
 /// hook→write→hook chain. This thread-local depth counter does: once
 /// `MAX_HOOK_DEPTH` firings are nested on the current (synchronous) request
@@ -209,7 +218,8 @@ thread_local! {
 /// Fire the lifecycle hook `hook` on the concrete object `object_path` (ADR-0030)
 /// if an `on<Event>` verb resolves for it via the standard ancestry walk. A no-op
 /// when no such verb is deployed (the common case — including all pre-hook tests
-/// and host-initiated seeding).
+/// and host-initiated seeding) or when hook firing is disabled
+/// (`RESTACT_LIFECYCLE_HOOKS=off`).
 ///
 /// Runs under **registrant authority**: the hook executes as its verb's owner
 /// (the principal who deployed it), NOT the caller who triggered it, and its cost
@@ -223,6 +233,9 @@ thread_local! {
 /// is logged to stderr (worker-stdout is sacred) and swallowed, so it never fails
 /// the triggering write. Bounded by [`MAX_HOOK_DEPTH`].
 fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
+    if !ctx.hooks_enabled {
+        return;
+    }
     let (dv, _def) = match ctx.registry.resolve_def(object_path, hook) {
         Some(x) => x,
         None => return,
@@ -258,64 +271,39 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     }
 }
 
-/// Fire the `onLook` lifecycle trigger on `object_path` (ADR-0030): run the
-/// object's `onLook` hook under registrant authority — the reactive-profile case,
-/// where your code runs when someone looks at your object. Unlike the write
-/// triggers, onLook does NOT auto-publish to the event bus: looks are frequent
-/// (every sidebar refresh is a `:look`) and its effect is the data the hook writes
-/// (seen on the next look), so broadcasting it would be noise — and, since a
-/// client refreshes by looking, a self-perpetuating refresh loop.
-fn fire_look(ctx: &ExecCtx, object_path: &str, subject: Option<&str>) {
-    let payload = serde_json::json!({ "event": "onLook", "object": object_path, "subject": subject });
-    fire_hook(ctx, object_path, "onLook", payload);
+/// React to a successful write to `object_path` (ADR-0035/0039), from EITHER write
+/// path — the data plane (`object_put`) or the `object` capability
+/// (`persist_object_data`). Two effects: (1) the host AUTO-PUBLISHES the event to
+/// the bus (when events are enabled) so SSE subscribers see object mutations even
+/// when no guest hook exists, and (2) it fires the object's guest `on<Event>` verb
+/// if one is deployed (registrant authority, via `fire_hook`).
+///
+/// `created` selects `onCreate` vs `onChange`. `subject` is the triggering caller,
+/// carried in the payload for information only. These three are the GENERAL,
+/// domain-agnostic data-plane lifecycle events; any domain-specific semantics (a
+/// MOO's room enter/leave, a "look" reaction, etc.) is built ON TOP at the verb
+/// layer with ordinary verbs + the gated `event.publish` capability, not baked
+/// into the host.
+fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
+    let kind = if created { "onCreate" } else { "onChange" };
+    let payload = serde_json::json!({ "event": kind, "object": object_path, "subject": subject });
+    if ctx.events_enabled {
+        ctx.event_bus.publish(object_path, kind, &payload.to_string());
+    }
+    fire_hook(ctx, object_path, kind, payload);
 }
 
-/// React to a successful write to `object_path` (ADR-0030), from EITHER write
-/// path — the data plane (`object_put`) or the `object` capability
-/// (`persist_object_data`). Two effects per event: (1) the host AUTO-PUBLISHES it
-/// to the event bus so SSE subscribers see it even when no guest hook exists
-/// (this is what makes presence push-based without any guest needing the publish
-/// capability), and (2) it fires the object's guest `on<Event>` verb if one is
-/// deployed (registrant authority, via `fire_hook`).
-///
-/// `created` selects onCreate vs onChange; a `location` change additionally fires
-/// onLeave on the old container and onEnter on the new one (topic = the
-/// container, so room subscribers see arrivals/departures). `subject` is the
-/// triggering caller, carried in the payload for information only.
-fn on_object_write(
-    ctx: &ExecCtx,
-    object_path: &str,
-    created: bool,
-    old_location: Option<&str>,
-    new_location: Option<&str>,
-    subject: Option<&str>,
-) {
-    let emit = |topic: &str, name: &str, payload: serde_json::Value| {
-        ctx.event_bus.publish(topic, name, &payload.to_string());
-        fire_hook(ctx, topic, name, payload);
-    };
-    let kind = if created { "onCreate" } else { "onChange" };
-    emit(
-        object_path,
-        kind,
-        serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
-    );
-    if new_location != old_location {
-        if let Some(old) = old_location.filter(|s| is_addressable_object_path(s)) {
-            emit(
-                old,
-                "onLeave",
-                serde_json::json!({ "event": "onLeave", "object": old, "who": object_path, "subject": subject }),
-            );
-        }
-        if let Some(new) = new_location.filter(|s| is_addressable_object_path(s)) {
-            emit(
-                new,
-                "onEnter",
-                serde_json::json!({ "event": "onEnter", "object": new, "who": object_path, "subject": subject }),
-            );
-        }
+/// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
+/// the bus and fire the object's guest `onDelete` hook under registrant authority.
+/// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
+/// removed — so a hook bound to the deleted path was itself cascade-removed and
+/// won't fire, while an ancestor/`{id}` hook still resolves and runs.
+fn on_object_delete(ctx: &ExecCtx, object_path: &str, subject: Option<&str>) {
+    let payload = serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
+    if ctx.events_enabled {
+        ctx.event_bus.publish(object_path, "onDelete", &payload.to_string());
     }
+    fire_hook(ctx, object_path, "onDelete", payload);
 }
 
 /// Per-`Store` host state.
@@ -399,13 +387,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
             eprintln!("warning: object-data persist failed for '{key}': {e}");
         }
     };
-    // The instance write captures the create/location transition for the lifecycle
-    // reaction below. The lock is released (the inner block ends) BEFORE firing,
-    // because a hook may write this same object via `object.set` and re-acquire it.
-    let instance_change: Option<(bool, Option<String>, Option<String>)> = if d
-        .wrote_instance
-        .is_empty()
-    {
+    // The instance write captures whether this was a create (no prior stored data)
+    // for the lifecycle reaction below. The lock is released (the inner block ends)
+    // BEFORE firing, because a hook may write this same object via `object.set` and
+    // re-acquire it.
+    let instance_change: Option<bool> = if d.wrote_instance.is_empty() {
         None
     } else {
         let _g = ctx.lock_for(&d.object_path);
@@ -413,18 +399,16 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
         match ctx.store.get_attrs(&d.object_path) {
             Ok(mut fresh) => {
                 let created = fresh.is_empty();
-                let old_location = fresh.get("location").cloned();
                 for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
-                let new_location = fresh.get("location").cloned();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
                     eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
                     None
                 } else {
-                    Some((created, old_location, new_location))
+                    Some(created)
                 }
             }
             Err(e) => {
@@ -440,17 +424,10 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
         let key = format!("@shared/{}", d.def_path);
         merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
-    // Lifecycle reaction (ADR-0030) for the `object.set` write path — auto-publish
-    // + fire guest hooks. Done after the lock is released (see above).
-    if let Some((created, old_location, new_location)) = instance_change {
-        on_object_write(
-            ctx,
-            &d.object_path,
-            created,
-            old_location.as_deref(),
-            new_location.as_deref(),
-            subject,
-        );
+    // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
+    // publish + fire guest hooks. Done after the lock is released (see above).
+    if let Some(created) = instance_change {
+        on_object_write(ctx, &d.object_path, created, subject);
     }
 }
 
@@ -626,25 +603,93 @@ impl rest_act::plugin::object::Host for HostState {
                 if !p.acl.allows_read(principal, &owner) {
                     return None;
                 }
-                let key = if p.scope == PropScope::Shared {
-                    format!("@shared/{def_path}")
-                } else {
-                    path
-                };
-                // Property-value inheritance (ADR-0031): fall back to the resolved
-                // declaration's default when the target has no stored value — so a
-                // default declared on a prototype is read on every descendant via
-                // get-at, just as for the bound `get`.
-                self.ctx
-                    .store
-                    .get_attrs(&key)
-                    .ok()
-                    .and_then(|m| m.get(&name).cloned())
-                    .or_else(|| p.default.clone())
+                if p.scope == PropScope::Shared {
+                    let key = format!("@shared/{def_path}");
+                    return self.ctx.store.get_attrs(&key).ok()?.get(&name).cloned();
+                }
+                // Instance scope: the target's own value, else — when the property
+                // declares `inherit` — the nearest ancestor's value / default
+                // (ADR-0031), so `get-at` inherits exactly as `get` and the data
+                // plane do.
+                let local = self.ctx.store.get_attrs(&path).ok().and_then(|a| a.get(&name).cloned());
+                match local {
+                    Some(v) => Some(v),
+                    None if p.inherit => {
+                        data::inherited_value(self.ctx.store.as_ref(), &path, &name, &p.default)
+                    }
+                    None => None,
+                }
             }
             // Undeclared → instance-scoped, public-read (same default as `get`).
             None => self.ctx.store.get_attrs(&path).ok()?.get(&name).cloned(),
         }
+    }
+
+    fn set_at(
+        &mut self,
+        path: String,
+        name: String,
+        value: String,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // A `set-at` targeting the verb's OWN bound object routes to the buffered
+        // `set` (uniform read-your-writes via `get` + success-gated merge), so the
+        // same key never has divergent in-invocation views; only writes to a
+        // FOREIGN object commit synchronously (ADR-0033).
+        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+        if is_bound {
+            return self.set(name, value);
+        }
+        // The foreign write runs as the caller and is gated exactly as a data-plane
+        // PUT by that caller (cross-object write-policy intersection; ADR-0033) — a
+        // verb is never a confused deputy.
+        self.ctx.object_set_at(&path, &name, value, &self.principal).map_err(invoke_error_to_ie)
+    }
+
+    fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
+        if !self.effective.data {
+            return empty_object_shape();
+        }
+        // `this` is the concrete object the verb was invoked on — always present
+        // once `effective.data` holds (the `None` arm is unreachable given that
+        // invariant; defensive, mirroring `set`).
+        let object_path = match self.data.as_ref() {
+            Some(d) => d.object_path.clone(),
+            None => return empty_object_shape(),
+        };
+        object_shape_to_wit(self.ctx.object_shape(&object_path, &self.principal))
+    }
+
+    fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
+        if !self.effective.data || !is_addressable_object_path(&path) {
+            return empty_object_shape();
+        }
+        object_shape_to_wit(self.ctx.object_shape(&path, &self.principal))
+    }
+}
+
+/// The empty object shape (no readable properties/children/verbs) — returned when
+/// the capability is not granted or the path is unaddressable (deny-by-default).
+fn empty_object_shape() -> rest_act::plugin::object::ObjectShape {
+    rest_act::plugin::object::ObjectShape {
+        properties: Vec::new(),
+        children: Vec::new(),
+        verbs: Vec::new(),
+    }
+}
+
+/// Map the host-side [`data::ObjShape`] to the WIT `object-shape` record.
+fn object_shape_to_wit(s: data::ObjShape) -> rest_act::plugin::object::ObjectShape {
+    rest_act::plugin::object::ObjectShape {
+        properties: s.properties,
+        children: s.children,
+        verbs: s.verbs,
     }
 }
 
@@ -861,12 +906,30 @@ fn invoke_core(
                 keys.sort();
                 let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
                 let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-                let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+                let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
                 let shared_attrs = if needs_shared {
                     ctx.store.get_attrs(&shared_key).unwrap_or_default()
                 } else {
                     BTreeMap::new()
                 };
+                // Value inheritance (ADR-0031): seed each `inherit` property the verb
+                // declares that this concrete object lacks locally from the nearest
+                // ancestor's value (then the declared default), so `object.get`
+                // returns it exactly as the data plane would. The ancestor reads touch
+                // DIFFERENT keys and no lock is held across the guest run — the
+                // snapshot-phase load preserves the deadlock-safety rule (ADR-0023).
+                for p in &dv.data_properties {
+                    if p.inherit
+                        && p.scope != PropScope::Shared
+                        && !instance_attrs.contains_key(&p.name)
+                    {
+                        if let Some(v) =
+                            data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
+                        {
+                            instance_attrs.insert(p.name.clone(), v);
+                        }
+                    }
+                }
                 drop(guards);
                 Some(ObjData {
                     object_path: instance_key,
@@ -935,21 +998,19 @@ pub struct WasmtimeExecutor {
 }
 
 impl WasmtimeExecutor {
-    /// The shared event bus (ADR-0030), so the HTTP layer can serve SSE from the
+    /// The shared event bus (ADR-0039), so the HTTP layer can serve SSE from the
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
     }
 
-    /// Fire the `onLook` trigger (ADR-0030) for a successful function invocation,
-    /// but only when the verb is the reserved `look` function — so reads like
-    /// `:parse`/`:config` don't spuriously publish. Called by the HTTP function
-    /// path after a successful invoke.
-    pub fn notify_look(&self, route: &str, principal: &Principal) {
-        let (object_path, verb) = split_route(route);
-        if verb == "look" {
-            fire_look(&self.ctx, object_path, principal.subject.as_deref());
-        }
+    /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
+    /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
+    /// isolation worker); this test-only seam builds an executor with hooks disabled
+    /// without touching process-global env.
+    #[cfg(test)]
+    pub fn set_hooks_enabled(&mut self, enabled: bool) {
+        self.ctx.hooks_enabled = enabled;
     }
 }
 

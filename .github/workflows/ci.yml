@@ -43,8 +43,26 @@ jobs:
           python-version: '3.x'
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # restact-sdk examples (ADR-0036) build with PLAIN cargo (no cargo-component),
+      # so build them here — before the workspace tests — so the SDK integration
+      # tests (restact_sdk_*) run for real instead of skipping on a missing artifact.
+      - name: Build restact-sdk examples (ADR-0036)
+        run: |
+          cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
+          cargo build --release --target wasm32-wasip2 --manifest-path examples/summarize-sdk/Cargo.toml
+      # The examples cover only the plugin + plugin-compose worlds; compile the SDK
+      # under ALL four feature combos so the object / plugin-object-compose `generate!`
+      # arms + per-world export-macro wiring are guarded too (ADR-0036).
+      - name: restact-sdk compiles under all world features (ADR-0036)
+        run: |
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features object
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
       - name: unit tests (workspace)
         run: cargo test --workspace
+      - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
+        run: make check-sdk-wit
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
@@ -98,6 +116,33 @@ jobs:
       # black-box coverage of the trusted-header env-var plumbing + precedence.
       - name: auth + authz (HS256 + ADR-0026 trusted header)
         run: bash scripts/auth-test.sh
+      # Generic OIDC/JWKS verification (ADR-0026 Phase 2): a local node process
+      # serves a JWKS + mints RS256 tokens; the host verifies them over the live
+      # HTTPS-client fetch path (the in-process tests mock the JWKS source). node
+      # is preinstalled on ubuntu-latest. The ONLY black-box coverage of the live
+      # JWKS fetch + RESTACT_OIDC_* plumbing + fail-closed token rejection.
+      - name: OIDC/JWKS verification (ADR-0026 Phase 2)
+        run: bash scripts/oidc-test.sh
+      # Object-binding modes (ADR-0030): the implicit/auto-create/strict deploy gate,
+      # the fail-closed DELETE cascade, and the quota-bounded auto-create, across all
+      # three modes on BOTH executor backends (in-process + process-isolation). No
+      # scripting tier required.
+      - name: object-binding modes (ADR-0030)
+        run: bash scripts/object-binding-test.sh
+      # Object policy ($policy CRUD gate + the manage-gated ?meta=policy read-back),
+      # property inheritance, and accessor-verb dispatch (ADR-0031), on BOTH executor
+      # backends. The ONLY automated coverage of the policy-read DENY path under
+      # process isolation; builds its own host + obj-probe/word-count guests (no
+      # scripting tier required). Mirror of `make suites`.
+      - name: object policy + inheritance + accessors (ADR-0031)
+        run: bash scripts/accessor-test.sh
+      # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
+      # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
+      # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete
+      # × coupled-cascade interaction, on BOTH executor backends. Builds its own host
+      # + demo/lifecycle-hook guests (no scripting tier required). Mirror of `make suites`.
+      - name: lifecycle hooks (ADR-0035)
+        run: bash scripts/lifecycle-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
@@ -122,3 +167,7 @@ jobs:
       # git source (ADR-0025); see deny.toml [sources.allow-git].
       - name: deny — py-runner TCB
         run: cargo deny --manifest-path examples/py-runner/Cargo.toml check --config deny.toml
+      # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen
+      # build-time tree against the same config so a future advisory ships flagged.
+      - name: deny — restact-sdk
+        run: cargo deny --manifest-path sdk/rust/Cargo.toml check --config deny.toml

@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Object policy + property inheritance + accessor-verb dispatch (ADR-0031).
+#
+# Starts its own host over a durable store and asserts, on BOTH executor backends
+# (in-process and process isolation, ADR-0019):
+#   (1) object-level policy ($policy) gates GET/PUT/DELETE;
+#   (2) declared `inherit` properties resolve up the ancestry — identically via the
+#       REST data plane AND via a verb's `object` capability (the worker seeds the
+#       inherited value in its snapshot phase under process isolation);
+#   (3) bare-object CRUD dispatches to a defined accessor verb (:get/:create), with
+#       deploy-time name/kind validation and the accessor's policy overriding the
+#       baseline object gate.
+# Builds + starts its own host. Run from the repo root: ./scripts/accessor-test.sh
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
+B=localhost:8080
+JA='Content-Type: application/json'
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+# -g (globoff): keep curl from glob-expanding the `{id}` in bound-verb routes.
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+# start_host [extra KEY=VAL env...] — fresh durable data dir per start.
+start_host() {
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-accessor.XXXXXX")"
+  env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+# suite <backend-label> — the full ADR-0031 matrix, parameterized only by the label.
+suite() {
+  local m="$1"
+
+  say "[$m] Object-level policy (\$policy gates CRUD)"
+  code "[$m] PUT priv/1 data -> 204"            204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
+  body "[$m] GET priv/1 public-read shows x"    '"x"' -X GET "$B/v1/priv/1"
+  code "[$m] set \$policy read=nobody -> 204"   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/priv/1"
+  code "[$m] GET priv/1 read-denied -> 404"     404 -X GET "$B/v1/priv/1"
+  nbody "[$m] read-denied object hidden from GET /v1" 'priv/1' -X GET "$B/v1"
+  code "[$m] reopen \$policy read=public -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/priv/1"
+  nbody "[$m] \$policy never in representation"  '$policy' -X GET "$B/v1/priv/1"
+  code "[$m] malformed \$policy -> 400"         400 -X PUT -H "$JA" -d '{"$policy":{"read":["nope:x"]}}' "$B/v1/priv/1"
+  code "[$m] PUT wg/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
+  code "[$m] lock write=nobody -> 204"          204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"
+  code "[$m] undeclared write now 403"          403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/v1/wg/1"
+  code "[$m] PUT dg/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
+  code "[$m] lock delete=nobody -> 204"         204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
+  code "[$m] DELETE dg/1 denied -> 403"         403 -X DELETE "$B/v1/dg/1"
+
+  say "[$m] Object policy read-back (?meta=policy, feature object-policy-read)"
+  # Anonymous owns the objects it creates, so it is the manager and may read the
+  # policy; the read renders the EFFECTIVE policy (defaults filled) + $owner.
+  code "[$m] PUT pol/1 -> 204"                   204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/pol/1"
+  body "[$m] owner reads default policy"         '"write":["owner"]' -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] policy read echoes \$owner"         '"owner":"anonymous"' -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] policy read NOT in representation: facet only" '"delete"' -X GET "$B/v1/pol/1?meta=policy"
+  code "[$m] set \$policy w/ delegate -> 204"    204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}' "$B/v1/pol/1"
+  body "[$m] policy read-back round-trips delegate" 'sub:bob' -X GET "$B/v1/pol/1?meta=policy"
+  nbody "[$m] plain GET still omits \$policy"    '$policy' -X GET "$B/v1/pol/1"
+  code "[$m] unknown ?meta facet -> 400"         400 -X GET "$B/v1/pol/1?meta=bogus"
+  code "[$m] ?meta=policy on missing obj -> 404" 404 -X GET "$B/v1/pol/absent?meta=policy"
+  code "[$m] lock write=nobody -> 204"           204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/pol/1"
+  code "[$m] non-manager policy read -> 404"     404 -X GET "$B/v1/pol/1?meta=policy"
+  body "[$m] but public read of body still works" '"a"' -X GET "$B/v1/pol/1"
+
+  say "[$m] Raw \$policy read (?meta=policy&raw=1, ADR-0034)"
+  code "[$m] PUT raw/1 (read-only \$policy) -> 204" 204 -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"]}}' "$B/v1/raw/1"
+  body "[$m] effective fills write default"       '"write":["owner"]' -X GET "$B/v1/raw/1?meta=policy"
+  body "[$m] raw shows write unset (empty)"       '"write":[]' -X GET "$B/v1/raw/1?meta=policy&raw=1"
+
+  say "[$m] Ownership transfer (\$owner, owner-only, ADR-0034)"
+  # write=public keeps anonymous a MANAGER (so it can still read the policy) but the
+  # transfer gate is OWNER-only — a write-manager cannot seize ownership.
+  code "[$m] PUT own/1 (write=public) -> 204"    204 -X PUT -H "$JA" -d '{"a":"1","$policy":{"write":["public"]}}' "$B/v1/own/1"
+  code "[$m] owner transfers \$owner -> bob 204" 204 -X PUT -H "$JA" -d '{"$owner":"bob"}' "$B/v1/own/1"
+  body "[$m] owner is now bob"                    '"owner":"bob"' -X GET "$B/v1/own/1?meta=policy"
+  code "[$m] write-manager non-owner transfer 403" 403 -X PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/own/1"
+  code "[$m] empty \$owner -> 400"                400 -X PUT -H "$JA" -d '{"$owner":""}' "$B/v1/own/1"
+
+  say "[$m] Property value inheritance (REST and via a verb)"
+  code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
+  code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]' "$B/v1/cfg:init/props"
+  body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
+  body "[$m] REST: child cfg/1 inherits theme"  'blue' -X GET "$B/v1/cfg/1"
+  body "[$m] REST: child cfg/1 default lang"    'en'   -X GET "$B/v1/cfg/1"
+  code "[$m] PUT cfg/2 local theme=red -> 204"  204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
+  body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
+  # Via a verb's object capability: the inherited value is seeded in the snapshot —
+  # under process isolation this happens in the worker, proving backend parity.
+  code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action"
+  code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/cfg/{id}:probe/props"
+  body "[$m] VERB: object.get inherits theme"   'blue' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
+  code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/cfg:init/props"
+
+  # ADR-0033: object capability shape (properties+children+verbs) + cross-object
+  # set-at on BOTH backends — under process isolation these run in the worker,
+  # proving backend parity for the new capability methods.
+  code "[$m] seed child cfg/5/sub"              204 -X PUT -H "$JA" -d '{"v":"1"}' "$B/v1/cfg/5/sub"
+  body "[$m] VERB: shape lists a child"         'cfg/5/sub' -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: shape lists a verb"          'probe'     -X POST --data-binary 'shape' "$B/v1/cfg/5:probe"
+  code "[$m] VERB: set-at foreign object 200"   200 -X POST --data-binary 'setat cfgtgt note hi' "$B/v1/cfg/5:probe"
+  body "[$m] foreign object got set-at value"   'hi' -X GET "$B/v1/cfgtgt"
+
+  say "[$m] Accessor-verb dispatch (on by default)"
+  code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/v1/acc/1"
+  code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/v1/acc/1"
+  code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function"
+  body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
+  code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
+  body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
+  hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/v1/acc/1"
+  # :list (collection enumeration) on GET, :set (partial/property write) on PATCH,
+  # and PATCH's back-compat fall-through to :update (ADR-0037).
+  code "[$m] deploy lst/{id}:list (function)"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=lst/{id}:list&kind=function"
+  body "[$m] GET lst/1 dispatches to :list"     '3' -X GET "$B/v1/lst/1?input=a%20b%20c"
+  code "[$m] deploy st/{id}:set (action)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=st/{id}:set&kind=action"
+  body "[$m] PATCH st/1 dispatches to :set"     'ok' -X PATCH --data-binary 'set k v' "$B/v1/st/1"
+  hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/v1/st/1"
+  code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=up/{id}:update&kind=action"
+  body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/v1/up/1"
+  code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:list&kind=action"
+  code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:set&kind=function"
+  code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
+  code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
+  # The accessor's execute policy OVERRIDES the baseline object read gate.
+  code "[$m] PUT ovr/1 -> 204"                  204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
+  code "[$m] ovr/1 \$policy read=nobody -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
+  code "[$m] GET ovr/1 stored read gated 404"   404 -X GET "$B/v1/ovr/1"
+  code "[$m] deploy ovr/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function"
+  body "[$m] GET ovr/1 accessor overrides gate" '2' -X GET "$B/v1/ovr/1?input=a%20b"
+
+  say "[$m] Discovery advertises the features"
+  body "[$m] object-policy"        '"object-policy"' -X GET "$B/.well-known/restact"
+  body "[$m] property-inheritance" '"property-inheritance"' -X GET "$B/.well-known/restact"
+  body "[$m] bare-path-accessor"   '"bare-path-accessor-dispatch"' -X GET "$B/.well-known/restact"
+  body "[$m] set-list-accessors"   '"set-list-accessors"' -X GET "$B/.well-known/restact"
+  body "[$m] accessorDispatch flag" '"accessorDispatch":true' -X GET "$B/.well-known/restact"
+}
+
+say "Build host + guests"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
+
+say "Backend: in-process"
+start_host && suite "in-process"
+
+say "Backend: process isolation (ADR-0019)"
+start_host RESTACT_ISOLATION=process && suite "process"
+
+# Accessor dispatch can be disabled, falling back to stored data on the same routes.
+say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
+start_host RESTACT_ACCESSOR_DISPATCH=off || true
+code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=nodisp/{id}:get&kind=function"
+code "[off] PUT nodisp/1 data -> 204"          204 -X PUT -H "$JA" -d '{"z":"9"}' "$B/v1/nodisp/1"
+body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/v1/nodisp/1"
+body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
+nbody "[off] no bare-path-accessor feature"    'bare-path-accessor-dispatch' -X GET "$B/.well-known/restact"
+nbody "[off] no set-list-accessors feature"    'set-list-accessors' -X GET "$B/.well-known/restact"
+
+printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -17,6 +17,7 @@ DATA_VOL   ?= restact-data
 CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
+SDK_MANIFEST := sdk/rust/Cargo.toml
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -90,13 +91,22 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 	node --test site/play.test.mjs
 
 .PHONY: deny
-deny: ## cargo-deny over the workspace + both runner TCBs (advisories/licenses/bans/sources)
+deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny check
 	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
 	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
+
+.PHONY: check-sdk-wit
+check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
+	@for p in wit/*.wit; do \
+	  f="$$(basename "$$p")"; \
+	  diff -u "$$p" "sdk/rust/wit/$$f" || { echo "ERROR: sdk/rust/wit/$$f drifted from (or is missing vs) wit/$$f — re-copy it"; exit 1; }; \
+	done
+	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
 .PHONY: ci
-ci: clippy test test-runners openapi-validate js-test deny ## Run the full CI gate set (lint-test + supply-chain) locally
+ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny ## Run the full CI gate set (lint-test + supply-chain) locally
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -108,8 +118,12 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 	./scripts/conformance-test.sh
 
 .PHONY: auth-test
-auth-test: ## Auth + authorization (HS256 bearer, MOO public/owner, runs-as-caller)
+auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, runs-as-caller)
 	./scripts/auth-test.sh
+
+.PHONY: oidc-test
+oidc-test: ## Generic OIDC/JWKS verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
+	./scripts/oidc-test.sh
 
 .PHONY: persistence-test
 persistence-test: ## Durable store: an uploaded verb survives a host restart
@@ -123,14 +137,31 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
 
+.PHONY: object-binding-test
+object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+	./scripts/object-binding-test.sh
+
+.PHONY: accessor-test
+accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
+	./scripts/accessor-test.sh
+
+.PHONY: lifecycle-test
+lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
+	./scripts/lifecycle-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance with the JS + Python tiers required
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
+	./scripts/auth-test.sh
+	./scripts/oidc-test.sh
+	./scripts/object-binding-test.sh
+	./scripts/accessor-test.sh
+	./scripts/lifecycle-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

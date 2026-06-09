@@ -145,8 +145,14 @@ fn setup(c: &Client) {
     // Resolution fixtures: a verb on a parent object, a {id} pattern, and an
     // unbound verb at the service root.
     deploy("conf:greet", &demo); // resolved from a child path
-    deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard
-    deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0031)
+    deploy("conf/%7Bid%7D:item&kind=function", &wc); // {id} wildcard (word-count)
+    // A LITERAL entity definition of the same verb on one concrete id: it must
+    // override the {id} wildcard for that id, deterministically and on every call
+    // (ADR-0029). Deployed AFTER the wildcard, so a first-match-wins resolver would
+    // pick the wildcard — the override only holds with the most-specific rule. Demo
+    // `echo` gives an output (the echoed token) word-count never produces.
+    deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
+    deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
     deploy(":rootping", &demo); // unbound at root
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
@@ -309,6 +315,37 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Some(br#""not-an-object""#),
         )?;
         status(&r, 400)
+    });
+    // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
+    // of the representation but a manager reads its effective value through the
+    // metadata channel `GET /v1/<obj>?meta=policy`. The caller owns the object it
+    // writes, so it is the manager; the read echoes `owner` + the effective tokens,
+    // and an unknown facet is a 400.
+    r.run("OPT/OBJPOL-READ-01", "§Representations", Optional("object-policy-read"), |c| {
+        let put = c.send(
+            "PUT",
+            "/v1/conf-pol/1",
+            &[("content-type", "application/json")],
+            Some(br#"{"a":"1","$policy":{"read":["public"],"write":["owner","role:admin"],"delete":["owner"]}}"#),
+        )?;
+        status(&put, 204)?;
+        let got = c.send("GET", "/v1/conf-pol/1?meta=policy", &[], None)?;
+        status(&got, 200)?;
+        contains(&got.body, "role:admin").and_then(|_| contains(&got.body, "\"owner\""))
+    });
+    r.run("OPT/OBJPOL-READ-02", "§Representations", Optional("object-policy-read"), |c| {
+        // `$policy` must never leak into the plain representation.
+        let got = c.send("GET", "/v1/conf-pol/1", &[], None)?;
+        status(&got, 200)?;
+        match contains(&got.body, "$policy") {
+            Ok(()) => Err("`$policy` must not appear in the representation".into()),
+            Err(_) => Ok(()),
+        }
+    });
+    r.run("OPT/OBJPOL-READ-03", "§Representations", Optional("object-policy-read"), |c| {
+        // An unknown meta facet is a 400; a missing object is a 404.
+        status(&c.send("GET", "/v1/conf-pol/1?meta=bogus", &[], None)?, 400)?;
+        status(&c.send("GET", "/v1/conf-pol/absent?meta=policy", &[], None)?, 404)
     });
     // Object collection listing (draft §Object collection listing): GET /v1 lists
     // the objects with stored data that the caller may read — each as a path +
@@ -537,16 +574,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
 
-    // Property-value inheritance (ADR-0031): a declared property's `default` is
+    // Property-value inheritance (ADR-0031): an `inherit` property's `default` is
     // read on a CHILD object that has stored no value of its own (inherited from
     // the prototype via the ancestor walk), and a stored value shadows it. Uses a
     // collection carrier (`dp-default:carry`) so `dp-default/<id>` inherits it.
-    // Gated on the `property-defaults` feature.
-    r.run("OPT/PROPDEF-01", "§Data Properties", Optional("property-defaults"), |c| {
+    // Gated on the `property-inheritance` feature.
+    r.run("OPT/PROPDEF-01", "§Data Properties", Optional("property-inheritance"), |c| {
         dp_props(
             c,
             "dp-default:carry",
-            r#"[{"name":"hue","default":"amber","acl":{"read":["public"],"write":["public"]}}]"#,
+            r#"[{"name":"hue","default":"amber","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#,
         )?;
         let h = [("content-type", "application/json")];
         // A child with its OWN unrelated data and no `hue` stored.
@@ -698,6 +735,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
             other => Err(format!("invalid consistency level '{other}'")),
         }
     });
+    // Object-binding mode advert. Draft §Object binding (ADR-0030). A server that
+    // advertises the `object-binding` feature MUST carry a valid `service.objectBinding`.
+    r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), |_c| {
+        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
+        let mode =
+            v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).unwrap_or("");
+        match mode {
+            "implicit" | "auto-create" | "strict" => Ok(()),
+            other => Err(format!("invalid objectBinding mode '{other}'")),
+        }
+    });
 
     // Per-property OPTIONS Allow sets. Draft §Discovery (OPTIONS) + §Verb properties.
     r.run("OPT/OPTS-01", "§Discovery", Optional("code-management"), |c| {
@@ -747,6 +795,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // Unbound verb at the service root.
         let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "root"))
+    });
+    r.run("CORE/RES-04", "§Resolution", Must, |c| {
+        // Most-specific match: a literal entity definition (`conf/7:item`, demo
+        // `echo`) overrides the same-depth `{id}` wildcard (`conf/{id}:item`,
+        // word-count) for that one concrete id — on EVERY call and independent of
+        // deploy/storage order (ADR-0029). Before the fix this resolved
+        // order-dependently in-process and FLAPPED between the two definitions
+        // under process isolation. Vary the input each call so a response cache
+        // can't mask a wrong resolution; the literal must echo the token back
+        // (word-count would instead return a digit count).
+        for i in 0..6 {
+            let body = format!("echo OVR{i}");
+            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            status(&r, 200)?;
+            contains(&r.body, &format!("OVR{i}"))?;
+        }
+        // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
+        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
     // Wall-clock timeout → 408 (completing the limit triad with 429/507).

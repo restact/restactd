@@ -27,6 +27,7 @@ mod http_util;
 mod invoke;
 mod management;
 mod object_list;
+mod oidc;
 mod policy;
 mod process_exec;
 mod quota;
@@ -58,7 +59,7 @@ use serde::Deserialize;
 
 use auth::{AuthError, Principal};
 use executors::Executor;
-use policy::{Policy, Visibility};
+use policy::{ObjectBinding, Policy};
 use registry::VerbInfo;
 use store::{FsStore, MemStore, Store};
 use sync::LockExt;
@@ -80,7 +81,7 @@ use site::{healthz, repo_doc, site_asset, use_case_page};
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
 use app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
-use data_plane::{data_plane_op, options_data_plane};
+use data_plane::{data_plane_op, meta_op, options_data_plane};
 use object_list::list_objects_op;
 use discovery::discovery;
 use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, start_async};
@@ -170,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
         subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
         roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
         scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
+        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
     };
     if let Some(h) = &trusted_headers.subject_header {
         println!(
@@ -177,14 +179,65 @@ async fn main() -> anyhow::Result<()> {
              only safe behind a trusted proxy that sets/strips it)"
         );
     }
+    // Generic OIDC / JWKS verification (ADR-0026 Phase 2): cryptographically
+    // verify a forwarded RS256/ES256 bearer JWT against the issuer's JWKS,
+    // consulted between the trusted header and the HS256 path. Enabled only when
+    // issuer + JWKS URL + audience are all set (audience validation is
+    // mandatory); a partial config is refused (fail-safe — never half-on).
+    let oidc = build_oidc_config().map(|cfg| {
+        println!(
+            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
+            cfg.issuer, cfg.audience, cfg.header, cfg.jwks_url
+        );
+        std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
+    });
+    // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
+    // existing object is a no-op (`implicit`, the backward-compatible default),
+    // creates an empty caller-owned object (`auto-create`), or is refused
+    // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    let object_binding = ObjectBinding::from_env_str(raw_binding.as_deref());
+    if let Some(raw) = &raw_binding {
+        if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit && raw.trim() != "implicit" {
+            eprintln!(
+                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized \
+                 (expected implicit|auto-create|strict); using implicit"
+            );
+        }
+    }
+    println!("object binding: {} (ADR-0030)", object_binding.as_str());
+    // Accessor dispatch (ADR-0031): a bare-object CRUD request dispatches to a
+    // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
+    // forces stored-data serving even when an accessor is deployed.
+    let accessor_dispatch = env_opt("RESTACT_ACCESSOR_DISPATCH")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(true);
+    println!(
+        "accessor dispatch: {} (ADR-0031)",
+        if accessor_dispatch { "on" } else { "off" }
+    );
+    // Lifecycle hooks (ADR-0035/0039): a successful bare-object data-plane mutation
+    // fires the object's `on{Create,Change,Delete}` hook verb (if deployed) under
+    // registrant authority (the hook verb's owner, not the triggering caller) and
+    // auto-publishes the event to the bus for SSE subscribers, best-effort and
+    // depth-capped. On by default (inert until a hook is deployed);
+    // `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated invocation.
+    let lifecycle_hooks = env_opt("RESTACT_LIFECYCLE_HOOKS")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(true);
+    println!("lifecycle hooks: {} (ADR-0035/0039)", if lifecycle_hooks { "on" } else { "off" });
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
         trusted_headers,
+        oidc,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         event_bus,
+        object_binding,
+        accessor_dispatch,
+        lifecycle_hooks,
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -336,7 +389,12 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
         .route(
             "/v1/{*path}",
-            get(handle_v1).post(handle_v1).put(handle_v1).delete(handle_v1).options(handle_v1),
+            get(handle_v1)
+                .post(handle_v1)
+                .put(handle_v1)
+                .patch(handle_v1)
+                .delete(handle_v1)
+                .options(handle_v1),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
@@ -360,6 +418,90 @@ fn env_u64(key: &str, default: u64) -> u64 {
 /// Read an optional string env var, treating unset *or* empty as absent.
 fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
+}
+
+/// Assemble the OIDC verifier config (ADR-0026 Phase 2) from `RESTACT_OIDC_*`.
+/// Returns `None` (feature off) when none of the three required vars are set.
+/// A *partial* config (some-but-not-all of issuer/jwks_url/audience) is refused:
+/// it warns and returns `None` so the host never runs half-configured crypto auth
+/// — audience validation is mandatory, so an absent audience can never be implied.
+fn build_oidc_config() -> Option<oidc::OidcConfig> {
+    let issuer = env_opt("RESTACT_OIDC_ISSUER");
+    let jwks_url = env_opt("RESTACT_OIDC_JWKS_URL");
+    let audience = env_opt("RESTACT_OIDC_AUDIENCE");
+    if issuer.is_none() && jwks_url.is_none() && audience.is_none() {
+        return None; // feature off
+    }
+    match (issuer, jwks_url, audience) {
+        (Some(issuer), Some(jwks_url), Some(audience)) => {
+            // The JWKS is the crypto trust root — a plaintext fetch is MITM-able
+            // (an on-path attacker substitutes signing keys and forges any token).
+            // Require HTTPS, except explicit loopback for the dev/test harness.
+            if !jwks_url_is_secure(&jwks_url) {
+                eprintln!(
+                    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for \
+                     dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the \
+                     crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"
+                );
+                return None;
+            }
+            // The token header must be a syntactically valid HTTP header name, or
+            // it would silently never match → OIDC inert (fail-closed but invisible).
+            let header = env_opt("RESTACT_OIDC_JWT_HEADER")
+                .unwrap_or_else(oidc::OidcConfig::default_header);
+            if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
+                eprintln!(
+                    "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; \
+                     OIDC verification stays OFF"
+                );
+                return None;
+            }
+            Some(oidc::OidcConfig {
+                issuer,
+                jwks_url,
+                audience,
+                header,
+                subject_claim: env_opt("RESTACT_OIDC_SUBJECT_CLAIM")
+                    .unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+                ttl_secs: env_u64("RESTACT_OIDC_JWKS_TTL_SECS", oidc::DEFAULT_JWKS_TTL_SECS),
+            })
+        }
+        _ => {
+            eprintln!(
+                "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + \
+                 RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
+/// only for explicit loopback (so the dev/test harness can serve JWKS locally
+/// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
+fn jwks_url_is_secure(url: &str) -> bool {
+    // URL schemes are case-insensitive (RFC 3986); lowercasing also normalizes the
+    // host for the loopback literal comparison (host names are case-insensitive).
+    // Only scheme + host drive the decision, so lowercasing the whole string is
+    // safe here.
+    let url = url.to_ascii_lowercase();
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        // Authority is up to the first '/'. Strip any userinfo first — the host is
+        // after the LAST '@' (`user@host`) — so a `localhost@evil.com` or
+        // `[::1]@evil.com` smuggle resolves to the real remote host and is refused
+        // (fail-closed). Then drop any `:port`, handling the bracketed IPv6 form.
+        let authority = rest.split('/').next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or("");
+        let host = match hostport.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""), // IPv6: up to ']'
+            None => hostport.split(':').next().unwrap_or(""), // host[:port]
+        };
+        return matches!(host, "127.0.0.1" | "localhost" | "::1");
+    }
+    false
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
@@ -413,6 +555,7 @@ fn run_worker() -> anyhow::Result<()> {
             subject: req.principal,
             scopes: req.scopes,
             roles: req.roles,
+            groups: req.groups,
             claims: req.claims,
         };
         let required = req.required.as_deref().map(VerbKind::from_str);
@@ -457,15 +600,55 @@ fn run_worker() -> anyhow::Result<()> {
 
 /// Authenticate a request, returning the caller principal or a 401 response.
 ///
-/// An ordered identity chain (ADR-0026): a trusted forwarded-identity header set
-/// by a perimeter proxy wins first (Phase 1, no crypto), else the
-/// `Authorization: Bearer` HS256 token, else anonymous. The trusted path never
-/// errors — an absent/empty header falls through to bearer (so service tokens on
-/// the bearer path still work).
+/// An ordered identity chain (ADR-0026), first non-anonymous source wins:
+/// 1. a trusted forwarded-identity header set by a perimeter proxy (Phase 1, no
+///    crypto);
+/// 2. a cryptographically-verified OIDC/JWKS bearer JWT (Phase 2), if configured;
+/// 3. an `Authorization: Bearer` HS256 token;
+/// 4. anonymous.
+///
+/// The trusted path never errors — an absent/empty header falls through. OIDC,
+/// when configured, owns its header on *success*; on failure it **falls through**
+/// to the HS256 path so an HS256 service token on the same header still
+/// authenticates (and a genuinely-bad token then yields a 401 there or via the
+/// no-secret path — a present-but-invalid token never silently becomes anonymous).
+///
+/// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
+/// reactor via `spawn_blocking`.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
+async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
         return Ok(p);
+    }
+    if let Some(verifier) = &state.oidc {
+        if let Some(token) = verifier.extract_bearer(headers) {
+            let verifier = verifier.clone();
+            let now = store::now_unix();
+            // The verify is sync + may block on a JWKS fetch — run it off the
+            // async reactor.
+            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+                Ok(Ok(p)) => return Ok(p),
+                Ok(Err(e)) => {
+                    // Fall through to HS256/anonymous so an HS256 service token on
+                    // the same header still authenticates. Surface *why* OIDC
+                    // declined for operator forensics (host-side only; the
+                    // `OidcError` Display carries no token internals), but skip the
+                    // benign "wasn't an OIDC token" case (e.g. an HS256 service
+                    // token) so the log isn't noise.
+                    if !e.is_benign_fallthrough() {
+                        eprintln!("auth: OIDC declined token, falling through: {e}");
+                    }
+                }
+                Err(join) => {
+                    return Err(problem(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "host-error",
+                        format!("auth task failed: {join}"),
+                        "",
+                    ))
+                }
+            }
+        }
     }
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -494,7 +677,7 @@ async fn list_objects_handler(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers) {
+    let principal = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -632,15 +815,17 @@ async fn handle_v1(
         Some(x) => x,
         None => {
             // No `:verb` → the bare object path is the data plane (the noun;
-            // ADR-0023): GET reads the object's representation, PUT stores it.
+            // ADR-0023). With accessor dispatch (ADR-0031) a CRUD request may be
+            // mediated by a defined accessor verb; otherwise GET reads the object's
+            // stored representation, PUT stores it, etc.
             if method == Method::OPTIONS {
-                return options_data_plane();
+                return options_data_plane(&state, &path);
             }
-            let principal = match authenticate_request(&state, &headers) {
+            let principal = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            // Event subscription (ADR-0030): a GET on the bare object path with
+            // Event subscription (ADR-0039): a GET on the bare object path with
             // `Accept: text/event-stream` tails that topic's events over SSE
             // instead of returning the JSON representation — content negotiation
             // on the data-plane path. Read-ACL gated like the data-plane GET.
@@ -650,9 +835,93 @@ async fn handle_v1(
                 access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
                 return resp;
             }
-            // The data plane does synchronous FsStore I/O; run it off the async
-            // runtime thread, like the invoke handlers (review M1).
             let who = principal.label().to_string();
+            // Object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>` reads
+            // object-level info kept OUT of the representation (today `?meta=policy`,
+            // the manage-gated `$policy` read-back). Checked before accessor dispatch
+            // so a deployed `:get` accessor can't shadow it, and so it never collides
+            // with the `?input=` accessor convention. GET-only.
+            if method == Method::GET {
+                if let Some(facet) = params.get("meta") {
+                    let st = state.clone();
+                    let (p2, facet2) = (path.clone(), facet.clone());
+                    // `?meta=policy&raw=1` returns the STORED policy (ADR-0034);
+                    // default returns the effective (defaults-filled) policy.
+                    let raw = params
+                        .get("raw")
+                        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                        .unwrap_or(false);
+                    let resp =
+                        tokio::task::spawn_blocking(move || meta_op(&st, &p2, &facet2, &principal, raw))
+                        .await
+                        .unwrap_or_else(|j| {
+                            problem(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "host-error",
+                                format!("meta task failed: {j}"),
+                                &path,
+                            )
+                        });
+                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                    return resp;
+                }
+            }
+            // Accessor dispatch (ADR-0031): if enabled AND a representation accessor
+            // for this method resolves on the object (or an ancestor), invoke it
+            // through the ordinary verb path — inheriting its policy, capabilities,
+            // composition, budget, and idempotency. The accessor's own `execute`
+            // policy governs (the object-level override). Dispatch fires only when an
+            // accessor is actually deployed, so default deployments are unchanged.
+            if state.accessor_dispatch {
+                if let Some((kind, candidates)) = accessor_for_method(&method) {
+                    // Try each candidate accessor in preference order; the first one
+                    // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
+                    // GET prefers `:get` (the object's own representation) then `:list`
+                    // (collection enumeration); PATCH prefers `:set` (partial/property
+                    // write) then `:update` (full replace — back-compat). All candidates
+                    // for a method share `kind`, so the response handling is uniform.
+                    let resolved = candidates.iter().find_map(|name| {
+                        let route = format!("{path}:{name}");
+                        state.exec.resolve_kind(&route).map(|_| route)
+                    });
+                    if let Some(route) = resolved {
+                        let resp = match kind {
+                            VerbKind::Function => {
+                                // Mirror the verb GET input rule: body, else `?input=`.
+                                let input = if !body.is_empty() {
+                                    body
+                                } else if let Some(v) = params.get("input") {
+                                    Bytes::copy_from_slice(v.as_bytes())
+                                } else {
+                                    body
+                                };
+                                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm)
+                                    .await
+                            }
+                            VerbKind::Action => {
+                                let idem = headers
+                                    .get("idempotency-key")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(String::from);
+                                invoke_action(&state, &route, principal, idem, body).await
+                            }
+                        };
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        // Returning HERE (an accessor served the CRUD request) is also
+                        // what keeps lifecycle hooks (ADR-0035) from firing on
+                        // accessor-mediated writes — `fire_lifecycle_hook` lives only in
+                        // `data_plane_op` below, which this early return bypasses. That
+                        // (plus capability writes going through `object`, not the data
+                        // plane) is the structural recursion bound: a hook can't trigger
+                        // a hook. Do not move hook firing above this return.
+                        return resp;
+                    }
+                }
+            }
+            // No accessor (or dispatch off): serve stored object data. The data
+            // plane does synchronous FsStore I/O; run it off the async runtime
+            // thread, like the invoke handlers (review M1).
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
             let if_match = header_str(&headers, IF_MATCH).map(String::from);
@@ -691,7 +960,7 @@ async fn handle_v1(
         return options_for(&state, &route, property.as_deref());
     }
 
-    let principal = match authenticate_request(&state, &headers) {
+    let principal = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -764,6 +1033,30 @@ async fn handle_v1(
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The representation accessors a bare-object HTTP method may dispatch to, in
+/// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
+/// §Active Properties). The first candidate actually deployed handles the request:
+///
+/// - `GET` → `get` (the object's own representation) then `list` (collection
+///   enumeration) — both functions.
+/// - `PUT` → `update` (full replace).
+/// - `PATCH` → `set` (single-property / partial write) then `update` (full replace,
+///   so a PATCH still reaches a `:update`-only object — back-compatible).
+/// - `POST` → `create`; `DELETE` → `delete`.
+///
+/// Other methods have no accessor mapping. All candidates for a given method share
+/// the returned `VerbKind`, so the caller's response handling is uniform.
+fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
+    match *method {
+        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::PUT => Some((VerbKind::Action, &["update"])),
+        Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
+        Method::POST => Some((VerbKind::Action, &["create"])),
+        Method::DELETE => Some((VerbKind::Action, &["delete"])),
+        _ => None,
+    }
 }
 
 

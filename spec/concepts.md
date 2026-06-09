@@ -46,6 +46,11 @@ The system has one organizing structure — a tree of objects — addressed by p
 - **A verb is itself an object** with its own properties. `/fido:noise` is the verb; its
   properties live at `/fido:noise/<property>`. This is the same relationship data has to a
   noun, applied to verbs **[ADR-0006]**.
+- **An object's data and its verbs are independent planes by default**, so a verb can exist
+  without stored data (FaaS-style). A server MAY instead *couple* them — making the object the
+  entity that owns its verbs, so defining a verb on a missing object creates it (or is refused)
+  and deleting the object removes its verbs. This is the server's **object-binding** mode
+  (`implicit`/`auto-create`/`strict`), advertised in discovery **[ADR-0030]**.
 
 So there are exactly three addressing forms, and the grammar the spec defines normatively is
 tiny:
@@ -82,6 +87,8 @@ GET  /animals/dogs/fido:noise     → run a pure function (cacheable)
 ```
 Invocation **resolves up the inheritance chain**: `:noise` on `fido` searches `fido`, then
 `dogs`, then `animals`, then `/`, and runs the first match — **bound to `fido`** (`this` = fido).
+When one level holds both a literal definition (`counters/2`) and a wildcard one (`counters/{id}`),
+the **most specific** wins (literal beats `{id}`), independent of deploy order — ADR-0029.
 
 ### Verb properties (the program itself, and more)
 A verb is an object, so its facets are addressed as properties and operated on with ordinary
@@ -162,9 +169,11 @@ authority*. Capabilities are **layered interfaces** an implementation grants per
   tier is **specified and implemented** as the gated `object` interface **[ADR-0023]** — a verb
   reads (`get`) and writes (`set`) the bound object's declared data properties, and reads another
   object's by path (`get-at`, up the parent chain or any ACL-permitted path), ACL- and scope-aware
-  (`instance`/`shared`, `final`; ADR-0020), evaluated against the runs-as-caller principal.
-  Arbitrary-path writes (`set-at`) and listing children are the next increments. `invoke` is the
-  separate `compose` interface (§8).
+  (`instance`/`shared`, `final`; ADR-0020), evaluated against the runs-as-caller principal. It also
+  **writes** another object by path (`set-at`, gated as the caller — the cross-object write-policy
+  intersection) and **introspects** an object's shape (`shape`/`shape-at`: readable properties +
+  readable children + invokable verbs) **[ADR-0033]**. Binary (non-UTF-8) values are the next
+  increment. `invoke` is the separate `compose` interface (§8).
 - **domain-specific** — additional host interfaces (key-value, allow-listed egress, …).
 
 This is what makes a verb more than a pure input→output function: a verb **acts on server-side
@@ -203,6 +212,14 @@ registered** it (cost charged to them), each firing a distinct atomic invocation
 limits and composition rules. Client push is a transport concern (SHOULD: Server-Sent Events on the
 topic path). This makes "your code runs when others interact with you," NPC heartbeats, lifecycle
 triggers, and webhooks expressible with no new core machinery.
+
+The **lifecycle-hook CRUD subset is implemented [ADR-0035]** (feature `lifecycle-hooks`): a data-plane
+`PUT` fires the bound object's `onCreate` (new) / `onChange` (existing) verb and a `DELETE` fires
+`onDelete`, after the mutation commits. These hooks are reserved **actions**, run as the mutating
+caller through the ordinary invocation path (limits/quota/`execute`-policy enforced), and fire
+**best-effort** — a hook error never rolls back the mutation. Firing only on the bare data plane (not
+on accessor- or capability-mediated writes) keeps fan-out bounded with no recursion. The rest of
+eventing (the `publish` capability, subscriptions, schedules, SSE) stays deferred.
 
 ## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 
@@ -275,7 +292,7 @@ Host-mediated, deny-by-default:
 6. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is recursive)
    — the "verb calls a verb on a remote MCP service" / federation case.
 
-### Active properties (accessor verbs) **[ADR-0012]**
+### Active properties (accessor verbs) **[ADR-0012, ADR-0031]**
 Resource *data* MAY also be backed by code — computed/virtual properties, read-time redaction,
 write-time validation/triggers — without any new mechanism. The standard data-method names
 (`get`/`list`/`create`/`update`/`set`/`delete`, which AIP-136 already bars as custom-verb names)
@@ -285,9 +302,16 @@ all of composition's safety (shared budget, cycle detection, attenuation). Gette
 (pure → cacheable); setters are actions; accessors resolve up the inheritance chain (so a base type
 can define defaults a subtype overrides, including a "super" call). This is GraphQL-resolver-like
 but REST-native and recursive. It is **entirely optional and pay-for-what-you-use**: plain data
-stays plain. Whether a bare `GET /obj` dispatches to a defined `:get` (vs. serving stored data) is
-an **opt-in, server-selected** behavior, default off; "wrapping vs. virtual" and computed-`ETag`
-are decided by the accessor's granted capabilities, not by new core rules.
+stays plain. **Now implemented [ADR-0031], [ADR-0037]:** a bare `GET`/`PUT`/`PATCH`/`POST`/`DELETE /obj`
+dispatches to a defined accessor when one resolves (else serves stored data), trying candidates in
+preference order — `GET`→`:get` then `:list` (collection enumeration), `PUT`→`:update`, `PATCH`→`:set`
+(partial/property write) then `:update`, `POST`→`:create`, `DELETE`→`:delete`; the reference host has
+this **on by default** (server-selected, `RESTACT_ACCESSOR_DISPATCH` is the kill-switch, advertised as
+`accessorDispatch` + `set-list-accessors`). Because dispatch goes through the ordinary
+invoke path, the accessor's own `execute` policy *is* the object-level authorization for that
+operation — layered above the baseline object policy (`$policy`, §7/§13) that applies when no accessor
+is defined. "Wrapping vs. virtual" and computed-`ETag` are decided by the accessor's granted
+capabilities, not by new core rules.
 
 ## 9. Language-agnostic verbs **[ADR-0010]**
 
@@ -384,8 +408,24 @@ AIP-193's gRPC `Status` is *not* adopted (a `restact_grpc_code` extension docume
 wanting `relationships` + `included` HATEOAS. HAL is not adopted. When serving JSON:API, avoid
 its `:`-prefixed extension-member mechanism — `:` is REST/ACT's verb separator.
 
+**Object-level policy + inheritance [ADR-0031].** An object carries a baseline authorization policy
+`$policy` (`{read, write, delete}`, canonical matchers) layered under any accessor verb's `execute`
+policy — gating CRUD at the object level (`read` denials read as not-found; default = public-read,
+owner-write/delete, first-writer-owns). Declared data properties may opt into **value inheritance**
+(`inherit`): a concrete object that lacks a value falls back to the nearest ancestor's value, then the
+declared `default` — applied identically via REST or via a verb's `object` capability, gated by the
+property's read ACL. Both default to today's behavior, so plain REST is unaffected. `$policy` is never
+part of the representation; a manager reads it back through a metadata channel —
+`GET /v1/<obj>?meta=policy` (feature `object-policy-read`) returns the effective `{owner, read, write,
+delete}`, gated on the same `write` authority that sets it. This is *like* the verb `:policy`/`:meta`
+side channels in keeping object metadata off the representation, but — **unlike** them — it is
+**manage(write)-gated and answers a denial with not-found (404), not 403**: object existence is not
+otherwise discoverable, so a 403 would be an existence oracle (whereas a verb's existence is already
+public via discovery). Denied and absent are therefore indistinguishable.
+
 **Reserved/system fields** in the native representation are prefixed **`$`** (`$name`, `$uid`,
-`$create_time`, `$update_time`, `$links`, `$verbs`), clearly distinct from user data. `$` is
+`$create_time`, `$update_time`, `$links`, `$verbs`, `$owner`, `$policy`), clearly distinct from user
+data. `$` is
 chosen over a leading `_` because JSON:API forbids leading underscore (so `$` preserves JSON:API
 compatibility; HAL's `_links` is the outlier). **User data MUST NOT use `$`-prefixed keys.**
 

@@ -27,9 +27,9 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | **`object-listing`** (`GET /v1`) + **`object-query`** (`filter=`/`read_mask=`) | "what's in this room?", inventory, `who` | `q()` / `roomContents` in `moo.html` (ADR-0029) |
 | **`caller-identity`** (`identity` cap) | `go` self-guards on `caller.subject()`; authored verbs greet the caller | `verbs/go.js`; `sub()` in `_lib.js` |
 | **`composition`** (`compose` cap, declared call graph, shared budget) | take/drop's system narration composes the fixed `events:post`; the catalog shows each verb's **call graph** | `_lib.js` `post()`; the Verbs card |
-| **`event.publish`** (gated guest capability, ADR-0030) | `events:post` publishes chat/system/page to the room or recipient topic — so chat is pushed over SSE, not polled; `?event=deny` withholds it | `verbs/events-post.js`; both runners expose `publish` |
+| **`event.publish`** (gated guest capability, ADR-0039) | `events:post` publishes chat/system/page to the room or recipient topic, and `go.js` publishes movement presence — so it's pushed over SSE, not polled; `?event=deny` withholds it | `verbs/events-post.js`, `verbs/go.js`; both runners expose `publish` |
 | **`code-management`** (`POST /v1/modules`, `code`/`policy`/`meta`/`props`) | `@program` *writes* verbs; `@show` *reads* their code/policy/meta | `deployVerb` / `doShow` (ADR-0006) |
-| **`source-languages`** (JavaScript + Python) | JS verbs + `examine.py` run side by side under identical limits/caps; the `@program` panel ships a library of 8 classic MOO examples (wave/kick/guestbook/tally/parrot/mood/whoami/onLook) **in both languages**, swapping source when you toggle the language select | `verbs/*.js`, `verbs/examine.py`, `EXAMPLES` in `web/moo.html` (ADR-0024/0025) |
+| **`source-languages`** (JavaScript + Python) | JS verbs + `examine.py` run side by side under identical limits/caps; the `@program` panel ships a library of 8 examples (wave/kick/guestbook/tally/parrot/mood/whoami/onChange) **in both languages**, swapping source when you toggle the language select | `verbs/*.js`, `verbs/examine.py`, `EXAMPLES` in `web/moo.html` (ADR-0024/0025) |
 | **`data-properties`** (declared scope/`final`/ACL) | `meta`'s `spawn`/`firstRoom`/`secret` carry `role:wizard` ACLs | `seed.sh` `meta:config/props` |
 | **`property-defaults`** (declared `default`, inherited then overridden, ADR-0031) | `aura` is declared with a default on the root `moo:examine`, so every object inherits "an unremarkable presence." until it stores its own — read via `obj.get` and shown in the data-plane representation | `verbs/examine.py`, `seed.sh` `moo:examine/props` |
 | **`async-operations`** (`Prefer: respond-async` → `202` + `/operations/{id}`) | `ritual` runs as a background operation the client polls to completion (the MOO forked/suspended-task analogue); operations are **owner-scoped** (a non-owner poll → 404) | `verbs/ritual.js`; `doRitual`/`pollOperation` in `moo.html` |
@@ -37,7 +37,7 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | **full command grammar** (`verb dobj prep iobj`) | `put <thing> in <container>` and `give <thing> to <player>` use `moo:parse`'s prep/iobj and reason about a second object via `get-at` | `verbs/put.js`, `verbs/give.js`; `doPut`/`doGive` |
 | **`conditional-requests`** (ETag / `If-Match` → 412) | `describe` reads the ETag and `PUT`s `If-Match`, so a concurrent edit is a clean `412`, not a silent clobber | `doDescribe` in `moo.html` |
 | **idempotency** (`Idempotency-Key`) | `create`/`dig` send a key so a double-click doesn't mint duplicates | `doCreate`/`doDig` |
-| **`lifecycle-hooks`** (`on<Event>` verbs, registrant authority) | movement fires `onEnter`/`onLeave`; a player's own `onLook` is the reactive profile ("your code runs when I look at you") | `verbs/go.js` (self-write → host hook); `@program` onLook default (ADR-0030) |
+| **`lifecycle-hooks`** (general `onCreate`/`onChange`/`onDelete`, registrant authority) | a player's own `onChange` is the reactive profile ("your code runs when your object changes"); movement presence is published by `go.js` itself (a demo concern, not a host hook) | `@program` onChange default; `verbs/go.js` `event.publish` (ADR-0039) |
 | **`event-subscriptions`** (SSE on the topic path) | presence is **pushed**: each client tails its room topic with an `EventSource` | `subscribe()` in `moo.html`; the "live" indicator |
 
 ## Authorization — four host-enforced mechanisms
@@ -47,7 +47,7 @@ architecture and [`../spec/decisions/`](../spec/decisions/) for the ADRs.
 | First-writer ownership (undeclared props) | you may `PUT` only objects you created → non-owner `403` | data-plane; `verbs/go.js` self-guard |
 | Role-gated ACLs (`role:wizard`) | only a wizard may set world config; `secret` is filtered from a player's reads/listing | `seed.sh` meta props |
 | Verb exec policy (`exec=owner`) | `recycle` is wizard-only, refused before the code runs | `seed.sh` recycle deploy |
-| Registrant authority (hooks) | an `onLook` hook runs as its **owner**, not the visitor who triggered it | host (ADR-0030); proven by the e2e |
+| Registrant authority (hooks) | an `onChange` hook runs as its **owner**, not whoever triggered the write | host (ADR-0039); proven by the e2e |
 
 ## The threat model, made visible — the adversary's sandbox
 
@@ -76,10 +76,10 @@ from discovery's `defaultCapabilities`).
 
 - `moo-demo/scripts/moo-smoke.sh` — 57 black-box HTTP assertions over the whole surface above (incl.
   inheritance/override `via`, property defaults, poke/put/give, async + owner-scoping, the sandbox,
-  SSE replay, `If-Match`→412, `@show`, onLook).
-- `node moo-demo/tests/moo-e2e.mjs` — 21 checks in two real browsers: multiplayer chat, live-authored
+  SSE replay, `If-Match`→412, `@show`, the onChange reactive profile).
+- `node moo-demo/tests/moo-e2e.mjs` — checks in two real browsers: multiplayer chat, live-authored
   verbs, the inheritance marker, poke/examine-default, the async ritual, the sandbox containment, the
-  verb catalog, `@show`, the onLook reactive profile, and SSE presence.
+  verb catalog, `@show`, the onChange reactive profile, and SSE presence.
 - Host CI: `./scripts/conformance-test.sh` gates `lifecycle-hooks` / `event-subscriptions`
   (`OPT/HOOK-*`, `OPT/EVENT-SSE-GATE`, `OPT/EVENT-PUBLISH` — guest publish + `event=deny`) on both
   executor backends.

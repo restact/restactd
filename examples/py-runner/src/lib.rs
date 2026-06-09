@@ -169,6 +169,23 @@ fn string_list(items: Vec<String>) -> MontyObject {
     MontyObject::List(items.into_iter().map(MontyObject::String).collect())
 }
 
+/// An object-shape (ADR-0033) as a frozen dataclass with `.properties`,
+/// `.children`, `.verbs` (each a list of strings) — so a Python verb can read
+/// `obj.shape().properties` and a bare `return obj.shape()` JSON-serializes.
+fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
+    MontyObject::Dataclass {
+        name: "ObjShape".to_string(),
+        type_id: 3,
+        field_names: vec!["properties".to_string(), "children".to_string(), "verbs".to_string()],
+        attrs: DictPairs::from(vec![
+            (MontyObject::String("properties".to_string()), string_list(s.properties)),
+            (MontyObject::String("children".to_string()), string_list(s.children)),
+            (MontyObject::String("verbs".to_string()), string_list(s.verbs)),
+        ]),
+        frozen: true,
+    }
+}
+
 /// Top-level external function names the host resolves as callables.
 const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
@@ -211,6 +228,17 @@ fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> Ext
             Ok(()) => ExtFunctionResult::Return(MontyObject::None),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         },
+        // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
+        "set_at" if method_call => {
+            match object::set_at(&as_str(a.first()), &as_str(a.get(1)), &as_str(a.get(2))) {
+                Ok(()) => ExtFunctionResult::Return(MontyObject::None),
+                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+            }
+        }
+        "shape" if method_call => ExtFunctionResult::Return(shape_to_monty(object::shape())),
+        "shape_at" if method_call => {
+            ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a.first()))))
+        }
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .claim(name)
         // → the ambient caller-identity interface (ADR-0027).
         "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),

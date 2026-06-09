@@ -11,7 +11,7 @@
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::registry::VerbInfo;
-use crate::store::PropertyDefRecord;
+use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -52,13 +52,6 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError>;
-
-    /// Notify the executor that a function `route` was successfully invoked, so it
-    /// can fire the `onLook` lifecycle trigger (ADR-0030) — auto-publish + run the
-    /// object's `onLook` hook — when the verb is the reserved `look` function. A
-    /// no-op by default (and under process isolation, where events don't span the
-    /// worker boundary); the in-process backend overrides it.
-    fn notify_look(&self, _route: &str, _principal: &Principal) {}
 
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
@@ -123,19 +116,56 @@ pub trait Executor: Send + Sync {
     ) -> Option<std::collections::BTreeMap<String, String>>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
-    /// per-property write ACL and `final` (ADR-0023).
+    /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
+    /// **newly created** by this write (no prior stored data), decided under the
+    /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
     fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-    ) -> Result<(), InvokeError>;
+    ) -> Result<bool, InvokeError>;
 
     /// Every client-addressable object path that has stored data, sorted. Excludes
     /// the internal `@shared/<def>` keys. Backs the object-listing endpoint
     /// (`GET /v1`, ADR-0028); the handler further filters by per-property read ACL
     /// (via `object_get`) so a listing never reveals a path GET would not.
     fn object_paths(&self) -> Vec<String>;
+
+    /// The object's owner (`$owner`), or `None` if unset / no data. Host-side ACL
+    /// helper for `DELETE /v1/<obj>` (ADR-0030).
+    fn object_owner(&self, object_path: &str) -> Option<String>;
+
+    /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
+    /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
+    /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
+    /// representation (concepts §13), so this is the only way to read it back.
+    /// Gated on **manage authority**: only a principal the object's `write` policy
+    /// admits (the owner, or a delegated `role:`/`scope:`/`sub:` manager who may
+    /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
+    /// `None`, which the handler maps to `404` (absent-indistinguishable; no
+    /// existence or authorization oracle, like the object read gate).
+    /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
+    /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
+    /// filled). The manage-authority gate is identical for both.
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> Option<(String, ObjectPolicyRecord)>;
+
+    /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
+    /// `cascade` (a coupled object-binding mode), also remove the verbs bound
+    /// exactly to this object and their shared state — but ONLY if `principal` may
+    /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
+    /// an authority escalation past the per-verb `:code` DELETE.
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> Result<(), InvokeError>;
 
     /// Whether `tenant` is over its per-tenant quota (for metering data-plane
     /// writes at the HTTP layer; invocation metering is internal to `invoke`).

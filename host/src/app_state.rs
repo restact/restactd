@@ -60,8 +60,13 @@ pub(crate) struct AppState {
     pub(crate) jwt_secret: Option<Vec<u8>>,
     /// Names of the trusted forwarded-identity headers a perimeter proxy sets;
     /// consulted ahead of the bearer path. Off unless `subject_header` is set
-    /// (ADR-0026).
+    /// (ADR-0026 Phase 1).
     pub(crate) trusted_headers: crate::auth::TrustedHeaders,
+    /// Generic OIDC / JWKS verifier (ADR-0026 Phase 2): cryptographically
+    /// verifies a forwarded RS256/ES256 bearer JWT against the issuer's JWKS.
+    /// Consulted between the trusted header and the HS256 path. `None` unless
+    /// `RESTACT_OIDC_ISSUER`/`_JWKS_URL`/`_AUDIENCE` are all set.
+    pub(crate) oidc: Option<std::sync::Arc<crate::oidc::OidcVerifier>>,
     /// Idempotency-Key cache: "principal\0route\0key" → cached successful result
     /// (F-3). Size-bounded, and scoped to the route so a key reused on a
     /// different route re-executes rather than replaying an unrelated result
@@ -70,9 +75,28 @@ pub(crate) struct AppState {
     /// Asynchronous operation resources, by id (F-4, AIP-151).
     pub(crate) operations: Mutex<BoundedMap<Operation>>,
     pub(crate) op_counter: AtomicU64,
-    /// The event bus (ADR-0030): the same one the executor's verbs publish to and
+    /// The event bus (ADR-0039): the same one the executor's verbs publish to and
     /// the host auto-publishes lifecycle events to; the SSE endpoint tails it.
     pub(crate) event_bus: Arc<crate::events::EventBus>,
+    /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
+    /// not-yet-existing object is a no-op (`Implicit`), creates the object
+    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// advertised in discovery. Drives the deploy-time gate (`management`) and the
+    /// object-DELETE cascade (`data_plane`).
+    pub(crate) object_binding: crate::policy::ObjectBinding,
+    /// Whether a bare-object CRUD request dispatches to a defined accessor verb
+    /// (`:get`/`:update`/`:create`/`:delete`; ADR-0031). On by default (the
+    /// "verbs are the CRUD path" model); a deployment can disable it with
+    /// `RESTACT_ACCESSOR_DISPATCH=off` to always serve stored data. When on but no
+    /// accessor resolves, CRUD still serves stored data unchanged — dispatch only
+    /// activates once an accessor is deployed.
+    pub(crate) accessor_dispatch: bool,
+    /// Whether a successful bare-object data-plane mutation fires the object's
+    /// reserved lifecycle-hook verb (`onCreate`/`onChange`/`onDelete`; ADR-0035).
+    /// On by default — inert until a hook verb is deployed; a deployment may
+    /// disable server-initiated invocation entirely with `RESTACT_LIFECYCLE_HOOKS=off`
+    /// (a denial-of-wallet / amplification surface). Advertised in discovery.
+    pub(crate) lifecycle_hooks: bool,
 }
 
 /// An asynchronous operation resource (AIP-151).

@@ -9,11 +9,21 @@
 use axum::{
     body::Body,
     extract::Path,
-    http::{header::CONTENT_TYPE, HeaderValue, StatusCode, Uri},
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+        HeaderValue, StatusCode, Uri,
+    },
     response::Response,
 };
 
 use crate::http_util::problem;
+
+/// Cache directive for the served static site (HTML/JS/CSS/example sources).
+/// `no-cache` lets the browser store the asset but forces it to revalidate with
+/// the host before reuse — so an edited `play.js`/`playground.html` is picked up
+/// on the next load instead of a stale cached copy silently breaking the
+/// playground (the page's buttons can outrun a cached script's functions).
+const SITE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
 
 pub(crate) async fn healthz() -> &'static str {
     "ok\n"
@@ -26,7 +36,9 @@ pub(crate) async fn site_asset(name: &'static str, ctype: &'static str) -> Respo
     match std::fs::read(format!("{dir}/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ctype));
+            let h = resp.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static(ctype));
+            h.insert(CACHE_CONTROL, SITE_CACHE_CONTROL);
             resp
         }
         Err(_) => problem(
@@ -184,8 +196,9 @@ pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
     match std::fs::read(format!("{dir}/uses/{name}")) {
         Ok(bytes) => {
             let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            let h = resp.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            h.insert(CACHE_CONTROL, SITE_CACHE_CONTROL);
             resp
         }
         Err(_) => problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name),
@@ -218,19 +231,24 @@ mod tests {
         std::fs::write(dir.path().join("uses/case-1.html"), b"<h1>case</h1>").unwrap();
         std::env::set_var("RESTACT_SITE_DIR", dir.path());
 
-        // A known asset is served with the declared content type.
+        // A known asset is served with the declared content type and a
+        // revalidate-before-reuse cache directive (so an edited play.js/HTML is
+        // never served stale and the playground's buttons can't outrun a cached
+        // script's functions).
         let resp = site_asset("index.html", "text/html; charset=utf-8").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("home"));
 
         // A missing asset → 404 problem.
         let resp = site_asset("nope.html", "text/html").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        // A valid use-case page name → served.
+        // A valid use-case page name → served, with the same revalidate directive.
         let resp = use_case_page(AxumPath("case-1.html".to_string())).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
         assert!(body_string(resp).await.contains("case"));
 
         // Invalid names (traversal, non-html, bad chars) → 404, never read.

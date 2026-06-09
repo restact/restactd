@@ -52,6 +52,14 @@ reference:
 - [`examples/summarize`](../examples/summarize) — a side-effecting **action** on `plugin-compose`
   that **composes** `word-count` (`POST /…:summarize`).
 
+> **Prefer the SDK for new verbs.** The [`restact-sdk`](../sdk/rust) crate (ADR-0036) wraps all of the
+> below: a verb becomes a `cdylib` depending on `restact-sdk`, a `Verb` impl, and one `export_verb!`
+> line — no hand-managed `bindings` module, and it builds with plain `cargo build --target
+> wasm32-wasip2` (no `cargo-component`). The world is chosen by Cargo feature (`compose`/`object`), so
+> the capability manifest stays exact. See [`sdk/README.md`](../sdk/README.md) and
+> [`examples/word-count-sdk`](../examples/word-count-sdk) / [`examples/summarize-sdk`](../examples/summarize-sdk).
+> The sections below show the underlying raw `bindings` path, which the SDK is a thin wrapper over.
+
 ### 1. Crate setup
 
 A verb crate is a `cdylib` that picks its world in `Cargo.toml`:
@@ -139,8 +147,15 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error> — write
 - **`set(name, value)`** writes it, or returns an error on a write-ACL denial (`forbidden`) or a
   write-once (`final`) property that is already set (`property-final`).
 - **`get-at(path, name)`** reads a property of *another* object — an ancestor on the inheritance
-  chain, or any other path — gated by that object's read ACL. (Arbitrary-path *writes*, `set-at`,
-  are deferred.)
+  chain, or any other path — gated by that object's read ACL.
+- **`set-at(path, name, value)`** *writes* a property on another object (ADR-0033), gated exactly as a
+  data-plane `PUT /v1/<path>` by the **runs-as-caller** principal — the cross-object write-policy
+  intersection, so a verb can never write what its caller couldn't. Commits synchronously (unlike the
+  buffered `set` on `this`).
+- **`shape()` / `shape-at(path)`** return an object's shape (ADR-0033): `{ properties, children,
+  verbs }` — the readable property names, readable direct child object paths, and invokable verb
+  names. `shape()` reflects committed state (a `set` earlier in the same invocation isn't visible
+  until commit).
 
 Access is **ACL- and scope-aware** ([data properties](http-api.md), ADR-0020): a property may be
 `instance`-scoped (per concrete object — the default) or `shared` (one value on the definition
@@ -233,6 +248,8 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
+| `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller; ADR-0033) |
+| `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object (ADR-0033) |
 | `caller.subject()` | `identity.subject` | the caller's id, or `null` when anonymous (ADR-0027) |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | string arrays (may be empty) |
@@ -315,6 +332,8 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
+| `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller; ADR-0033) |
+| `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` (ADR-0033) |
 | `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous (ADR-0027) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | lists of strings (may be empty) |

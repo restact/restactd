@@ -44,6 +44,11 @@ const WC: &str = "examples/word-count/target/wasm32-wasip1/release/word_count.wa
 const SUM: &str = "examples/summarize/target/wasm32-wasip1/release/summarize.wasm";
 const OBJ: &str = "examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
 const IDENT: &str = "examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm";
+const LIFECYCLE: &str = "examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm";
+// `restact-sdk` (ADR-0036) examples build with plain `cargo build --target
+// wasm32-wasip2`, so their artifacts live under wasm32-wasip2/, not wasip1/.
+const SDK_WC: &str = "examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm";
+const SDK_SUM: &str = "examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm";
 const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -76,16 +81,32 @@ fn mk_state(
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
 ) -> Arc<AppState> {
+    mk_state_bound(exec, jwt, trusted_headers, crate::policy::ObjectBinding::Implicit)
+}
+
+/// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
+/// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
+/// cascade.
+fn mk_state_bound(
+    exec: Arc<dyn crate::executors::Executor>,
+    jwt: Option<Vec<u8>>,
+    trusted_headers: crate::auth::TrustedHeaders,
+    object_binding: crate::policy::ObjectBinding,
+) -> Arc<AppState> {
     Arc::new(AppState {
         exec,
         jwt_secret: jwt,
         trusted_headers,
+        oidc: None,
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         // Tests that exercise SSE end-to-end go through the black-box conformance
         // suite; this in-process helper just needs a bus to satisfy the struct.
         event_bus: Arc::new(crate::events::EventBus::new()),
+        object_binding,
+        accessor_dispatch: true,
+        lifecycle_hooks: true,
     })
 }
 
@@ -175,6 +196,58 @@ async fn upload(
 async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
     let (s, body) = upload(state, verb_query, Some("application/wasm"), bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
+}
+
+/// DELETE a bare object path (the data plane); returns the status.
+async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
+    let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
+    send(state, req).await.0
+}
+
+/// Upload a wasm component under `query` as a bearer principal. Returns (status, body).
+async fn upload_as(state: &Arc<AppState>, query: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
+fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    mk_state_bound(Arc::new(exec), None, Default::default(), binding)
+}
+
+/// A fresh ephemeral state with lifecycle hooks DISABLED (ADR-0035,
+/// `RESTACT_LIFECYCLE_HOOKS=off`) — a deployed hook verb never fires on a
+/// data-plane mutation and discovery omits the `lifecycle-hooks` feature.
+fn fresh_state_no_hooks() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+    // The kill-switch lives in the executor now (firing happens in the engine);
+    // disable it here so this state's hooks are truly inert, matching the AppState
+    // flag the discovery document advertises.
+    exec.set_hooks_enabled(false);
+    let event_bus = exec.event_bus();
+    Arc::new(AppState {
+        exec: Arc::new(exec),
+        jwt_secret: None,
+        trusted_headers: Default::default(),
+        oidc: None,
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+        op_counter: AtomicU64::new(0),
+        event_bus,
+        object_binding: crate::policy::ObjectBinding::Implicit,
+        accessor_dispatch: true,
+        lifecycle_hooks: false,
+    })
 }
 
 // =========================================================================
@@ -716,7 +789,8 @@ async fn data_plane_put_get_and_validation() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _, _) = send(&st, put_json("/v1/things/3", br#""nope""#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _, _) = send(&st, put_json("/v1/things/1", br#"{"$owner":"me"}"#)).await;
+    // A reserved system field (other than the writable `$policy`/`$owner`) → 400.
+    let (s, _, _) = send(&st, put_json("/v1/things/1", br#"{"$created":"now"}"#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // GET an object with no data → 404; POST a bare path → 405.
@@ -816,6 +890,123 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(count(&lb, "vault/1"), Some(1), "bob must not see sec's count: {lb}");
     assert_eq!(count(&lb, "vault/2"), None, "vault/2 must be hidden from bob: {lb}");
+}
+
+#[tokio::test]
+async fn object_policy_read_back_gated_by_manage_authority() {
+    // `$policy` is write-only in the representation; the `?meta=policy` channel
+    // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
+    // authority (the object's `write` policy) — owner + delegated managers may read
+    // it; everyone else, and a missing object, get 404 (no oracle). The plain
+    // representation never carries `$policy`.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // Alice owns widgets/1 and delegates manage authority to bob via `write`.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/widgets/1",
+            &alice,
+            br#"{"color":"teal","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+    );
+
+    // Owner reads it back: 200, echoes $owner + the effective tokens (incl. delegate).
+    let (s, body) = get_as(&st, "/v1/widgets/1?meta=policy", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"owner\":\"alice\""), "owner echoed: {body}");
+    assert!(body.contains("sub:bob"), "delegate token present: {body}");
+    assert!(body.contains("\"delete\":[\"owner\"]"), "effective delete: {body}");
+
+    // Delegated manager (in the write set) may also read it.
+    let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
+    assert_eq!(get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&st, "/v1/widgets/1?meta=policy").await.0, StatusCode::NOT_FOUND);
+
+    // Unknown facet → 400; missing object → 404.
+    assert_eq!(get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(get_as(&st, "/v1/widgets/absent?meta=policy", &alice).await.0, StatusCode::NOT_FOUND);
+    // The reserved `@`-namespace is not a client-addressable object → 400 (parity
+    // with the data plane; the `?meta=policy` channel must not read internal keys).
+    assert_eq!(get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0, StatusCode::BAD_REQUEST);
+
+    // The plain representation still omits `$policy` (and the public read works).
+    let (s, rep) = get_as(&st, "/v1/widgets/1", &carol).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rep.contains("teal"), "public read of body: {rep}");
+    assert!(!rep.contains("$policy"), "$policy must not leak into the representation: {rep}");
+}
+
+#[tokio::test]
+async fn object_ownership_transfer_owner_only() {
+    // ADR-0034: the CURRENT owner may transfer `$owner` via the data plane; a mere
+    // write-manager (delegated via `$policy.write`) may NOT seize ownership; after a
+    // transfer the new owner gains authority and the old owner loses it.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // alice creates the object (first-writer-owns) and delegates WRITE to bob.
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // bob is a write-manager but NOT the owner → may not transfer ownership; carol
+    // (no authority) certainly cannot.
+    assert_eq!(put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await, StatusCode::FORBIDDEN);
+    // An empty subject is a malformed value → 400 (caught at input validation).
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await, StatusCode::BAD_REQUEST);
+
+    // alice (the owner) transfers ownership to carol.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await, StatusCode::NO_CONTENT);
+
+    // The transfer took effect: carol is now owner (the manage-gated read echoes it),
+    // alice can no longer transfer, and carol can transfer again.
+    let (s, body) = get_as(&st, "/v1/proj?meta=policy", &carol).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"owner\":\"carol\""), "owner is now carol: {body}");
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"alice"}"#).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn object_policy_raw_vs_effective_read() {
+    // ADR-0034: `?meta=policy` returns the EFFECTIVE policy (defaults filled);
+    // `?meta=policy&raw=1` returns only the dimensions the owner explicitly set, so
+    // a manager can tell a default-by-omission from an explicit default.
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Set ONLY the read dimension; write/delete left to default (owner).
+    assert_eq!(
+        put_json_as(&st, "/v1/cfg", &alice, br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Effective: read set + write/delete defaults filled.
+    let (s, eff) = get_as(&st, "/v1/cfg?meta=policy", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(eff.contains("role:viewer"), "effective read: {eff}");
+    assert!(
+        eff.contains("\"write\":[\"owner\"]") && eff.contains("\"delete\":[\"owner\"]"),
+        "effective fills defaults: {eff}"
+    );
+    // Raw: only the explicitly-set dimension; unset ones are empty.
+    let (s, raw) = get_as(&st, "/v1/cfg?meta=policy&raw=1", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(raw.contains("role:viewer"), "raw read: {raw}");
+    assert!(
+        raw.contains("\"write\":[]") && raw.contains("\"delete\":[]"),
+        "raw shows unset dimensions empty (default-by-omission): {raw}"
+    );
 }
 
 #[tokio::test]
@@ -941,6 +1132,466 @@ async fn property_conflict_across_verbs_is_409() {
     // A different verb on the same object cannot re-declare the same property.
     let (s, _, _) = send(&st, put_json("/v1/cfl:b/props", br#"[{"name":"tag"}]"#)).await;
     assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn object_capability_shape_lists_properties_children_and_verbs() {
+    // ADR-0033: object::shape()/shape-at return an object's readable property
+    // names + readable direct children + invokable verb names.
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=lib:probe&kind=action", &obj).await;
+    // Seed the bound object and two direct children via the data plane.
+    assert_eq!(send(&st, put_json("/v1/lib", br#"{"title":"root"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0, StatusCode::NO_CONTENT);
+
+    // shape of `this` (lib): properties {title}, children {lib/a,lib/b}, verbs {probe}.
+    let (s, body) = post(&st, "/v1/lib:probe", b"shape").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("props=[title]"), "props: {body}");
+    assert!(body.contains("lib/a") && body.contains("lib/b"), "children: {body}");
+    assert!(body.contains("verbs=[probe]"), "verbs: {body}");
+
+    // shape-at another object by path.
+    let (_, body) = post(&st, "/v1/lib:probe", b"shapeat lib/a").await;
+    assert!(body.contains("props=[x]"), "shape-at: {body}");
+}
+
+#[tokio::test]
+async fn object_capability_set_at_intersects_caller_authority() {
+    // ADR-0033: object::set-at writes a property on ANOTHER object, gated exactly
+    // as a data-plane PUT by the runs-as-caller — the cross-object write-policy
+    // intersection (confused-deputy mitigation). A verb can't write what its
+    // caller couldn't.
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // A public-execute probe bound to object "tool".
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=tool:probe&kind=action")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(obj.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
+
+    // alice creates target object "data" (first-writer-owns → alice; default
+    // object $policy.write = owner-only).
+    assert_eq!(put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await, StatusCode::NO_CONTENT);
+
+    // bob invokes the probe (running as bob) and tries to write data.field →
+    // forbidden (bob couldn't write alice's owner-only object via the data plane).
+    let (_, body) = post_as(&st, "/v1/tool:probe", &bob, b"setat data field B").await;
+    assert!(body.contains("forbidden"), "bob's set-at must be forbidden: {body}");
+    let (_, d) = get_as(&st, "/v1/data", &alice).await;
+    assert!(!d.contains("field"), "bob's denied set-at must not persist: {d}");
+
+    // alice invokes the probe (running as alice) and writes data.field → ok,
+    // commits synchronously, visible via the data plane.
+    let (s, body) = post_as(&st, "/v1/tool:probe", &alice, b"setat data field A").await;
+    assert_eq!(s, StatusCode::OK, "alice's set-at: {body}");
+    let (_, d) = get_as(&st, "/v1/data", &alice).await;
+    assert!(d.contains("field") && d.contains('A'), "alice's set-at must persist: {d}");
+
+    // set-at targeting the verb's OWN bound object ("tool") routes to the buffered
+    // `set` (ADR-0033) and still persists on success — verify it lands.
+    let (s, _) = post_as(&st, "/v1/tool:probe", &alice, b"setat tool selfkey S").await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, t) = get_as(&st, "/v1/tool", &alice).await;
+    assert!(t.contains("selfkey") && t.contains('S'), "self set-at must persist: {t}");
+}
+
+#[tokio::test]
+async fn object_capability_shape_read_filters_properties_and_children() {
+    // ADR-0033 security: shape/shape-at apply the SAME read gate as GET /v1 — a
+    // caller who can't read a property does NOT see its name, and a child object
+    // with no caller-readable property is OMITTED (no existence oracle).
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // A probe on vault + vault/{id} declaring a public-read prop and an alice-only
+    // prop (both publicly writable so alice can seed).
+    deploy_demo(&st, "verb=vault:probe&kind=action", &obj).await;
+    deploy_demo(&st, "verb=vault/{id}:probe&kind=action", &obj).await;
+    let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
+    assert_eq!(send(&st, put_json("/v1/vault:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&st, put_json("/v1/vault/{id}:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
+
+    // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
+    assert_eq!(put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await, StatusCode::NO_CONTENT);
+
+    // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
+    let (_, b) = post_as(&st, "/v1/vault:probe", &bob, b"shape").await;
+    assert!(b.contains("pub"), "bob must see the public prop: {b}");
+    assert!(!b.contains("sec"), "bob must NOT see the alice-only prop in shape: {b}");
+    let (_, a) = post_as(&st, "/v1/vault:probe", &alice, b"shape").await;
+    assert!(a.contains("pub") && a.contains("sec"), "alice sees both props: {a}");
+
+    // CHILD filter: vault/1's only prop is alice-only, so bob (non-owner, no
+    // readable property there) must NOT see it as a child; alice does.
+    assert!(a.contains("vault/1"), "alice's shape lists the readable child: {a}");
+    assert!(!b.contains("vault/1"), "bob must NOT see the unreadable child: {b}");
+
+    // shape-at applies the same property filter on a foreign path.
+    let (_, bsa) = post_as(&st, "/v1/vault:probe", &bob, b"shapeat vault").await;
+    assert!(bsa.contains("pub") && !bsa.contains("sec"), "shape-at filters props: {bsa}");
+}
+
+#[tokio::test]
+async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
+    // ADR-0033 confinement: set-at may not forge another object's $policy/$owner
+    // nor name an internal @shared/<def> key (would bypass a property ACL).
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=tool:probe&kind=action", &obj).await;
+    assert_eq!(send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+
+    // Reserved property names ($owner / $policy) → rejected, no persistence.
+    let (_, b1) = post(&st, "/v1/tool:probe", b"setat data $owner mallory").await;
+    assert!(b1.contains("forbidden") || b1.contains("reserved"), "$owner set-at must be rejected: {b1}");
+    let (_, b2) = post(&st, "/v1/tool:probe", b"setat data $policy x").await;
+    assert!(b2.contains("forbidden") || b2.contains("reserved"), "$policy set-at must be rejected: {b2}");
+    // The internal @shared/<def> namespace is unaddressable → rejected.
+    let (_, b3) = post(&st, "/v1/tool:probe", b"setat @shared/tool:probe note x").await;
+    assert!(b3.contains("forbidden"), "@shared path set-at must be rejected: {b3}");
+    // None of the above wrote anything to `data`.
+    let (_, d) = get(&st, "/v1/data").await;
+    assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
+}
+
+// =========================================================================
+// restact-sdk authored verbs (ADR-0036)
+// =========================================================================
+
+#[tokio::test]
+async fn restact_sdk_function_deploys_and_invokes() {
+    // ADR-0036: a verb authored with `restact-sdk` (a `Verb` impl + `export_verb!`,
+    // built with plain `cargo build --target wasm32-wasip2`) is an ordinary
+    // `plugin`-world component — it deploys + invokes exactly like a hand-written
+    // one. Verifies the SDK's pub_export_macro wiring produces a valid `invoke`.
+    let wc = require!(read_artifact(SDK_WC), "word_count_sdk.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
+    let (s, body) = get(&st, "/v1/wcsdk:count?input=alpha%20beta%20gamma%20delta").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "4", "word-count-sdk should count 4 words: {body}");
+    // The SDK's default (no-feature) build targets the minimal `plugin` world.
+    let (_, meta) = get(&st, "/v1/wcsdk:count/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin");
+
+    // Error path: the SDK verb returns `Error::invalid_input` on non-UTF-8 input
+    // (exercises `ErrorExt` + the host's guest-code→status mapping → 422).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/wcsdk:count")
+        .body(Body::from(vec![0xff, 0xfe]))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("invalid-input"),
+        "problem+json carries the code: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn restact_sdk_compose_action_composes_callee() {
+    // ADR-0036: the `compose` feature selects the `plugin-compose` world and
+    // exposes `restact_sdk::compose`. A composing SDK action invokes a declared
+    // callee under the shared budget, exactly like the hand-written `summarize`.
+    let wc = require!(read_artifact(SDK_WC), "word_count_sdk.wasm");
+    let sum = require!(read_artifact(SDK_SUM), "summarize_sdk.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
+    deploy_demo(&st, "verb=ssdk:run&kind=action&calls=wcsdk:count", &sum).await;
+    let (s, body) = post(&st, "/v1/ssdk:run", b"alpha beta gamma").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "words=3", "summarize-sdk should compose the count: {body}");
+    // The compose-feature build targets plugin-compose (advertises the compose cap).
+    let (_, meta) = get(&st, "/v1/ssdk:run/meta").await;
+    let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(v["verb"]["capabilities"]["world"], "plugin-compose");
+}
+
+// =========================================================================
+// Accessor dispatch: :set + :list (ADR-0037)
+// =========================================================================
+
+#[tokio::test]
+async fn accessor_list_dispatches_on_get_when_no_get() {
+    // ADR-0037: GET prefers :get (own representation) then :list (collection
+    // enumeration). With only :list deployed, GET dispatches to it.
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=things:list&kind=function", &wc).await;
+    let (s, body) = get(&st, "/v1/things?input=a%20b%20c").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body.trim(), "3", ":list (word-count over 'a b c') dispatched: {body}");
+}
+
+#[tokio::test]
+async fn accessor_get_precedes_list() {
+    // ADR-0037: when BOTH :get and :list resolve, :get (own representation) wins.
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // Deploy :list FIRST so the assertion proves preference is name-driven, not
+    // deploy-order-driven.
+    deploy_demo(&st, "verb=dual:list&kind=function", &wc).await;
+    deploy_demo(&st, "verb=dual:get&kind=function", &demo).await;
+    // :get = demo echo → returns the marker; :list = word-count → would return "2".
+    let (s, body) = get(&st, "/v1/dual?input=echo%20getwins").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("getwins"), ":get must win over :list: {body}");
+}
+
+#[tokio::test]
+async fn accessor_name_preference_beats_ancestry_specificity() {
+    // ADR-0037: within a method, candidate-NAME preference is applied before
+    // ancestry specificity — each candidate resolves through the full ancestry walk,
+    // and the first candidate that resolves ANYWHERE wins. So a less-specific `:set`
+    // on the parent preempts a more-specific `:update` on the `{id}` for a PATCH.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+    // Distinguishable handlers: parent `:set` = word-count (returns the word COUNT);
+    // more-specific `{id}:update` = demo echo (returns the input verbatim). Both are
+    // actions (the kind `:set`/`:update` require).
+    deploy_demo(&st, "verb=cfg:set&kind=action", &wc).await; // parent (wildcard ancestor)
+    deploy_demo(&st, "verb=cfg/{id}:update&kind=action", &demo).await; // more specific
+    // PATCH /v1/cfg/1 "echo HIT": candidates [set, update]; `cfg:set` resolves first
+    // and wins despite being less specific → word-count returns "2" (not demo's "HIT").
+    let req = Request::builder().method("PATCH").uri("/v1/cfg/1").body(Body::from(&b"echo HIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let out = String::from_utf8_lossy(&body);
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out.trim(), "2", "parent :set (word-count) preempted the more-specific :update (demo echo): {out}");
+}
+
+#[tokio::test]
+async fn accessor_set_dispatches_on_patch() {
+    // ADR-0037: PATCH prefers :set (partial/property write) then :update.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget:set&kind=action", &demo).await;
+    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo SETHIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("SETHIT"), ":set dispatched on PATCH");
+}
+
+#[tokio::test]
+async fn accessor_patch_falls_back_to_update_when_no_set() {
+    // ADR-0037 back-compat: a PATCH still reaches a `:update`-only object.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget:update&kind=action", &demo).await;
+    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo UPDHIT"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("UPDHIT"), "PATCH fell back to :update");
+}
+
+#[tokio::test]
+async fn accessor_put_does_not_dispatch_to_set() {
+    // ADR-0037: PUT → :update only, never :set. With only :set deployed, PUT bypasses
+    // it and serves the data plane (stored write) — :set is PATCH-only.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=gadget:set&kind=action", &demo).await;
+    assert_eq!(send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // The stored data is what a PUT wrote — not demo's echo output.
+    let (s, body) = get(&st, "/v1/gadget").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("\"k\":\"v\""), "PUT stored data, did not invoke :set: {body}");
+}
+
+#[tokio::test]
+async fn discovery_advertises_set_list_accessor_feature() {
+    // ADR-0037: the set-list-accessors feature is advertised when dispatch is on.
+    let st = fresh_state();
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "set-list-accessors"), "feature advertised");
+    // OPTIONS advertises PATCH once a :set resolves.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    deploy_demo(&st, "verb=gizmo:set&kind=action", &demo).await;
+    let req = Request::builder().method("OPTIONS").uri("/v1/gizmo").body(Body::empty()).unwrap();
+    let (s, headers, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let allow = headers.get(axum::http::header::ALLOW).unwrap().to_str().unwrap();
+    assert!(allow.contains("PATCH"), "OPTIONS advertises PATCH for :set: {allow}");
+}
+
+#[tokio::test]
+async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
+    // ADR-0037 × ADR-0035/0039: lifecycle hooks fire on the underlying OBJECT WRITE,
+    // not on the HTTP verb. A PATCH served by a `:update` accessor returns before the
+    // data plane; the accessor verb here (the `demo` echo, NOT granted `object`)
+    // performs no object-data write, so no `onChange` fires. (An accessor that DID
+    // write via `object.set` would fire `onChange` — the hook reacts to the write.)
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=acct/{id}:update&kind=action", &demo).await;
+    deploy_demo(&st, "verb=acct/{id}:onChange&kind=action&object=allow", &hook).await;
+    let req = Request::builder().method("PATCH").uri("/v1/acct/1").body(Body::from(&b"echo X"[..])).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    // The accessor wrote no object data → no onChange → no hooklog object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "non-writing accessor fires no onChange");
+}
+
+// =========================================================================
+// Lifecycle hooks (ADR-0035)
+// =========================================================================
+
+#[tokio::test]
+async fn lifecycle_hooks_fire_on_create_change_and_delete() {
+    // ADR-0035/0039: a data-plane PUT/DELETE fires the bound object's
+    // onCreate/onChange/onDelete hook verb (an action, run under registrant
+    // authority — the hook verb's owner). The example hook records the event payload
+    // on a SEPARATE `hooklog` object (via set-at), so the firing is observable
+    // without writing back to the mutated object. (Here caller == registrant ==
+    // anonymous, so the recorded subject is unchanged.)
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
+    deploy_demo(&st, "verb=widget/{id}:onChange&kind=action", &hook).await;
+    deploy_demo(&st, "verb=widget/{id}:onDelete&kind=action", &hook).await;
+
+    // First PUT creates widget/1 → onCreate fires.
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "hooklog after create: {log}");
+    assert!(log.contains("onCreate") && log.contains("widget/1"), "onCreate fired for widget/1: {log}");
+
+    // Second PUT mutates the existing object → onChange fires (it has a stored
+    // `$owner` now, so `existed` is true).
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (_, log) = get(&st, "/v1/hooklog").await;
+    assert!(log.contains("onChange"), "onChange fired on re-PUT: {log}");
+
+    // DELETE → onDelete fires AFTER the delete (acts on `path`, not the gone data).
+    assert_eq!(delete(&st, "/v1/widget/1").await, StatusCode::NO_CONTENT);
+    let (_, log) = get(&st, "/v1/hooklog").await;
+    assert!(log.contains("onDelete"), "onDelete fired on delete: {log}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_onchange_after_nonput_creation() {
+    // ADR-0035/0039: `was_created` is "no stored data before THIS write", decided
+    // under the object lock — independent of HOW the object first appeared. Hooks
+    // fire on ANY object write (the data plane AND the `object` capability), so a
+    // capability `set` that first materializes the object fires onCreate; a later
+    // data-plane PUT to it fires onChange, never onCreate. Guards against a
+    // regression that keyed create/change off "did this PUT body introduce $owner"
+    // instead of the prior-existence check.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=gizmo/{id}:probe&kind=action&object=allow", &obj).await;
+    deploy_demo(&st, "verb=gizmo/{id}:onCreate&kind=action", &hook).await;
+    deploy_demo(&st, "verb=gizmo/{id}:onChange&kind=action", &hook).await;
+
+    // Create gizmo/1 via the object capability → its first write fires onCreate.
+    let (_, b) = post(&st, "/v1/gizmo/1:probe", b"set k v").await;
+    assert!(b.contains("ok"), "{b}");
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "capability creation fires onCreate: {log}");
+    assert!(log.contains("onCreate"), "capability creation fired onCreate: {log}");
+
+    // A data-plane PUT to the already-existing object → onChange, never onCreate.
+    // The hook records only the LAST event, so onChange overwrites the onCreate.
+    assert_eq!(send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "{log}");
+    assert!(log.contains("onChange"), "must be onChange after prior creation: {log}");
+    assert!(!log.contains("onCreate"), "the last event must be onChange, not onCreate: {log}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_must_be_an_action() {
+    // ADR-0035: a reserved hook name (onCreate/onChange/onDelete) deployed as a
+    // function is rejected at deploy — the host invokes it as the side-effecting
+    // action it is. (Mirrors the accessor kind gate, ADR-0031.)
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    let (s, body) = upload(&st, "verb=widget:onChange&kind=function", Some("application/wasm"), &hook).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "function-kind hook must be rejected: {body}");
+    assert!(body.contains("must be an action"), "{body}");
+}
+
+#[tokio::test]
+async fn lifecycle_hook_failure_keeps_the_mutation() {
+    // ADR-0035: hooks are best-effort — a hook that errors/traps is logged and the
+    // data-plane mutation is KEPT (a buggy hook can't brick writes). Deploy the
+    // hook with `object=deny` so its set-at is forbidden and it returns an error.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=flaky/{id}:onCreate&kind=action&object=deny", &hook).await;
+
+    // PUT succeeds (204) even though the hook fails; the object is persisted.
+    assert_eq!(send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, body) = get(&st, "/v1/flaky/1").await;
+    assert_eq!(s, StatusCode::OK, "mutation kept despite failing hook: {body}");
+    assert!(body.contains("\"k\":\"v\""), "{body}");
+    // The denied hook never wrote its log object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
+    // ADR-0035: with RESTACT_LIFECYCLE_HOOKS=off a deployed hook verb is inert and
+    // discovery does not advertise the `lifecycle-hooks` feature.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state_no_hooks();
+    deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    // The hook never AUTO-fired → no log object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
+
+    // ...but the flag disables only AUTO-firing: the hook is still an ordinary
+    // action, directly invocable as a plain verb (ADR-0035). A regression that
+    // unregistered hooks when off would fail here.
+    let (s, _) = post(&st, "/v1/widget/1:onCreate", b"onCreate").await;
+    assert_eq!(s, StatusCode::OK, "a disabled hook is still directly invocable");
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "direct invocation wrote the log: {log}");
+    assert!(log.contains("onCreate"), "{log}");
+
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["lifecycleHooks"], false);
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(!feats.iter().any(|f| f == "lifecycle-hooks"), "feature must be omitted when off");
+}
+
+#[tokio::test]
+async fn discovery_advertises_lifecycle_hook_role_and_feature() {
+    // ADR-0035: a deployed hook verb is tagged role="lifecycle-hook" in its
+    // descriptor, and the feature + service flag are advertised when enabled.
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=widget/{id}:onChange&kind=action", &hook).await;
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["lifecycleHooks"], true);
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "lifecycle-hooks"), "feature advertised when on");
+    let verbs = v["verbs"].as_array().unwrap();
+    let entry = verbs.iter().find(|e| e["route"] == "widget/{id}:onChange").expect("hook in discovery");
+    assert_eq!(entry["verb"]["role"], "lifecycle-hook");
 }
 
 #[tokio::test]
@@ -1760,6 +2411,223 @@ async fn trusted_header_wins_over_bearer() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn verb_policy_canonical_matchers() {
+    // ADR-0007/ADR-0032: verb policy understands the full canonical matcher
+    // vocabulary (role:/group:/scope:/claim:/sub:), as OR-lists, behind the same
+    // Policy::allows API — not just the MOO public/owner subset.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#); // owner, no roles
+    let editor = mint(r#"{"sub":"ed","exp":9999999999,"roles":["editor"]}"#);
+    let admin = mint(r#"{"sub":"adm","exp":9999999999,"roles":["admin"]}"#);
+    let viewer = mint(r#"{"sub":"vw","exp":9999999999,"roles":["viewer"]}"#);
+    let grp = mint(r#"{"sub":"gp","exp":9999999999,"groups":["platform"]}"#);
+
+    // Alice uploads (and owns) a public verb.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=rich:op")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
+
+    // Re-policy execute to an OR-list of role matchers (alice owns write).
+    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["role:editor","role:admin"]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // editor OR admin may invoke; viewer + owner-without-role → 403; anon → 401.
+    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, "/v1/rich:op", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
+
+    // GET policy round-trips: a single matcher renders as a string, a list as an array.
+    let (_, b) = get(&st, "/v1/rich:op/policy").await;
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["read"], "public"); // single → string (backward compatible)
+    assert_eq!(v["execute"], serde_json::json!(["role:editor", "role:admin"])); // list → array
+
+    // group: matcher — re-policy execute to a group; a group member invokes.
+    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"group:platform"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0, StatusCode::OK);
+    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::FORBIDDEN);
+
+    // Strict parse on the management path: an unknown matcher or empty list → 400.
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["team:x"]}"#).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":[]}"#).await,
+        StatusCode::BAD_REQUEST
+    );
+    // A bare string body still works (backward compatible).
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"public"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // An over-long matcher list is rejected (input hygiene → 400).
+    let huge: Vec<String> = (0..65).map(|i| format!("\"role:r{i}\"")).collect();
+    let body = format!(r#"{{"execute":[{}]}}"#, huge.join(","));
+    assert_eq!(
+        put_json_as(&st, "/v1/rich:op/policy", &alice, body.as_bytes()).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+// =========================================================================
+// OIDC / JWKS verification (ADR-0026 Phase 2)
+// =========================================================================
+
+/// Auth state with HS256 bearer + OIDC/JWKS verification (static test keys) both
+/// enabled, sharing the default `Authorization` header — so these tests exercise
+/// the full chain including the OIDC→HS256 fall-through.
+fn oidc_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let event_bus = exec.event_bus();
+    let cfg = crate::oidc::OidcConfig {
+        issuer: "https://issuer.test/".into(),
+        jwks_url: "https://issuer.test/unused".into(),
+        audience: "restact-test".into(),
+        header: crate::oidc::OidcConfig::default_header(),
+        subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
+        ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
+    };
+    let provider =
+        Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
+    let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
+    Arc::new(AppState {
+        exec: Arc::new(exec),
+        jwt_secret: Some(TEST_SECRET.to_vec()),
+        trusted_headers: Default::default(),
+        oidc: Some(verifier),
+        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+        op_counter: AtomicU64::new(0),
+        event_bus,
+        object_binding: crate::policy::ObjectBinding::Implicit,
+        accessor_dispatch: true,
+        lifecycle_hooks: true,
+    })
+}
+
+#[tokio::test]
+async fn oidc_token_establishes_full_principal() {
+    // ADR-0026 Phase 2: a cryptographically-verified RS256 OIDC token establishes
+    // the full principal (subject/roles/scopes/claims), observed end-to-end via
+    // the ambient identity-probe verb. The token's exp is in 2033, so it is valid
+    // against the real wall clock.
+    let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
+    let st = oidc_state();
+    let tok = crate::oidc::TEST_RS256_TOKEN;
+
+    // The OIDC subject becomes the owner on upload (default public execute).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=oidc:me")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(ident.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+
+    let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "alice@example.com");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"anon").await;
+    assert_eq!(b, "false");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"roles").await;
+    assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"scopes").await;
+    assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/oidc:me", tok, b"claim dept").await;
+    assert_eq!(b, "eng");
+}
+
+#[tokio::test]
+async fn oidc_es256_token_authenticates() {
+    // ES256 (EC P-256) is verified just like RS256 — alg pinned from the JWK.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = oidc_state();
+    let tok = crate::oidc::TEST_ES256_TOKEN;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=ec:op&exec=owner")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    let (s, b) = post_as(&st, "/v1/ec:op", tok, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("hi"), "body: {b}");
+}
+
+#[tokio::test]
+async fn oidc_configured_falls_through_to_hs256_and_rejects_bad_tokens() {
+    // With OIDC on, an HS256 service token on the SAME Authorization header still
+    // authenticates (OIDC can't select a key → falls through to HS256), and a
+    // garbage bearer is rejected (never silently anonymous).
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = oidc_state();
+    let svc = mint(r#"{"sub":"svc","exp":9999999999}"#);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=svc:op&exec=owner")
+        .header(header::AUTHORIZATION, format!("Bearer {svc}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    let (s, _) = post_as(&st, "/v1/svc:op", &svc, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A garbage bearer → OIDC fails, HS256 fails → 401 (not anonymous).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=x:y")
+        .header(header::AUTHORIZATION, "Bearer not.a.jwt")
+        .body(Body::from(&b"x"[..]))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn oidc_jwks_url_scheme_gate() {
+    // https:// always ok; loopback http allowed for the dev/test harness; a
+    // remote plaintext URL is refused (MITM of the crypto trust root).
+    use crate::jwks_url_is_secure as ok;
+    assert!(ok("https://issuer.example.com/jwks"));
+    assert!(ok("https://127.0.0.1:8443/jwks"));
+    assert!(ok("HTTPS://issuer.example.com/jwks")); // scheme is case-insensitive (RFC 3986)
+    assert!(ok("http://127.0.0.1:8088/jwks"));
+    assert!(ok("http://localhost/jwks"));
+    assert!(ok("http://[::1]:9000/jwks"));
+    assert!(ok("HTTP://127.0.0.1/jwks")); // uppercase loopback scheme
+    assert!(!ok("http://issuer.example.com/jwks")); // remote plaintext → refused
+    assert!(!ok("http://evil.test:80/jwks"));
+    assert!(!ok("ftp://issuer.example.com/jwks"));
+    assert!(!ok("issuer.example.com/jwks"));
+    // Authority-smuggle attempts: the real host is remote, so all must be refused
+    // (fail-closed) — these are the classic hand-rolled-parser bypass vectors.
+    assert!(!ok("http://127.0.0.1.evil.com/jwks")); // suffix smuggle
+    assert!(!ok("http://localhost@evil.com/jwks")); // userinfo smuggle
+    assert!(!ok("http://127.0.0.1@evil.com/jwks"));
+    assert!(!ok("http://[::1]@evil.com/jwks"));
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
@@ -1884,4 +2752,392 @@ async fn py_caller_identity() {
     assert_eq!(b, "anon");
     let (_, b) = post(&st, "/v1/pid:who", b"anon").await;
     assert_eq!(b, "True");
+}
+
+// =========================================================================
+// Object-binding modes (ADR-0030)
+// =========================================================================
+
+#[tokio::test]
+async fn object_binding_advertised_in_discovery() {
+    // Default is implicit; the mode + feature token are advertised.
+    let st = fresh_state();
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["objectBinding"], "implicit");
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "object-binding"), "feature token missing: {body}");
+
+    // A coupled server advertises its mode.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["service"]["objectBinding"], "strict");
+}
+
+#[tokio::test]
+async fn object_binding_strict_refuses_verb_without_object() {
+    // The deploy gate fires BEFORE the component is compiled, so a missing object
+    // is a 409 even with dummy bytes — no built artifact required.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (s, body) = upload(&st, "verb=zzz:yyy", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::CONFLICT, "strict should refuse a verb on a missing object: {body}");
+    assert!(body.contains("object-binding"), "restact_code should be object-binding: {body}");
+
+    // An unbound (service-root) verb has no concrete object to require → exempt:
+    // it proceeds to compile and fails as an invalid component, NOT a 409.
+    let (s, body) = upload(&st, "verb=:bulk", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unbound verb is exempt from the gate: {body}");
+}
+
+#[tokio::test]
+async fn object_binding_strict_allows_after_object_created() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    // Missing object → refused.
+    let (s, _) = upload(&st, "verb=zzz:yyy&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    // Create the object, then the same deploy succeeds, and re-deploys stay green
+    // (the object still exists — the gate never spuriously re-fires).
+    assert_eq!(send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
+    deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
+    // A second verb on the same existing object is fine too.
+    deploy_demo(&st, "verb=zzz:other&kind=action", &demo).await;
+}
+
+#[tokio::test]
+async fn object_binding_autocreate_materializes_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    // Absent before deploy.
+    assert_eq!(get(&st, "/v1/aaa").await.0, StatusCode::NOT_FOUND);
+    deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
+    // GET now returns 200 {} (auto-created, empty, caller-owned).
+    let (s, body) = get(&st, "/v1/aaa").await;
+    assert_eq!(s, StatusCode::OK, "auto-created object should be GETable: {body}");
+    assert_eq!(body.trim(), "{}");
+    // …and is listed in the object collection (anonymous-owned, anonymous caller).
+    let (s, body) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("\"aaa\""), "auto-created object should be listed: {body}");
+}
+
+#[tokio::test]
+async fn object_binding_coupled_delete_cascades_to_verbs() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
+    // The object exists (auto-created) and the verb's code is readable.
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::OK);
+    assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
+    // DELETE the object → 204, cascading to the bound verb (coupled mode).
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "object gone");
+    assert_eq!(
+        get(&st, "/v1/obj:act/code").await.0,
+        StatusCode::NOT_FOUND,
+        "verb cascade-deleted with its object"
+    );
+    // DELETE of a now-missing object → 404.
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn object_binding_implicit_delete_keeps_verbs() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state(); // implicit (default): planes are independent
+    // Deploy a verb (no backing object created) and PUT object data separately.
+    deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "no auto-create in implicit");
+    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // DELETE removes the data only — the verb survives (no cascade).
+    assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
+    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&st, "/v1/obj:act/code").await.0,
+        StatusCode::OK,
+        "implicit mode keeps the verb after object DELETE"
+    );
+}
+
+#[tokio::test]
+async fn object_binding_coupled_deploy_requires_object_ownership() {
+    // The fix for cross-owner verb deletion: in a coupled mode, deploying a verb on
+    // an EXISTING object requires authority to write it (you must own it), so every
+    // verb on an object is owned by that object's owner and the DELETE cascade can
+    // only remove verbs that owner controls.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
+    let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
+    let (s, b) = upload_as(&st, "verb=proj:b&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not deploy on alice's object: {b}");
+    // Alice can add another verb to her own object.
+    let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // An unbound (service-root) verb has no owning object → not gated by ownership.
+    let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "unbound verb is exempt: {b}");
+
+    // The UPDATE paths are gated the same way — Bob cannot modify a verb on Alice's
+    // object via the verb-property plane (the gate runs before the verb's own write
+    // policy, so its message names the object).
+    let put_code = |tok: &str| {
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/proj:a/code")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(demo.clone()))
+            .unwrap()
+    };
+    let (s, _, b) = send(&st, put_code(&bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not PUT :code on alice's object");
+    assert!(
+        String::from_utf8_lossy(&b).contains("may not define or modify"),
+        "object-binding gate should fire first: {}",
+        String::from_utf8_lossy(&b)
+    );
+    // Alice (the object owner) still can.
+    assert_eq!(send(&st, put_code(&alice)).await.0, StatusCode::NO_CONTENT);
+    // Bob also can't replace the policy or props of a verb on Alice's object.
+    let put_policy = Request::builder()
+        .method("PUT")
+        .uri("/v1/proj:a/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"owner":"bob"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, put_policy).await.0, StatusCode::FORBIDDEN, "bob must not steal the verb via policy");
+}
+
+#[tokio::test]
+async fn object_binding_strict_blocks_shadow_create_via_put_code() {
+    // PUT :verb/code can shadow-create a verb on the specific object in the path.
+    // In strict mode that path must honor the same gate as deploy — you cannot
+    // define a verb on an object that does not exist, even by shadowing an
+    // inherited one.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    // Create object `coll` and deploy a collection verb on it.
+    assert_eq!(send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    deploy_demo(&st, "verb=coll:do&kind=action", &demo).await;
+    // `coll/9:do` resolves to `coll:do` by inheritance, but object `coll/9` does
+    // not exist — a shadow-create via PUT :code must be refused (409), not slip
+    // past the deploy gate.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/coll/9:do/code")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CONFLICT, "shadow-create on a missing object must 409: {}", String::from_utf8_lossy(&b));
+    // After creating coll/9, the shadow-create is allowed.
+    assert_eq!(send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/coll/9:do/code")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+}
+
+#[tokio::test]
+async fn object_binding_delete_owner_enforced_under_auth() {
+    // Under auth, only the object's owner may delete it (mirrors the PUT ownership
+    // rule). Uses the data plane's first-writer-owns semantics — no verb needed.
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::Implicit,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice creates (owns) the object.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"k":"v"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    // Bob may not delete Alice's object → 403.
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::FORBIDDEN);
+    // Alice can.
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+}
+
+// ---- Regression tests for the Phase-2 security findings (ADR-0030) -------
+
+#[tokio::test]
+async fn object_binding_strict_refuses_wildcard_rooted_verb() {
+    // SEC-1: a wildcard-ROOTED route (`{id}:v`, `{id}/x:v`) binds to every entity
+    // and owns no concrete object, so under a coupled mode it MUST be refused — not
+    // silently exempted (which let it resolve and execute on other principals'
+    // objects). A truly unbound (`:v`) verb stays exempt (it binds to root).
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    let (s, b) = upload(&st, "verb=%7Bid%7D:wild&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "wildcard-rooted verb must be refused under strict: {b}");
+    assert!(b.contains("object-binding"), "restact_code: {b}");
+    let (s, _) = upload(&st, "verb=%7Bid%7D/cfg:set&kind=action", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nested leading-wildcard must also be refused");
+    // The exploit is actually closed: the wildcard verb is neither registered nor
+    // invokable on ANY object. A 409 that still inserted the verb would re-open SEC-1
+    // (it would then resolve and execute on every entity), so pin non-execution:
+    // create an object and confirm `<obj>:wild` does not resolve.
+    assert_eq!(send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    let (s, _) = post(&st, "/v1/secret:wild", b"echo pwned").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "wildcard verb must not be registered/executable on any object");
+    // Unbound service-root verb is still allowed (binds to root, owns nothing).
+    deploy_demo(&st, "verb=:root&kind=action", &demo).await;
+}
+
+#[tokio::test]
+async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
+    // SEC-2: the object-DELETE cascade must NOT remove a verb the caller could not
+    // delete directly. Build a divergence (a verb on Alice's object owned by Bob via
+    // an owner transfer) and confirm Alice's object DELETE is REFUSED rather than
+    // cascading Bob's verb away.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
+    assert_eq!(upload_as(&st, "verb=proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    // Alice (the object owner) transfers the verb to Bob via PUT :policy.
+    let xfer = Request::builder()
+        .method("PUT")
+        .uri("/v1/proj:v/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"owner":"bob","write":"owner"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, xfer).await.0, StatusCode::NO_CONTENT);
+    // A direct verb delete by Alice is now refused (the verb is Bob's)...
+    let del_verb = Request::builder()
+        .method("DELETE")
+        .uri("/v1/proj:v/code")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, del_verb).await.0, StatusCode::FORBIDDEN);
+    // ...and the object DELETE must NOT cascade it away either (fail-closed → 403).
+    let del_obj = Request::builder()
+        .method("DELETE")
+        .uri("/v1/proj")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&st, del_obj).await.0,
+        StatusCode::FORBIDDEN,
+        "object DELETE must be fail-closed when it would cascade a foreign-owned verb"
+    );
+    // The verb survived.
+    assert_eq!(get_as(&st, "/v1/proj:v/code", &alice).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
+    // Drift guard (A-H1 / T-H3): the coupled-mode object gate must stand on its OWN,
+    // not lean on the verb's per-policy `deny(Write)`. Make Alice's verb world-
+    // writable so `deny(Write)` would admit Bob — then every verb-MUTATING property
+    // write by Bob on Alice's object MUST still be refused by the object gate. If the
+    // gate is ever removed or `is_verb_mutation` drifts (a mutating route added
+    // ungated), one of these assertions flips to success, failing the test.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
+    assert_eq!(upload_as(&st, "verb=ob:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    let open = Request::builder()
+        .method("PUT")
+        .uri("/v1/ob:v/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"write":"public"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, open).await.0, StatusCode::NO_CONTENT);
+    // Each mutating property write by Bob (a non-owner of object `ob`) → 403, even
+    // though the verb's own write policy is now public.
+    let mutating: &[(&str, &str, &[u8], &str)] = &[
+        ("PUT", "code", b"\0asm\x01\0\0\0", "application/wasm"),
+        ("PUT", "policy", br#"{"read":"public"}"#, "application/json"),
+        ("PUT", "props", b"[]", "application/json"),
+        ("DELETE", "code", b"", "application/json"),
+    ];
+    for (method, prop, body, ct) in mutating {
+        let mut rb = Request::builder()
+            .method(*method)
+            .uri(format!("/v1/ob:v/{prop}"))
+            .header(header::AUTHORIZATION, format!("Bearer {bob}"));
+        if *method == "PUT" {
+            rb = rb.header(header::CONTENT_TYPE, *ct);
+        }
+        let req = rb.body(Body::from(body.to_vec())).unwrap();
+        assert_eq!(
+            send(&st, req).await.0,
+            StatusCode::FORBIDDEN,
+            "object gate must block {method} :{prop} on a foreign object regardless of verb policy"
+        );
+    }
+    // A READ is governed by the verb's read policy (public), NOT object ownership.
+    assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
+    // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
+    // (invalid) upload does not mint a permanent squatted object.
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let (s, _) = upload(&st, "verb=ghost:do&kind=action", Some("application/wasm"), b"not a component").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(get(&st, "/v1/ghost").await.0, StatusCode::NOT_FOUND, "rejected upload must not mint an object");
+    assert!(!get(&st, "/v1").await.1.contains("ghost"), "ghost object must not be listed");
 }

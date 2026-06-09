@@ -92,11 +92,22 @@ read and write via the `object` interface.
 Boundaries (ADR-0023):
 
 - **First-writer-owns; undeclared properties are public-read.** The first writer of an object becomes
-  its owner (`$owner`, a host-managed reserved field); an *undeclared* property is then writable only
-  by that owner (transparent under the anonymous-open default, where everyone is `anonymous`) and
-  readable by anyone. Declare a property with an `acl`/`final` to restrict reads or open writes.
-  `$`-prefixed names are reserved system fields — not client-writable or returned. **Do not expose a
-  host beyond localhost without auth** (see [Configuration → Security](configuration.md#security)).
+  its owner (`$owner`); an *undeclared* property is then writable only by that owner (transparent under
+  the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
+  with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
+  without auth** (see [Configuration → Security](configuration.md#security)).
+- **Object policy + ownership (ADR-0031/ADR-0034).** Two `$`-prefixed fields are client-writable
+  through the data plane (every other is a reserved system field — `400`):
+  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
+    current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
+    `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
+    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+  - `$owner` — ownership **transfer**: `PUT /v1/<obj> {"$owner":"<subject>"}` reassigns the owner,
+    permitted **owner-only** (the current owner; a delegated write-manager cannot seize it — *grant*
+    authority via `$policy.write`, *transfer* via `$owner`). An empty subject is `400`. **Transfer is
+    irreversible by the prior owner** and the subject isn't validated (like POSIX `chown`): a typo
+    leaves the object unmanageable. Under the anonymous-open default any client can transfer an
+    anonymous-owned object away — one more reason to enable auth before exposing a host.
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -164,14 +175,25 @@ methods. The conventional (RECOMMENDED, not required) names:
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
-| `…/policy` | read the authorization policy | replace (fail-closed validation → `400`) | — | MOO `public`/`owner` profile |
+| `…/policy` | read the authorization policy | replace (fail-closed validation → `400`) | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | owner, kind, limits, signature, declared caps + call graph | — | — | read-only |
 | `…/props` | declared data properties | — | — | the data-property profile |
+
+Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
+`public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (ADR-0007; the
+same vocabulary as per-property ACLs and object `$policy`). A single matcher may be written as a bare
+string and reads back as one; a list reads back as an array. `public`/`owner` remain the default
+(`read`/`execute` = `public`, `write` = `owner`). An unrecognized matcher or an empty list → `400`.
 
 ```sh
 curl localhost:8080/v1/docs:summarize/meta
 curl -i -X OPTIONS localhost:8080/v1/docs:summarize/code     # the Allow set for this property
+# simple (string) form — owner-only execute:
 curl -X PUT -H 'Content-Type: application/json' --data-binary '{"execute":"owner"}' \
+     localhost:8080/v1/docs:summarize/policy                  # -> 204
+# rich form — execute admits either role (OR-list):
+curl -X PUT -H 'Content-Type: application/json' \
+     --data-binary '{"execute":["role:editor","role:admin"]}' \
      localhost:8080/v1/docs:summarize/policy                  # -> 204
 curl -X DELETE localhost:8080/v1/docs:summarize/code          # -> 204
 ```

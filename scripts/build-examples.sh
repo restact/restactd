@@ -6,10 +6,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for ex in render-html render-pdf obj-probe identity-probe word-count summarize; do
+for ex in render-html render-pdf obj-probe identity-probe word-count summarize lifecycle-hook; do
   if [ -d "examples/$ex" ]; then
     echo "==> building examples/$ex"
     ( cd "examples/$ex" && cargo component build --release )
   fi
 done
 echo "built Rust example verbs -> examples/*/target/wasm32-wasip1/release/*.wasm"
+
+# SDK-authored examples (restact-sdk, ADR-0036) build with PLAIN cargo: the SDK
+# carries the wit-bindgen export, and the wasm32-wasip2 target componentizes the
+# cdylib — no cargo-component needed. Output is under wasm32-wasip2/release/.
+for ex in word-count-sdk summarize-sdk; do
+  if [ -d "examples/$ex" ]; then
+    echo "==> building examples/$ex (restact-sdk, wasm32-wasip2)"
+    ( cd "examples/$ex" && cargo build --release --target wasm32-wasip2 )
+  fi
+done
+echo "built restact-sdk example verbs -> examples/*-sdk/target/wasm32-wasip2/release/*.wasm"

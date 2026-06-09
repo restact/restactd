@@ -107,6 +107,33 @@ impl VerbKind {
     }
 }
 
+/// The kind a reserved representation-accessor name REQUIRES (ADR-0012, draft
+/// §Active Properties / ADR-0031): the read accessors `get`/`list` are functions
+/// (GET-safe, cacheable); the mutating accessors `create`/`update`/`set`/`delete`
+/// are actions. `None` for any other (application) verb name, which is
+/// unconstrained. Used both to validate a deploy and to dispatch a bare CRUD
+/// request to the matching accessor.
+pub fn accessor_required_kind(verb: &str) -> Option<VerbKind> {
+    match verb {
+        "get" | "list" => Some(VerbKind::Function),
+        "create" | "update" | "set" | "delete" => Some(VerbKind::Action),
+        _ => None,
+    }
+}
+
+/// The reserved lifecycle-hook verb names (ADR-0035): the host invokes one after a
+/// data-plane mutation of the bound object. All are side-effecting → actions.
+pub const HOOK_ON_CREATE: &str = "onCreate";
+pub const HOOK_ON_CHANGE: &str = "onChange";
+pub const HOOK_ON_DELETE: &str = "onDelete";
+
+/// Is `verb` a reserved lifecycle-hook name (ADR-0035)? A hook must be deployed as
+/// an action (enforced at deploy); the data plane invokes it on the matching
+/// `onCreate`/`onChange`/`onDelete` event.
+pub fn is_lifecycle_hook(verb: &str) -> bool {
+    matches!(verb, HOOK_ON_CREATE | HOOK_ON_CHANGE | HOOK_ON_DELETE)
+}
+
 /// Why a deploy was rejected. Mapped to HTTP by the management plane.
 #[derive(Debug)]
 pub enum DeployError {
@@ -125,6 +152,10 @@ pub enum DeployError {
     /// The uploaded source failed the compile-only validation at deploy (e.g. a
     /// JavaScript syntax error; ADR-0024) → 422. Carries the engine's message.
     InvalidSource(String),
+    /// A reserved representation-accessor name (`get`/`list`/`create`/`update`/
+    /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
+    /// accessor must be a function, a mutating one an action → 400.
+    InvalidAccessor(String),
 }
 
 impl std::fmt::Display for DeployError {
@@ -136,6 +167,7 @@ impl std::fmt::Display for DeployError {
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
+            DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
         }
     }
 }

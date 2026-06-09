@@ -1,0 +1,22 @@
+[package]
+name = "lifecycle-hook"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.component]
+package = "rest-act:lifecycle-hook"
+
+[package.metadata.component.target]
+path = "../../wit"
+# Needs the `object` capability to record the event it was fired for (via set-at
+# to a separate log object), so the firing is observable from a test (ADR-0035).
+world = "plugin-object"

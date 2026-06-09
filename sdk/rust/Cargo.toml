@@ -1,0 +1,23 @@
+[package]
+name = "restact-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+# The 0.44 pin is LOAD-BEARING: the module-wrapped `generate!` fix for the
+# `pub_export_macro` cabi double-emit (ADR-0036) is validated against 0.44; bumping
+# requires re-checking that the export macro still compiles. `default-features =
+# false` drops the `realloc` feature — safe ONLY on wasm32-wasip2 (the target this
+# crate builds for), where the wasip2 runtime provides `cabi_realloc`; do not build
+# this crate for non-wasip2 targets without re-enabling it.
+wit-bindgen = { version = "0.44", default-features = false, features = ["macros"] }
+
+[features]
+default = []
+compose = []
+object = []
+
+[workspace]

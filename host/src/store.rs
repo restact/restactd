@@ -16,7 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+use crate::policy::{
+    parse_subjects, render_subjects, ObjectPolicy, PropAcl, PropScope, PropertyDef, Subject,
+};
 use crate::sync::LockExt;
 
 /// Lowercase hex SHA-256 of `bytes` — the content-address key.
@@ -53,15 +55,19 @@ pub struct DeploymentRecord {
     pub source_media_type: String,
     #[serde(default)]
     pub created_at_unix: u64,
-    // Authorization (MOO subset; values "public" | "owner"). ADR-0017.
+    // Authorization (ADR-0017/ADR-0007/ADR-0032): each action is an OR-list of
+    // canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/
+    // `scope:`/`claim:`). A pre-ADR-0032 record stored a single string ("public" |
+    // "owner"); `de_string_or_vec` still loads that as a one-element list, so old
+    // manifests upgrade transparently.
     #[serde(default = "anon_owner")]
     pub owner: String,
-    #[serde(default = "vis_public")]
-    pub read: String,
-    #[serde(default = "vis_public")]
-    pub execute: String,
-    #[serde(default = "vis_owner")]
-    pub write: String,
+    #[serde(default = "default_read_acl", deserialize_with = "de_string_or_vec")]
+    pub read: Vec<String>,
+    #[serde(default = "default_read_acl", deserialize_with = "de_string_or_vec")]
+    pub execute: Vec<String>,
+    #[serde(default = "default_write_acl", deserialize_with = "de_string_or_vec")]
+    pub write: Vec<String>,
     // Capability grant (E-3): whether the host grants compose (⊆ declared).
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
@@ -113,6 +119,10 @@ pub struct PropertyDefRecord {
     pub ty: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Value inheritance (ADR-0031). Absent in older manifests → false, so
+    /// behavior is unchanged unless the declaration opts in.
+    #[serde(default)]
+    pub inherit: bool,
     #[serde(default)]
     pub acl: AclRecord,
 }
@@ -125,11 +135,14 @@ impl PropertyDefRecord {
     /// Resolve into the in-memory model, applying ACL defaults (world-read,
     /// owner-write) when a list is omitted.
     pub fn to_def(&self) -> PropertyDef {
-        let parse = |v: &[String]| -> Vec<Subject> { v.iter().map(|s| Subject::parse(s)).collect() };
         let defaults = PropAcl::default_acl();
         let acl = PropAcl {
-            read: if self.acl.read.is_empty() { defaults.read } else { parse(&self.acl.read) },
-            write: if self.acl.write.is_empty() { defaults.write } else { parse(&self.acl.write) },
+            read: if self.acl.read.is_empty() { defaults.read } else { parse_subjects(&self.acl.read) },
+            write: if self.acl.write.is_empty() {
+                defaults.write
+            } else {
+                parse_subjects(&self.acl.write)
+            },
         };
         PropertyDef {
             name: self.name.clone(),
@@ -137,6 +150,7 @@ impl PropertyDefRecord {
             final_: self.final_,
             ty: self.ty.clone(),
             default: self.default.clone(),
+            inherit: self.inherit,
             acl,
         }
     }
@@ -148,11 +162,77 @@ impl PropertyDefRecord {
             final_: d.final_,
             ty: d.ty.clone(),
             default: d.default.clone(),
+            inherit: d.inherit,
             acl: AclRecord {
-                read: d.acl.read.iter().map(|s| s.as_token()).collect(),
-                write: d.acl.write.iter().map(|s| s.as_token()).collect(),
+                read: render_subjects(&d.acl.read),
+                write: render_subjects(&d.acl.write),
             },
         }
+    }
+}
+
+/// Persisted form of an object-level policy (ADR-0031), stored as the JSON value
+/// of the reserved `$policy` attribute. Subjects are wire tokens (`public`,
+/// `owner`, `role:x`, …). An empty list for a field means "use the default for
+/// that action" — so a partial `$policy` (e.g. only `read`) leaves write/delete
+/// at today's behavior rather than denying everyone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ObjectPolicyRecord {
+    #[serde(default)]
+    pub read: Vec<String>,
+    #[serde(default)]
+    pub write: Vec<String>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+impl ObjectPolicyRecord {
+    /// Resolve into the in-memory [`ObjectPolicy`]; an omitted (empty) field falls
+    /// back to that action's default (`ObjectPolicy::default`), so a caller can set
+    /// just the dimension they care about.
+    pub fn to_policy(&self) -> ObjectPolicy {
+        let d = ObjectPolicy::default();
+        ObjectPolicy {
+            read: if self.read.is_empty() { d.read } else { parse_subjects(&self.read) },
+            write: if self.write.is_empty() { d.write } else { parse_subjects(&self.write) },
+            delete: if self.delete.is_empty() { d.delete } else { parse_subjects(&self.delete) },
+        }
+    }
+
+    /// True if every supplied token parses to a recognized matcher (no
+    /// `Subject::Never`). The management/data-plane path uses this to reject a
+    /// malformed `$policy` with `400` rather than silently denying everyone.
+    pub fn all_tokens_valid(&self) -> bool {
+        self.read.iter().chain(&self.write).chain(&self.delete).all(|t| Subject::parse(t) != Subject::Never)
+    }
+
+    /// Render an in-memory [`ObjectPolicy`] back to wire tokens (the inverse of
+    /// [`to_policy`](Self::to_policy)) — used by the `?meta=policy` read-back
+    /// channel (ADR-0031). `Subject::Never` is **dropped**, never emitted: it has
+    /// no canonical token (`as_token` would yield the non-round-trippable literal
+    /// `"never"`), and it can only arise from an already-corrupt stored `$policy`
+    /// (the write path rejects unparseable tokens via [`all_tokens_valid`]). So a
+    /// corrupt dimension reads back as the surviving valid tokens (possibly empty)
+    /// rather than surfacing a sentinel a client could not re-`PUT`.
+    pub fn from_policy(p: &ObjectPolicy) -> Self {
+        Self {
+            read: render_subjects(&p.read),
+            write: render_subjects(&p.write),
+            delete: render_subjects(&p.delete),
+        }
+    }
+}
+
+/// The object's effective policy from its attribute map: parse the reserved
+/// `$policy` attribute, or [`ObjectPolicy::default`] when absent/unparseable
+/// (fail-safe to today's behavior). Defined here so both the data plane and the
+/// executor read `$policy` identically.
+pub fn object_policy_from_attrs(attrs: &BTreeMap<String, String>) -> ObjectPolicy {
+    match attrs.get("$policy") {
+        Some(raw) => serde_json::from_str::<ObjectPolicyRecord>(raw)
+            .map(|r| r.to_policy())
+            .unwrap_or_default(),
+        None => ObjectPolicy::default(),
     }
 }
 
@@ -162,11 +242,32 @@ fn default_media_type() -> String {
 fn anon_owner() -> String {
     "anonymous".to_string()
 }
-fn vis_public() -> String {
-    "public".to_string()
+fn default_read_acl() -> Vec<String> {
+    vec!["public".to_string()]
 }
-fn vis_owner() -> String {
-    "owner".to_string()
+fn default_write_acl() -> Vec<String> {
+    vec!["owner".to_string()]
+}
+
+/// Deserialize a policy action that may be a single matcher string (the
+/// pre-ADR-0032 on-disk form, e.g. `"public"`) OR an array of matcher strings
+/// (the current form, e.g. `["role:editor","role:admin"]`). A bare string loads
+/// as a one-element list, so old deployment manifests upgrade with no migration
+/// step.
+fn de_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match StringOrVec::deserialize(d)? {
+        StringOrVec::One(s) => vec![s],
+        StringOrVec::Many(v) => v,
+    })
 }
 fn grant_true() -> bool {
     true
@@ -196,6 +297,13 @@ pub trait Store: Send + Sync {
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+    /// Delete an object's stored state and remove it from the object index, so it
+    /// no longer appears in `list_objects` (`GET /v1`). Backs `DELETE /v1/<obj>`
+    /// (ADR-0028 "prune-on-DELETE" / ADR-0030). Deleting a path that was never
+    /// written is a silent no-op. The store is a pure persistence layer and does
+    /// NOT apply the addressability rule (the caller does), so this also removes an
+    /// internal `@shared/<def>` key when the cascade prunes one.
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever
     /// written, plus the internal `@shared/<def>` keys. The store is a pure
@@ -236,7 +344,11 @@ impl Store for MemStore {
         Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.deployments.lock_safe().values().cloned().collect())
+        // Sorted by route: a deterministic order so the rebuilt registry is
+        // reproducible (a HashMap iterates in a per-process-random order).
+        let mut v: Vec<DeploymentRecord> = self.deployments.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         self.deployments.lock_safe().remove(route);
@@ -250,6 +362,12 @@ impl Store for MemStore {
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
         self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
+        Ok(())
+    }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        // The `attrs` map IS the `list_objects` source, so removing the key prunes
+        // both the data and the index in one step.
+        self.attrs.lock_safe().remove(object_path);
         Ok(())
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
@@ -374,7 +492,12 @@ impl Store for FsStore {
         self.write_manifest(&map)
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
-        Ok(self.manifest.lock_safe().values().cloned().collect())
+        // Sorted by route: a deterministic order so the rebuilt registry is
+        // reproducible across restarts and isolation workers (a HashMap iterates
+        // in a per-process-random order).
+        let mut v: Vec<DeploymentRecord> = self.manifest.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
@@ -427,6 +550,28 @@ impl Store for FsStore {
         }
         Ok(())
     }
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        // Remove the per-object state file (a missing file is a no-op — the path
+        // may have been indexed without data, or already deleted).
+        match fs::remove_file(self.state_path(object_path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Prune the on-disk index (disk is authoritative, review OPS-1): read it
+        // fresh, drop the path, write back, and update the per-process cache so a
+        // later `list_objects`/`put_attrs` stays consistent. The state filename is
+        // a hash of the path, so without this prune the path would linger in
+        // `objects.json` and `GET /v1` would list a deleted object.
+        let mut cached = self.objects.lock_safe();
+        let mut idx = read_object_index(&self.objects_path);
+        if idx.remove(object_path) {
+            let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+            write_atomic(&self.objects_path, &json)?;
+        }
+        *cached = idx;
+        Ok(())
+    }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         // Disk is the source of truth (review OPS-1): read the index fresh so a
         // parent sees objects an isolation worker created. Sorted (BTreeSet).
@@ -444,6 +589,43 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_record_loads_legacy_single_string_and_array_policy() {
+        // Backward-compat contract of `de_string_or_vec` (ADR-0032): a pre-ADR-0032
+        // on-disk record stored read/execute/write as bare strings; it must still
+        // load (as one-element lists) with no migration step.
+        let legacy = r#"{"route":"a:b","kind":"action","sha256":"h","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"anonymous",
+            "read":"public","execute":"owner","write":"owner"}"#;
+        let rec: DeploymentRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.read, vec!["public".to_string()]);
+        assert_eq!(rec.execute, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+
+        // The current array form (incl. a multi-matcher OR-list + group:) loads verbatim.
+        let modern = r#"{"route":"c:d","kind":"action","sha256":"h2","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"alice","read":["public"],
+            "execute":["role:editor","role:admin"],"write":["group:platform"]}"#;
+        let rec: DeploymentRecord = serde_json::from_str(modern).unwrap();
+        assert_eq!(rec.execute, vec!["role:editor".to_string(), "role:admin".to_string()]);
+        assert_eq!(rec.write, vec!["group:platform".to_string()]);
+
+        // Absent policy keys fall back to the public/public/owner defaults.
+        let bare = r#"{"route":"e:f","kind":"action","sha256":"h3","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"x"}"#;
+        let rec: DeploymentRecord = serde_json::from_str(bare).unwrap();
+        assert_eq!(rec.read, vec!["public".to_string()]);
+        assert_eq!(rec.execute, vec!["public".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+
+        // A non-string/array shape fails closed (record refused → verb won't load).
+        assert!(serde_json::from_str::<DeploymentRecord>(
+            r#"{"route":"g:h","kind":"action","sha256":"h4","fuel":1,"memory_bytes":2,
+                "wall_clock_ms":3,"owner":"x","read":5}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn sha256_hex_is_deterministic_content_address() {
@@ -495,6 +677,45 @@ mod tests {
         let mut got = s.list_objects().unwrap();
         got.sort();
         assert_eq!(got, vec!["@shared/counters/{id}", "counters/1", "counters/2"]);
+    }
+
+    #[test]
+    fn memstore_delete_attrs_prunes_data_and_index() {
+        let s = MemStore::new();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        s.put_attrs("things/1", &a).unwrap();
+        s.put_attrs("things/2", &a).unwrap();
+        assert_eq!(s.list_objects().unwrap().len(), 2);
+        s.delete_attrs("things/1").unwrap();
+        // Both the data and the index entry are gone.
+        assert!(s.get_attrs("things/1").unwrap().is_empty());
+        assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+        // Deleting a path that was never written is a silent no-op.
+        s.delete_attrs("never/written").unwrap();
+        assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+    }
+
+    #[test]
+    fn fsstore_delete_attrs_prunes_file_index_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_attrs("things/1", &a).unwrap();
+            s.put_attrs("things/2", &a).unwrap();
+            s.delete_attrs("things/1").unwrap();
+            // Data file gone, index pruned (not just the in-process cache).
+            assert!(s.get_attrs("things/1").unwrap().is_empty());
+            assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+            // Deleting a missing path is a no-op.
+            s.delete_attrs("things/1").unwrap();
+            assert_eq!(s.list_objects().unwrap(), vec!["things/2".to_string()]);
+        }
+        // Reopen: the prune was written to objects.json on disk, not just cached.
+        let s2 = FsStore::open(dir.path()).unwrap();
+        assert_eq!(s2.list_objects().unwrap(), vec!["things/2".to_string()]);
     }
 
     #[test]
@@ -563,9 +784,9 @@ mod tests {
             source_media_type: "application/wasm".to_string(),
             created_at_unix: 42,
             owner: "anonymous".to_string(),
-            read: "public".to_string(),
-            execute: "public".to_string(),
-            write: "owner".to_string(),
+            read: vec!["public".to_string()],
+            execute: vec!["public".to_string()],
+            write: vec!["owner".to_string()],
             granted_compose: true,
             granted_data: true,
             granted_event: true,
@@ -635,6 +856,7 @@ mod tests {
             final_: true,
             ty: Some("string".to_string()),
             default: Some("d".to_string()),
+            inherit: true,
             acl: AclRecord {
                 read: vec!["public".to_string()],
                 write: vec!["owner".to_string(), "role:admin".to_string()],
@@ -643,22 +865,104 @@ mod tests {
         let def = r.to_def();
         assert_eq!(def.name, "tag");
         assert!(def.final_);
+        assert!(def.inherit);
         let back = PropertyDefRecord::from_def(&def);
         assert_eq!(back.scope, "shared");
+        assert!(back.inherit);
         assert_eq!(back.acl.write, vec!["owner".to_string(), "role:admin".to_string()]);
 
-        // An omitted ACL falls back to the world-read / owner-write defaults.
+        // An omitted ACL falls back to the world-read / owner-write defaults;
+        // `inherit` defaults to false (no value inheritance unless opted in).
         let bare = PropertyDefRecord {
             name: "n".to_string(),
             scope: "instance".to_string(),
             final_: false,
             ty: None,
             default: None,
+            inherit: false,
             acl: AclRecord::default(),
         };
         let bdef = bare.to_def();
+        assert!(!bdef.inherit);
         let bdefaults = PropAcl::default_acl();
         assert_eq!(bdef.acl.read.len(), bdefaults.read.len());
         assert_eq!(bdef.acl.write.len(), bdefaults.write.len());
+    }
+
+    #[test]
+    fn inherit_defaults_false_in_older_manifests() {
+        // A serialized record without `inherit` (older manifest) deserializes to
+        // false — backward compatible.
+        let r: PropertyDefRecord =
+            serde_json::from_str(r#"{"name":"x","scope":"instance"}"#).unwrap();
+        assert!(!r.inherit);
+    }
+
+    #[test]
+    fn object_policy_record_parses_and_fails_closed() {
+        // A full, valid policy resolves to its matchers.
+        let rec: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["owner"],"write":["role:editor"],"delete":["public"]}"#)
+                .unwrap();
+        assert!(rec.all_tokens_valid());
+        let pol = rec.to_policy();
+        assert_eq!(pol.read, vec![Subject::Owner]);
+        assert_eq!(pol.delete, vec![Subject::Public]);
+
+        // A partial policy leaves omitted dimensions at the default.
+        let partial: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["owner"]}"#).unwrap();
+        let pp = partial.to_policy();
+        assert_eq!(pp.read, vec![Subject::Owner]);
+        assert_eq!(pp.write, ObjectPolicy::default().write); // unchanged
+        assert_eq!(pp.delete, ObjectPolicy::default().delete);
+
+        // A malformed token is detected (fail-closed → caller returns 400).
+        // (`group:admins` is now a valid matcher — ADR-0032 — so use a genuinely
+        // unknown prefix here.)
+        let bad: ObjectPolicyRecord =
+            serde_json::from_str(r#"{"read":["team:admins"]}"#).unwrap();
+        assert!(!bad.all_tokens_valid());
+
+        // object_policy_from_attrs: absent/empty → default; present → parsed.
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+        attrs.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        assert_eq!(object_policy_from_attrs(&attrs).read, vec![Subject::Owner]);
+        // Unparseable $policy fails safe to the default (never deny-all).
+        attrs.insert("$policy".to_string(), "{not json".to_string());
+        assert_eq!(object_policy_from_attrs(&attrs), ObjectPolicy::default());
+    }
+
+    #[test]
+    fn from_policy_round_trips_and_drops_never_on_corrupt_input() {
+        // The forward render is the inverse of to_policy for canonical tokens.
+        let rec: ObjectPolicyRecord = serde_json::from_str(
+            r#"{"read":["public"],"write":["owner","role:editor"],"delete":["owner"]}"#,
+        )
+        .unwrap();
+        let round = ObjectPolicyRecord::from_policy(&rec.to_policy());
+        assert_eq!(round.read, vec!["public".to_string()]);
+        assert_eq!(round.write, vec!["owner".to_string(), "role:editor".to_string()]);
+        assert_eq!(round.delete, vec!["owner".to_string()]);
+
+        // A corrupt/legacy $policy — valid JSON, unrecognized token — parses each
+        // bad token to Subject::Never (only reachable via out-of-band store
+        // corruption; the write path rejects it via all_tokens_valid). The
+        // read-back render must DROP Never, never surface the literal "never"
+        // sentinel (which a client could not re-PUT). Here `read` corrupts away to
+        // empty while the valid `write`/`delete` survive.
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        attrs.insert(
+            "$policy".to_string(),
+            r#"{"read":["legacy-broken"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        let rendered = ObjectPolicyRecord::from_policy(&object_policy_from_attrs(&attrs));
+        assert!(
+            !rendered.read.iter().chain(&rendered.write).chain(&rendered.delete).any(|t| t == "never"),
+            "corrupt token leaked as the 'never' sentinel: {rendered:?}"
+        );
+        assert!(rendered.read.is_empty(), "the corrupt read token must be dropped, not rendered");
+        assert_eq!(rendered.write, vec!["owner".to_string()]);
     }
 }

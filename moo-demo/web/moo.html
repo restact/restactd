@@ -379,7 +379,8 @@ async function renderView(path, info){
   // Makes REST/ACT's inheritance/override resolution visible (ADR-0005).
   if(info.via) print('⟐ '+path+' → resolved '+info.via, 'sys');
   if(info.description) print(info.description, 'prose');
-  // A reactive-profile greeting left by the object owner's onLook hook (ADR-0030).
+  // A profile greeting the object owner set — statically (PUT) or via a reactive
+  // onChange hook that runs as them (ADR-0039). Read straight off the object.
   if(info.greeting) print('✦ '+info.greeting, 'evt world');
   if((info.class||'')==='room' || path===state.room){
     const c = await roomContents(path);
@@ -619,16 +620,19 @@ async function tryAuthored(verb, rest){
 // ---- presence + chat: everything pushed over SSE (ADR-0030) ----------------
 function enterRoom(room){ state.room=room; subscribe(room); }
 
-// ---- Server-Sent Events: everything pushed, nothing polled (ADR-0030) ------
+// ---- Server-Sent Events: everything pushed, nothing polled (ADR-0039) ------
 // Two streams, both `GET /v1/<topic>` with Accept: text/event-stream:
-//   * the current ROOM topic — host-published presence (onEnter/onLeave/onChange)
-//     AND chat/system events the `events:post` verb publishes to the room;
+//   * the current ROOM topic — presence (onEnter/onLeave) the `go` verb publishes
+//     on movement, the host's general onChange/onCreate auto-publish, AND
+//     chat/system events the `events:post` verb publishes to the room;
 //   * the player's OWN topic — private `page`s (events:post publishes those to the
-//     recipient's player object) + any onLook reaction.
+//     recipient's player object) + any onChange reaction the player deploys.
 // Subscriptions are anonymous (EventSource can't set Authorization), which is fine:
 // MOO rooms/players are public-read and the host applies the same read-ACL gate to
-// SSE as to the data-plane GET. Movement/chat appear the instant they happen.
-const EVT_NAMES = ['onEnter','onLeave','onChange','onCreate','onLook','say','emote','system','page','world'];
+// SSE as to the data-plane GET. Movement/chat appear the instant they happen. NB:
+// onEnter/onLeave are DEMO event names a guest verb publishes — NOT host concepts;
+// the host knows only the general data-plane lifecycle (onCreate/onChange/onDelete).
+const EVT_NAMES = ['onEnter','onLeave','onChange','onCreate','say','emote','system','page','world'];
 function setLive(on){ const el=$('#live'); if(el){ el.classList.toggle('on', on); el.textContent=(on?'● ':'○ ')+'live'; } }
 function openStream(topic, ref){
   if(state[ref]){ try{ state[ref].close(); }catch(e){} state[ref]=null; }
@@ -652,7 +656,7 @@ function renderEvent(name, dataStr){
     if(d.who && d.who!==mestr()) print(nameOfCached(d.who)+(name==='onEnter'?' arrives.':' leaves.'), 'evt move');
     refreshSide(); return;
   }
-  if(name==='onChange' || name==='onCreate' || name==='onLook'){ refreshSide(); return; }
+  if(name==='onChange' || name==='onCreate'){ refreshSide(); return; }
   if(name==='page'){ print('>> '+(d.name||d.by)+' pages you: '+d.text, 'evt page'); return; }
   if(d.by===state.sub && (name==='say'||name==='emote')) return;   // own echo already shown locally
   let cls='evt world', txt=d.text;
@@ -727,7 +731,7 @@ async function selectIdentity(idObj){
   scroll.innerHTML='';
   print('- connected as '+idObj.label+' ('+idObj.subject+(state.roles.length?', '+state.roles.join('/'):'')+') -','sys');
   // The @program panel seeds itself from the example library (renderExamples in
-  // boot picks `wave`); the onLook reactive profile is one of those examples now.
+  // boot picks `wave`); the onChange reactive profile is one of those examples now.
   // Re-apply the active example so any {me} route resolves to THIS identity.
   if(state.example) selectExample(state.example);
   await join();
@@ -871,20 +875,18 @@ const EXAMPLES = [
         "anonymous: " + str(caller.is_anonymous())
     ]}` },
 
-  { id:'onLook', title:'onLook', blurb:'A reactive profile (ADR-0030): runs as YOU when another player looks at you, leaving a greeting.', route:'{me}:onLook', kind:'action',
+  { id:'onChange', title:'onChange', blurb:'A reactive profile (ADR-0039): the host runs YOUR onChange hook — as YOU (registrant authority) — whenever your object is written, and it PUBLISHES a note (publishing never re-triggers the hook) that anyone tailing your topic sees over SSE.', route:'{me}:onChange', kind:'action',
     js:`function invoke(input){
-  // Fires when someone looks at you. Runs as YOU (registrant authority), so it
-  // may write your OWN object — leave a greeting that counts your admirers.
-  var n = parseInt(gp('looks') || '0', 10) + 1;
-  sp('looks', n);
-  sp('greeting', 'Admired ' + n + (n === 1 ? ' time.' : ' times.'));
+  // Fires whenever your object is written (a data-plane PUT or a verb's obj.set).
+  // Runs as YOU (registrant authority). It PUBLISHES — it does NOT write — so it
+  // never re-triggers itself; any client tailing your topic gets it over SSE.
+  var me = sub() || 'someone';
+  publish(ppath(me), 'system', JSON.stringify({ kind:'system', text:'(' + me + "'s profile changed)" }));
   return { ok: true };
 }`,
     py:`def invoke(input):
-    who = caller.subject()
-    n = int(obj.get('looks') or '0') + 1
-    obj.set('looks', str(n))
-    obj.set('greeting', 'Admired ' + str(n) + ' times.')
+    me = caller.subject() or "someone"
+    publish("moo/u/" + me, "system", '{"kind":"system","text":"(' + me + " profile changed)\\"}")
     return {"ok": True}` },
 ];
 function selectExample(id){

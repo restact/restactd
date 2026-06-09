@@ -154,18 +154,19 @@ impl Registry {
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
-    /// up the hierarchy (target object → ancestors → root); first match wins.
-    /// `object_path` is `""` for an unbound verb, which resolves only at root.
+    /// up the hierarchy (target object → ancestors → root); the most-specific
+    /// match wins. `object_path` is `""` for an unbound verb, resolving only at root.
     pub fn resolve(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
-        // Most specific (full path) first, down to the root (empty prefix).
+        // Deepest path (full path) first, down to the root (empty prefix).
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    return Some(e.dv.clone());
-                }
+            // Within a level, a literal segment beats a `{id}` wildcard, so
+            // `counters/2` overrides `counters/{id}` — independent of insertion
+            // order (see `specificity`).
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                return Some(e.dv.clone());
             }
         }
         None
@@ -179,10 +180,8 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    return Some((e.dv.clone(), render_path(&e.path)));
-                }
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                return Some((e.dv.clone(), render_path(&e.path)));
             }
         }
         None
@@ -206,41 +205,95 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if pattern_matches(&e.path, anc) {
-                    if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
-                        return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
-                    }
+            // Among the verbs declaring `name` at this level, the most-specific
+            // object wins (literal over wildcard), so the choice is deterministic.
+            let declarers = r
+                .iter()
+                .filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
+            if let Some(e) = most_specific(declarers, anc) {
+                if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
+                    return Some((p.clone(), e.dv.policy.owner.clone(), render_path(&e.path)));
                 }
             }
         }
         None
     }
 
-    /// Enumerate every data property DECLARED on the object at `object_path` or
-    /// any ancestor (across all verbs), most-specific definition first,
-    /// deduplicated by name (the most-specific declaration wins, mirroring
-    /// `resolve_property`). Each entry carries the declaring verb's policy owner
-    /// (for the `owner` subject matcher). Used by the data plane to surface
-    /// declared `default` values (ADR-0031) that have no stored value yet.
-    pub fn properties_for(&self, object_path: &str) -> Vec<(PropertyDef, String)> {
+    /// Every data property IN EFFECT on `object_path`: the most-specific
+    /// declaration of each declared name resolvable up the ancestry (the same
+    /// resolution `resolve_property` applies per name; ADR-0020 / ADR-0029).
+    /// Returns `(def, declaring_owner, def_path)` per distinct name. Lets the data
+    /// plane and the snapshot loader apply value inheritance (ADR-0031) without
+    /// knowing in advance which names a path declares.
+    pub fn effective_properties(&self, object_path: &str) -> Vec<(PropertyDef, String, String)> {
         let concrete = split_segments(object_path);
-        let r = self.inner.read_safe();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out: Vec<(PropertyDef, String)> = Vec::new();
-        for anc_len in (0..=concrete.len()).rev() {
-            let anc = &concrete[..anc_len];
+        // Gather candidate names: any property declared by an entry whose pattern
+        // matches some ancestor level of the concrete path.
+        let names: Vec<String> = {
+            let r = self.inner.read_safe();
+            let mut names: Vec<String> = Vec::new();
             for e in r.iter() {
-                if pattern_matches(&e.path, anc) {
+                let matches_ancestor =
+                    (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
+                if matches_ancestor {
                     for p in &e.dv.data_properties {
-                        if seen.insert(p.name.clone()) {
-                            out.push((p.clone(), e.dv.policy.owner.clone()));
+                        if !names.contains(&p.name) {
+                            names.push(p.name.clone());
                         }
                     }
                 }
             }
+            names
+        };
+        // Resolve each name to its most-specific declaration (read lock released
+        // above, so this re-locks per name without nesting).
+        names
+            .into_iter()
+            .filter_map(|n| self.resolve_property(object_path, &n))
+            .collect()
+    }
+
+    /// Every verb defined EXACTLY on `object_path` (its pattern equals
+    /// `parse_pattern(object_path)`), as full route ids. Unlike `resolve`, this is
+    /// not an ancestor walk and does NOT include verbs inherited from an ancestor
+    /// or a `{id}` pattern — only those bound to this precise path. Drives the
+    /// object-DELETE cascade in a coupled object-binding mode (ADR-0030): deleting
+    /// a concrete object removes the verbs bound to it, never the shared `{id}`
+    /// definition (which would orphan its sibling instances).
+    pub fn verbs_on_exact_path(&self, object_path: &str) -> Vec<String> {
+        let pattern = parse_pattern(object_path);
+        self.inner
+            .read_safe()
+            .iter()
+            .filter(|e| e.path == pattern)
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
+    /// Distinct verb names invokable on the concrete `object_path` — every verb
+    /// whose definition resolves up the path ancestry (`{id}` patterns and literal
+    /// ancestors), as bare verb tails, sorted. Unlike `verbs_on_exact_path` this is
+    /// the ancestor/wildcard walk `resolve` performs, so an entity instance
+    /// (`things/1`) sees the verbs bound to its `things/{id}` pattern. Drives the
+    /// `verbs` axis of `object.shape` (ADR-0033). Listed regardless of execute
+    /// policy, mirroring the public discovery document.
+    pub fn resolvable_verbs(&self, object_path: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        let mut names: Vec<String> = Vec::new();
+        for e in r.iter() {
+            // The entry's pattern must match the concrete path at the entry's depth
+            // — i.e. it is deployed on an ancestor level this path resolves through.
+            let depth = e.path.len();
+            if depth <= concrete.len()
+                && pattern_matches(&e.path, &concrete[..depth])
+                && !names.contains(&e.verb)
+            {
+                names.push(e.verb.clone());
+            }
         }
-        out
+        names.sort();
+        names
     }
 
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
@@ -260,26 +313,24 @@ impl Registry {
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            for e in r.iter() {
-                if e.verb == verb && pattern_matches(&e.path, anc) {
-                    let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
-                    calls.sort();
-                    return Some(VerbInfo {
-                        route: render_route(&e.path, &e.verb),
-                        name: e.verb.clone(),
-                        kind: e.dv.kind,
-                        binding: binding_of(&e.path),
-                        imports: e.dv.imports.clone(),
-                        allowed_calls: calls,
-                        limits: e.dv.limits,
-                        source_media_type: e.dv.source_media_type.clone(),
-                        granted_compose: e.dv.granted_compose,
-                        granted_data: e.dv.granted_data,
-                        granted_event: e.dv.granted_event,
-                        produces: e.dv.produces.clone(),
-                        data_properties: e.dv.data_properties.clone(),
-                    });
-                }
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
+                calls.sort();
+                return Some(VerbInfo {
+                    route: render_route(&e.path, &e.verb),
+                    name: e.verb.clone(),
+                    kind: e.dv.kind,
+                    binding: binding_of(&e.path),
+                    imports: e.dv.imports.clone(),
+                    allowed_calls: calls,
+                    limits: e.dv.limits,
+                    source_media_type: e.dv.source_media_type.clone(),
+                    granted_compose: e.dv.granted_compose,
+                    granted_data: e.dv.granted_data,
+                    granted_event: e.dv.granted_event,
+                    produces: e.dv.produces.clone(),
+                    data_properties: e.dv.data_properties.clone(),
+                });
             }
         }
         None
@@ -329,6 +380,31 @@ fn split_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
+/// The deepest CONCRETE (wildcard-free) object path a verb route binds to — the
+/// object whose existence the coupled object-binding gate checks (ADR-0030).
+/// Takes the route's object-path (everything before the last colon) and returns
+/// its maximal leading run of literal segments, stopping at the first `{id}`
+/// wildcard. `None` means there is no concrete object to bind to — an unbound
+/// (service-root) verb or one whose path begins with a wildcard — and is treated
+/// as the always-present root (exempt from the gate). Examples: `zzz:yyy`→`zzz`;
+/// `counters/{id}:inc`→`counters`; `docs:render`→`docs`; `a/{x}/b/{y}:v`→`a`;
+/// `:bulkPing`→`None`.
+pub fn concrete_ancestor(route: &str) -> Option<String> {
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    let mut segs: Vec<&str> = Vec::new();
+    for s in split_segments(object_path) {
+        if s.starts_with('{') && s.ends_with('}') {
+            break; // first wildcard ends the concrete prefix
+        }
+        segs.push(s);
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs.join("/"))
+    }
+}
+
 fn parse_pattern(path: &str) -> Vec<Seg> {
     split_segments(path)
         .into_iter()
@@ -348,6 +424,31 @@ fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
             Seg::Lit(l) => l == c,
             Seg::Wild => true,
         })
+}
+
+/// How specific a definition pattern is: its count of literal segments. Among
+/// equal-length patterns that match the same concrete path, MORE literals = more
+/// specific, so a literal beats a `{id}` wildcard (e.g. `counters/2` overrides
+/// `counters/{id}`). A genuine tie at one level is impossible: two distinct
+/// patterns of equal length that match the same concrete path and have the same
+/// literal count must differ only in literal positions whose values are pinned by
+/// the concrete path — i.e. they would be the same pattern (and `insert` dedups
+/// identical patterns).
+fn specificity(pattern: &[Seg]) -> usize {
+    pattern.iter().filter(|s| matches!(s, Seg::Lit(_))).count()
+}
+
+/// The most-specific entry whose path matches `concrete`, or `None` if none do.
+/// Picking by specificity (not iteration order) makes resolution deterministic
+/// even though the registry is rebuilt from the store's HashMap-ordered manifest
+/// on every process-isolation worker (`FsStore::deployments`).
+fn most_specific<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    concrete: &[&str],
+) -> Option<&'a Entry> {
+    entries
+        .filter(|e| pattern_matches(&e.path, concrete))
+        .max_by_key(|e| specificity(&e.path))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -442,6 +543,30 @@ mod tests {
     }
 
     #[test]
+    fn resolve_literal_overrides_same_depth_wildcard() {
+        // A concrete entity definition (`counters/2`) must override a same-depth
+        // wildcard (`counters/{id}`) — and the choice must NOT depend on which was
+        // inserted first (the registry is rebuilt from a HashMap-ordered manifest
+        // on every isolation worker). Assert both insertion orders pick `counters/2`.
+        for wildcard_first in [true, false] {
+            let r = Registry::new();
+            if wildcard_first {
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
+                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
+            } else {
+                r.insert("counters/2", "increment", dv(VerbKind::Action)); // +2
+                r.insert("counters/{id}", "increment", dv(VerbKind::Function)); // +1
+            }
+            // counters/2 → the specific (Action); any other id → the wildcard (Function).
+            assert_eq!(r.resolve("counters/2", "increment").unwrap().kind, VerbKind::Action);
+            assert_eq!(r.resolve("counters/9", "increment").unwrap().kind, VerbKind::Function);
+            // resolve_def/info agree on the most-specific definition path.
+            assert_eq!(r.resolve_def("counters/2", "increment").unwrap().1, "counters/2");
+            assert_eq!(r.info("counters/2", "increment").unwrap().route, "counters/2:increment");
+        }
+    }
+
+    #[test]
     fn resolve_def_returns_definition_pattern() {
         let r = Registry::new();
         r.insert("counters/{id}", "inc", dv(VerbKind::Action));
@@ -459,6 +584,110 @@ mod tests {
         // the exact definition pattern removes it
         assert!(r.remove_exact("counters/{id}", "inc"));
         assert!(r.resolve("counters/42", "inc").is_none());
+    }
+
+    // ---- object-binding helpers (ADR-0030) -------------------------------
+
+    #[test]
+    fn concrete_ancestor_takes_literal_prefix_up_to_first_wildcard() {
+        // Fully concrete paths return themselves.
+        assert_eq!(concrete_ancestor("zzz:yyy").as_deref(), Some("zzz"));
+        assert_eq!(concrete_ancestor("docs:render").as_deref(), Some("docs"));
+        assert_eq!(concrete_ancestor("a/b/c:v").as_deref(), Some("a/b/c"));
+        // An entity pattern resolves to its concrete collection ancestor.
+        assert_eq!(concrete_ancestor("counters/{id}:increment").as_deref(), Some("counters"));
+        // Nested wildcards stop at the FIRST wildcard (deeper literals are not
+        // addressable objects and could never satisfy the gate).
+        assert_eq!(concrete_ancestor("a/{x}/b/{y}:v").as_deref(), Some("a"));
+        // No concrete object: unbound (service-root) verb, or a leading wildcard.
+        assert_eq!(concrete_ancestor(":bulkPing"), None);
+        assert_eq!(concrete_ancestor("{id}:v"), None);
+        // A bare verb with no colon is unbound (whole string is the verb name).
+        assert_eq!(concrete_ancestor("noColon"), None);
+    }
+
+    #[test]
+    fn verbs_on_exact_path_excludes_inherited_and_pattern_verbs() {
+        let r = Registry::new();
+        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
+        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
+        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
+        // Exact match on the collection: only its own verb, not the pattern/entity.
+        assert_eq!(r.verbs_on_exact_path("counters"), vec!["counters:list".to_string()]);
+        // Exact match on the concrete entity `counters/2`: only `reset` — NOT the
+        // inherited `counters/{id}:increment` (deleting `counters/2` must not nuke
+        // the shared pattern that every sibling instance relies on).
+        assert_eq!(r.verbs_on_exact_path("counters/2"), vec!["counters/2:reset".to_string()]);
+        // The pattern path itself matches the pattern verb.
+        assert_eq!(r.verbs_on_exact_path("counters/{id}"), vec!["counters/{id}:increment".to_string()]);
+        // A path with nothing bound exactly returns empty.
+        assert!(r.verbs_on_exact_path("counters/9").is_empty());
+    }
+
+    #[test]
+    fn resolvable_verbs_walks_ancestors_and_wildcards() {
+        // ADR-0033: the `shape` verbs axis lists every verb INVOKABLE on the
+        // concrete path — the ancestor + `{id}`-wildcard walk `resolve` performs.
+        let r = Registry::new();
+        r.insert("", "ping", dv(VerbKind::Action)); // root/unbound — applies everywhere
+        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
+        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
+        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
+        r.insert("counters/2", "ping", dv(VerbKind::Action)); // dup name (literal + root)
+
+        // The concrete entity `counters/2` can invoke everything resolvable up its
+        // ancestry: its own `reset` + `ping`, the `{id}`-pattern `increment`, the
+        // ancestor collection's `list`, and the root `ping` — deduped, sorted,
+        // tails only. (An ancestor/collection verb IS invokable on a descendant via
+        // the same ancestor walk `resolve` performs.)
+        assert_eq!(
+            r.resolvable_verbs("counters/2"),
+            vec!["increment".to_string(), "list".to_string(), "ping".to_string(), "reset".to_string()]
+        );
+        // A pattern-covered but unbound instance still sees the inherited verbs
+        // (the `{id}` pattern, the collection, and root) — but not the concrete
+        // `counters/2`'s own `reset`.
+        assert_eq!(
+            r.resolvable_verbs("counters/9"),
+            vec!["increment".to_string(), "list".to_string(), "ping".to_string()]
+        );
+        // The collection sees its own `list` + the root `ping` (not the deeper
+        // pattern/entity verbs).
+        assert_eq!(r.resolvable_verbs("counters"), vec!["list".to_string(), "ping".to_string()]);
+    }
+
+    fn dv_with_props(kind: VerbKind, props: Vec<PropertyDef>) -> DeployedVerb {
+        DeployedVerb { data_properties: props, ..dv(kind) }
+    }
+
+    fn pdef(name: &str) -> PropertyDef {
+        PropertyDef {
+            name: name.to_string(),
+            scope: crate::policy::PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: true,
+            acl: crate::policy::PropAcl::default_acl(),
+        }
+    }
+
+    #[test]
+    fn effective_properties_collects_ancestry_declarations() {
+        let r = Registry::new();
+        // A property declared on the collection ancestor and one on the entity pattern.
+        r.insert("docs", "meta", dv_with_props(VerbKind::Function, vec![pdef("theme")]));
+        r.insert("docs/{id}", "probe", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+        let mut names: Vec<String> =
+            r.effective_properties("docs/123").into_iter().map(|(p, _, _)| p.name).collect();
+        names.sort();
+        assert_eq!(names, vec!["theme".to_string(), "title".to_string()]);
+        // On the bare collection, only the collection-level declaration is in effect.
+        let names: Vec<String> =
+            r.effective_properties("docs").into_iter().map(|(p, _, _)| p.name).collect();
+        assert_eq!(names, vec!["theme".to_string()]);
+        // A path with no declarations resolves to nothing.
+        assert!(r.effective_properties("widgets/9").is_empty());
     }
 
     #[test]

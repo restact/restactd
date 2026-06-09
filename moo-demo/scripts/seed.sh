@@ -108,13 +108,15 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
   --data-binary "$META_PROPS" "$B/v1/meta:config/props")
 echo "    meta props -> $code"
 
-# ----- declare a DEFAULT property (property-value inheritance, ADR-0031) -----
-# `aura` is declared on the root verb `moo:examine` with a default, so EVERY
-# object under moo inherits "an unremarkable presence." until it stores its own
-# value (e.g. `PUT /v1/moo/thing/1006 {"aura":"a rosy glow"}`). The examine verb
-# reads it via obj.get; the default also appears in the data-plane representation.
-echo "==> declaring a default property: aura (PUT /v1/moo:examine/props)"
-AURA_PROPS='[{"name":"aura","default":"an unremarkable presence.","acl":{"read":["public"],"write":["public"]}}]'
+# ----- declare an INHERITED default property (ADR-0031) ---------------------
+# `aura` is declared on the root verb `moo:examine` with `inherit:true` + a
+# default, so EVERY object under moo inherits "an unremarkable presence." until it
+# stores its own value (e.g. `PUT /v1/moo/thing/1006 {"aura":"a rosy glow"}`). The
+# examine verb reads it via obj.get; the inherited value also appears in the
+# data-plane representation. (`inherit` is required for value inheritance — a bare
+# `default` is otherwise only the verb-read fallback, ADR-0031.)
+echo "==> declaring an inherited default property: aura (PUT /v1/moo:examine/props)"
+AURA_PROPS='[{"name":"aura","default":"an unremarkable presence.","inherit":true,"acl":{"read":["public"],"write":["public"]}}]'
 code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
   -H 'Content-Type: application/json' -H "Authorization: Bearer $WIZ" \
   --data-binary "$AURA_PROPS" "$B/v1/moo:examine/props")

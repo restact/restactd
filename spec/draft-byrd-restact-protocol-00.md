@@ -118,7 +118,7 @@ with action and inheritance semantics, following the precedent of OData Actions 
 {{ODATA}} and AIP-136 custom methods {{AIP136}}. This is an intentional design choice, not an
 attempt to be maximally "RESTful."
 
-# Conventions and Terminology
+# Conventions and Terminology {#terminology}
 
 {::boilerplate bcp14-tagged}
 
@@ -192,7 +192,8 @@ Everything else is OPTIONAL and independently advertised, including: the object 
 verb **code management** and which non-`application/wasm`
 source languages are accepted; **composition**; **active properties** (accessor verbs); **events,
 triggers, and scheduling**; **asynchronous operations**; **conditional requests** and the
-**consistency level** ({{consistency-txn}}); **declared data properties** ({{data-properties}});
+**consistency level** ({{consistency-txn}}); the **object-binding mode** ({{object-binding}});
+**declared data properties** ({{data-properties}});
 the read-only **caller identity** ({{caller-identity}}); collection
 **pagination/filtering/field masks**; and the **JSON:API** representation.
 
@@ -207,7 +208,9 @@ minimum consistency level — are carried by the component's imported interfaces
 and by its verb metadata ({{verb-properties}}); the concrete schema is fixed by the companion
 OpenAPI extension. A minimal or function-as-a-service server MAY omit the object data plane and code
 management entirely and accept only verbs deployed out of band: verb existence (a mapping from path
-to defined verbs) is independent of whether the server stores object data.
+to defined verbs) is independent of whether the server stores object data. This decoupling is the
+default (`implicit`) **object-binding** mode ({{object-binding}}); a server MAY instead couple the
+two planes — treating the object as the entity that owns its verbs — and advertise the coupling.
 
 # Addressing {#addressing}
 
@@ -262,7 +265,14 @@ Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a nou
 The standard HTTP methods on an object path have their usual {{RFC9110}} meanings and follow the
 standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
 lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
-{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes.
+{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. These
+operations are gated by the object's authorization policy ({{representations}}, the `$policy`
+system field): `GET` by `read`, `PUT`/`PATCH`/`POST` by `write` (for undeclared members; a declared
+member additionally follows its own ACL, {{data-properties}}), and `DELETE` by `delete`. A server MAY
+instead mediate any of these methods through a defined accessor verb ({{active-properties}}), in which
+case the accessor's `execute` policy governs. Under a coupled object-binding mode ({{object-binding}}),
+`DELETE` on an object also removes the verbs bound to that object (the object owns its verbs); under
+the default `implicit` mode it removes only the object's stored data and leaves its verbs in place.
 
 ## Object collection listing {#object-listing}
 
@@ -338,6 +348,19 @@ pure-compute verb that imports nothing does not observe `this`. If no definition
 server MUST return `404`. An **unbound** verb (`/:verb`) is resolved only at the service root, with
 no ancestor walk, and executes with `this` set to the root.
 
+A verb is defined on a **path pattern** whose segments are each either a literal object name or a
+single-segment **wildcard** `{id}` that matches any one concrete segment (a *bound* entity verb; see
+{{terminology}}). One level of the hierarchy MAY therefore hold more than one matching definition:
+for a request on `/counters/2`, both a literal definition on `counters/2` and a wildcard definition
+on `counters/{id}` match at the same level. When several definitions match at the same level, the
+server MUST select the **most specific** — comparing the candidate patterns segment by segment, a
+literal segment is more specific than a wildcard, so the candidate with the most literal segments
+wins (`counters/2` overrides `counters/{id}`). This selection MUST NOT depend on the order in which
+definitions were created or stored. The ancestor walk still dominates the tiebreak: a definition on a
+longer (more deeply nested) path always takes precedence over one on a shorter path, even when the
+deeper definition is a wildcard and the shorter one is a literal; specificity orders only the
+candidates that match at the same level.
+
 Writing a verb property targets the **specific object** in the request path: `PUT /a/b/c:verb/code`
 defines (or overrides) the verb on `c`, shadowing any inherited definition. `GET /a/b/c:verb/code`
 returns the *effective* definition (resolving up) and, when the definition is inherited, SHOULD
@@ -347,6 +370,64 @@ By convention, an object's *data properties* MAY also be inherited from ancestor
 semantics of data-property inheritance and overriding are implementation-defined in this version.
 The OPTIONAL **Declared Data Properties** profile ({{data-properties}}) specifies a declaration for
 properties whose value is shared across instances, write-once, or access-controlled.
+
+# Object Binding {#object-binding}
+
+A verb is always *bound to* an object — the object named before the colon in its definition path. How
+that binding relates to the **existence** of the object varies by deployment: in a function-as-a-
+service style, a verb is a free-standing program and the object is merely an addressing handle; in an
+object-oriented style (the MOO lineage, {{terminology}}), the object is a first-class entity that must
+exist before a verb can be defined on it, and it *owns* its verbs. Rather than prescribe one, this
+document defines a vocabulary of **object-binding modes** and requires a server to advertise the one
+it enforces in discovery ({{discovery}}). This is server policy, not a per-verb declaration; a server
+MUST NOT advertise a mode it does not enforce.
+
+The modes are:
+
+* **`implicit`** — the object and the verb plane are independent. Deploying a verb neither requires
+  nor creates the object it binds to, and an object's stored data is independent of the verbs defined
+  on it. This is the default and the only behavior required of a conformant server; it is the model
+  the rest of this document assumes unless stated otherwise.
+* **`auto-create`** — the object is the entity that owns its verbs. Deploying a verb on an object that
+  does not yet exist MUST create that object (an empty, caller-owned record), so it thereafter appears
+  in the object data plane and listing.
+* **`strict`** — the same coupling as `auto-create`, except that deploying a verb on an object that
+  does not yet exist MUST be refused (a `409`), rather than creating it.
+
+The two coupled modes (`auto-create`, `strict`) test existence against the **deepest concrete
+ancestor** of the verb's binding path: the longest prefix of literal (non-wildcard) segments. A verb
+bound to a concrete object (`a/b:verb`) tests `a/b`; a *bound* entity verb whose path ends in a
+wildcard (`counters/{id}:verb`) tests its concrete collection ancestor (`counters`); an **unbound**
+verb (`/:verb`) binds to no concrete object and is exempt. A verb whose binding path *begins* with a
+wildcard (`{id}:verb`) has no concrete ancestor yet binds to every entity; under a coupled mode a
+server MUST refuse it (it owns no object), rather than treat it as exempt. Existence is tested against
+the server's object registry, not against per-property read authorization, so a caller's inability to
+read an object's data does not make it appear absent.
+
+Under a coupled mode, because the object owns its verbs, a server MUST require that the caller is
+authorized to **write** the object before defining, replacing, or removing a verb on an object that
+already exists — whether the verb is created by upload or by writing its `code`/`policy` property
+({{verb-properties}}). Defining a verb on an object owned by another principal MUST be refused
+(`403`), and the existence rule above applies equally to these property writes (a `strict` server MUST
+NOT let `PUT …:verb/code` shadow a verb onto a non-existent object). Creating the first verb on a
+not-yet-existing object under `auto-create` makes the caller its owner. This keeps every verb on an
+object within the authority of that object's owner, so the cascading `DELETE` above can never remove a
+verb the caller could not have removed directly.
+
+Object **deletion** is symmetric with the mode. Under a coupled mode, `DELETE` on an object removes
+the object together with the verbs bound *exactly* to it (not those merely inherited from an ancestor
+or matched through a `{id}` pattern, which belong to other objects) and any object-scoped state those
+verbs declared; under `implicit`, `DELETE` removes only the object's stored data and leaves its verbs
+in place. The cascade MUST be **fail-closed**: a server MUST refuse the object `DELETE` (rather than
+remove anything) unless the caller is authorized to delete *every* verb the cascade would remove — the
+same authority a direct `DELETE /obj:verb/code` requires — so the cascade can never remove a verb the
+caller could not have removed directly. Removing a verb (`DELETE /obj:verb/code`) never deletes the
+object in any mode.
+
+The mode governs **deployment and deletion** only; it does not change **invocation**. A deployed verb
+is still invoked on any concrete object the resolution rules ({{resolution}}) match — including an
+entity instance that does not yet hold data — and the verb's own writes bring that instance into
+existence, exactly as under `implicit`.
 
 # Representations {#representations}
 
@@ -364,9 +445,21 @@ system fields include:
 | `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
 | `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
+| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization. A server MAY allow ownership **transfer**: the current owner sets `$owner` on `PUT` (the reference host accepts it as the second writable `$`-member, gated owner-only — a delegated write-manager cannot seize ownership) |
+| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`, alongside `$owner`); it is not returned in the representation |
 
-Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency
-metadata (e.g. `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
+A server that implements object-level policy advertises the `object-policy` feature. Because `$policy`
+is not part of the representation, a server MAY additionally offer a read-back through a metadata channel
+(feature `object-policy-read`): `GET /v1/<obj>?meta=policy` returns the object's effective policy as
+`{ owner, read, write, delete }` (subject tokens, {{authz}}), so a manager can inspect it before
+replacing it; `?meta=policy&raw=1` returns instead only the dimensions explicitly set (unset stay
+empty), distinguishing a default-by-omission from an explicit default. The read is gated on **manage
+authority** — the same `write` policy that authorizes
+*setting* `$policy` — and an unauthorized caller, like a non-existent object, MUST receive a not-found
+response (no existence or authorization oracle), consistent with the object read gate. The
+representation itself remains free of `$`-prefixed fields. Servers MAY
+additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
+`ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 
 ## Optional JSON:API representation
 
@@ -429,6 +522,15 @@ bound to, through a gated `object` capability interface the verb imports:
 * `get-at(path, name) -> option<string>` reads a property of another object (an ancestor on the
   inheritance chain, or any other path), gated by that object's per-property read ACL. As with
   `get`, a read-denied property is indistinguishable from an absent one.
+* `set-at(path, name, value) -> result<_, error>` writes a property of another object by path. The
+  write is permitted only where the **runs-as-caller** principal could have written it directly (the
+  cross-object write-policy intersection), so a verb is never a confused deputy; the same
+  `forbidden`/`property-final` rules as `set` apply, and the reserved (`@`/`$`) namespaces and
+  `shared`-scoped properties are refused.
+* `shape() -> object-shape` and `shape-at(path) -> object-shape` enumerate an object's shape — the
+  `properties` it exposes (readable property names), its direct `children` (readable child object
+  paths), and the `verbs` invokable on it — each ACL-filtered against the runs-as-caller principal
+  (verb names follow the public discovery document). `shape` reflects committed state.
 
 Access is evaluated against the **runs-as-caller** principal ({{authz}}): a verb can read or write a
 property only where the caller could, intersected with the property's ACL. The capability is gated
@@ -439,8 +541,9 @@ encoding in this increment is a UTF-8 string.
 
 Whether mutations are durable, and their consistency across a composition tree, follow the server's
 advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
-verb's writes as last-writer-wins per property rather than as one atomic invocation. Arbitrary-path
-writes (`set-at`) and child enumeration are reserved increments of the same interface.
+verb's writes as last-writer-wins per property rather than as one atomic invocation. A `set-at` write
+to a foreign object commits at the call rather than as part of the verb's bound-object transaction.
+Binary (non-UTF-8) property values are a reserved increment of the same interface.
 
 ## Caller Identity {#caller-identity}
 
@@ -510,20 +613,39 @@ is ordinary composition ({{composition}}); the shared budget, cycle detection, d
 bounds, and authority attenuation all apply unchanged.
 
 A `get` or `list` accessor is a function (no observable side effects), so it is safe and cacheable
-per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions).
-When a server dispatches a data-method request to an accessor, a read method (`GET`) dispatches to a
-function accessor and a mutating method (`PUT`/`PATCH`/`POST`/`DELETE`) to an action accessor; the
-accessor's result and errors propagate to the outer response.
-Accessor verbs resolve up the inheritance chain ({{resolution}}), so a base type MAY define default
-accessors that a subtype overrides and MAY invoke explicitly (a "super" call). A server MAY use a
-`read_mask` ({{collections}}) to limit which child accessors a `get` composes.
+per {{taxonomy}}; `set`, `update`, `create`, and `delete` accessors are side-effecting (actions). A
+server MUST reject an accessor deployed with a kind inconsistent with this (a non-function `get`/`list`
+or a non-action `create`/`update`/`set`/`delete`). When a server dispatches a bare-object data-method
+request to an accessor, it maps the HTTP method to the accessor as follows, trying each candidate in
+order and dispatching to the first one defined:
+
+| Method | Accessor (preference order) |
+|--------|----------|
+| `GET`  | `get` (own representation), else `list` (collection enumeration) — both functions |
+| `PUT`  | `update` (full replace, action) |
+| `PATCH` | `set` (partial/property write), else `update` — both actions |
+| `POST` | `create` (action) |
+| `DELETE` | `delete` (action) |
+
+A server that dispatches the `set` (`PATCH`) and `list` (`GET`-collection) accessors in addition to
+`get`/`update`/`create`/`delete` advertises the `set-list-accessors` feature; the `get`→`list` and
+`set`→`update` fall-throughs make the extension backward-compatible (an object defining only the latter
+four behaves unchanged). The accessor's result and errors propagate to the outer response. Because the dispatched verb is
+invoked through the ordinary invocation path, its own `execute` policy governs the request — so an
+accessor's policy is the object-level authorization for that operation, layered above the baseline
+object policy ({{representations}}) that applies when no accessor is defined. Accessor verbs resolve
+up the inheritance chain ({{resolution}}), so a base type MAY define default accessors that a subtype
+overrides and MAY invoke explicitly (a "super" call). A server MAY use a `read_mask` ({{collections}})
+to limit which child accessors a `get` composes.
 
 Whether a request to an object's data path (for example, `GET /pet/dog`) is served from storage or
-dispatched to a defined accessor verb is an OPTIONAL, server-selected behavior; the default is to
-serve the stored representation. A server that performs such dispatch SHOULD advertise it in
-discovery ({{discovery}}). Whether an accessor wraps underlying storage or computes a purely virtual
-representation is determined solely by the capabilities granted to the verb ({{capabilities}}); this
-document defines no separate mechanism for it.
+dispatched to a defined accessor verb is a server-selected behavior: a server MAY dispatch by default,
+MAY serve stored representations by default, or MAY make it configurable, and a server that dispatches
+MUST advertise it in discovery ({{discovery}}, the `bare-path-accessor-dispatch` feature and the
+`accessorDispatch` flag). When dispatch is enabled but no accessor is defined for the request, the
+server serves the stored representation unchanged. Whether an accessor wraps underlying storage or
+computes a purely virtual representation is determined solely by the capabilities granted to the verb
+({{capabilities}}); this document defines no separate mechanism for it.
 
 # Declared Data Properties {#data-properties}
 
@@ -534,7 +656,8 @@ below). A server that does SHOULD advertise `data-properties` in discovery, and 
 object's declarations.
 
 A **declaration** has a `name` (a data-property name; user data MUST NOT use a `$`-prefixed name,
-which is reserved for system fields), an optional advisory `type`, and three modifiers:
+which is reserved for system fields), an optional advisory `type`, an optional `default` value, and
+the following modifiers:
 
 - **`scope`** — `instance` (default) or `shared`. An `instance` property's value is stored on the
   concrete object the verb is invoked on, so sibling instances under one bound-verb definition (for
@@ -546,8 +669,18 @@ which is reserved for system fields), an optional advisory `type`, and three mod
 - **`final`** — when true, the property is write-once: a write to a value that is already set MUST
   fail with `property-final` (409) and MUST NOT mutate state.
 
+- **`inherit`** — when true (default false), value inheritance is enabled: reading a concrete object
+  that has no locally-stored value for the property returns the value stored on the **nearest
+  ancestor** object on the inheritance chain ({{resolution}}), and if no ancestor holds one, the
+  declared `default`. When false the property never inherits a value (an absent value reads as absent),
+  preserving plain stored-representation behavior. `inherit` applies only to `instance` scope — a
+  `shared` property already resolves to a single value — and a server SHOULD reject `inherit` on a
+  `shared` declaration. Inheritance MUST be applied identically whether the property is read through
+  the object data plane or through a verb's object-data capability ({{capabilities}}), and is gated by
+  the property's read `acl` exactly as a local read is, so it never reveals more than a direct read.
+
 - **`acl`** — an optional `{ read, write }` pair, each a list of authorization subjects ({{authz}}:
-  `public`, `owner`, `sub:`, `role:`, `scope:`, `claim:`). A read or write is permitted only if the
+  `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`). A read or write is permitted only if the
   caller (the runs-as-caller principal, {{authz}}) matches a listed subject; an omitted list defaults
   to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the verb's
   own `execute` policy — it can only further restrict. A denied read behaves as if the property is
@@ -692,7 +825,17 @@ reusing existing constructs:
 * **Lifecycle hooks** are reserved verb names beginning with `on` (for example `onCreate`,
   `onDelete`, `onChange`, `onEnter`). When a server performs the corresponding operation on an
   object, it invokes that object's hook verb if one is defined, resolved up the inheritance chain
-  ({{resolution}}) — exactly as accessor verbs ({{active-properties}}) mediate data access.
+  ({{resolution}}) — exactly as accessor verbs ({{active-properties}}) mediate data access. A server
+  MAY support the **data-plane CRUD subset** of lifecycle hooks independently of the rest of this
+  section, advertised by the `lifecycle-hooks` feature token. A server that advertises it MUST treat
+  `onCreate`, `onChange`, and `onDelete` as reserved verb names that MUST be actions ({{taxonomy}}), and
+  MUST, after a data-plane mutation on an object path commits, invoke that object's matching hook if
+  one resolves: `PUT` fires `onCreate` when the object did not previously exist and `onChange` when it
+  did, and `DELETE` fires `onDelete` (after the delete). The hook runs through the ordinary invocation
+  path — as the mutating caller, bound by the same limits, quota, and the hook's own `execute` policy.
+  Firing is **best-effort**: a hook error or trap does not roll back or fail the mutation (the mutation
+  is the client's authoritative intent). To bound fan-out, a server MAY restrict this subset to fire
+  only on the data plane and not on accessor-mediated or capability-mediated writes.
 * **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
   and removed with the standard methods; a server that supports eventing invokes the target verb
   when a matching event is published.
@@ -745,10 +888,10 @@ members (the convention of {{JSONAPI}}). For gRPC interoperability a server MAY 
 
 A server MUST support `OPTIONS` on object, verb, and verb-property paths, reporting the methods and
 properties it supports there. A server SHOULD publish a discovery document at
-`/.well-known/restact` describing the **optional features it supports** and its **consistency
-level** ({{conformance}}, {{consistency-txn}}), and the available verbs — their kind
-(function/action), binding, declared capabilities and call graph, applicable limits, and accepted
-source languages.
+`/.well-known/restact` describing the **optional features it supports**, its **consistency
+level** ({{conformance}}, {{consistency-txn}}), and its **object-binding mode** ({{object-binding}}),
+and the available verbs — their kind (function/action), binding, declared capabilities and call
+graph, applicable limits, and accepted source languages.
 
 These channels have defined roles: **`OPTIONS`** is authoritative for the capabilities of a
 specific path (mandatory, evaluated live); the **`/.well-known/restact`** document is the

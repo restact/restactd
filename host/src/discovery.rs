@@ -33,24 +33,45 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "conditional-requests",
         "async-operations",
         "data-properties",
-        "property-defaults",
         "object-data-access",
         "object-listing",
+        // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
         "object-query",
+        "object-binding",
+        // Object-level authorization policy + opt-in value inheritance (ADR-0031);
+        // all ship unconditionally. `object-policy-read` adds the manage-gated
+        // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
+        "object-policy",
+        "object-policy-read",
+        "property-inheritance",
         "caller-identity",
         "query-input",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
     }
-    // Server-initiated invocation (ADR-0030, implementing ADR-0014). Each is
-    // independently advertised and independently suppressible, so an operator can
-    // prove the optional-feature contract (token absent → conformance skips the
-    // gated checks) by toggling either env var.
-    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
-    if !disabled("RESTACT_DISABLE_HOOKS") {
+    // Accessor verbs + bare-path CRUD dispatch (ADR-0031), advertised only when the
+    // server actually dispatches (RESTACT_ACCESSOR_DISPATCH); the reserved accessor
+    // names are always validated at deploy regardless.
+    if state.accessor_dispatch {
+        features.push("active-properties");
+        features.push("bare-path-accessor-dispatch");
+        // The `:set` (PATCH, partial/property write) + `:list` (GET, collection
+        // enumeration) accessors complete the dispatch set (ADR-0037); advertised
+        // with the same on-by-default kill-switch as the base accessors.
+        features.push("set-list-accessors");
+    }
+    // Lifecycle hooks (ADR-0035/0039): a data-plane mutation fires the object's
+    // reserved `onCreate`/`onChange`/`onDelete` hook verb under registrant authority
+    // and auto-publishes to the event bus. Advertised only when enabled
+    // (RESTACT_LIFECYCLE_HOOKS); inert until a hook verb is deployed.
+    if state.lifecycle_hooks {
         features.push("lifecycle-hooks");
     }
+    // Event subscriptions / SSE (ADR-0039): a guest publishes via the gated `event`
+    // capability and clients tail a topic over Server-Sent Events. Independently
+    // suppressible so the optional-feature contract is provable.
+    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
     if !disabled("RESTACT_DISABLE_EVENTS") {
         features.push("event-subscriptions");
     }
@@ -62,6 +83,15 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
             // Single-resource (verb-property) ops are immediately consistent and
             // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
             "consistency": "conditional",
+            // How deploying a verb relates to the object it binds to (ADR-0030):
+            // implicit (independent planes), auto-create, or strict.
+            "objectBinding": state.object_binding.as_str(),
+            // Whether a bare-object CRUD request dispatches to a defined accessor
+            // verb (ADR-0031). When false, CRUD always serves stored object data.
+            "accessorDispatch": state.accessor_dispatch,
+            // Whether a data-plane mutation fires the object's lifecycle hook
+            // (onCreate/onChange/onDelete) verb, if deployed (ADR-0035).
+            "lifecycleHooks": state.lifecycle_hooks,
             "features": features,
             "acceptedSourceLanguages": accepted,
             "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
@@ -143,6 +173,17 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
+    // A verb whose name is a reserved data-method is a representation accessor
+    // (ADR-0012/ADR-0031); tag its `role` so the descriptor satisfies the schema's
+    // accessor branch (the application branch forbids reserved names). Application
+    // verbs default to `application` (role omitted).
+    if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
+        desc["role"] = serde_json::Value::String("accessor".into());
+    } else if crate::wasm_exec::is_lifecycle_hook(&vi.name) {
+        // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
+        // matching data-plane mutation of the bound object.
+        desc["role"] = serde_json::Value::String("lifecycle-hook".into());
+    }
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());

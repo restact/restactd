@@ -7,7 +7,7 @@
 //   2. the destination is read from the EXIT's server-side `dest` (via get-at),
 //      and the exit must lead out of the room you are in — so you can only follow
 //      real exits, never teleport to an arbitrary room id supplied by the client.
-// Input is the exit's object path (e.g. "moo/1003"); the client resolves the
+// Input is the exit's object path (e.g. "moo/exit/1003"); the client resolves the
 // direction word -> exit path with `GET /v1?filter=location=<room>` first.
 function invoke(input) {
   var me = sub();
@@ -22,9 +22,14 @@ function invoke(input) {
   if (!edest || (esrc && esrc !== from)) return { ok: false, lines: ["You can't go that way."] };
   var dir = at(exit, 'name') || 'away';
   sp('location', edest);                           // self-write: player -> destination
-  // No manual broadcast: the self-write to `location` makes the HOST auto-publish
-  // onLeave on the old room and onEnter on the new one (ADR-0030), which every
-  // client tails over SSE. Movement is now a real lifecycle event — not a hand-
-  // rolled compose to a shared event log.
+  // The HOST stays general — it knows nothing about rooms or movement. Presence is
+  // a DEMO concern, re-expressed with the general `event.publish` capability: we
+  // announce a departure on the OLD room's topic and an arrival on the NEW one, and
+  // every client tailing those rooms receives it over SSE (no polling). The host's
+  // own general `onChange` hook still fires on the player object's self-write, but
+  // the room-facing presence below is what makes movement visible to others.
+  var mep = ppath(me);
+  try { if (from) publish(from, 'onLeave', JSON.stringify({ who: mep, subject: me })); } catch (e) {}
+  try { publish(edest, 'onEnter', JSON.stringify({ who: mep, subject: me })); } catch (e) {}
   return { ok: true, to: edest, lines: ['You go ' + dir + '.'] };
 }

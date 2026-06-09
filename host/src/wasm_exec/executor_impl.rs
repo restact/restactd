@@ -43,9 +43,6 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         WasmtimeExecutor::invoke(self, route, required, principal, input)
     }
-    fn notify_look(&self, route: &str, principal: &Principal) {
-        WasmtimeExecutor::notify_look(self, route, principal)
-    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }
@@ -117,11 +114,30 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-    ) -> std::result::Result<(), InvokeError> {
+    ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming)
     }
     fn object_paths(&self) -> Vec<String> {
         WasmtimeExecutor::object_paths(self)
+    }
+    fn object_owner(&self, object_path: &str) -> Option<String> {
+        WasmtimeExecutor::object_owner(self, object_path)
+    }
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
+        WasmtimeExecutor::object_policy(self, object_path, principal, raw)
+    }
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::object_delete(self, object_path, principal, cascade)
     }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         WasmtimeExecutor::quota_exceeded(self, tenant)

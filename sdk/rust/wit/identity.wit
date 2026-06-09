@@ -1,0 +1,53 @@
+package rest-act:plugin@0.1.0;
+
+// REST/ACT caller-identity capability (ADR-0027).
+//
+// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
+// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
+// token claims. This is the same identity the host already evaluates for
+// execute-authorization and per-property ACLs — a verb can now READ it (for
+// audit logging, per-user data keying, personalization), never WIDEN it.
+//
+// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
+// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
+// the `plugin`/`plugin-compose` worlds in world.wit are byte-unchanged, so
+// already-compiled components keep linking.
+//
+// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new
+// authority (the verb already executes AS this caller) and the sandbox has no
+// egress, so the value cannot leave except back to the same caller. The host
+// therefore links it with NO deploy-time grant, NO attenuation, and NO
+// per-property ACL — the same posture as `host.log`. A verb still IMPORTS the
+// interface to call it (unavoidable for a component), so it remains visible in
+// the verb's capability manifest.
+
+/// Read-only view of the authenticated caller. Anonymous callers have no
+/// subject and empty roles/scopes/claims.
+interface identity {
+    /// The authenticated subject (e.g. a user id or email), or none when the
+    /// caller is anonymous.
+    subject: func() -> option<string>;
+
+    /// True when the caller is unauthenticated (no subject). Equivalent to
+    /// `subject() == none`, surfaced directly for ergonomics.
+    is-anonymous: func() -> bool;
+
+    /// The caller's granted roles (ADR-0020 `role:` matcher), or empty.
+    roles: func() -> list<string>;
+
+    /// The caller's granted scopes (the OAuth-style `scope` claim, split on
+    /// whitespace; ADR-0020 `scope:` matcher), or empty.
+    scopes: func() -> list<string>;
+
+    /// Look up a single scalar token claim by name (string/number/bool,
+    /// stringified to match the `claim:<k>=<v>` matcher), or none if absent.
+    /// Array/object claims are not exposed here.
+    claim: func(name: string) -> option<string>;
+}
+
+/// The minimal `plugin` world plus the read-only caller identity. A leaf verb
+/// that personalizes or audits by caller without object data or composition.
+world plugin-identity {
+    include plugin;
+    import identity;
+}

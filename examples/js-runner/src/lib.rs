@@ -101,6 +101,22 @@ fn throw(ctx: &Ctx, code: &str, message: &str) -> rquickjs::Error {
     Exception::throw_message(ctx, &format!("{HOST_ERR_TAG}{code}\u{1}{message}"))
 }
 
+/// An object-shape (ADR-0033) crossing into JS as a plain object
+/// `{ properties, children, verbs }` (each a string array). A local newtype so we
+/// can `impl IntoJs` (rquickjs threads the `Ctx`, avoiding lifetime-bound returns
+/// from the host closures).
+struct JsShape(object::ObjectShape);
+
+impl<'js> IntoJs<'js> for JsShape {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        let o = Object::new(ctx.clone())?;
+        o.set("properties", self.0.properties)?;
+        o.set("children", self.0.children)?;
+        o.set("verbs", self.0.verbs)?;
+        Ok(o.into_value())
+    }
+}
+
 /// Recover `(code, message)` from an uncaught exception carrying the host tag;
 /// `None` for a genuine script-level throw.
 fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
@@ -164,6 +180,22 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
+    )?;
+    // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
+    // write (gated as the caller) + object-graph introspection.
+    obj.set(
+        "setAt",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx, path: String, key: String, val: String| -> rquickjs::Result<()> {
+                object::set_at(&path, &key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
+    )?;
+    obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
+    obj.set(
+        "shapeAt",
+        Function::new(ctx.clone(), |path: String| JsShape(object::shape_at(&path)))?,
     )?;
     g.set("obj", obj)?;
 

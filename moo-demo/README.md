@@ -52,7 +52,7 @@ the `wizard` role). Then type:
 | `create a brass lantern` · `dig east to The Vault` | build | `registry:allocate` + `PUT` |
 | `who` | who's in the room | `GET /v1?filter=class=player` |
 | `@show <verb>` | read a verb's code, policy & meta | `GET …:verb/{code,policy,meta}` |
-| **@program panel** | **author a verb (JS or Python) — incl. an `onLook` reactive profile — then type its name** | `POST /v1/modules` |
+| **@program panel** | **author a verb (JS or Python) — incl. an `onChange` reactive profile — then type its name** | `POST /v1/modules` |
 
 ## Why this matters (the philosophy)
 
@@ -85,11 +85,12 @@ pattern playable. See [`COVERAGE.md`](COVERAGE.md) for exactly which REST/ACT fe
   click one to `@show` its code, policy, and meta. A client adapts to whatever the server deploys.
 - **Verbs are objects with properties.** `@program` *writes* a verb's code; `@show` *reads* its
   `code`/`policy`/`meta` off the management plane (ADR-0006) — the MOO `@list`/`@show`, on the standard.
-- **Your code runs when others interact with your object.** Movement is a real lifecycle event: a
-  player's self-write to `location` makes the host fire `onEnter`/`onLeave` on the rooms, **pushed to
-  every client over Server-Sent Events** (no polling). A player can `@program` an `onLook` hook on
-  their *own* object that runs **as them** (not the visitor) when someone looks — the reactive-profile
-  pattern, made real (ADR-0030, implementing ADR-0014).
+- **Your code runs when your object changes.** The host stays general: it ships only the data-plane
+  lifecycle hooks (`onCreate`/`onChange`/`onDelete`) + the gated `event.publish` capability. Movement
+  presence is the demo's own doing — the `go` verb self-writes its `location` and **publishes**
+  `onEnter`/`onLeave` on the rooms, **pushed to every client over Server-Sent Events** (no polling). A
+  player can `@program` an `onChange` hook on their *own* object that runs **as them** (registrant
+  authority) whenever it is written — the reactive-profile pattern (ADR-0039, implementing ADR-0014).
 - **Programming on the standard, two languages.** The `@program` panel uploads a sandboxed verb to
   `POST /v1/modules` — **JavaScript or Python** — bound to an object pattern. It is interpreted by the
   shared QuickJS / monty runner under fuel/epoch/memory limits with **no ambient authority** (`fetch`
@@ -140,9 +141,10 @@ node moo-demo/tests/moo-e2e.mjs    # multi-user browser e2e (host must be runnin
 - A thing's `location` is writable by any player through `take`/`drop` (a verb writing its own bound
   object), which is MOO-appropriate but means anyone can move loose things. Names/descriptions are
   owner-gated; players are self-move-only.
-- **Everything real-time is pushed over SSE, nothing is polled**: presence via the host's
-  `onEnter`/`onLeave`, and chat/system/page via the `events:post` verb's guest `event.publish` (the
-  runner exposes it). Clients tail their room topic + their own player topic with `EventSource`. MOO
+- **Everything real-time is pushed over SSE, nothing is polled**: presence via the `go` verb's
+  `event.publish` of `onEnter`/`onLeave`, and chat/system/page via the `events:post` verb's guest
+  `event.publish` (the runner exposes it). Clients tail their room topic + their own player topic with
+  `EventSource`. MOO
   bytecode is not run; the core verbs are hand-ported, and the import is a curated subset of LambdaCore.
 - `moo-tokens.json` (pre-minted demo identities) is served openly for the identity switcher — **demo
   only**; never do that with real tokens.

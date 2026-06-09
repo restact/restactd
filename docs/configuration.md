@@ -16,15 +16,55 @@ every variable, explains the security posture, and gives a production checklist.
 ### Authentication & authorization
 
 restact resolves the caller's identity through an **ordered chain** (ADR-0026): a trusted
-forwarded-identity header (if configured) is consulted first, then an `Authorization: Bearer` HS256
-token, then the anonymous fallback. The first source that yields a non-anonymous principal wins.
+forwarded-identity header (if configured) is consulted first, then a cryptographically-verified
+OIDC/JWKS bearer JWT (if configured), then an `Authorization: Bearer` HS256 token, then the
+anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | **Enable switch** for trusted forwarded-identity (ADR-0026, Phase 1 — no signature check). Name of the request header carrying the subject (an email or user id) → `Principal.subject`. Trusted **at face value**; see the caveat below. Absent → feature off. |
 | `RESTACT_TRUSTED_ROLES_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated roles → `Principal.roles`. |
 | `RESTACT_TRUSTED_SCOPES_HEADER` | *(unset)* | Optional. Header with whitespace-separated scopes → `Principal.scopes`. |
+| `RESTACT_TRUSTED_GROUPS_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated groups → `Principal.groups` (for the `group:` policy matcher; ADR-0032). |
+| `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three vars that **enable OIDC/JWKS verification** (ADR-0026, Phase 2); all three are required together or OIDC stays off (a partial config is refused). |
+| `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). **Must be `https://`** (a remote plaintext URL is refused — the JWKS is the crypto trust root and a plaintext fetch is MITM-able; only `http://localhost`/`127.0.0.1`/`[::1]` is allowed, for dev/test). Fetched size-capped, cached (TTL + throttled refetch on unknown `kid`), **fail-closed** on fetch failure. |
+| `RESTACT_OIDC_AUDIENCE` | *(unset)* | Expected `aud` claim. **Audience validation is mandatory** — there is no way to disable it. |
+| `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
+| `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
+| `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | Optional. JWKS cache TTL in seconds. |
 | `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). |
+
+> **OIDC/JWKS verification (ADR-0026 Phase 2)** cryptographically verifies a forwarded RS256/ES256
+> JWT against the issuer's published keys — the production-grade successor to Phase 1's header trust
+> (switch from a demo to real verification by config alone). The verification algorithm is **pinned
+> from the JWK** (`RSA`→RS256, `EC P-256`→ES256), never from the token header, so an alg-confusion
+> or `alg:none` token is rejected; `iss`/`aud`/`exp`/`nbf`/`iat` are all validated, fail-closed
+> (including a zero/unavailable wall clock). When both OIDC and HS256 are configured on the same
+> header, OIDC wins on success and **falls through to HS256** on failure (so HS256 service tokens
+> still authenticate); a present-but-invalid token never silently becomes anonymous. Like the other
+> auth modes this is deployment config — it is **not** advertised in discovery and is not a
+> conformance feature. Validate a deployment with `scripts/oidc-test.sh` (`make oidc-test`).
+>
+> **Operational notes.**
+> - **Key rotation window.** A JWKS refetch (triggered by an unknown `kid`) is throttled to at most
+>   once per ~60s to bound a bogus-`kid` flood. So for up to ~60s after the issuer rotates signing
+>   keys, a token signed with the brand-new key may intermittently `401` until the cache refreshes —
+>   it **fails closed and self-heals**. Keep `RESTACT_OIDC_JWKS_TTL_SECS` comfortably below your
+>   issuer's key-rotation cadence.
+> - **Blocking pool.** OIDC verification runs on the same blocking pool as verb execution; keep
+>   `RESTACT_MAX_INFLIGHT` enabled (the default) — it bounds how many concurrent verifications (and
+>   thus pool threads) an OIDC-header flood can consume.
+> - **Outbound egress.** With OIDC enabled, restact makes **outbound HTTPS** to `RESTACT_OIDC_JWKS_URL`
+>   (the IdP's JWKS endpoint) — a new egress requirement for a host that otherwise makes no outbound
+>   calls. In egress-restricted deployments (k8s `NetworkPolicy`, locked-down containers, air-gapped),
+>   **allow egress to the issuer host on 443**; a blocked JWKS fetch fails closed (all OIDC tokens →
+>   `401`). The Mozilla CA roots are compiled into the binary (`webpki-roots`), so no OS CA store is
+>   required.
+> - **One identity source per subject namespace.** Principals from OIDC and HS256 share a flat
+>   subject namespace (no issuer prefix), so an HS256 token with `sub:"alice"` and an OIDC token for
+>   `alice` are the same principal for ownership/ACLs. If you enable both, ensure their subject
+>   namespaces don't overlap (or rely on one source); a leaked HS256 secret could otherwise
+>   impersonate an OIDC subject.
 
 > ⚠️ **Trusted-header mode trusts the header at face value — only enable it when restact is
 > *exclusively* reachable through a trusted proxy that sets this header and strips any client-supplied
@@ -38,6 +78,15 @@ token, then the anonymous fallback. The first source that yields a non-anonymous
 >
 > An operator plugs in whatever header their proxy emits, e.g. `Cf-Access-Authenticated-User-Email`
 > (Cloudflare Access), `X-Auth-Request-Email` (oauth2-proxy), or `Remote-User` (Authelia).
+
+> **Verb policy matchers (ADR-0032).** A verb's policy (`GET`/`PUT /v1/<obj>:<verb>/policy`) gates
+> `read`/`execute`/`write`, each an OR-list of canonical matchers — `public`, `owner`, `sub:<id>`,
+> `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the same vocabulary as per-property ACLs and
+> object `$policy`). A single matcher may be written/read as a bare string; a list is a JSON array.
+> `public`/`owner` remain the defaults. **Durable-store note:** a multi-matcher policy is persisted as
+> a JSON array, so **once any verb uses one, downgrading restact to a pre-ADR-0032 build is unsupported**
+> (the old build can't read the array and refuses that record — the safe direction); re-policy to a
+> single matcher before downgrading, or roll forward.
 
 ### Isolation
 
@@ -125,7 +174,12 @@ Before exposing a host beyond localhost:
 - [ ] **`RESTACT_JWT_SECRET`** set (auth on; no longer anonymous-only).
 - [ ] If using **`RESTACT_TRUSTED_IDENTITY_HEADER`**: restact is reachable *only* through the trusted
       proxy, and that proxy **sets the header and strips any client-supplied copy** (otherwise identity
-      is spoofable — ADR-0026).
+      is spoofable — ADR-0026). Prefer **`RESTACT_OIDC_*`** (Phase 2) for a cryptographically-verified
+      forwarded token where you can — it needs no such reachability assumption.
+- [ ] If using **`RESTACT_OIDC_*`**: all three of `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE`
+      are set (audience validation is mandatory), the JWKS URL is HTTPS, and `RESTACT_OIDC_AUDIENCE`
+      matches the audience your IdP mints for restact. **Egress to the issuer's JWKS host on 443 is
+      allowed** (a blocked fetch fails closed → all OIDC tokens `401`).
 - [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
       (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
 - [ ] **`RESTACT_DATA_DIR`** set (durable store; required for process isolation).
@@ -161,6 +215,17 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
 RESTACT_BIND=127.0.0.1:8080 \
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
 RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
+RESTACT_DATA_DIR=/var/lib/restact \
+  cargo run -p restact-host --release
+
+# Cryptographically verified OIDC tokens (vendor-neutral; ADR-0026 Phase 2).
+# Verifies a forwarded RS256/ES256 JWT against the issuer's JWKS — no
+# reachability assumption. Point at any OIDC IdP (Auth0, Keycloak, Okta,
+# Entra ID, Google, …); audience validation is mandatory.
+RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_OIDC_ISSUER="https://your-tenant.example.com/" \
+RESTACT_OIDC_JWKS_URL="https://your-tenant.example.com/.well-known/jwks.json" \
+RESTACT_OIDC_AUDIENCE="restact-api" \
 RESTACT_DATA_DIR=/var/lib/restact \
   cargo run -p restact-host --release
 ```

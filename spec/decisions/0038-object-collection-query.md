@@ -1,7 +1,9 @@
-# ADR-0029 — Object collection query (`filter=` + `read_mask=` on `GET /v1`)
+# ADR-0038 — Object collection query (`filter=` + `read_mask=` on `GET /v1`)
 
 - Status: accepted
 - Date: 2026-06-04
+- Note: renumbered from ADR-0029 when this branch merged into `main` (whose
+  ADR-0029 is "resolution: most-specific match"). Orthogonal work; no design change.
 
 ## Context
 

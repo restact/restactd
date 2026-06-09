@@ -128,20 +128,23 @@ nav a:not(.brand):hover { color: var(--ink); text-decoration: none; }
 .reveal { animation: rise 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) backwards; }
 .reveal.d1 { animation-delay: 0.05s; } .reveal.d2 { animation-delay: 0.13s; }
 .reveal.d3 { animation-delay: 0.21s; } .reveal.d4 { animation-delay: 0.30s; } .reveal.d5 { animation-delay: 0.40s; }
-.reveal.d6 { animation-delay: 0.48s; }
+.reveal.d6 { animation-delay: 0.48s; } .reveal.d7 { animation-delay: 0.56s; }
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .reveal { animation: none; opacity: 1; transform: none; } .hero h1 .cursor { animation: none; } }
 
 /* ---- buttons ---- */
 .btn {
   display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 8px;
-  font-family: var(--mono); font-weight: 700; font-size: 14px; letter-spacing: 0.01em;
+  font-family: var(--mono); font-weight: 700; font-size: 14px; letter-spacing: 0.01em; white-space: nowrap;
   border: 1px solid transparent; cursor: pointer; transition: transform 0.12s ease, box-shadow 0.2s ease, background 0.2s ease, border-color 0.2s ease;
 }
 .btn.primary { background: var(--fn); color: #04201d; box-shadow: 0 0 0 0 rgba(79, 209, 197, 0.5); }
 .btn.primary:hover { text-decoration: none; transform: translateY(-1px); box-shadow: 0 8px 30px -6px rgba(79, 209, 197, 0.45); }
 .btn.ghost { background: var(--panel); border-color: var(--line-2); color: var(--ink); }
 .btn.ghost:hover { text-decoration: none; border-color: var(--fn); color: var(--fn); }
+/* Destructive actions (delete a verb / object) — red-tinted, never the default. */
+.btn.danger { background: var(--panel); border-color: #4a2622; color: var(--err); }
+.btn.danger:hover { text-decoration: none; border-color: var(--err); color: var(--err); background: rgba(255, 107, 94, 0.07); }
 
 /* ---- the GET/POST duo ---- */
 .duo { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 44px 0 14px; }
@@ -287,6 +290,44 @@ table.verbs-table { width: 100%; border-collapse: collapse; font-size: 13.5px; m
 .verbs-table tr[data-path]:hover td { background: rgba(79,209,197,0.07); color: var(--ink); }
 .quick { display: flex; gap: 9px; flex-wrap: wrap; }
 .quick .btn { font-size: 12.5px; padding: 8px 13px; }
+
+/* ---- property-definition editor (playground · data properties) ----
+   A compact, editable grid: each row is one declared data property. The inputs
+   shrink to fit the cell (overriding the full-width default), and scope is a
+   native <select>/checkbox (themed via `color-scheme: dark`), not the custom
+   .select widget — dynamic rows shouldn't each spin up a DOM menu. */
+/* The grid has nine columns, so on a narrow viewport it scrolls horizontally
+   inside this wrapper rather than crushing every input to a few characters. */
+.prop-scroll { overflow-x: auto; margin-top: 12px; }
+table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
+.prop-table td { padding: 5px 6px; vertical-align: middle; }
+/* These two action labels are longer than the 140px .narrow buttons; let them
+   size to their content (and never wrap — see .btn) so they read clearly. */
+.prop-actions .btn { flex: 0 0 auto; }
+.prop-table td.ctr { text-align: center; }
+.prop-table input[type=text] { padding: 6px 8px; font-size: 12.5px; min-width: 0; }
+.prop-table select {
+  width: 100%; padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 7px;
+  font-family: var(--mono); font-size: 12.5px; background: #07080a; color: var(--ink);
+}
+.prop-table select:focus { outline: none; border-color: var(--fn); box-shadow: 0 0 0 3px rgba(79, 209, 197, 0.14); }
+.prop-table input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--fn); cursor: pointer; margin: 0; }
+.prop-table .rm {
+  background: none; border: 1px solid var(--line-2); color: var(--ink-faint);
+  border-radius: 6px; padding: 2px 9px; cursor: pointer; font-family: var(--mono); font-size: 13px; line-height: 1.2;
+}
+.prop-table .rm:hover { border-color: var(--err); color: var(--err); }
+/* Column widths keep the grid readable on narrower viewports. */
+.prop-table th.c-name, .prop-table td.c-name { width: 17%; }
+.prop-table th.c-type, .prop-table td.c-type,
+.prop-table th.c-default, .prop-table td.c-default { width: 12%; }
+.prop-table th.c-flag, .prop-table td.c-flag,
+.prop-table th.c-rm, .prop-table td.c-rm { width: 6%; }
+
+/* A bordered sub-form inside a panel (the verb policy editor under the author). */
+.subform { margin-top: 18px; padding: 15px 17px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255, 255, 255, 0.012); }
+.subform > label:first-child { margin-top: 0; }
+.subform .out { margin-top: 12px; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; vertical-align: 1px; }
 .dot.live { background: var(--fn); box-shadow: 0 0 8px var(--fn); animation: pulse 1.6s ease-in-out infinite; }
 .dot.dead { background: var(--err); }

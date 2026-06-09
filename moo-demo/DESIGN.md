@@ -53,7 +53,7 @@ prototype, and one verb is **bespoke to a single object**:
 | `moo/thing/1007:poke` | action (POST) | **one object** (the cockatoo) | a **bespoke per-object verb**, discovered + dispatched at runtime |
 | `moo/u:go` | action (POST) | a player | move yourself (self-write your `location`) |
 | `moo:recycle` | action (POST) | every object (base) | **admin**, `exec=owner` (wizard-only) |
-| `moo/u/<you>:onLook` | action (POST) | your player | **lifecycle hook** (ADR-0030) — reactive profile; runs as you when looked at |
+| `moo/u/<you>:onChange` | action (POST) | your player | **lifecycle hook** (ADR-0039) — reactive profile; runs as you when your object is written |
 | `events:post` / `events:feed` | action / function | `events` | append to / read the per-room event stream |
 | `registry:allocate` | action (POST) | `registry` | hand out a fresh object number |
 | `moo:parse` | function (GET) | `moo` | tokenize a command line (pure) |
@@ -87,27 +87,31 @@ target) and the `object` capability can only **write its own bound object**. Bot
    REST/ACT call. Every mutation is a genuine `GET`/`PUT`/`POST` — the most RESTful framing — instead
    of a server-side compose to a dynamic route (which the exact-match rule forbids anyway).
 
-## Lifecycle hooks + SSE: movement and the reactive profile (ADR-0030)
+## Lifecycle hooks + SSE: movement and the reactive profile (ADR-0039)
 
-The most quintessentially-MOO behavior — *"when you enter my room / look at my object, my code runs"* —
-is a host feature, not a client trick. A player's `go` verb **self-writes its own `location`**; the
-host notices the change and **auto-publishes** `onLeave` on the old room and `onEnter` on the new one
-(topic = the room's object path), and fires any `on<Event>` verb deployed there. Clients **tail the
-room topic over Server-Sent Events** (`GET /v1/<room>` with `Accept: text/event-stream`), so presence
-is *pushed* — the old `compose('events:post', "X arrives")` hand-roll is gone.
+The host stays **general** for REST/ACT — it knows nothing about rooms, movement, or "looking." It
+ships only the domain-agnostic data-plane lifecycle hooks `onCreate`/`onChange`/`onDelete` (fired on
+any object write) plus the gated `event.publish` capability and SSE on the topic path. The MOO-specific
+behaviors are built **on top**, at the verb layer:
 
-Hooks run under **registrant authority**: an `onLook` verb a player deploys on their *own* object runs
-as **them** (the owner), not the visitor who triggered it — so it may write their object and reads its
-own identity, while the visitor's authority never leaks in. That is exactly the founding
-"code runs when others interact with your profile" example, finally real. The host bounds it
-(synchronous, fire-and-observe so a hook failure never fails the trigger; a `MAX_HOOK_DEPTH` loop cap;
-the registrant's quota). **Chat** rides the same SSE path: the `events:post` verb calls the gated
-guest `event.publish` (both runners expose it) to publish say/emote/system to the room topic and a
-private `page` to the recipient's own player topic — so the demo polls nothing. (`?event=deny`
-withholds the capability; under process isolation the worker's publishes are captured and republished
-by the parent — ADR-0030.)
+- **Movement presence** is the `go` verb's own job. `go` **self-writes its `location`** (a real move),
+  then itself **publishes** `onLeave` on the old room and `onEnter` on the new one (topic = the room's
+  object path) via `event.publish`. Clients **tail the room topic over Server-Sent Events**
+  (`GET /v1/<room>` with `Accept: text/event-stream`), so presence is *pushed* — no polling, and no
+  MOO concept baked into the host.
+- **The reactive profile** is a general `onChange` hook a player deploys on their *own* object: the
+  host fires it (as them) whenever that object is written. Run under **registrant authority** — as the
+  hook's **owner**, not whoever triggered the write — so it may act as them while the trigger's
+  authority never leaks in. The host bounds it (synchronous, fire-and-observe so a hook failure never
+  fails the trigger; a `MAX_HOOK_DEPTH` loop cap; the registrant's quota) and **auto-publishes** every
+  write to the object's topic so subscribers see mutations even with no hook deployed.
 
-## Host change 1: AIP-160 query on `GET /v1` (ADR-0029)
+**Chat** rides the same SSE path: the `events:post` verb calls the gated guest `event.publish` (both
+runners expose it) to publish say/emote/system to the room topic and a private `page` to the
+recipient's own player topic — so the demo polls nothing. (`?event=deny` withholds the capability;
+under process isolation the worker's publishes are captured and republished by the parent — ADR-0039.)
+
+## Host change 1: AIP-160 query on `GET /v1` (ADR-0038)
 
 The single primitive a per-object world genuinely lacks is the ability to ask *"what is in this
 room?"* A verb cannot enumerate objects, and `GET /v1` (ADR-0028) returned only paths and property
@@ -115,29 +119,32 @@ room?"* A verb cannot enumerate objects, and `GET /v1` (ADR-0028) returned only 
 (AIP-161, returning the values) — completing an AIP alignment ADR-0011 already commits to. It is
 additive, discovery-gated (`object-query`), and ACL-safe by construction: both refinements run over
 the *same* per-property read-ACL filter the data plane applies, so they can never reveal a value
-`GET /v1/<obj>` would withhold. See `spec/decisions/0029-object-collection-query.md`.
+`GET /v1/<obj>` would withhold. See `spec/decisions/0038-object-collection-query.md`.
 
-## Host change 2: lifecycle hooks + event subscriptions (ADR-0030)
+## Host change 2: lifecycle hooks + event subscriptions (ADR-0039)
 
-To make movement and the reactive profile real (above), the host gained `on<Event>` lifecycle hooks
-(fired under registrant authority), the gated `event.publish` capability, and SSE on the topic path —
-implementing ADR-0014, additive, optional, discovery-gated (`lifecycle-hooks`/`event-subscriptions`),
-and conformance-tested. See `spec/decisions/0030-lifecycle-hooks-and-events.md`. Everything else uses
-the protocol exactly as it stood; both extensions complete alignments the spec already anticipated.
+To make movement and the reactive profile expressible (above), the host gained the **general**
+`onCreate`/`onChange`/`onDelete` lifecycle hooks (fired under registrant authority, depth-capped,
+auto-publishing), the gated `event.publish` capability, and SSE on the topic path — implementing
+ADR-0014, additive, optional, discovery-gated (`lifecycle-hooks`/`event-subscriptions`), and
+conformance-tested. Note this reconciles `main`'s ADR-0035 (CRUD hooks): the registrant-authority +
+depth-cap + auto-publish mechanics here win. The MOO-specific enter/leave/look live in the demo, not
+the host. See `spec/decisions/0039-lifecycle-hooks-and-events.md`.
 
-## Host change 3: property-value inheritance + async owner-scoping (ADR-0031)
+## Host change 3: property-value inheritance + async owner-scoping (ADR-0040 / main ADR-0031)
 
 Two small, additive host changes complete the showcase:
 
-- **Property-value inheritance** (feature `property-defaults`): a declared property's `default` — long
-  parsed but never read — now backs `object.get`/`get-at` and the data-plane representation when an
-  object has stored no value of its own. Resolved up the ancestry, a default on a prototype is
-  inherited by every descendant until one overrides it — the MOO data model (`aura` here), expressed
-  through REST/ACT's existing resolution rules. Conformance-tested (`OPT/PROPDEF-01`).
+- **Property-value inheritance** (feature `property-inheritance`): a property declared with
+  `inherit: true` inherits the nearest ancestor's value, then its `default`, when an object has stored
+  no value of its own — backing `object.get`/`get-at` and the data-plane representation. A default on a
+  prototype is inherited by every descendant until one overrides it — the MOO data model (`aura` here),
+  expressed through REST/ACT's existing resolution rules. Conformance-tested (`OPT/PROPDEF-01`). (This
+  branch's original bare-`default` variant, ADR-0040, was folded into `main`'s richer ADR-0031.)
 - **Owner-scoped async operations**: the `Prefer: respond-async` path already existed; it now records
   the starting principal and a quota pre-check, and poll/cancel are owner-scoped (a non-owner sees a
   404), so the sequential `op-N` id is not a cross-tenant handle. Conformance-tested
-  (`AUTHZ/ASYNC-OWNER`). See `spec/decisions/0031-property-value-inheritance.md`.
+  (`AUTHZ/ASYNC-OWNER`).
 
 ## The threat model, made visible — the adversary's sandbox
 
@@ -166,9 +173,9 @@ so per-creator ownership comes from *undeclared* props instead):
   wizard.
 - **Verb exec policy** (`exec=owner` on `moo/{id}:recycle`): the host refuses execution by a
   non-wizard before the code runs → **403**.
-- **Registrant authority** (lifecycle hooks, ADR-0030): an `onLook` hook runs as the **hook's owner**,
-  not the visitor who triggered it — so your reactive profile acts as you, and a visitor can never make
-  it do what *they* couldn't. This generalizes runs-as-caller to runs-as-*initiator*.
+- **Registrant authority** (lifecycle hooks, ADR-0039): an `onChange` hook runs as the **hook's owner**,
+  not whoever triggered the write — so your reactive profile acts as you, and a visitor can never make
+  it do what *they* couldn't. This generalizes runs-as-caller to runs-as-*registrant*.
 
 Roles come from the JWT: the wizard token carries `roles:["wizard"]`, which the host maps to
 `Principal.roles` and the `role:wizard` matcher checks. Identity threads through `compose` unchanged,
@@ -185,8 +192,8 @@ type "go north"
   client: GET /v1?filter=location=moo/1001         -> find the exit named "north" (moo/1003)
   client: POST /v1/moo/u/ari:go   body "moo/1003"  (action, runs as Ari)
             go: checks caller owns this player; reads exit dest via get-at;
-                self-writes own location  ── the HOST then auto-publishes
-                onLeave(moo/1001) + onEnter(moo/1002) and fires any room hooks
+                self-writes own location, then PUBLISHES (event.publish)
+                onLeave(moo/1001) + onEnter(moo/1002) on the two room topics
   client: GET /v1/moo/1002:look + GET /v1?filter=location=moo/1002   (render the new room)
 SSE:  others tailing moo/1002 (EventSource) receive onEnter -> "Ari arrives" (pushed)
 ```
@@ -200,8 +207,8 @@ the documented REST/ACT surface — `POST /v1/modules` (deploy the verbs, JS *an
 tokens (the wizard with `roles:["wizard"]`). The JavaScript and Python verbs run side by side under
 the same capabilities, limits, and runs-as-caller identity — the language-agnostic story (ADR-0024/25)
 made tangible. The `@program` panel makes this approachable: a one-click library of eight classic MOO
-verbs (`wave`, `kick`, `guestbook`, `tally`, `parrot`, `mood`, `whoami`, `onLook` — drawn from MOO
-programmer culture), each authored in **both** JavaScript and Python, with the editor swapping to the
+verbs (`wave`, `kick`, `guestbook`, `tally`, `parrot`, `mood`, `whoami`, `onChange` — the last a
+general reactive-profile hook), each authored in **both** JavaScript and Python, with the editor swapping to the
 matching tier when you toggle the language select (and leaving your code alone once you hand-edit it).
 
 ## Why this is a good REST/ACT demo

@@ -105,7 +105,16 @@ pub(crate) fn list_objects_op(
             continue;
         };
         if readable.is_empty() {
-            continue;
+            // An object with no readable properties. List it only to its OWNER —
+            // this surfaces an auto-created (ADR-0030) or otherwise-empty object the
+            // caller owns, while never revealing an object whose every property is
+            // read-denied to a non-owner (preserving listing ⊆ readable). The owner
+            // can always read their own object, so the invariant holds.
+            let owned =
+                state.exec.object_owner(&path).map(|o| o == principal.label()).unwrap_or(false);
+            if !owned {
+                continue;
+            }
         }
         // AIP-160 filter: keep only objects whose READABLE filter-key value
         // matches. A property the caller cannot read is absent from `readable`,

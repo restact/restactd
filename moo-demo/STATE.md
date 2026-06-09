@@ -91,9 +91,9 @@ so **re-verify after restart** (steps below). *(Session 6 did exactly this — a
 1. **Rebuild the runners** (deleted): `scripts/build-js-runner.sh` (needs cargo-component + the WASI
    SDK the rquickjs build fetches) and `scripts/build-py-runner.sh` (pure-Rust monty).
 2. `cargo build -p restact-host` (already compiles) and `cargo test -p restact-host --bins` (136/0).
-3. `moo-demo/scripts/moo-smoke.sh` → expect **37/37** (incl. SSE replay, `If-Match`→412, guest-publish
-   chat, page, onLook). `node moo-demo/tests/moo-e2e.mjs` against a seeded host → **13/13**.
-4. `./scripts/spike-smoke.sh` (203) and `./scripts/conformance-test.sh` → **69/0 both backends**
+3. `moo-demo/scripts/moo-smoke.sh` → expect **57/57** (incl. SSE replay, `If-Match`→412, guest-publish
+   chat, page, the onChange reactive profile). `node moo-demo/tests/moo-e2e.mjs` against a seeded host.
+4. `./scripts/spike-smoke.sh` (274) and `./scripts/conformance-test.sh` → **76/0 both backends**
    (incl. `OPT/EVENT-PUBLISH`). `openapi/scripts/validate.py` (use a venv w/ pyyaml+jsonschema).
 5. **Verify D4 (the one unverified path):** start a host with `RESTACT_ISOLATION=process` +
    `RESTACT_DATA_DIR=…`, seed, then over SSE on a room confirm a worker-run verb's publish arrives
@@ -113,20 +113,27 @@ Root volume filled during D4 from build artifacts + APFS local snapshots holding
 prior commits (`40fd553`/`d47f19a`/`4410fe1`) are safe; session-5 work is **uncommitted** (survives a
 restart as working-tree changes).
 
-## ✅ SESSION 4: events/hooks host feature (ADR-0030) + demo showcase — all green
+## ✅ SESSION 4: events/hooks host feature (ADR-0039) + demo showcase — all green
+
+> **Reconciled on merge into `main`:** the host now ships ONLY the general data-plane lifecycle hooks
+> `onCreate`/`onChange`/`onDelete`. The MOO-specific `onEnter`/`onLeave`/`onLook` were removed from the
+> host (it stays general for REST/ACT) and re-expressed in the demo: movement publishes room presence
+> from `go.js`; the reactive profile is a general `onChange` hook. ADRs renumbered 0029/0030/0031 →
+> 0038/0039/0040. The notes below are corrected to that state.
 
 Added the server-initiated-invocation tier and used it in the demo:
-- **Host (ADR-0030, implementing ADR-0014):** convention `on<Event>` lifecycle hooks
-  (onCreate/onChange/onDelete/onEnter/onLeave/onLook) fired under **registrant authority**; the gated
+- **Host (ADR-0039, implementing ADR-0014):** the general `on<Event>` lifecycle hooks
+  (onCreate/onChange/onDelete) fired under **registrant authority**, depth-capped; the gated
   `event.publish` capability (`wit/event.wit`, new superset world `plugin-object-compose-event`); the
   host **auto-publishes** lifecycle events; **SSE** on the topic path (`Accept: text/event-stream`).
   Plus **data-plane conditional requests** (ETag / `If-Match`→412). Two new feature tokens
-  (`lifecycle-hooks`, `event-subscriptions`), suppressible via `RESTACT_DISABLE_HOOKS`/`_EVENTS`.
-  Conformance: `OPT/HOOK-ONCREATE`, `OPT/HOOK-NO-FAIL-TRIGGER`, `OPT/EVENT-SSE-GATE` (68 total).
-- **Demo:** movement now fires host `onEnter`/`onLeave` (go.js dropped its manual `post()`), **pushed
-  over SSE** (EventSource per room, "live" indicator); the `@program` panel preloads an **onLook
-  reactive profile** on your own object; a discovery-driven **Verbs catalog** + **`@show`** (read
-  code/policy/meta); `describe` uses **If-Match** and `create`/`dig` use **Idempotency-Key**. Identity
+  (`lifecycle-hooks`, `event-subscriptions`), suppressible via `RESTACT_LIFECYCLE_HOOKS`/`RESTACT_DISABLE_EVENTS`.
+  Conformance: `OPT/HOOK-ONCREATE`, `OPT/HOOK-NO-FAIL-TRIGGER`, `OPT/EVENT-SSE-GATE`.
+- **Demo:** movement now **publishes** `onEnter`/`onLeave` from `go.js` (general `event.publish`, no
+  host MOO concept), **pushed over SSE** (EventSource per room, "live" indicator); the `@program` panel
+  preloads an **onChange reactive profile** on your own object; a discovery-driven **Verbs catalog** +
+  **`@show`** (read code/policy/meta); `describe` uses **If-Match** and `create`/`dig` use
+  **Idempotency-Key**. Identity
   labels are now the in-world names (Ari/Bex/Wizard). New docs: `COVERAGE.md` + philosophy in README.
 - **Deferred (DEFERRED.md):** guest `event.publish` from the JS/Python tiers (needs a runner rebuild —
   so chat still uses `events:post`/`events:feed` poll; presence is SSE); events under process

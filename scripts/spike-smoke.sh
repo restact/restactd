@@ -302,6 +302,18 @@ if [ -f "$RUNNER" ]; then
   check_code "js object write denied -> 403"         403 -X POST --data 'x' "$B/v1/jo:noobj"
   check_body "js object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/jo:noobj"
 
+  # ADR-0033: object introspection (obj.shape) + cross-object write (obj.setAt).
+  JA='Content-Type: application/json'
+  check_code "deploy cat:probe (js obj.shape)"       201 -X POST -H "$JS" --data-binary 'function invoke(i){ return JSON.stringify(obj.shape()); }' "$M?verb=cat:probe&kind=action&lang=text/javascript"
+  check_code "seed object cat"                       204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/cat"
+  check_code "seed child cat/sub"                    204 -X PUT -H "$JA" -d '{"y":"1"}' "$B/v1/cat/sub"
+  check_body "js shape lists a property"             "title"   -X POST --data 'x' "$B/v1/cat:probe"
+  check_body "js shape lists a child object"         "cat/sub" -X POST --data 'x' "$B/v1/cat:probe"
+  check_body "js shape lists a verb name"            "probe"   -X POST --data 'x' "$B/v1/cat:probe"
+  check_code "deploy jsa:writer (js obj.setAt)"      201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.setAt("tgt","note", i); return "ok"; }' "$M?verb=jsa:writer&kind=action&lang=text/javascript"
+  check_code "js setAt writes a foreign object -> 200" 200 -X POST --data 'hello' "$B/v1/jsa:writer"
+  check_body "the foreign object got the value"      "hello" "$B/v1/tgt"
+
   # Resource bounds: the host fuel/epoch/stack limits bound a hostile script the
   # same as any wasm verb (the compile-only upload check does NOT run the script).
   # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
@@ -370,6 +382,17 @@ if [ -f "$PYRUNNER" ]; then
   check_code "py object write denied -> 403"         403 -X POST --data 'x' "$B/v1/po:noobj"
   check_body "py object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/po:noobj"
 
+  # ADR-0033: obj.shape() (dataclass with .properties/.children/.verbs) + obj.set_at.
+  JA='Content-Type: application/json'
+  check_code "deploy pcat:probe (py obj.shape)"      201 -X POST -H "$PY" --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$M?verb=pcat:probe&kind=action&lang=text/x-python"
+  check_code "seed object pcat"                      204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/pcat"
+  check_body "py shape exposes verb names"           "probe" -X POST --data 'x' "$B/v1/pcat:probe"
+  check_code "deploy psa:writer (py obj.set_at)"     201 -X POST -H "$PY" --data-binary 'def invoke(i):
+    obj.set_at("ptgt", "note", i)
+    return "ok"' "$M?verb=psa:writer&kind=action&lang=text/x-python"
+  check_code "py set_at writes a foreign object -> 200" 200 -X POST --data 'hi' "$B/v1/psa:writer"
+  check_body "the foreign object got the value (py)" "hi" "$B/v1/ptgt"
+
   # Resource bounds: the host fuel/epoch limits bound a hostile script. A tight
   # infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
   check_code "deploy pb:loop (while True)"           201 -X POST -H "$PY" --data-binary 'def invoke(i):
@@ -401,7 +424,21 @@ check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
 check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
+# Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
+# Anonymous owns things/1, so it is the manager and reads the effective $policy;
+# $policy still never appears in the plain representation. Unknown facet -> 400.
+check_body "GET ?meta=policy effective policy" '"write":["owner"]' -X GET "$B/v1/things/1?meta=policy"
+check_body "GET ?meta=policy echoes owner"     '"owner":"anonymous"' -X GET "$B/v1/things/1?meta=policy"
+check_code "GET ?meta=bogus -> 400"        400 -X GET "$B/v1/things/1?meta=bogus"
+check_code "GET ?meta=policy missing -> 404" 404 -X GET "$B/v1/things/missing?meta=policy"
 check_header "OPTIONS bare object Allow PUT" "PUT" -X OPTIONS "$B/v1/things/1"
+# DELETE on a bare object (ADR-0030). Default mode is implicit, so this removes
+# only the object's data. Use a dedicated object so the later things/1 checks stand.
+check_header "OPTIONS bare object Allow DELETE" "DELETE" -X OPTIONS "$B/v1/things/1"
+check_code "PUT object to delete -> 204"   204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/things/del"
+check_code "DELETE object data -> 204"     204 -X DELETE "$B/v1/things/del"
+check_code "GET deleted object -> 404"     404 -X GET "$B/v1/things/del"
+check_code "DELETE missing object -> 404"  404 -X DELETE "$B/v1/things/del"
 
 say "Object collection listing (the noun collection; ADR-0028, feature object-listing)"
 # GET /v1 lists the objects with stored data (the one we just PUT shows up); it
@@ -453,14 +490,75 @@ check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B
 check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action"
 check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:a/props"
 check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:b/props"
-# Review M-sec2: reserved $-prefixed property names are not client-writable.
-check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$owner":"me"}' "$B/v1/things/1"
+# Review M-sec2: reserved $-prefixed names are not client-writable, EXCEPT the two
+# documented exceptions $policy (ADR-0031) and $owner (transfer, ADR-0034).
+check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$created":"now"}' "$B/v1/things/1"
+# $owner transfer IS allowed for the owner (anonymous owns the object it creates;
+# done on a dedicated object so the transfer doesn't lock anonymous out elsewhere).
+check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
+check_code 'data-plane PUT $owner (transfer) -> 204' 204 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
+check_code 'now non-owner transfer back -> 403'    403 -gX PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/xfer/1"
 # compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
 check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:a&kind=action&calls=dlk:b"
 check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:b&kind=action"
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
+
+say "Object policy + inheritance + accessor dispatch (ADR-0031)"
+# --- Object-level read gate via $policy (the one client-writable $-field) ------
+check_code "PUT priv/1 data -> 204"             204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/priv/1"
+check_body "GET priv/1 public-read shows x"     '"x"' -X GET "$B/v1/priv/1"
+check_code 'set $policy read=nobody -> 204'     204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/priv/1"
+check_code "GET priv/1 read-denied -> 404"      404 -X GET "$B/v1/priv/1"
+# $policy is never part of the representation (reopen read, confirm it's hidden).
+check_code 'reopen $policy read=public -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/priv/1"
+PRIV="$(curl -gs "$B/v1/priv/1")"
+case "$PRIV" in *'$policy'*|*'$owner'*) bad "repr leaks a system field: $PRIV" ;; *'"x"'*) ok "repr excludes \$policy/\$owner (got: $PRIV)" ;; *) bad "GET priv/1 unexpected: $PRIV" ;; esac
+check_code 'malformed $policy matcher -> 400'   400 -X PUT -H "$JA" -d '{"$policy":{"read":["team:x"]}}' "$B/v1/priv/1"
+# --- Object-level write + delete gates ----------------------------------------
+check_code "PUT wg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/wg/1"
+check_code 'lock $policy write=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/wg/1"
+check_code "undeclared write now denied -> 403" 403 -X PUT -H "$JA" -d '{"b":"2"}' "$B/v1/wg/1"
+check_code "PUT dg/1 data -> 204"               204 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/dg/1"
+check_code 'lock $policy delete=nobody -> 204'  204 -X PUT -H "$JA" -d '{"$policy":{"delete":["sub:nobody"]}}' "$B/v1/dg/1"
+check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
+# --- Property value inheritance (declared on the collection; instances inherit) -
+check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
+check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]' "$B/v1/cfg:init/props"
+check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
+check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/v1/cfg:init"
+check_body "child cfg/1 inherits theme=blue"    'blue' -X GET "$B/v1/cfg/1"
+check_body "child cfg/1 inherits lang default"  'en'   -X GET "$B/v1/cfg/1"
+CFG1="$(curl -gs "$B/v1/cfg/1")"
+case "$CFG1" in *'plain'*) bad "non-inherit 'plain' leaked to child: $CFG1" ;; *) ok "non-inherit property does not inherit (got: $CFG1)" ;; esac
+check_code "PUT cfg/2 local theme=red -> 204"   204 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
+check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
+check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
+check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action"
+check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
+# --- Accessor dispatch (on by default): GET->get, POST->create ----------------
+check_code "GET acc/1 (no accessor, no data) -> 404" 404 -X GET "$B/v1/acc/1"
+check_code "POST acc/1 (no create accessor) -> 405"  405 -X POST -d 'x' "$B/v1/acc/1"
+check_code "deploy acc/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function"
+check_body "GET acc/1 dispatches to :get"       '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
+check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
+check_body "POST acc/1 dispatches to :create"   'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
+check_header "OPTIONS acc/1 Allow includes POST" "POST" -X OPTIONS "$B/v1/acc/1"
+# Accessor's execute policy OVERRIDES the baseline $policy read gate (layering).
+check_code "PUT ovr/1 data -> 204"              204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
+check_code 'ovr/1 $policy read=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
+check_code "GET ovr/1 stored read gated -> 404" 404 -X GET "$B/v1/ovr/1"
+check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function"
+check_body "GET ovr/1 accessor overrides gate"  '2' -X GET "$B/v1/ovr/1?input=a%20b"
+# --- Deploy-time accessor name/kind validation --------------------------------
+check_code "deploy x:get as action -> 400"      400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
+check_code "deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
+# --- Discovery advertises the new features ------------------------------------
+check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
+check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
+check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
+check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
 
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm

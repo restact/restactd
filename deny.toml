@@ -31,6 +31,16 @@ ignore = [
     # monty advisory-watch entry in DEFERRED.md (ADR-0025). Revisit on each monty
     # `rev` bump — drop this once the dependency is gone.
     "RUSTSEC-2023-0089",
+    # NOT APPLICABLE to our usage. The Marvin Attack is an RSA *private-key
+    # decryption* timing sidechannel in the pure-Rust `rsa` crate (no patched
+    # release yet). It is pulled in only by `jsonwebtoken`'s `rust_crypto` backend
+    # (chosen so the JWT/JWKS path is fully C-free — no `ring`/`aws-lc`). Our OIDC
+    # code (ADR-0026 Phase 2, `host/src/oidc.rs`) does **signature VERIFICATION
+    # with PUBLIC keys** fetched from a JWKS — we never hold or use an RSA private
+    # key, so the private-key timing channel cannot be exercised. DROP THIS ENTRY
+    # once the `rsa` crate ships a fixed release (track RustCrypto/RSA#626); see the
+    # `rsa`/Marvin note in CLAUDE.md.
+    "RUSTSEC-2023-0071",
 ]
 
 [licenses]
@@ -52,6 +62,10 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
     "OpenSSL",
+    # The Mozilla CA root bundle shipped by `webpki-roots` (pulled in by `ureq`'s
+    # rustls TLS for the OIDC/JWKS HTTPS fetch, ADR-0026 Phase 2). CDLA-Permissive
+    # is a permissive *data* license for the certificate set — not code.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 # Per-crate exceptions go here, e.g.:

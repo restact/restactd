@@ -8,8 +8,9 @@ Guidance for working in this repo. See [`README.md`](README.md) for the pitch an
 **REST/ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
 sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
-compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023) —
-**act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`, ACL- and
+compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
+extended by ADR-0033 with `set-at`/`shape`/`shape-at`) —
+**act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
 `roles`/`scopes`/`claim` — ungated, like `log`, since it grants no authority). Every verb is a wasip2
@@ -25,6 +26,13 @@ one.
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is just `host` + `conformance`).
+- **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
+  `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
+  one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
+  verbs build with **plain `cargo build --target wasm32-wasip2`** (the SDK carries the wit-bindgen
+  export — no cargo-component); their artifacts land under `wasm32-wasip2/release/`, not the cargo-
+  component examples' `wasm32-wasip1/`. The wit-bindgen 0.44 `pub_export_macro` snag is dodged by
+  wrapping `generate!` in a `bindings` module.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
   component (`examples/js-runner/`) is built once by the maintainer with `scripts/build-js-runner.sh`
   (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
@@ -61,7 +69,11 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/spike-smoke.sh        # ~77 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
-./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component
+./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
+./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
+./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035)
+./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
@@ -81,7 +93,15 @@ Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, 
 header as `Principal.subject`, consulted *before* the bearer path; no signature, so only safe when
 restact is reachable solely via that proxy; absent → off) /
 `RESTACT_TRUSTED_ROLES_HEADER` (optional → `Principal.roles`) /
-`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`), `RESTACT_ISOLATION=process`
+`RESTACT_TRUSTED_SCOPES_HEADER` (optional → `Principal.scopes`) /
+`RESTACT_TRUSTED_GROUPS_HEADER` (optional → `Principal.groups`, for the `group:` matcher; ADR-0032),
+`RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE` (ADR-0026 Phase 2: enable
+generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT — all three required together or
+OIDC stays off; consulted between the trusted header and HS256; alg pinned from the JWK, audience
+mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls through to HS256;
+`oidc.rs`) / `RESTACT_OIDC_JWT_HEADER` (optional, default `Authorization`) /
+`RESTACT_OIDC_SUBJECT_CLAIM` (optional, default `sub`) / `RESTACT_OIDC_JWKS_TTL_SECS` (optional,
+default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR`), `RESTACT_DEMO_WASM` (demo bootstrap path),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
@@ -101,7 +121,30 @@ cumulative caps; enforced on both backends — fuel is debited under isolation t
 `RESTACT_MAX_INFLIGHT` (global in-flight request cap, default 256; 0 disables),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
 `RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
-subject, status; never object values; off by default, ADR-0028).
+subject, status; never object values; off by default, ADR-0028),
+`RESTACT_OBJECT_BINDING` (object↔verb coupling, ADR-0030: `implicit` (default — verbs and object data
+are independent planes, today's behavior), `auto-create` (deploying a verb on a missing object creates
+an empty caller-owned object), or `strict` (refuses with 409); in the coupled modes deploying a verb on
+an *existing* object requires owning it (so verb-owner ⊆ object-owner; anonymous-open is transparent),
+and `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state; advertised in discovery as
+`service.objectBinding`),
+`RESTACT_ACCESSOR_DISPATCH` (ADR-0031 + ADR-0037: whether a bare-object CRUD request dispatches to a
+defined representation **accessor verb**, trying candidates in preference order and dispatching to the
+first deployed — `GET`→`:get` then `:list` (collection enumeration), `PUT`→`:update`, `PATCH`→`:set`
+(partial/property write) then `:update`, `POST`→`:create`, `DELETE`→`:delete`; **on by default**, set
+`off`/`0`/`false` to always serve stored data. When on but no accessor resolves, CRUD serves stored
+data unchanged. Advertised as `service.accessorDispatch` + the `active-properties`/
+`bare-path-accessor-dispatch`/`set-list-accessors` features. Also ADR-0031: an owner-settable baseline
+object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
+owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
+inheritance up the object ancestry (feature `property-inheritance`)),
+`RESTACT_LIFECYCLE_HOOKS` (ADR-0035: whether a data-plane mutation fires the bound object's
+**lifecycle-hook** verb if deployed — `PUT`→`onCreate` (new object) / `onChange` (existing), `DELETE`→
+`onDelete`; reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, run-as-caller
+through the normal invoke path (limits/quota/execute-policy enforced), **synchronous + best-effort** (a
+hook error is logged and the mutation is kept), and non-recursive (hooks fire only on the HTTP data
+plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; advertised as
+`service.lifecycleHooks` + the `lifecycle-hooks` feature)).
 
 ## Architecture (`host/src/`)
 
@@ -111,7 +154,9 @@ subject, status; never object values; off by default, ADR-0028).
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
-  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT /v1/<obj>` — the noun, ADR-0023), and
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
+  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; `fire_lifecycle_hook` fires the
+  bound object's `onCreate`/`onChange`/`onDelete` hook after a successful mutation, ADR-0035), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
   `object-listing`, ADR-0028).
@@ -119,8 +164,10 @@ subject, status; never object values; off by default, ADR-0028).
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
-  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023:
-  `get`/`set`/`get-at`, deadlock-safe snapshot+merge), the ambient `identity` capability (ADR-0027:
+  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023 +
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
+  core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
+  and the capability), the ambient `identity` capability (ADR-0027:
   `subject`/`is-anonymous`/`roles`/`scopes`/`claim` — a trivial `identity::Host` reading
   `HostState.principal`, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
@@ -143,10 +190,23 @@ subject, status; never object values; off by default, ADR-0028).
   `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
-- **`policy.rs`** — verb policy is the MOO `public`/`owner` subset; **canonical subject matchers**
-  (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`) back per-property ACLs. `auth.rs` = HS256 JWT →
-  `Principal`. `quota.rs` = per-tenant quotas. `executors.rs` = the `Executor` trait seam.
-  `process_exec.rs` = the process-isolation backend (worker subprocess; carries the full principal).
+- **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
+  (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032): each verb-policy
+  action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows` grants if any match),
+  with `public`/`owner` the defaults; the stored record accepts a single string or an array
+  (backward-compatible). `auth.rs` = the identity
+  chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 10 on its pure-Rust `rust_crypto` backend
+  — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
+  injectable seam, run off-reactor via `spawn_blocking`).
+  **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
+  Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
+  decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
+  it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
+  a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
+  `quota.rs` = per-tenant quotas.
+  `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
+  (worker subprocess; carries the full principal).
 
 **`conformance/`** is a black-box suite that gates each check on the discovery document's advertised
 features and runs against any compliant server.
@@ -159,7 +219,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0031); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0040); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

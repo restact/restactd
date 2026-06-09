@@ -38,6 +38,8 @@ pub struct WireRequest {
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
@@ -125,6 +127,7 @@ impl ProcessExecutor {
             required: required.map(|k| k.as_str().to_string()),
             scopes: principal.scopes.clone(),
             roles: principal.roles.clone(),
+            groups: principal.groups.clone(),
             claims: principal.claims.clone(),
         };
         let req_json = match serde_json::to_vec(&req) {
@@ -331,11 +334,30 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-    ) -> Result<(), InvokeError> {
+    ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming)
     }
     fn object_paths(&self) -> Vec<String> {
         self.inner.object_paths()
+    }
+    fn object_owner(&self, object_path: &str) -> Option<String> {
+        self.inner.object_owner(object_path)
+    }
+    fn object_policy(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        raw: bool,
+    ) -> Option<(String, crate::store::ObjectPolicyRecord)> {
+        self.inner.object_policy(object_path, principal, raw)
+    }
+    fn object_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+    ) -> Result<(), InvokeError> {
+        self.inner.object_delete(object_path, principal, cascade)
     }
     fn quota_exceeded(&self, tenant: &str) -> bool {
         self.inner.quota_exceeded(tenant)
@@ -373,6 +395,36 @@ mod tests {
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
+
+    #[test]
+    fn wire_request_round_trips_full_principal_incl_groups() {
+        // The worker reconstructs the principal from WireRequest; every matcher
+        // input (scopes/roles/groups/claims) must survive the JSON hop so policy
+        // matchers behave identically under process isolation (ADR-0032).
+        let mut claims = BTreeMap::new();
+        claims.insert("dept".to_string(), "eng".to_string());
+        let req = WireRequest {
+            root: "obj:verb".to_string(),
+            input_b64: b64(b"hi"),
+            principal: Some("alice".to_string()),
+            required: Some("action".to_string()),
+            scopes: vec!["read".to_string(), "write".to_string()],
+            roles: vec!["editor".to_string()],
+            groups: vec!["platform".to_string(), "oncall".to_string()],
+            claims,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: WireRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.groups, vec!["platform".to_string(), "oncall".to_string()]);
+        assert_eq!(back.roles, vec!["editor".to_string()]);
+        assert_eq!(back.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(back.claims.get("dept").map(String::as_str), Some("eng"));
+        // An older wire payload without `groups` defaults to empty (serde default).
+        let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+            "scopes":[],"roles":[],"claims":{}}"#;
+        let back: WireRequest = serde_json::from_str(legacy).unwrap();
+        assert!(back.groups.is_empty());
+    }
 
     fn demo_bytes() -> Option<Vec<u8>> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -70,7 +70,7 @@ impl WasmtimeExecutor {
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas: Arc::new(Quotas::from_env()),
-            // Opt-in durable event log (ADR-0030): persist a bounded global log so
+            // Opt-in durable event log (ADR-0039): persist a bounded global log so
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.
             event_bus: Arc::new(
@@ -80,6 +80,17 @@ impl WasmtimeExecutor {
                     crate::events::EventBus::new()
                 },
             ),
+            // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
+            // is off/0/false/no. Mirrors the AppState flag the discovery document
+            // advertises, but lives here because firing happens in the engine.
+            hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
+                .ok()
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+                .unwrap_or(true),
+            // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
+            events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false),
         };
         let exec = Self { ctx, store };
         exec.load_from_store();
@@ -156,11 +167,18 @@ impl WasmtimeExecutor {
             wall_clock_ms: rec.wall_clock_ms,
         };
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
+        // Lenient load: an unknown token → Subject::Never (denies, fail-closed).
+        // An *empty* persisted action list stays empty → deny-all; that can only
+        // arise from a corrupt/hand-edited record (the management write path
+        // rejects an empty list), and denying beats defaulting open (read/execute
+        // default to `public`, so re-defaulting an empty list would fail OPEN).
+        // The owner can still recover via `PUT …/policy` since `write` persists
+        // its own list (defaulting to `[owner]`).
         let policy = Policy {
             owner: rec.owner.clone(),
-            read: Visibility::from_str(&rec.read),
-            execute: Visibility::from_str(&rec.execute),
-            write: Visibility::from_str(&rec.write),
+            read: parse_subjects(&rec.read),
+            execute: parse_subjects(&rec.execute),
+            write: parse_subjects(&rec.write),
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);

@@ -1,7 +1,20 @@
-# ADR-0030 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
+# ADR-0039 — Lifecycle hooks and event subscriptions (implementing ADR-0014)
 
 - Status: accepted
 - Date: 2026-06-05
+- Note: renumbered from ADR-0030 (which on `main` is "object-binding modes") when
+  this branch merged. **Reconciled with `main`'s ADR-0035** (lifecycle hooks on
+  CRUD): this ADR's superior *mechanics* win and become canonical — hooks run under
+  **registrant authority** (the hook verb's owner, not the triggering caller),
+  recursion is **depth-capped** (`MAX_HOOK_DEPTH`), and every write **auto-publishes**
+  to the event bus — superseding ADR-0035's caller-authority, data-plane-only firing.
+  **Scope correction:** only the GENERAL data-plane lifecycle hooks
+  `onCreate`/`onChange`/`onDelete` live in the host (they fire on ANY object write —
+  data plane or the `object` capability). The MOO-specific `onEnter`/`onLeave`/`onLook`
+  described in the original draft below are **NOT host concepts** — the host stays
+  general for REST/ACT; domain-specific reactions are built at the verb layer with
+  ordinary verbs + the gated `event.publish` capability (see `moo-demo/`, where
+  movement publishes room presence itself).
 
 ## Context
 
