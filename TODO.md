@@ -253,8 +253,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   removed — `properties: 0` is allowed ONLY when the caller could read the object directly anyway
   (e.g. an empty object the caller OWNS); a non-owned, fully-unreadable object MUST still be omitted.
   Matches the reference (`object_list.rs`).
-- [ ] **MOD-E6** auto-create binding doesn't apply to property writes — `PUT …:verb/code` onto a
-  missing object refused 409 where spec says materialize (`management.rs:355-385`).
+- [x] **MOD-E6** Reconciled by M8: `PUT :verb/code` is **replace-only** — it `404`s on a not-yet-
+  deployed verb (verified: the `replace_code` `None` arm → `404 not-found`), so no property write ever
+  CREATES a verb and there is no path that bypasses the object-binding gate. Creation (and the
+  auto-create/strict gate) is solely the deployment profile (`/v1/modules`); the binding invariant
+  (verb-owner ⊆ object-owner) is established there and `PUT :code` is gated by the verb's write policy.
 
 ### Spec underspecification / logic
 - [x] **MOD-S1** A function (GET) response now carries `Cache-Control: private, no-cache` +
