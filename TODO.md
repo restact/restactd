@@ -285,8 +285,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-T2** development.md §"Against an arbitrary server" now points at the runner BINARY (which honors RESTACT_BASE_URL) instead of the wrapper script (which starts its own localhost host and pins 127.0.0.1), and lists the relevant token/fixture env vars.
 - [ ] **MOD-T3** No unit coverage for events plumbing (durable log, `event=deny` grant, disable
   suppression, worker republish).
-- [ ] **MOD-T4** SDK lags the WIT contract: no `event` feature, `plugin-object-event*` worlds
-  unreachable from `restact-sdk`; track in DEFERRED.md.
+- [x] **MOD-T4** The restact-sdk now has an `event` feature (implies `object`) selecting the `plugin-object-event` / `plugin-object-compose-event` worlds, with an ergonomic `publish(topic,name,data)` wrapper + doc-table rows. Builds for host + wasm32-wasip2 across default/event/compose,event; clippy clean.
 - [x] **MOD-T5** Event-related code/WIT comments now cite ADR-0039 (the eventing ADR) instead of ADR-0030 (which is object-binding); the SDK-vendored event.wit re-synced. Object-binding ADR-0030 refs preserved.
 - [~] **MOD-T6** ADR counts fixed (README + development.md → 0001–0041). Residual: the README/wit-README/
   examples-README feature lists still omit some features (Python tier/events/CORS/accessors/SDK).

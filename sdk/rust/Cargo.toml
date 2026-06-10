@@ -19,5 +19,8 @@ wit-bindgen = { version = "0.44", default-features = false, features = ["macros"
 default = []
 compose = []
 object = []
+# The `event` (publish) capability lives only in worlds that also include `object`
+# (`plugin-object-event` / `plugin-object-compose-event`), so it implies `object`.
+event = ["object"]
 
 [workspace]

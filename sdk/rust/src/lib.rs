@@ -18,6 +18,8 @@
 //! | `compose` | `plugin-compose` | `log`, `compose` |
 //! | `object` | `plugin-object` | `log`, `object`, `identity` |
 //! | `compose,object` | `plugin-object-compose` | `log`, `compose`, `object`, `identity` |
+//! | `event` (implies `object`) | `plugin-object-event` | `log`, `object`, `identity`, `event` |
+//! | `compose,event` | `plugin-object-compose-event` | `log`, `compose`, `object`, `identity`, `event` |
 //!
 //! World selection is exact **at the leaf-crate boundary** — i.e. when the verb
 //! crate is the only crate in its build that depends on `restact-sdk`. Cargo
@@ -82,7 +84,7 @@ pub mod bindings {
         default_bindings_module: "restact_sdk::bindings",
     });
 
-    #[cfg(all(feature = "object", not(feature = "compose")))]
+    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
     wit_bindgen::generate!({
         world: "plugin-object",
         path: "wit",
@@ -91,9 +93,29 @@ pub mod bindings {
         default_bindings_module: "restact_sdk::bindings",
     });
 
-    #[cfg(all(feature = "object", feature = "compose"))]
+    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
     wit_bindgen::generate!({
         world: "plugin-object-compose",
+        path: "wit",
+        pub_export_macro: true,
+        export_macro_name: "__export_verb_impl",
+        default_bindings_module: "restact_sdk::bindings",
+    });
+
+    // `event` implies `object` (Cargo feature), so these two worlds cover the
+    // object-event and object-compose-event combinations.
+    #[cfg(all(feature = "event", not(feature = "compose")))]
+    wit_bindgen::generate!({
+        world: "plugin-object-event",
+        path: "wit",
+        pub_export_macro: true,
+        export_macro_name: "__export_verb_impl",
+        default_bindings_module: "restact_sdk::bindings",
+    });
+
+    #[cfg(all(feature = "event", feature = "compose"))]
+    wit_bindgen::generate!({
+        world: "plugin-object-compose-event",
         path: "wit",
         pub_export_macro: true,
         export_macro_name: "__export_verb_impl",
@@ -153,6 +175,18 @@ pub fn log(level: LogLevel, message: &str) {
 #[cfg(feature = "compose")]
 pub fn compose(verb: &str, input: &[u8]) -> Result<Payload, Error> {
     bindings::rest_act::plugin::compose::invoke(verb, input)
+}
+
+/// Publish a named `event` carrying `data` (a UTF-8 string, JSON by convention) on
+/// `topic` (an object path). Only available with the `event` feature (the
+/// `plugin-object-event`/`plugin-object-compose-event` world; `event` implies
+/// `object`). GATED — the host grants it only when the verb is deployed with the
+/// event capability, and it is a side effect, so a `function` (GET) verb is refused
+/// (`forbidden-side-effect`). Errors: `forbidden` (not granted) / `invalid-input`
+/// (topic is not an addressable object path).
+#[cfg(feature = "event")]
+pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
+    bindings::rest_act::plugin::event::publish(topic, name, data)
 }
 
 /// The contract a verb implements: a single side-effecting-or-not entry point.
