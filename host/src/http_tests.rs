@@ -871,6 +871,63 @@ async fn sse_endpoint_inert_when_events_disabled() {
     assert!(String::from_utf8_lossy(&b).contains("\"k\":\"v\""), "served the data-plane JSON");
 }
 
+/// M18.4 — the SSE endpoint actually DELIVERS retained events and honors
+/// `Last-Event-ID` for gap replay. The stream never closes, so read frames from the
+/// data stream with a timeout instead of draining the whole body.
+#[tokio::test]
+async fn sse_delivers_replay_and_honors_last_event_id() {
+    use tokio_stream::StreamExt;
+    let st = fresh_state();
+    // The topic object must exist + be readable (the SSE read-gate).
+    assert_eq!(send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // Two retained events on the bus (the SSE replay ring).
+    let first = st.event_bus.publish("room/1", "enter", "{\"who\":\"a\"}");
+    st.event_bus.publish("room/1", "leave", "{\"who\":\"b\"}");
+
+    // Read the SSE data stream until `want_all` are present or it times out.
+    async fn read_sse(st: &Arc<AppState>, last_event_id: Option<&str>) -> String {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri("/v1/room/1")
+            .header(header::ACCEPT, "text/event-stream");
+        if let Some(id) = last_event_id {
+            b = b.header("last-event-id", id);
+        }
+        let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "ct={ct}");
+        let mut stream = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        for _ in 0..50 {
+            if text.contains("enter") || text.contains("leave") {
+                // Give the replay a moment to flush both frames, then stop.
+                if text.matches("data:").count() >= 1 && last_event_id.is_some() {
+                    break;
+                }
+                if text.contains("enter") && text.contains("leave") {
+                    break;
+                }
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
+                Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+                _ => break,
+            }
+        }
+        text
+    }
+
+    // Full replay (after=0) delivers BOTH retained events.
+    let all = read_sse(&st, None).await;
+    assert!(all.contains("enter"), "replay delivers 'enter': {all:?}");
+    assert!(all.contains("leave"), "replay delivers 'leave': {all:?}");
+
+    // Last-Event-ID = the first event's seq replays only events AFTER it ('leave').
+    let after_first = read_sse(&st, Some(&first.seq.to_string())).await;
+    assert!(after_first.contains("leave"), "gap replay delivers 'leave': {after_first:?}");
+    assert!(!after_first.contains("enter"), "gap replay skips the acked 'enter': {after_first:?}");
+}
+
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
 /// counter) and owner-scoped, so one caller can't poll another's work by guessing
 /// `op-N`.

@@ -159,9 +159,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   default client authenticates.
 - [x] **M18.3** `persistence-test.sh`, `quota-test.sh`, `isolation-test.sh` added to CI (`ci.yml`
   suites job) and `make suites`.
-- [ ] **M18.4** SSE delivery + replay test — still open (a streaming `text/event-stream` response is
-  awkward for the blocking conformance client; needs a timeout-bounded read or a host-level
-  streaming test). Tracked.
+- [x] **M18.4** Added `sse_delivers_replay_and_honors_last_event_id`: reads the (non-closing) SSE data stream with a per-frame timeout, asserting full replay delivers both retained events AND a `Last-Event-ID` of the first event's seq replays only the later one (gap replay). Host 251.
 
 ---
 
@@ -224,8 +222,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-A4** §data-properties now states the per-property `acl` defines exactly `read`/`write` in this version; finer actions (manage/code-vs-value) are reserved and an unknown action is rejected (400), matching the impl. (Implementing more actions is future work.)
 
 ### Concurrency / consistency
-- [ ] **MOD-C1** Quota is check-then-act with no reservation — up to `RESTACT_MAX_INFLIGHT` (256)
-  concurrent requests overshoot the cap (`quota.rs:44-63`, `wasm_exec.rs:1005-1016`).
+- [x] **MOD-C1** Documented as a SOFT cumulative cap with bounded overshoot (committed): admission is
+  check-then-debit, so concurrent in-flight requests for a tenant can each pass before debits land,
+  overshooting by ≤`RESTACT_MAX_INFLIGHT` before the breaker fail-closes — acceptable for a lifetime-
+  cumulative quota (a tenant can't run away, only briefly exceed). The `quota.rs` module doc states
+  this; pair with the in-flight cap to bound the window. An exact cap would need a hot-path reservation.
 - [x] **MOD-C2** Verified METERED on both backends (the report's "isolated charges no one" does not hold for the current code): a hook fires from the data-write path (`on_object_write`/`on_object_delete`), which runs IN THE HOST PROCESS even under isolation — `ProcessExecutor::object_put`/`_delete` delegate to the inner `WasmtimeExecutor`, so `fire_hook` runs in-process and debits THIS `ctx.quotas`, the same ledger `ProcessExecutor` enforces (its quota methods delegate to `self.inner`). Made explicit with a code comment at the debit site.
 - [x] **MOD-C3** A data-plane DELETE now honors `If-Match` (`412` on a stale tag, computed over the caller-readable representation like GET), instead of silently ignoring it. Test: `conditional_delete_honors_if_match`. (Conditional ACTION invocation applies to the bound object only — specified in MOD-S2.)
 - [x] **MOD-C4** Resolved by the consistency model: §consistency-txn now states the `conditional` level's If-Match is BEST-EFFORT (the check + write are not one atomic CAS, so concurrent writers can both pass → last-writer-wins); a guaranteed atomic CAS requires the `transactional` level. The impl honestly advertises `conditional` (matching the in-code comment).
@@ -306,8 +307,9 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MIN-5** The HS256 bearer scheme is now matched case-insensitively (`eq_ignore_ascii_case`,
   RFC 9110 §11.1), so `BEARER`/`bEaReR` authenticate (OIDC's `extract_bearer` was already correct).
 - [x] **MIN-6** A lagging SSE subscriber now gets a `gap` event (with the dropped count) instead of silently losing events, so it knows to reconnect with `Last-Event-ID`; fixed the stale "request-timeout recycles the stream" doc comment too.
-- [ ] **MIN-7** Conditional-header parsing inconsistent — invocation/data-plane compare a single exact
-  ETag (no list/`*`) while `:code` handles both (`invoke.rs:33`, `data_plane.rs:52`).
+- [x] **MIN-7** The data-plane If-Match (PUT + DELETE) now accepts `*` OR a COMMA-LIST of validators
+  (RFC 9110 §13.1.1) via a shared `if_match_satisfied` (committed), consistent with the management
+  `:code` path which already handled both (was single-exact-tag only).
 - [~] **MIN-8** `201` module-upload now carries `Location` (the verb's path); `problem()` adds an
   advisory `Retry-After` to every `429`/`408`. Test: `deploy_location_and_budget_retry_after_headers`.
   (The `405` `Allow` header is context-dependent — OPTIONS already reports methods; a residual on the
