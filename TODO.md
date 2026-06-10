@@ -302,9 +302,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 ## Minor findings (~25)
 
 - [x] **MIN-1** `FsStore::get_blob` now re-verifies the content address on read (the bytes MUST hash to the key) and refuses a mismatch (InvalidData) — disk corruption/tampering of the untrusted-code TCB (verb component or JS/Python runner) is caught, not executed. Read is off the hot path (compiled component is cached). Tests: `fsstore_get_blob_rejects_corrupt_content_address` + round-trip uses real addresses.
-- [ ] **MIN-2** Wall-clock (epoch) deadline per-store, not shared across the tree — depth-8 ≈ 8× wall
-  (`wasm_exec.rs:849`).
-- [x] **MIN-3** `HookDepthGuard` (RAII) restores `HOOK_DEPTH` on drop — incl. a panic during the hook tree — so a leaked counter can't permanently disable hooks on a reused blocking-pool thread.
+- [~] **MIN-2** Documented at the deadline-computation site: the wall (epoch) deadline is per-frame, so a depth-D tree can take ≤D× the per-frame wall — BOUNDED by MAX_DEPTH (8) × the M1 ceiling-clamped wall (≤30 s), with the outer request timeout (60 s) the real HTTP wall bound. A shared tree deadline (the epoch analog of C3's fuel pool, needing a host-side epoch counter in lockstep with increment_epoch) is the proper fix, tracked as a refinement.
 - [x] **MIN-4** `write_atomic` now `sync_all`s the temp file (data durable) BEFORE the rename and best-effort fsyncs the parent directory after, so a crash can't leave a renamed FsStore file pointing at unflushed (zero-length/partial) content.
 - [x] **MIN-5** The HS256 bearer scheme is now matched case-insensitively (`eq_ignore_ascii_case`,
   RFC 9110 §11.1), so `BEARER`/`bEaReR` authenticate (OIDC's `extract_bearer` was already correct).

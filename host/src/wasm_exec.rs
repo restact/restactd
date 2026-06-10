@@ -1033,6 +1033,16 @@ fn invoke_core(
         return Err(InvokeError::BudgetExhausted);
     }
     let sub_fuel = remaining.min(dv.limits.fuel);
+    // MIN-2: the wall-clock (epoch) deadline is PER-FRAME — each composed child's
+    // store gets its own `wall_clock_ms` deadline, unlike fuel (C3: one shared budget
+    // across the tree). So a depth-D tree can take up to D× the per-frame wall in the
+    // worst case. This is BOUNDED: D ≤ `MAX_DEPTH` (8) and each frame's wall is
+    // ceiling-clamped at deploy (M1, default ≤30 s), and the outer HTTP request
+    // timeout (`RESTACT_REQUEST_TIMEOUT_MS`, default 60 s) is the real wall bound for
+    // a request. A SHARED tree deadline (an absolute epoch propagated from the root,
+    // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
+    // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
+    // tracked as a refinement.
     let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
