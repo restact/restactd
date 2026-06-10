@@ -236,8 +236,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 ### DoS / resource hardening
 - [ ] **MOD-D1** wasm deploys unmetered/unbounded: no per-tenant verb/object/disk cap; repeated
   `Component::from_binary` + O(n) manifest rewrite (`management.rs:223-280`).
-- [ ] **MOD-D2** Guest table growth unbounded (`table_growing` always `Ok(true)`,
-  `wasm_exec.rs:454-461`); on the on-demand fallback (`deploy.rs:41-48`) `table.grow` can exhaust host
+- [x] **MOD-D2** `table_growing` now caps a guest table at `MAX_TABLE_ELEMENTS` (100k) instead of always `Ok(true)` (tables live outside the linear-memory limiter); the pooling allocator pre-reserves the same `table_elements`, and the on-demand fallback is bounded by the ResourceLimiter. spike-smoke 290 green.grow` can exhaust host
   memory.
 - [ ] **MOD-D3** `object.shape`/`get_at` do O(N) store I/O per host call that fuel doesn't account for
   (`wasm_exec/data.rs:470-498`); worsened by uncapped `wall_ms`.

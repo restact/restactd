@@ -485,6 +485,11 @@ impl WasiView for HostState {
     }
 }
 
+/// Max elements a single guest table may grow to (MOD-D2). Tables live in host
+/// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
+/// for legitimate verbs (function/element tables rarely exceed thousands).
+pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
+
 impl wasmtime::ResourceLimiter for HostState {
     fn memory_growing(
         &mut self,
@@ -502,10 +507,19 @@ impl wasmtime::ResourceLimiter for HostState {
     fn table_growing(
         &mut self,
         _current: usize,
-        _desired: usize,
+        desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(true)
+        // MOD-D2: bound table growth too. A table's elements live in host memory
+        // OUTSIDE the linear-memory limiter, so an unconditional `Ok(true)` let a
+        // guest grow a funcref/externref table toward exhaustion (and the on-demand
+        // allocator fallback has no pool cap). Refuse past `MAX_TABLE_ELEMENTS`.
+        if desired > MAX_TABLE_ELEMENTS {
+            self.oom = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
     }
 }
 

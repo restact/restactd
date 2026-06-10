@@ -36,6 +36,9 @@ impl WasmtimeExecutor {
         pool.total_core_instances(1000);
         pool.total_memories(256);
         pool.total_tables(256);
+        // MOD-D2: bound elements PER table (the ResourceLimiter caps dynamic growth
+        // at the same value; this pre-reserves the pool slot to match).
+        pool.table_elements(MAX_TABLE_ELEMENTS);
         pool.max_memory_size(128 * 1024 * 1024); // 128 MiB reservation per memory slot
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         let engine = match Engine::new(&config) {
