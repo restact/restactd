@@ -101,6 +101,11 @@ pub(crate) struct AppState {
     /// request, so a burst of slow invocations can't pin the blocking pool. Set by
     /// `RESTACT_MAX_WASM_INFLIGHT`.
     pub(crate) wasm_limiter: Arc<tokio::sync::Semaphore>,
+    /// Cap on concurrent SSE subscriptions (M5). A subscription holds a permit for
+    /// the stream's lifetime; past the cap a new subscribe is refused (`503`) rather
+    /// than letting unbounded long-lived streams accumulate. Set by
+    /// `RESTACT_MAX_SSE_STREAMS`.
+    pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`), creates the object
     /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;

@@ -105,6 +105,7 @@ fn mk_state_bound(
         // suite; this in-process helper just needs a bus to satisfy the struct.
         event_bus: Arc::new(crate::events::EventBus::new()),
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding,
         accessor_dispatch: true,
         lifecycle_hooks: true,
@@ -271,6 +272,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         op_counter: AtomicU64::new(0),
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: false,
@@ -831,6 +833,32 @@ async fn discovery_redacts_property_defaults_and_acls() {
     assert_eq!(s, StatusCode::OK, "{meta}");
     assert!(meta.contains("SECRET-XYZ"), "meta keeps the default: {meta}");
     assert!(meta.contains("sub:alice"), "meta keeps the acl: {meta}");
+}
+
+/// M5 — the events kill-switch is complete: with `RESTACT_DISABLE_EVENTS` set, a
+/// `GET` with `Accept: text/event-stream` is NOT served as an SSE stream — it falls
+/// through to the normal data-plane representation (the SSE branch is gated on the
+/// SAME flag that suppresses the discovery token + auto-publish).
+#[tokio::test]
+async fn sse_endpoint_inert_when_events_disabled() {
+    // RESTACT_DISABLE_EVENTS is process-global; set → assert → unset in one test
+    // (edition 2021, `set_var` is safe — cf. cors_tests).
+    std::env::set_var("RESTACT_DISABLE_EVENTS", "1");
+    let st = fresh_state();
+    let put = send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/room/1")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    std::env::remove_var("RESTACT_DISABLE_EVENTS");
+    assert_eq!(put, StatusCode::NO_CONTENT);
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(!ct.contains("event-stream"), "events disabled → not an SSE stream (ct={ct})");
+    assert!(String::from_utf8_lossy(&b).contains("\"k\":\"v\""), "served the data-plane JSON");
 }
 
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
@@ -2837,6 +2865,7 @@ fn oidc_state() -> Arc<AppState> {
         op_counter: AtomicU64::new(0),
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: true,

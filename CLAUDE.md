@@ -143,6 +143,12 @@ invocation can't bypass the deadline by spoofing the header, M2),
 `RESTACT_MAX_WASM_INFLIGHT` (M2: global cap on concurrently-EXECUTING wasm invocations, held until the
 wasm actually finishes — independent of the HTTP request, so a burst of slow invocations can't pin the
 blocking pool even if their HTTP futures time out; default 256, 0 → unbounded),
+`RESTACT_DISABLE_EVENTS` (set `1`/`true` to turn eventing OFF — the COMPLETE kill-switch (M5): the
+discovery `event-subscriptions` token is omitted, host auto-publish + the guest `event.publish`
+capability go inert, and the SSE endpoint falls through to the data-plane representation),
+`RESTACT_MAX_SSE_STREAMS` (M5: cap on concurrent SSE subscriptions, default 256; 0 → unbounded) /
+`RESTACT_SSE_MAX_SECS` (M5: max lifetime of one SSE stream before it ends and the client reconnects
+with `Last-Event-ID`, default 3600),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
 `RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
 subject, status; never object values; off by default, ADR-0028),

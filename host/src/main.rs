@@ -243,6 +243,13 @@ async fn main() -> anyhow::Result<()> {
                 n => n,
             },
         )),
+        // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(
+            match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
+                0 => tokio::sync::Semaphore::MAX_PERMITS,
+                n => n,
+            },
+        )),
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
@@ -421,6 +428,13 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Is eventing enabled? The SAME flag (`RESTACT_DISABLE_EVENTS`) that suppresses the
+/// discovery `event-subscriptions` token and host auto-publish; when disabled the
+/// SSE endpoint is inert too (M5 — a complete kill-switch).
+fn events_enabled() -> bool {
+    !std::env::var("RESTACT_DISABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false)
 }
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
@@ -909,11 +923,39 @@ fn sse_subscribe(
             topic,
         );
     }
+    // M5: bound concurrent subscriptions. The permit is held for the stream's
+    // lifetime (captured in the stream below) and released when it ends; past the
+    // cap a new subscribe is refused rather than accumulating long-lived streams.
+    let permit = match state.sse_limiter.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent event subscriptions".into(),
+                topic,
+            )
+        }
+    };
+    // M5: bound the stream's lifetime — `take_until` ends it after the max duration
+    // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
+    // request timeout). A client reconnects with `Last-Event-ID` to resume.
+    let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx) = state.event_bus.subscribe(topic, after);
     let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
     let live = tokio_stream::wrappers::BroadcastStream::new(rx)
         .filter_map(|r| r.ok().map(event_to_sse));
-    Sse::new(replay_stream.chain(live)).keep_alive(KeepAlive::default()).into_response()
+    // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not
+    // shadow the in-scope `tokio_stream::StreamExt` used for `chain`/`filter_map`/`map`).
+    let bounded =
+        futures_util::StreamExt::take_until(replay_stream.chain(live), Box::pin(tokio::time::sleep(max)));
+    let stream = bounded.map(move |ev| {
+        // Hold the subscription permit for the stream's lifetime; dropped with the
+        // stream, releasing the slot.
+        let _keep = &permit;
+        ev
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
@@ -949,7 +991,11 @@ async fn handle_v1(
             // `Accept: text/event-stream` tails that topic's events over SSE
             // instead of returning the JSON representation — content negotiation
             // on the data-plane path. Read-ACL gated like the data-plane GET.
-            if method == Method::GET && wants_event_stream(&headers) {
+            // M5: only enter the SSE branch when eventing is enabled — the SAME flag
+            // that gates the discovery `event-subscriptions` token and host
+            // auto-publish. When disabled, a `text/event-stream` GET falls through to
+            // the normal data-plane representation (the kill-switch is complete).
+            if method == Method::GET && wants_event_stream(&headers) && events_enabled() {
                 let last_id = last_event_id(&headers, &params);
                 let resp = sse_subscribe(&state, &path, &principal, last_id);
                 access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());

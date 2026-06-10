@@ -167,10 +167,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 
 ## Remaining Major findings (not in the suggested order)
 
-- [ ] **M5** SSE subscriptions unbounded + incomplete kill-switch *(moo-demo)*: cap concurrent
-  subscriptions + max stream duration; gate the SSE branch **and** guest `event.publish` on the same
-  flag that suppresses the discovery token; fix the false "recycles SSE streams" doc comment
-  (`host/src/main.rs:843-865,896-901,308-330`, `wasm_exec.rs:685`).
+- [x] **M5** *(moo-demo)*: SSE subscriptions now capped (`sse_limiter`, `RESTACT_MAX_SSE_STREAMS`, 503
+  past the cap) with a max stream lifetime (`take_until` + `RESTACT_SSE_MAX_SECS`); the kill-switch is
+  complete — the SSE branch (`events_enabled()`) **and** the guest `event.publish` (`ctx.events_enabled`
+  no-op) are gated on the same flag that omits the discovery token + auto-publish. Test:
+  `sse_endpoint_inert_when_events_disabled`; CLAUDE.md documents the 3 env vars.
 - [ ] **M8** `PUT …:verb/code` cannot create a verb (404): implement create-on-PUT, or document
   `/v1/modules` normatively (`host/src/management.rs:340-349,498-504`, `wasm_exec/manage.rs:45-67`).
 - [ ] **M9** Data-plane method semantics: reconcile the method set + success codes in draft & suite;

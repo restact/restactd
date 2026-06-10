@@ -755,6 +755,14 @@ impl rest_act::plugin::event::Host for HostState {
         if !is_addressable_object_path(&topic) {
             return Err(ie("invalid-input", format!("'{topic}' is not an addressable topic path")));
         }
+        // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
+        // not advertised in discovery — so the guest publish capability must also be
+        // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
+        // a success (rather than a trap) avoids breaking a verb that opportunistically
+        // publishes; the event is simply dropped.
+        if !self.ctx.events_enabled {
+            return Ok(());
+        }
         self.ctx.event_bus.publish(&topic, &name, &data);
         Ok(())
     }
