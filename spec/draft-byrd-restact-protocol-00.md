@@ -307,7 +307,13 @@ Invoking a verb uses the bare `:verb` form. The method MUST follow the function/
 
 * A verb declared as a **function** (no observable side effects) is invoked with `GET` and its
   response MAY be cacheable per {{RFC9111}}. A server MUST NOT permit a `GET` invocation to mutate
-  observable state.
+  observable state. A server enforces this at runtime over the whole call tree: a function — whether
+  the request root or composed beneath one (a function may compose only functions, see
+  {{composition}} rule 5) — that attempts an observable side effect (writing object data via the
+  `object` capability's `set`/`set-at`, publishing an event, or invoking an action) MUST be refused
+  with status `403` and `restact_code` `forbidden-side-effect`, and the mutation MUST NOT occur.
+  Because a `GET` always resolves to a function and a function's tree is function-only, a `GET` is
+  therefore side-effect-free end to end.
 * A verb declared as an **action** (possible side effects) is invoked with `POST`. The request
   body is the verb's input. Actions are not cacheable.
 
@@ -591,8 +597,13 @@ server that permits composition MUST enforce all of the following:
    cycles. Exceeding depth or detecting a cycle results in `508`.
 5. **Side effects.** Every invoked verb MUST appear in the caller's declared call graph (rule 1); a
    call to an action MUST additionally be declared as an action call (distinguishable from a
-   function call). A function MUST NOT invoke an action. Subject to these rules, an action MAY
-   compose actions — for example, a `set` accessor composing child `set` accessors.
+   function call). A function MUST NOT invoke an action. A server MUST enforce this: at runtime it
+   refuses any attempt by a function to compose an action with status `403` and `restact_code`
+   `forbidden-side-effect`; and it SHOULD reject at deploy, with status `400` and `restact_code`
+   `invalid-call-graph`, a function whose declared call graph names a verb currently deployed as an
+   action — so the call graph a function advertises in discovery stays function-only. Subject to
+   these rules, an action MAY compose actions — for example, a `set` accessor composing child `set`
+   accessors.
 
 Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
 request, and the same rules apply at each server boundary.

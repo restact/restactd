@@ -34,6 +34,35 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
     Ok(())
 }
 
+/// Function purity (C2 / draft §HTTP Method Semantics: "a function MUST NOT invoke
+/// an action"): a `function` may declare calls only to other functions. Reject a
+/// `function` whose declared call graph names a CURRENTLY-DEPLOYED action — so the
+/// discovery call graph a function advertises stays function-only (the x-restact
+/// schema enforces this), and the contradiction is caught fast at deploy rather
+/// than only at the runtime compose refusal in `invoke_core`. A callee declared
+/// before it exists, or one later redeployed as an action, is still caught at
+/// runtime; the full per-edge-kind call-graph model is M11.
+fn validate_function_call_edges(
+    registry: &Registry,
+    kind: VerbKind,
+    allowed_calls: &HashSet<String>,
+) -> std::result::Result<(), DeployError> {
+    if kind != VerbKind::Function {
+        return Ok(());
+    }
+    for callee in allowed_calls {
+        let (op, v) = split_route(callee);
+        if let Some(dv) = registry.resolve(op, v) {
+            if dv.kind == VerbKind::Action {
+                return Err(DeployError::InvalidCallGraph(format!(
+                    "a function may not declare a call to the action '{callee}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -56,6 +85,7 @@ impl WasmtimeExecutor {
             produces,
         } = opts;
         validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -169,6 +199,9 @@ impl WasmtimeExecutor {
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
+            // Validation never runs the script and grants no capabilities, so the
+            // side-effect gates are unreachable; the most restrictive kind anyway.
+            kind: VerbKind::Function,
             principal: Principal::anonymous(),
             effective: CapSet { compose: false, data: false, event: false },
             fan_out: 0,
@@ -195,6 +228,7 @@ impl WasmtimeExecutor {
             produces,
         } = opts;
         validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)

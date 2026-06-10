@@ -323,6 +323,12 @@ struct HostState {
     allowed_calls: HashSet<String>,
     /// This verb's own id.
     verb: String,
+    /// This frame's verb kind (function/action). A `function` frame may not
+    /// mutate observable state — no `object.set`/`set-at`, no `event.publish`, and
+    /// no invoking an `action` through composition — so a `GET` root (always a
+    /// function) yields a side-effect-free, cacheable tree (C2, draft §HTTP Method
+    /// Semantics).
+    kind: VerbKind,
     /// The request's caller principal (runs-as-caller; threaded down the tree).
     principal: Principal,
     /// This invocation's effective (attenuated) capability set (E-3).
@@ -526,9 +532,17 @@ impl rest_act::plugin::compose::Host for HostState {
         self.fan_out += 1;
 
         // Runs-as-caller: the composed verb is checked against the SAME caller,
-        // and its authority is attenuated by THIS verb's effective set.
-        match invoke_core(&self.ctx, &verb, input, &self.pool, &self.call_stack, &self.principal, self.effective)
-        {
+        // and its authority is attenuated by THIS verb's effective set. The caller's
+        // kind is threaded so a `function` can never compose an `action` (C2).
+        match invoke_core(
+            &self.ctx,
+            &verb,
+            input,
+            &self.pool,
+            &self.call_stack,
+            &self.principal,
+            CallerCtx { caps: self.effective, kind: Some(self.kind) },
+        ) {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -567,6 +581,14 @@ impl rest_act::plugin::object::Host for HostState {
             return Err(ie(
                 "forbidden",
                 format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // Function purity (C2): a `function` verb may not mutate observable state,
+        // so a `GET` invocation stays safe/cacheable. Refused before any buffering.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
             ));
         }
         // Decide first (immutable view of the buffer + the shared enforcement core),
@@ -627,6 +649,15 @@ impl rest_act::plugin::object::Host for HostState {
             return Err(ie(
                 "forbidden",
                 format!("verb '{}' is not granted the object-data capability", self.verb),
+            ));
+        }
+        // Function purity (C2): a `function` may not write any object's data. (The
+        // bound branch below also routes through `set`, which refuses; checked here
+        // too so the FOREIGN write path is covered.)
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
             ));
         }
         // A `set-at` targeting the verb's OWN bound object routes to the buffered
@@ -702,6 +733,14 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("verb '{}' is not granted the event-publish capability", self.verb),
             ));
         }
+        // Function purity (C2): publishing an event is an observable side effect, so
+        // a `function` (a `GET`) may not publish.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not publish events", self.verb),
+            ));
+        }
         if !is_addressable_object_path(&topic) {
             return Err(ie("invalid-input", format!("'{topic}' is not an addressable topic path")));
         }
@@ -733,6 +772,7 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::PropertyFinal(m) => ie("property-final", m),
         InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
         InvokeError::TooLarge(m) => ie("object-too-large", m),
+        InvokeError::FunctionSideEffect(m) => ie("forbidden-side-effect", m),
         // A worker only runs a single request tree in its own process; a remote
         // error never appears on an in-process sub-invocation, but the match
         // must be exhaustive.
@@ -799,6 +839,16 @@ fn instantiate_and_call(
     (r, store)
 }
 
+/// What a calling frame contributes to a sub-invocation: its effective (attenuated)
+/// capability set — which flows DOWN the tree as an intersection so a descendant
+/// never exceeds an ancestor — and its kind. A `function` caller may not reach an
+/// `action` (C2); the request root has no caller, so `kind` is `None` there.
+#[derive(Clone, Copy)]
+struct CallerCtx {
+    caps: CapSet,
+    kind: Option<VerbKind>,
+}
+
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
 /// Used for both the request root and every composed sub-invocation.
 fn invoke_core(
@@ -808,7 +858,7 @@ fn invoke_core(
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
-    caller_caps: CapSet,
+    caller: CallerCtx,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
     // §Resolution). The concrete `route` is the call-stack identity, so two
@@ -819,10 +869,21 @@ fn invoke_core(
     let (dv, def_path) =
         ctx.registry.resolve_def(object_path, verb).ok_or(InvokeError::NotFound)?;
 
+    // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
+    // invoke an action"): a `function` caller may compose only other functions, so
+    // a `GET` root can never reach a side-effecting action through the tree. The
+    // root itself has no caller kind (`None`) — its method↔kind match is enforced
+    // at the HTTP edge (`invoke`/`invoke_metered`).
+    if caller.kind == Some(VerbKind::Function) && dv.kind == VerbKind::Action {
+        return Err(InvokeError::FunctionSideEffect(format!(
+            "a function may not invoke the action '{route}'"
+        )));
+    }
+
     // Effective authority = caller's effective set ∩ this verb's GRANTED
     // capabilities (E-3). Flows down the tree; a descendant never exceeds an
     // ancestor.
-    let effective = caller_caps.intersect(CapSet {
+    let effective = caller.caps.intersect(CapSet {
         compose: dv.granted_compose,
         data: dv.granted_data,
         event: dv.granted_event,
@@ -943,6 +1004,7 @@ fn invoke_core(
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
+                kind: dv.kind,
                 principal: principal.clone(),
                 effective,
                 fan_out: 0,
@@ -1071,7 +1133,18 @@ fn run_tree(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
-    let result = invoke_core(ctx, route, input, &pool, &call_stack, principal, CapSet::all());
+    // The request root has no calling frame — `None` caller kind, full capability
+    // ceiling. Its own method↔kind match is enforced at the HTTP edge
+    // (`invoke`/`invoke_metered`).
+    let result = invoke_core(
+        ctx,
+        route,
+        input,
+        &pool,
+        &call_stack,
+        principal,
+        CallerCtx { caps: CapSet::all(), kind: None },
+    );
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
 }

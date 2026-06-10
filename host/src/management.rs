@@ -322,6 +322,9 @@ pub(crate) async fn upload_module(
         Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m))) => {
             problem(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb)
         }
+        Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
+            problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb)
+        }
     }
 }
 
@@ -494,6 +497,9 @@ pub(crate) fn property_op(
                 }
                 Some(Err(DeployError::InvalidAccessor(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                }
+                Some(Err(DeployError::InvalidCallGraph(m))) => {
+                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
                 }
                 None => problem(
                     StatusCode::NOT_FOUND,

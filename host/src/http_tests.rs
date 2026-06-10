@@ -1089,6 +1089,56 @@ async fn object_capability_via_component() {
     assert!(b.contains("forbidden"), "{b}");
 }
 
+/// C2 — function purity. A `function` (GET) verb must not mutate observable state
+/// and must not invoke an action. Object writes are refused at runtime with
+/// `403 forbidden-side-effect`; declaring a call to a deployed action is refused at
+/// deploy with `400 invalid-call-graph` (so a function's advertised call graph
+/// stays function-only); and a callee redeployed as an action later is caught at
+/// runtime. Reads and function→function composition still work, keeping `GET`
+/// safe/cacheable.
+#[tokio::test]
+async fn function_purity_blocks_writes_and_action_composition() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+
+    // --- MUST #1: a function may not mutate observable state ---
+    deploy_demo(&st, "verb=fp/{id}:probe&kind=function", &obj).await;
+    // get (read) — allowed; absent property → <none>, 200.
+    let (s, b) = get(&st, "/v1/fp/1:probe?input=get%20greeting").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("<none>"), "{b}");
+    // set (write) — refused: a GET MUST NOT mutate observable state.
+    let (s, b) = get(&st, "/v1/fp/1:probe?input=set%20greeting%20hello").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden-side-effect"), "{b}");
+    // The write never landed — an action probe reads it back as absent.
+    deploy_demo(&st, "verb=fp/{id}:act&kind=action", &obj).await;
+    let (_, b) = post(&st, "/v1/fp/1:act", b"get greeting").await;
+    assert!(b.contains("<none>"), "the denied write must not have persisted: {b}");
+
+    // --- MUST #2 at deploy: a function may not declare a call to an action ---
+    deploy_demo(&st, "verb=fa:callee&kind=action", &obj).await;
+    let (s, b) = upload(&st, "verb=fa:caller&kind=function&calls=fa:callee", Some("application/wasm"), &obj).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-call-graph"), "{b}");
+
+    // --- MUST #2: a function MAY compose another function ---
+    deploy_demo(&st, "verb=ff:callee&kind=function", &obj).await;
+    deploy_demo(&st, "verb=ff:caller&kind=function&calls=ff:callee", &obj).await;
+    let (s, b) = get(&st, "/v1/ff:caller?input=call%20ff:callee%20get%20x").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("<none>"), "function→function compose returns the callee's read: {b}");
+
+    // --- MUST #2 at runtime (defense): a callee redeployed as an action after the
+    // edge was declared is still refused when the function tries to compose it. ---
+    deploy_demo(&st, "verb=rc:callee&kind=function", &obj).await;
+    deploy_demo(&st, "verb=rc:caller&kind=function&calls=rc:callee", &obj).await;
+    deploy_demo(&st, "verb=rc:callee&kind=action", &obj).await; // now the edge is function→action
+    let (s, b) = get(&st, "/v1/rc:caller?input=call%20rc:callee%20get%20x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden-side-effect"), "{b}");
+}
+
 #[tokio::test]
 async fn object_property_acl_and_final() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");

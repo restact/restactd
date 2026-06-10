@@ -156,6 +156,10 @@ pub enum DeployError {
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
+    /// A `function` declared a call edge to a (currently-deployed) action, which
+    /// the function-purity rule forbids — "a function MUST NOT invoke an action"
+    /// (C2, draft §HTTP Method Semantics) → 400.
+    InvalidCallGraph(String),
 }
 
 impl std::fmt::Display for DeployError {
@@ -168,6 +172,7 @@ impl std::fmt::Display for DeployError {
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
+            DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
         }
     }
 }
@@ -288,6 +293,12 @@ pub enum InvokeError {
     Quota,
     /// An object-data write exceeds a per-object size/key cap → 413 (ADR-0023).
     TooLarge(String),
+    /// A `function` verb attempted a side effect — an object write
+    /// (`object.set`/`set-at`), an event publish, or invoking an action through
+    /// composition. Forbidden so `GET` stays safe and cacheable (draft §HTTP
+    /// Method Semantics: "a function MUST NOT mutate observable state / invoke an
+    /// action") → 403 `forbidden-side-effect` (C2).
+    FunctionSideEffect(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
     /// status + restact_code + detail the worker already computed).
     Remote { status: u16, code: String, detail: String },
@@ -311,6 +322,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
             InvokeError::Quota => write!(f, "per-tenant quota exhausted"),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
+            InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
         }

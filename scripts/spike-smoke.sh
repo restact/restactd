@@ -479,6 +479,21 @@ check_body "C1 bound get gated by \$policy -> <none>"   "<none>" -X POST --data-
 check_body "C1 foreign get-at gated by \$policy"        "<none>" -X POST --data-binary 'getat op/1 greeting' "$B/v1/op/2:probe"
 check_code "C1 reopen op/1 \$policy read=public -> 204" 204 -gX PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/op/1"
 check_body "C1 bound get readable again"                "hello" -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
+# Review C2: function purity — a function (GET) verb may neither mutate observable
+# state nor invoke an action, so a GET stays safe/cacheable. Reads still work.
+check_code "C2 deploy fpr/{id}:probe (function)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fpr/{id}:probe&kind=function"
+check_body "C2 function read ok -> <none>"         "<none>" -X GET "$B/v1/fpr/1:probe?input=get%20greeting"
+check_code "C2 function write -> 403"              403 -X GET "$B/v1/fpr/1:probe?input=set%20greeting%20x"
+check_body "C2 write is forbidden-side-effect"     "forbidden-side-effect" -X GET "$B/v1/fpr/1:probe?input=set%20greeting%20x"
+# A function may not declare a call to an action — refused at deploy (400), so the
+# function's advertised call graph stays function-only (the x-restact schema rule).
+check_code "C2 deploy fca:act (action callee)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:act&kind=action"
+check_code "C2 function->action deploy -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act"
+check_body "C2 deploy code invalid-call-graph"     "invalid-call-graph" -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act"
+# A function MAY declare + compose another function.
+check_code "C2 deploy ffn:callee (function)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:callee&kind=function"
+check_code "C2 deploy ffn:caller (fn, calls fn)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:caller&kind=function&calls=ffn:callee"
+check_body "C2 function->function compose ok"      "<none>" -X GET "$B/v1/ffn:caller?input=call%20ffn:callee%20get%20x"
 # Review H-sec1: a shared-scoped property may not be written via the data plane,
 # but a VERB may write it (object::set) and it is visible across instances.
 check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action"

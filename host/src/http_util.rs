@@ -59,6 +59,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
         Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
+        FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         // A worker process already mapped the failure; honor it verbatim.
         Remote { status, code, detail } => {
             (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
@@ -75,7 +76,9 @@ fn restact_status(code: &str) -> StatusCode {
         "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
         "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
         "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
-        "disallowed-import" | "not-declared" | "forbidden" => StatusCode::FORBIDDEN, // 403
+        "disallowed-import" | "not-declared" | "forbidden" | "forbidden-side-effect" => {
+            StatusCode::FORBIDDEN
+        } // 403
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
@@ -174,6 +177,8 @@ mod tests {
         assert_eq!(restact_status("cpu-budget"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("quota"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("forbidden"), StatusCode::FORBIDDEN);
+        // Function purity (C2): a function attempting a side effect → 403.
+        assert_eq!(restact_status("forbidden-side-effect"), StatusCode::FORBIDDEN);
         assert_eq!(restact_status("unauthorized"), StatusCode::UNAUTHORIZED);
         assert_eq!(restact_status("composition-cycle"), StatusCode::LOOP_DETECTED);
         assert_eq!(restact_status("property-final"), StatusCode::CONFLICT);
@@ -196,6 +201,9 @@ mod tests {
 
         let (s, c, _) = invoke_error_parts(InvokeError::MethodMismatch(VerbKind::Function));
         assert_eq!((s, c.as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"));
+
+        let (s, c, d) = invoke_error_parts(InvokeError::FunctionSideEffect("nope".into()));
+        assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::FORBIDDEN, "forbidden-side-effect", "nope"));
 
         // A guest error whose code is reserved adopts that code's status.
         let (s, c, d) =

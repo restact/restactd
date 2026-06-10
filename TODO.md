@@ -39,14 +39,21 @@ what the caller could not.
 Make "safe, cacheable GET" sound: thread invocation kind through composition and deny writes from
 functions.
 
-- [ ] **C2.1** Thread the **root invocation kind** down the composition tree; refuse function→action
-  edges in `compose::invoke` (`host/src/wasm_exec.rs:500-540`).
-- [ ] **C2.2** Deny `object.set`/`set-at` and `event.publish` (and the buffered persist) when the root
-  kind is `function` (`wasm_exec.rs:556-636`) — or refuse the write-bearing grant to a function at
-  deploy (`host/src/wasm_exec/deploy.rs:15-31`).
-- [ ] **C2.3** Specify the chosen mechanism + error code (deploy-refusal vs runtime trap, which
-  `restact_code`) in the draft (`spec/draft-byrd-restact-protocol-00.md:309`, `:592-596`).
-- [ ] **C2.4** Add conformance checks for **both** purity MUSTs (GET-no-mutate; function-MUST-NOT-invoke-action).
+- [x] **C2.1** Each frame carries its verb `kind` (`HostState.kind`); `compose::invoke` threads a
+  `CallerCtx` so `invoke_core` refuses a function→action edge with `403 forbidden-side-effect`
+  (`InvokeError::FunctionSideEffect`). A `GET` root is always a function, so its whole tree is
+  function-only.
+- [x] **C2.2** `object.set`/`set-at` and `event.publish` return `403 forbidden-side-effect` when
+  `self.kind == Function` (refused before any buffering, so no persist). Deploy additionally rejects a
+  function declaring a call to a currently-deployed action (`400 invalid-call-graph`,
+  `validate_function_call_edges` in `deploy.rs`) so discovery's call graph stays function-only.
+- [x] **C2.3** Draft §taxonomy + §Composition rule 5 now specify the mechanism + codes
+  (`forbidden-side-effect` 403 runtime, `invalid-call-graph` 400 deploy).
+- [x] **C2.4** Conformance `CORE/METH-05` (Must) — function-may-not-invoke-an-action, enforcement-agnostic
+  (accepts deploy-400 or runtime-403), passes on both backends. GET-no-mutate covered by the
+  `function_purity_blocks_writes_and_action_composition` integration test + spike-smoke C2 block
+  (the conformance suite lacks an object-writing function fixture; fuller object-capability conformance
+  is M18).
 
 ## Phase 3 — Resource metering (C3 + M1 + M2)
 

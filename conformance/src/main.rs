@@ -252,6 +252,31 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"echo hi"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "hi"))
     });
+    // Function purity (C2): a function MUST NOT invoke an action (also §Composition
+    // rule 5), so a `GET` stays side-effect-free. A conformant server prevents this
+    // either by REFUSING THE DEPLOY of a function that declares an action call (400
+    // `invalid-call-graph`) or by REFUSING THE INVOCATION at runtime (403
+    // `forbidden-side-effect`) — accept either enforcement point. `conf:other` is a
+    // deployed action; `conf:fnpure` is the demo fixture deployed as a function that
+    // declares (and, at runtime, attempts) a call to it.
+    r.run("CORE/METH-05", "§taxonomy", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let ct = &[("content-type", "application/wasm")];
+        let dep = c.send(
+            "POST",
+            "/v1/modules?verb=conf:fnpure&kind=function&calls=conf:other",
+            ct,
+            Some(&demo),
+        )?;
+        if dep.status == 400 {
+            // Rejected at deploy — the function can never reach the action.
+            return contains(&dep.body, "restact_code");
+        }
+        status(&dep, 201)?;
+        // Deployed: the runtime MUST refuse when the function composes the action.
+        let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
+        status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
+    });
     r.run("CORE/ERR-01", "§Errors", Must, |c| {
         let r = c.send("POST", "/v1/no:such", &[], Some(b"x"))?;
         let ct = r.ctype.clone().unwrap_or_default();
