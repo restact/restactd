@@ -309,10 +309,12 @@ A server MAY support enumerating the objects that have stored data. When it does
 `object-listing` token (distinct from the `data-plane` token for the object data plane itself) and
 answers `GET` at the API root (`/v1`) with a JSON object whose `objects` member lists each
 client-addressable object the caller may read, as `{ "path", "properties" }` entries (`properties`
-is the count of caller-readable members, always at least one). The listing MUST be filtered by the
-same per-property read authorization as `GET` on the object itself, so it never reveals an object —
-or a property count — the caller could not already read directly; in particular, an object none of
-whose members are readable by the caller MUST be omitted entirely. The reserved internal namespace
+is the count of caller-readable members). The listing MUST be filtered by the same per-property read
+authorization as `GET` on the object itself, so it never reveals an object — or a property count —
+the caller could not already read directly. An object the caller can read but that has zero
+caller-readable members MAY be listed with `properties: 0` ONLY when the caller could read the object
+directly anyway — for example an empty object the caller OWNS; an object the caller does NOT own and
+none of whose members are readable by the caller MUST be omitted entirely (no existence oracle). The reserved internal namespace
 (object keys beginning with `@`) MUST NOT appear.
 
 A server SHOULD paginate the listing ({{AIP158}}): it MAY accept a `pageSize` and a `pageToken` and

@@ -216,9 +216,9 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   oidc-test ("invalid tokens all fail closed").
 - [ ] **MOD-A2** Trusted forwarded-identity header consulted first with no source-IP/secret binding,
   silently wins over OIDC/HS256; warn when configured alongside OIDC (`main.rs:683-686`).
-- [ ] **MOD-A3** `final` (write-once) checked against stale per-invocation snapshot in the buffered
-  capability path; never re-checked under the lock in `persist_object_data` — two concurrent
-  `object.set`s both write a `final` prop (`props.rs:91-100`, `wasm_exec.rs:402-406`).
+- [x] **MOD-A3** `persist_object_data` now re-checks `final` UNDER THE LOCK on the fresh reload: a
+  racing `object.set` to a `final` property already set by the winner is dropped (the snapshot check
+  was stale), matching the data plane. (Instance-scope; the rarer shared-scope race is noted.)
 - [ ] **MOD-A4** Per-property policy actions (`read-code`/`write-code`/`manage`) not implemented — one
   coarse read/write pair gates all verb properties (`host/src/policy.rs`).
 
@@ -253,8 +253,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   object (`data_plane.rs:156-168`).
 - [ ] **MOD-E4** OPTIONS doesn't discover the `props` verb property (404) and reports no property names
   (`management.rs:622-638`).
-- [ ] **MOD-E5** Object listing emits `"properties": 0` for owner-visible empty objects; draft says
-  "always at least one" / fully-unreadable objects MUST be omitted (`object_list.rs:107-118`).
+- [x] **MOD-E5** Resolved in the draft: the §object-listing "always at least one" over-constraint is
+  removed — `properties: 0` is allowed ONLY when the caller could read the object directly anyway
+  (e.g. an empty object the caller OWNS); a non-owned, fully-unreadable object MUST still be omitted.
+  Matches the reference (`object_list.rs`).
 - [ ] **MOD-E6** auto-create binding doesn't apply to property writes — `PUT …:verb/code` onto a
   missing object refused 409 where spec says materialize (`management.rs:355-385`).
 

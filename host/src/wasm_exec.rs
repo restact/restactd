@@ -415,6 +415,25 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
                 let created = fresh.is_empty();
                 for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
+                        // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
+                        // buffered `object.set` checked `final` against the stale
+                        // per-invocation snapshot; a concurrent writer may have set
+                        // the property since. If a `final` property is already present
+                        // on the fresh reload, it was set by the winner of the race —
+                        // do NOT overwrite it (the data plane re-checks identically).
+                        let final_already_set = fresh.contains_key(name)
+                            && ctx
+                                .registry
+                                .resolve_property(&d.object_path, name)
+                                .map(|(p, _, _)| p.final_)
+                                .unwrap_or(false);
+                        if final_already_set {
+                            eprintln!(
+                                "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
+                                d.object_path
+                            );
+                            continue;
+                        }
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
