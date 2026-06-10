@@ -110,7 +110,7 @@ ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny ## Run 
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
-smoke: ## spike-smoke: ~77-assertion security spine (set RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 to require the tiers)
+smoke: ## spike-smoke: ~290-assertion security spine (set RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 to require the tiers)
 	./scripts/spike-smoke.sh
 
 .PHONY: conformance

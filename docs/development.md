@@ -76,7 +76,7 @@ running instance first.
 
 | Command | Covers |
 |---|---|
-| `./scripts/spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, data properties. Fast, local. |
+| `./scripts/spike-smoke.sh` | The security spine end-to-end (~290 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, data properties. Fast, local. |
 | `./scripts/conformance-test.sh` | The full [conformance suite](../conformance/), run against **both** the in-process and process-isolation backends. |
 | `./scripts/auth-test.sh` | HS256 bearer auth, MOO `public`/`owner` policy, runs-as-caller. |
 | `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
@@ -127,7 +127,7 @@ curl localhost:8080/healthz          # -> ok
   break it. New capabilities arrive as new, individually-gated worlds/interfaces.
 - **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
   `additionalProperties: false`; extend via new `$defs`, then run the validator.
-- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0024). When you make a
+- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0041). When you make a
   non-obvious design decision, add or extend an ADR. Deferred work goes in
   [`DEFERRED.md`](../DEFERRED.md).
 - **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to

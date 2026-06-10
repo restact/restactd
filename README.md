@@ -68,7 +68,7 @@ Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
 
 Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md), the normative
 wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
-decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0024).
+decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
 
 ## Repository layout
 

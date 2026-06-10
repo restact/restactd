@@ -66,7 +66,7 @@ cargo build -p restact-host                              # make build
 cargo run   -p restact-host                              # serves :8080 (site + API) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
-./scripts/spike-smoke.sh        # ~77 black-box assertions; builds+starts its own host
+./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
 ./scripts/conformance-test.sh   # full conformance suite, run twice (in-process + process-isolation)
 ./scripts/auth-test.sh ./scripts/persistence-test.sh ./scripts/quota-test.sh ./scripts/isolation-test.sh
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)

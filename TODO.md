@@ -301,14 +301,17 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   unreachable from `restact-sdk`; track in DEFERRED.md.
 - [ ] **MOD-T5** Stale ADR-0030→ADR-0039 references throughout event-related code/comments (events.rs,
   event.wit, main.rs, discovery.rs, conformance, wasm_exec.rs).
-- [ ] **MOD-T6** README/wit-README/CLAUDE/examples-README stale: README "ADRs 0001–0024" (41 exist),
+- [~] **MOD-T6** ADR counts fixed (README + development.md → 0001–0041). Residual: the README/wit-README/
+  examples-README feature lists still omit some features (Python tier/events/CORS/accessors/SDK).
+  ORIGINAL: README/wit-README/CLAUDE/examples-README stale: README "ADRs 0001–0024" (41 exist),
   omits Python tier/events/CORS/accessors/SDK; wit/README + CLAUDE call `plugin-object-compose` the
   bound superset (now `plugin-object-compose-event`); examples/README documents 5 of 13; conformance
   README stale.
 - [ ] **MOD-T7** CORS allow-headers omits `last-event-id` (breaks cross-origin SSE resume);
   comma-separated multi-origin branch untested (`main.rs:449-451`).
-- [ ] **MOD-T8** `spike-smoke.sh` aborts with "JA: unbound variable" on a fresh checkout without either
-  script runner (`set -u` + `JA` assigned only in runner-gated blocks) — ~150 assertions never run.
+- [x] **MOD-T8** `spike-smoke.sh` now sets `JA` unconditionally near the top (was assigned only inside
+  the JS/Python runner-gated blocks), so a fresh checkout without either runner no longer aborts under
+  `set -u`.
 - [ ] **MOD-T9** `conformance-test.sh` exports empty-string tokens when openssl absent and the runner
   doesn't filter them → AUTHZ checks FAIL instead of SKIP.
 - [ ] **MOD-T10** Conformance hook/event checks vanish with no SKIP record on a JS-less host (unlike
@@ -353,8 +356,8 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **MIN-16** Hardcoded macOS-arm64 rustup toolchain path copied into ten scripts.
 - [ ] **MIN-17** `auth-test.sh` covers only `role:`/`group:` matchers — `scope:`/`claim:`/`sub:`
   uncovered.
-- [ ] **MIN-18** DEFERRED.md stale (Phase 5 shipped, "~84 assertions" seed); "~77 assertions" for
-  spike-smoke stale ~3.5× (actual ~270) in CLAUDE.md/Makefile/development.md.
+- [x] **MIN-18** The stale "~77 assertions" spike-smoke count → "~290" in CLAUDE.md/Makefile/
+  development.md. (DEFERRED.md `~84` seed is a separate stale note.)
 - [ ] **MIN-19** Editorial/cross-ref drift in the spec: broken `{#consistency}` anchor (draft:543);
   "MOO lineage, {{terminology}}" mis-targeted; concepts.md parse rule permits an empty segment
   contradicting the ABNF; README ADR counts inconsistent; appendix claims §Limits RECOMMENDED defaults

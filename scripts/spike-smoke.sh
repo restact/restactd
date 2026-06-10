@@ -111,6 +111,11 @@ if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
 fi
 
 B=localhost:8080
+# MOD-T8: the JSON content-type header used across the data-plane/object sections.
+# Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the
+# JS/Python runner-gated blocks, so a fresh checkout without either runner aborted
+# with "JA: unbound variable" before the ~150 later assertions could run.
+JA='Content-Type: application/json'
 say "Core invocation"
 check_body "health"                 "ok"   "$B/healthz"
 # NOTE: the spike matches exact routes (no `{id}` patterns yet), so we use a
