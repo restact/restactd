@@ -124,6 +124,26 @@ code "PUT policy execute=group:platform -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":"group:platform"}' "$B/v1/rich:op/policy"
 code "group member invokes -> 200"  200 "${GPH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
 code "non-member (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+# MIN-17: the remaining canonical matchers — scope: (space-delimited `scope` claim),
+# claim:<k>=<v> (a scalar claim equals a value), and sub:<id> (a specific subject).
+SCOPED="$(mint_claims '"scope":"verbs:run verbs:read"')"
+TIER="$(mint_claims '"tier":"gold"')"
+SCH=(-H "Authorization: Bearer $SCOPED"); TIH=(-H "Authorization: Bearer $TIER")
+# scope: matcher — a token bearing the OAuth scope may invoke.
+code "PUT policy execute=scope:verbs:run -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":"scope:verbs:run"}' "$B/v1/rich:op/policy"
+code "scoped token invokes -> 200"  200 "${SCH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "no-scope (editor) -> 403"     403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+# claim:<k>=<v> matcher — a scalar claim equals a value.
+code "PUT policy execute=claim:tier=gold -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":"claim:tier=gold"}' "$B/v1/rich:op/policy"
+code "matching claim invokes -> 200" 200 "${TIH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "wrong claim (editor) -> 403"   403 "${EDH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+# sub:<id> matcher — a specific subject.
+code "PUT policy execute=sub:bob -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"execute":"sub:bob"}' "$B/v1/rich:op/policy"
+code "bob (sub matches) invokes -> 200" 200 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
+code "alice (wrong sub) -> 403"         403 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/rich:op"
 # Strict parse: an unknown matcher or empty list is a 400.
 code "PUT policy bad matcher -> 400" 400 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":["team:x"]}' "$B/v1/rich:op/policy"

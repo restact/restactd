@@ -329,8 +329,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   the whole discovery doc, line 575).
 - [x] **MIN-15** `quota-test.sh` now fails loudly (exit 2 + log dump) if the host never came up after the readiness loop, instead of running every assertion against a dead host (matching conformance-test.sh).
 - [x] **MIN-16** The hardcoded `stable-aarch64-apple-darwin` rustup path in all 10 scripts → a portable `stable-*/bin` glob (any host triple), so the toolchain-bin convenience works on Linux/other arches too.
-- [ ] **MIN-17** `auth-test.sh` covers only `role:`/`group:` matchers — `scope:`/`claim:`/`sub:`
-  uncovered.
+- [x] **MIN-17** auth-test.sh now exercises the `scope:`/`claim:<k>=<v>`/`sub:` matchers (match + non-match → 403) alongside the existing `role:`/`group:`, covering the full canonical vocabulary. auth-test 45/45.
 - [x] **MIN-18** The stale "~77 assertions" spike-smoke count → "~290" in CLAUDE.md/Makefile/
   development.md. (DEFERRED.md `~84` seed is a separate stale note.)
 - [~] **MIN-19** Fixed the headline cross-ref bug — the broken `({#consistency})` inline anchor →
