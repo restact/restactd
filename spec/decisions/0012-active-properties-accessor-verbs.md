@@ -1,7 +1,13 @@
 # ADR-0012 — Active properties via accessor verbs
 
-- Status: accepted
+- Status: accepted; **dispatch-default amended by [ADR-0031]**
 - Date: 2026-05-29
+
+> **Amended (MOD-R2).** This ADR set bare-path → accessor dispatch as **opt-in (default = serve stored
+> data)**. [ADR-0031] reversed that to **on by default** (`RESTACT_ACCESSOR_DISPATCH`, set `off` to
+> disable): the GET-safety concern that motivated opt-in is now met by the deploy-time accessor-kind
+> gate (a `:get`/`:list` accessor MUST be a function), so a deployed accessor is safe to dispatch to.
+> The rest of this ADR (the accessor mechanism, reserved names, role tagging) stands.
 
 ## Context
 

@@ -32,7 +32,7 @@ manifest. They are **not** part of `rest-act:plugin@0.1.0`.
 | Interface (planned) | Intended authority | Status |
 |---|---|---|
 | `rest-act:plugin/object` — *binary values* | `set-at` (arbitrary-path writes; cross-object write-policy intersection) and `shape`/`shape-at` (enumerate children/properties/verbs) **shipped** (provisional, above; ADR-0033). Remaining reserved: binary (non-UTF-8) property values — new `*-bytes` methods + a binary storage encoding (ADR-0023/ADR-0033). | reserved |
-| `rest-act:plugin/event` | Read the visitor/event payload for triggered invocations; publish events to a topic. | reserved |
+| `rest-act:plugin/event` | Publish events to a topic (`publish(topic, name, data)`), gated; SSE delivery + lifecycle hooks consume them. **Shipped** (provisional; ADR-0039, feature `event-subscriptions`). Reserved within the interface: a guest-readable subscription/schedule binding API. | provisional |
 | `rest-act:plugin/kv` | Scoped key-value storage. | reserved |
 | `rest-act:plugin/egress` | Allow-listed outbound HTTP. | reserved |
 

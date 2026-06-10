@@ -268,8 +268,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-S2** §object-data now states a foreign `set-at` commits at the call and is NOT rolled back on a later trap (only the bound object's buffered writes are atomic with the invocation); an action `If-Match` applies to the bound object only.
 - [ ] **MOD-S3** `restact_code` values unregistered; add an §IANA error-code registry
   (`object-binding` 409, `invalid-filter` 400, kind/method-mismatch 405, 400-vs-422 `invalid-input`).
-- [ ] **MOD-S4** Pagination naming inconsistent (`pageSize`/`pageToken` vs `page_size`/`page_token`,
-  `read_mask`); define token opacity/lifetime/mutation.
+- [x] **MOD-S4** §collections standardized to camelCase pagination (`pageSize`/`pageToken`/`nextPageToken`/`orderBy`/`readMask`/`updateMask`, matching §object-listing + the impl), with `pageToken` opacity/expiry (`400` on a stale token) specified.
 - [ ] **MOD-S5** Idempotency underspecified — retention, key scope, payload-mismatch rule; REC/IDEM-01
   contradicts the cited IETF idempotency-key draft.
 - [ ] **MOD-S6** Colon encoding / percent-decoding order / case sensitivity unspecified — `%3A` legal
@@ -281,10 +280,8 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-S11** §languages now states that for an interpreted (source-only) verb the capability manifest is the SERVER's record (not statically inspectable from the shared runner), and the server MUST enforce the grant at the host boundary.
 
 ### Registries / ADR hygiene
-- [ ] **MOD-R1** Registries lag/overclaim: `rest-act:plugin/event` listed "reserved" though shipped;
-  `text/x-rust` listed upload-compiled though server-side compilation is deferred.
-- [ ] **MOD-R2** ADR-0035 not marked superseded by ADR-0039 (see C4); ADR-0012's "dispatch default
-  off" reversed by ADR-0031's "on by default" with no amendment note.
+- [x] **MOD-R1** Registry fixes: `rest-act:plugin/event` is now `provisional` (shipped, ADR-0039), and `text/x-rust` is marked `reserved` with a note that server-side compilation is deferred (the SDK compiles client-side to `application/wasm`).
+- [x] **MOD-R2** ADR-0035 superseded note done in C4; ADR-0012 now carries an amendment note that ADR-0031 reversed its dispatch-default (opt-in → on-by-default, justified by the accessor-kind gate).
 
 ### Docs / tests drift
 - [ ] **MOD-T1** Events feature undocumented outside the ADR: `RESTACT_DISABLE_EVENTS`,

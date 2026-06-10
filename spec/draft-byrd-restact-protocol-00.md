@@ -942,11 +942,15 @@ integrity (cascades and so on) is application-defined, not part of this protocol
 
 # Collections: Listing, Pagination, Filtering, Field Masks {#collections}
 
-For a `GET` on a collection, servers SHOULD follow the Google API Design Guide query conventions:
-`page_size` and an opaque `page_token`, returning `next_page_token` {{AIP158}}; a `filter`
-expression {{AIP160}}; and an `order_by` parameter. For partial reads and writes, servers SHOULD
-support field masks {{AIP161}}: a `read_mask` query parameter selecting fields on `GET`, and an
-`update_mask` on `PATCH` (with `*` meaning full replacement).
+For a `GET` on a collection, servers SHOULD follow the Google API Design Guide query conventions.
+REST/ACT spells the pagination parameters in **camelCase** to match the object listing
+({{object-listing}}) and the discovery document: `pageSize` and an **opaque** `pageToken`, returning
+`nextPageToken` {{AIP158}}; a `filter` expression {{AIP160}}; and an `orderBy` parameter. A `pageToken`
+is opaque to the client (a server-defined cursor); a client MUST treat it as such and MUST NOT
+construct or mutate one, and a server MAY expire a token (a stale token yields `400 invalid-input`).
+For partial reads and writes, servers SHOULD support field masks {{AIP161}}: a `readMask` query
+parameter selecting fields on `GET`, and an `updateMask` on `PATCH` (with `*` meaning full
+replacement).
 
 # Asynchronous Operations {#operations}
 

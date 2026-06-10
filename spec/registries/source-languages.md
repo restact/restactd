@@ -27,7 +27,7 @@ field references this registry.
 | `application/wasm` | Executed directly; the canonical executable representation. | **REQUIRED** | provisional | draft §Verb code |
 | `text/javascript` | Stored as the source representation and **interpreted** at invoke time by the host's embedded QuickJS runner — a shared component targeting a frozen `rest-act:plugin@0.1.0` world; no per-upload compilation ([ADR-0024](../decisions/0024-js-scripting-embed-interpret.md)). | OPTIONAL | provisional | draft §Verb code |
 | `text/x-python` | Stored as the source representation and **interpreted** at invoke time by the host's embedded monty runner — a shared component targeting a frozen `rest-act:plugin@0.1.0` world; no per-upload compilation ([ADR-0025](../decisions/0025-python-scripting-tier-monty.md)). | OPTIONAL | provisional | draft §Verb code |
-| `text/x-rust` | Compiled to a `wasm32-wasip2` component at upload time (tier-1 guest SDK). | OPTIONAL | provisional | [`../../sdk/`](../../sdk/) |
+| `text/x-rust` | Tier-1 guest SDK language. **Server-side compilation is DEFERRED** — the reference does not accept `text/x-rust` *source* at upload; the SDK compiles a Rust verb to a `wasm32-wasip2` component **client-side**, uploaded as `application/wasm`. | OPTIONAL | reserved | [`../../sdk/`](../../sdk/) |
 
 ## Notes
 
