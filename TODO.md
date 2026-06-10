@@ -309,8 +309,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **MIN-2** Wall-clock (epoch) deadline per-store, not shared across the tree — depth-8 ≈ 8× wall
   (`wasm_exec.rs:849`).
 - [x] **MIN-3** `HookDepthGuard` (RAII) restores `HOOK_DEPTH` on drop — incl. a panic during the hook tree — so a leaked counter can't permanently disable hooks on a reused blocking-pool thread.
-- [ ] **MIN-4** FsStore writes rename-atomic but not fsync'd — corrupt reads diverge (GET silently
-  empty, PUT hard-traps) (`store.rs:583-587`).
+- [x] **MIN-4** `write_atomic` now `sync_all`s the temp file (data durable) BEFORE the rename and best-effort fsyncs the parent directory after, so a crash can't leave a renamed FsStore file pointing at unflushed (zero-length/partial) content.
 - [x] **MIN-5** The HS256 bearer scheme is now matched case-insensitively (`eq_ignore_ascii_case`,
   RFC 9110 §11.1), so `BEARER`/`bEaReR` authenticate (OIDC's `extract_bearer` was already correct).
 - [x] **MIN-6** A lagging SSE subscriber now gets a `gap` event (with the dropped count) instead of silently losing events, so it knows to reconnect with `Last-Event-ID`; fixed the stale "request-timeout recycles the stream" doc comment too.

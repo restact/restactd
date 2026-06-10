@@ -596,9 +596,26 @@ impl Store for FsStore {
 
 /// Write `bytes` to `path` atomically (temp file + rename).
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    // MIN-4: fsync the temp file's DATA before the rename, so a crash between the
+    // write and the rename can't leave the renamed file pointing at unflushed (zero-
+    // length / partial) content — which a later read would serve as corruption.
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    // fsync the parent directory so the rename (the directory entry) is itself
+    // durable. Best-effort: opening/syncing a directory isn't portable to every
+    // platform, so a failure here doesn't fail the write.
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
