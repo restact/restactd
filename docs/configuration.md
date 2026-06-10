@@ -104,6 +104,20 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
+| `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
+
+### Eventing, lifecycle & object features
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_DISABLE_EVENTS` | *(off)* | Set `1`/`true` to turn eventing OFF — the complete kill-switch ([ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)): the discovery `event-subscriptions` token is omitted, host auto-publish + the guest `event.publish` capability go inert, and the SSE endpoint falls through to the data-plane representation. |
+| `RESTACT_DURABLE_EVENTS` | *(off)* | Set `1`/`true` to persist a bounded global event log to the durable store (needs `RESTACT_DATA_DIR`), so the SSE replay ring survives a restart; absent → in-memory only. |
+| `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
+| `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
+| `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation; [ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)/[ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)). |
+| `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it), or `strict` (`409`). |
+| `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
+| `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log data-plane + `GET /v1` access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). |
 
 ### Bootstrap / examples
 

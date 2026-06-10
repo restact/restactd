@@ -146,6 +146,8 @@ blocking pool even if their HTTP futures time out; default 256, 0 → unbounded)
 `RESTACT_DISABLE_EVENTS` (set `1`/`true` to turn eventing OFF — the COMPLETE kill-switch (M5): the
 discovery `event-subscriptions` token is omitted, host auto-publish + the guest `event.publish`
 capability go inert, and the SSE endpoint falls through to the data-plane representation),
+`RESTACT_DURABLE_EVENTS` (set `1`/`true` to persist the bounded global event log to `RESTACT_DATA_DIR`
+so the SSE replay ring survives a restart; absent → in-memory only, ADR-0039),
 `RESTACT_MAX_SSE_STREAMS` (M5: cap on concurrent SSE subscriptions, default 256; 0 → unbounded) /
 `RESTACT_SSE_MAX_SECS` (M5: max lifetime of one SSE stream before it ends and the client reconnects
 with `Last-Event-ID`, default 3600),

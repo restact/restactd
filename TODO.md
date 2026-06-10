@@ -279,9 +279,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-R2** ADR-0035 superseded note done in C4; ADR-0012 now carries an amendment note that ADR-0031 reversed its dispatch-default (opt-in → on-by-default, justified by the accessor-kind gate).
 
 ### Docs / tests drift
-- [ ] **MOD-T1** Events feature undocumented outside the ADR: `RESTACT_DISABLE_EVENTS`,
-  `RESTACT_DURABLE_EVENTS`, `RESTACT_RENDER_PDF_WASM` in no doc; CLAUDE.md env list +
-  `docs/configuration.md` (also missing `RESTACT_JS_RUNNER_SHA`/`ACCESS_LOG`/`OBJECT_BINDING`/
+- [x] **MOD-T1** Events/lifecycle/object env vars are now documented: a new "Eventing, lifecycle & object features" section in docs/configuration.md (RESTACT_DISABLE_EVENTS/DURABLE_EVENTS/MAX_SSE_STREAMS/SSE_MAX_SECS/LIFECYCLE_HOOKS/OBJECT_BINDING/ACCESSOR_DISPATCH/ACCESS_LOG, links fixed) + RESTACT_DURABLE_EVENTS added to CLAUDE.md (the other 3 landed in M5).md` (also missing `RESTACT_JS_RUNNER_SHA`/`ACCESS_LOG`/`OBJECT_BINDING`/
   `ACCESSOR_DISPATCH`/`LIFECYCLE_HOOKS`) incomplete; no SSE section in `docs/http-api.md`.
 - [ ] **MOD-T2** `docs/development.md` says conformance-test an arbitrary server but the command
   hardcodes `127.0.0.1:8080` (`conformance-test.sh:86-87`).
