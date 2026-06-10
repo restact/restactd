@@ -51,6 +51,30 @@ impl<V> BoundedMap<V> {
         }
         self.map.insert(k, v);
     }
+    /// Like `insert`, but when over `cap` evicts the oldest entry for which
+    /// `can_evict` is true rather than the oldest outright (MOD-C5: never evict a
+    /// still-RUNNING async operation, whose result would then be lost when the
+    /// worker later finds its entry gone). If nothing is evictable the map briefly
+    /// exceeds `cap` — acceptable because the only non-evictable entries here are
+    /// in-flight operations, already bounded by the wasm in-flight limiter.
+    pub(crate) fn insert_evicting(&mut self, k: String, v: V, can_evict: impl Fn(&V) -> bool) {
+        if !self.map.contains_key(&k) {
+            self.order.push_back(k.clone());
+            while self.order.len() > self.cap {
+                let victim =
+                    self.order.iter().position(|kk| self.map.get(kk).map(&can_evict).unwrap_or(true));
+                match victim {
+                    Some(pos) => {
+                        if let Some(old) = self.order.remove(pos) {
+                            self.map.remove(&old);
+                        }
+                    }
+                    None => break, // all in-flight — keep over cap rather than drop a running op
+                }
+            }
+        }
+        self.map.insert(k, v);
+    }
     /// Remove a key (M4: release an idempotency `Pending` claim when the action
     /// failed, so a retry can execute).
     pub(crate) fn remove(&mut self, k: &str) {
@@ -179,6 +203,19 @@ mod tests {
         // get_mut mutates in place (the operations table path)
         *m.get_mut("b").unwrap() = 20;
         assert_eq!(m.get("b"), Some(&20));
+    }
+
+    #[test]
+    fn insert_evicting_never_drops_a_non_evictable_entry() {
+        // MOD-C5: at cap, evict the oldest EVICTABLE entry (here `true` = a settled
+        // op), never a still-running one — even when the running one is older.
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting("running".into(), false, |&done| done); // oldest, NOT evictable
+        m.insert_evicting("done1".into(), true, |&done| done);
+        m.insert_evicting("done2".into(), true, |&done| done); // over cap → evict done1, not running
+        assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
+        assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
+        assert_eq!(m.get("done2"), Some(&true));
     }
 
     #[test]

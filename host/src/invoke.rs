@@ -188,10 +188,14 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
     // when every anonymous caller shares the owner label).
     let id =
         format!("op-{}-{}", state.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
+    // MOD-C5: evict only a SETTLED (done) operation when at cap, never an in-flight
+    // one — otherwise a long-running op's result is silently lost when the worker
+    // later finds its entry gone. Concurrent in-flight ops are bounded by the wasm
+    // limiter (< the table cap), so a done op is always available to evict.
     state
         .operations
         .lock_safe()
-        .insert(id.clone(), Operation { owner, ..Operation::default() });
+        .insert_evicting(id.clone(), Operation { owner, ..Operation::default() }, |op| op.done);
 
     let st = state.clone();
     let route_s = route.to_string();

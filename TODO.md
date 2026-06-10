@@ -233,8 +233,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `consistency: conditional` is advertised (`data_plane.rs:214-233`, `main.rs:1068-1084`).
 - [ ] **MOD-C4** If-Match PUT is a non-atomic check-then-write — concurrent writers both passing
   `If-Match: E` both write (`data_plane.rs:176-200`).
-- [ ] **MOD-C5** Async-operation results silently lost when `BoundedMap` FIFO-evicts a still-running
-  entry → 404 forever (`app_state.rs:43-53`).
+- [x] **MOD-C5** The operations table now evicts only a SETTLED (done) operation at cap via `insert_evicting`, never an in-flight one (whose result would be lost when the worker found its entry gone). Running ops are bounded by the wasm limiter (< cap), so a done op is always evictable. Test: `insert_evicting_never_drops_a_non_evictable_entry`.
 
 ### DoS / resource hardening
 - [ ] **MOD-D1** wasm deploys unmetered/unbounded: no per-tenant verb/object/disk cap; repeated
