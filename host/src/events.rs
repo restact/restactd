@@ -232,6 +232,29 @@ mod tests {
     }
 
     #[test]
+    fn durable_log_persists_and_repopulates_on_reopen() {
+        // MOD-T3: with a store, the bounded global log is persisted; a fresh bus
+        // reloads it, resumes the seq cursor, and repopulates per-topic rings so a
+        // new subscriber replays the backlog (the SSE replay ring survives a restart).
+        let dir = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn Store> =
+            std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+        let last_seq = {
+            let bus = EventBus::with_store(store.clone());
+            bus.publish("room/1", "enter", "{}");
+            bus.publish("room/1", "leave", "{}").seq
+        };
+        // A fresh bus over the same store reloads the durable log.
+        let bus2 = EventBus::with_store(store.clone());
+        let (replay, _rx) = bus2.subscribe("room/1", 0);
+        assert_eq!(replay.len(), 2, "both events restored from the durable log");
+        assert_eq!(replay[0].name, "enter");
+        assert_eq!(replay[1].name, "leave");
+        // The seq cursor resumed past the persisted max, so a new publish stays monotonic.
+        assert!(bus2.publish("room/1", "again", "{}").seq > last_seq);
+    }
+
+    #[test]
     fn capture_records_without_fanout_and_drains() {
         // The process-isolation worker path: publishes are recorded for the parent
         // to republish, and do NOT populate the local ring.
