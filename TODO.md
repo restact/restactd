@@ -261,8 +261,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   missing object refused 409 where spec says materialize (`management.rs:355-385`).
 
 ### Spec underspecification / logic
-- [ ] **MOD-S1** No cache-correctness story for GET functions over mutable, ACL-filtered state — add
-  `Cache-Control: private`/`Vary`/validator guidance; stop conflating "function" with "pure/stateless".
+- [x] **MOD-S1** A function (GET) response now carries `Cache-Control: private, no-cache` +
+  `Vary: Authorization` (so a shared cache can't replay one caller's ACL-/identity-dependent output to
+  another), and §taxonomy specifies it (with the ETag-revalidation guidance). Test:
+  `function_response_is_privately_cacheable`.
 - [ ] **MOD-S2** `set-at` "commits at the call" contradicts atomic-invocation (draft §542 vs §780);
   define trap rollback + action `If-Match` against a multi-object verb.
 - [ ] **MOD-S3** `restact_code` values unregistered; add an §IANA error-code registry

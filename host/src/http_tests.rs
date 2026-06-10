@@ -1288,6 +1288,26 @@ async fn function_call_graph_edges_are_function_kind() {
     assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
 }
 
+/// MOD-S1 — a function (GET) response is marked privately cacheable (`Cache-Control:
+/// private` + `Vary: Authorization`), so a SHARED cache can't replay one caller's
+/// (possibly identity-/ACL-dependent) representation to another.
+#[tokio::test]
+async fn function_response_is_privately_cacheable() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=cnt:wc&kind=function", &demo).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/cnt:wc")
+        .body(Body::from(&b"count a b c"[..]))
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(cc.contains("private"), "function response is private: {cc}");
+    assert!(h.get(header::VARY).is_some(), "function response varies on Authorization");
+}
+
 /// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
 /// rejection (`429`) carries an advisory `Retry-After`.
 #[tokio::test]

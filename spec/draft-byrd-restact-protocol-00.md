@@ -337,7 +337,12 @@ SHOULD be rejected with a `400` problem rather than answered with an empty resul
 Invoking a verb uses the bare `:verb` form. The method MUST follow the function/action taxonomy:
 
 * A verb declared as a **function** (no observable side effects) is invoked with `GET` and its
-  response MAY be cacheable per {{RFC9111}}. A server MUST NOT permit a `GET` invocation to mutate
+  response MAY be cacheable per {{RFC9111}}. Because a function's output MAY depend on the caller's
+  identity ({{caller-identity}}) or on ACL-filtered object data, a server MUST NOT let a function
+  response be cached by a SHARED cache and replayed to a different caller: it marks such a response
+  `Cache-Control: private` (or `no-store`) and `Vary: Authorization`. A response a server can prove is
+  caller-independent MAY be marked publicly cacheable. A weak `ETag` over the output SHOULD be emitted
+  so a client revalidates with `If-None-Match`. A server MUST NOT permit a `GET` invocation to mutate
   observable state. A server enforces this at runtime over the whole call tree: a function — whether
   the request root or composed beneath one (a function may compose only functions, see
   {{composition}} rule 5) — that attempts an observable side effect (writing object data via the

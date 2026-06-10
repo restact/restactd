@@ -77,6 +77,18 @@ pub(crate) async fn invoke_op(
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert(ETAG, hv);
                 }
+                // MOD-S1: a function's output may depend on the caller's identity
+                // (the `identity` capability) or ACL-filtered object data, so a SHARED
+                // cache MUST NOT serve one caller's representation to another. Mark it
+                // `private` and `Vary` on Authorization; the ETag still enables a safe
+                // per-client revalidation. (A genuinely caller-independent verb is a
+                // future opt-in to public caching.)
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-cache"),
+                );
+                resp.headers_mut()
+                    .insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
                 return resp;
             }
             produced_response(state, route, bytes)
