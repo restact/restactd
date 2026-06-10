@@ -52,6 +52,9 @@ impl Executor for WasmtimeExecutor {
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         WasmtimeExecutor::resolve_kind(self, route)
     }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        WasmtimeExecutor::resolve_defining_route(self, route)
+    }
     fn resolve_produces(&self, route: &str) -> Option<String> {
         WasmtimeExecutor::resolve_produces(self, route)
     }

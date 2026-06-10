@@ -278,6 +278,9 @@ impl Executor for ProcessExecutor {
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         self.inner.resolve_kind(route)
     }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        self.inner.resolve_defining_route(route)
+    }
     fn resolve_produces(&self, route: &str) -> Option<String> {
         self.inner.resolve_produces(route)
     }

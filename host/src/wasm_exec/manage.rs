@@ -225,6 +225,20 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 
+    /// The route the verb is actually DEFINED on after ancestry resolution — it
+    /// differs from `route` when the verb is inherited from an ancestor (MIN-10).
+    /// Used to surface the defining object on a `GET :verb/code` of an inherited verb.
+    pub fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        let (object_path, verb) = split_route(route);
+        self.ctx.registry.resolve_def(object_path, verb).map(|(_, def_path)| {
+            if def_path.is_empty() {
+                format!(":{verb}")
+            } else {
+                format!("{def_path}:{verb}")
+            }
+        })
+    }
+
     /// The resolved verb's declared output media type (`produces`; ADR-0023).
     /// A cheap resolve (no descriptor clone), for the per-invocation response
     /// content type — most verbs have none (review H-perf1).

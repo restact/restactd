@@ -1298,6 +1298,29 @@ async fn function_call_graph_edges_are_function_kind() {
     assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
 }
 
+/// MIN-10 — `GET :verb/code` on a verb resolved from an ancestor (an INHERITED
+/// definition) names the defining object via `Content-Location`.
+#[tokio::test]
+async fn inherited_code_read_names_defining_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // Defined on the pattern doc/{id}; a concrete doc/7 inherits it.
+    deploy_demo(&st, "verb=doc/%7Bid%7D:probe&kind=action", &demo).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/doc/7:probe/code")
+        .header(header::ACCEPT, "application/wasm")
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/v1/doc/{id}:probe/code"),
+        "inherited code names its defining object"
+    );
+}
+
 /// MOD-C3 — a data-plane DELETE honors `If-Match`: a stale tag is `412`, the current
 /// tag deletes. (Previously If-Match was silently ignored on DELETE.)
 #[tokio::test]

@@ -472,7 +472,19 @@ pub(crate) fn property_op(
                     return etag_response(StatusCode::NOT_MODIFIED, &etag, &ctype, Vec::new());
                 }
             }
-            etag_response(StatusCode::OK, &etag, &ctype, bytes)
+            let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            // MIN-10: when the code is INHERITED (resolved from an ancestor, not
+            // defined on this exact route), identify the defining object with
+            // `Content-Location` (draft §verb-properties: GET of an inherited
+            // definition SHOULD name the defining object).
+            if let Some(def) = state.exec.resolve_defining_route(route) {
+                if def != route {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("/v1/{def}/code")) {
+                        resp.headers_mut().insert(axum::http::header::CONTENT_LOCATION, hv);
+                    }
+                }
+            }
+            resp
         }
         ("code", &Method::PUT) => {
             if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
