@@ -174,6 +174,17 @@ pub(crate) async fn upload_module(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // M3: on a server with auth configured, an anonymous caller may not deploy —
+    // otherwise it owns the verb as "anonymous" and any other anonymous caller could
+    // then seize it (the verb policy's `owner` matcher admits all anonymous).
+    if principal.is_anonymous() && state.auth_configured() {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required to deploy on this server".into(),
+            &p.verb,
+        );
+    }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,

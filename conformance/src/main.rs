@@ -926,8 +926,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         status(&r, 200).and_then(|_| contains(&r.body, "ok"))
     });
     r.run("AUTHZ/ANON-401", "§Authorization", Must, |c| {
-        // Anonymous lacks credentials for a protected verb → 401.
-        status(&c.send("POST", "/v1/conf:secret", &[], Some(b"echo ok"))?, 401)
+        // Anonymous lacks credentials for a protected verb → 401. Use an explicitly
+        // anonymous client (the default client authenticates so it can deploy under
+        // M3's anonymous-mutation gate, so it would otherwise carry a token here).
+        status(&c.anonymous().send("POST", "/v1/conf:secret", &[], Some(b"echo ok"))?, 401)
     });
     r.run("AUTHZ/OTHER-403", "§Execution identity", Must, |c| {
         // Authenticated non-owner → 403.

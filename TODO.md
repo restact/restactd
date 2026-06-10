@@ -107,17 +107,19 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 
 ## Phase 5 — Anonymous isolation + idempotency (M3 + M4)
 
-- [ ] **M3.1** Stop treating anonymous as one principal for **idempotency** replay (per-request nonce,
-  or disable idempotency for anonymous) — cache key `label\0route\0key` (`host/src/invoke.rs:74`).
-- [ ] **M3.2** Stop sharing anonymous **async-operation** ownership + guessable `op-N` ids
-  (`invoke.rs:109,186-191,205-222`).
-- [ ] **M3.3** Treat the anonymous identity as **un-ownable for writes**, or require auth for any
-  mutation once a secret/OIDC is configured — `Subject::Owner.matches` is true for
-  `subject==None && owner=="anonymous"` (`host/src/policy.rs:196-199`); fixes `PUT
-  /v1/docs:renderHTML/code` takeover.
-- [ ] **M4.1** Add idempotency **single-flight**: insert a "pending" placeholder under the lock before
-  dispatch; second concurrent request with the same key waits/replays
-  (`invoke.rs:75-88`).
+- [x] **M3.1** `invoke_action` ignores the Idempotency-Key for an anonymous caller (no stable identity →
+  no replay), so anonymous B can't replay/skip A's action. Tests:
+  `idempotency_key_ignored_for_anonymous` + conformance/spike updates.
+- [x] **M3.2** Async-op ids are `op-<counter>-<128-bit random base64>` (`getrandom`, `random_op_suffix`)
+  — unguessable, so a sequential id can't enumerate another caller's ops. Test:
+  `async_op_id_is_unguessable_and_owner_scoped`.
+- [x] **M3.3** Require auth for mutations once auth is configured (`AppState::auth_configured` +
+  `deny_anonymous_mutation`): anonymous deploy / `:verb` management write / data-plane write → `401`;
+  reads + public action INVOCATION stay open (execute-policy-gated). Test:
+  `anonymous_mutations_blocked_when_auth_configured`; conformance default client now authenticates.
+- [x] **M4.1** Idempotency single-flight: the cache holds `IdemEntry::Pending`/`Done`; a concurrent
+  same-key request gets `409`, a completed one replays, and a failed action releases the `Pending`
+  claim so a retry can run.
 
 ## Phase 6 — Spec catch-up + conformance (M6/M7/M12/M13/M14/M18)
 

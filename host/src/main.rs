@@ -80,7 +80,7 @@ use site::{healthz, repo_doc, site_asset, use_case_page};
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
-use app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+use app_state::{AppState, BoundedMap, IdemEntry, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
 use data_plane::{data_plane_op, meta_op, options_data_plane};
 use object_list::list_objects_op;
 use discovery::discovery;
@@ -759,6 +759,28 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<P
     }
 }
 
+/// M3: on a server with authentication configured, an ANONYMOUS caller may not
+/// MUTATE. Otherwise the unauthenticated attacker matches the `owner` matcher of
+/// anonymously-owned / bootstrapped resources (the default `$policy`/verb-policy is
+/// owner-write) and can seize them — e.g. replace `docs:renderHTML`'s code, or
+/// PUT/DELETE any anonymously-uploaded resource. Returns a `401` to short-circuit a
+/// mutating method (`POST`/`PUT`/`PATCH`/`DELETE`); reads (`GET`/`OPTIONS`/`HEAD`)
+/// are always allowed, and with no auth configured the deployment is intentionally
+/// open so anonymous may write. Apply right after `authenticate_request` on every
+/// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
+fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Method) -> Option<Response> {
+    let mutating =
+        matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+    if mutating && principal.is_anonymous() && state.auth_configured() {
+        return Some(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "authentication required to mutate on this server".into(),
+            "/v1",
+        ));
+    }
+    None
+}
 
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
@@ -919,6 +941,10 @@ async fn handle_v1(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            // M3: when auth is configured, an anonymous caller may not mutate.
+            if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
+                return resp;
+            }
             // Event subscription (ADR-0039): a GET on the bare object path with
             // `Accept: text/event-stream` tails that topic's events over SSE
             // instead of returning the JSON representation — content negotiation
@@ -1061,6 +1087,13 @@ async fn handle_v1(
 
     match property {
         Some(prop) => {
+            // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
+            // owner-gated, so an anonymous caller may not perform it when auth is
+            // configured. Action INVOCATION (the `None` arm below) is execute-policy-
+            // gated, so a public action may still be invoked anonymously.
+            if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
+                return resp;
+            }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).

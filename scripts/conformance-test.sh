@@ -36,6 +36,12 @@ mint() {
 }
 ALICE=""; BOB=""
 if command -v openssl >/dev/null 2>&1; then ALICE="$(mint alice)"; BOB="$(mint bob)"; fi
+# M3: a host with auth configured refuses ANONYMOUS mutations (so an unauthenticated
+# attacker can't seize anonymously-owned resources). So enable host auth ONLY when we
+# have tokens, and authenticate the default conformance client (the one that deploys
+# fixtures + drives most checks) as alice. With no openssl (no tokens) the host runs
+# WITHOUT auth (anonymous-open) and the anonymous client can still deploy.
+if [ -n "$ALICE" ]; then JWT_SECRET_VAL="$SECRET"; else JWT_SECRET_VAL=""; fi
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -83,6 +89,7 @@ run_against() {
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
+    RESTACT_CONFORMANCE_TOKEN="$ALICE" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
@@ -90,12 +97,12 @@ run_against() {
 
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 run_against "in-process executor" \
-  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  env RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
-  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" \
+  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
   RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 rm -rf "$DATA"
 

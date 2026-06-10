@@ -88,7 +88,14 @@ publishes to the private GHCR package `ghcr.io/cognitivegears/restact` on `main`
 (`linux/amd64`).
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
-`RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only),
+`RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only). **M3 posture:** once ANY
+auth is configured (HS256 or OIDC), an anonymous caller may not MUTATE — deploy, `:verb` management
+writes, and data-plane PUT/PATCH/DELETE return `401` (so an unauthenticated attacker can't match the
+`owner` matcher of anonymously-owned/bootstrapped resources and seize them); reads and public action
+INVOCATION (execute-policy-gated) stay open. With no auth configured the deployment is intentionally
+open and anonymous may write. Idempotency replay + async-op ownership are honored only for an
+authenticated caller (anonymous shares one label, so its Idempotency-Key is ignored and its op ids
+carry an unguessable random suffix).
 `RESTACT_TRUSTED_IDENTITY_HEADER` (ADR-0026 Phase 1: trust a perimeter proxy's forwarded-identity
 header as `Principal.subject`, consulted *before* the bearer path; no signature, so only safe when
 restact is reachable solely via that proxy; absent → off) /

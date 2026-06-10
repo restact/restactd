@@ -205,13 +205,14 @@ check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO"
 check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 
-say "Idempotency-Key (F-3: same key replays the original result)"
-check_body "first key -> alpha"      "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo alpha' "$B/v1/demo:run"
-check_body "same key replays alpha"  "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo beta' "$B/v1/demo:run"
-check_body "new key -> gamma"        "gamma" -X POST -H 'Idempotency-Key: K2' --data-binary 'echo gamma' "$B/v1/demo:run"
-# SEC-M1: the cache key is scoped to the route, so reusing K1 on a DIFFERENT
-# route re-executes rather than replaying demo:run's 'alpha'.
-check_body "same key, different route re-executes" "delta" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo delta' "$B/v1/demo:other"
+# M3: idempotency replay needs a STABLE identity. This smoke host is anonymous-only,
+# and every anonymous caller shares one label, so honoring an anonymous key would let
+# one caller replay/skip another's action — so an ANONYMOUS key is IGNORED (the
+# request always re-executes). Authenticated replay is covered by the host unit tests
+# (`idempotency_key_replays_per_route`) and the conformance suite (REC/IDEM-01).
+say "Idempotency-Key (M3: ignored for an anonymous caller — re-executes)"
+check_body "first key -> alpha"          "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo alpha' "$B/v1/demo:run"
+check_body "anon key re-executes -> beta" "beta" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo beta' "$B/v1/demo:run"
 
 say "Asynchronous operations (F-4: Prefer: respond-async; AIP-151)"
 check_code "async invoke -> 202"     202    -X POST -H 'Prefer: respond-async' --data-binary 'echo x' "$B/v1/demo:run"

@@ -199,6 +199,31 @@ async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
 }
 
+/// Authenticated wasm deploy (M3: anonymous may not deploy when auth is on).
+async fn deploy_demo_as(state: &Arc<AppState>, verb_query: &str, token: &str, bytes: &[u8]) {
+    let (s, body) = upload_as(state, verb_query, token, bytes).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
+}
+
+/// Authenticated source upload (M3), e.g. a `text/javascript`/`text/x-python` verb.
+async fn upload_src_as(
+    state: &Arc<AppState>,
+    query: &str,
+    token: &str,
+    media: &str,
+    src: &str,
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, media)
+        .body(Body::from(src.as_bytes().to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
 /// DELETE a bare object path (the data plane); returns the status.
 async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
     let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
@@ -692,18 +717,23 @@ async fn composition_errors_surface_frozen_codes() {
 
 #[tokio::test]
 async fn idempotency_key_replays_per_route() {
+    // M3: idempotency replay needs a STABLE identity, so it is honored only for an
+    // AUTHENTICATED caller (an anonymous key is ignored — see the next test). The
+    // verb is deployed by the same authenticated principal that invokes it.
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state();
-    deploy_demo(&st, "verb=demo:run", &demo).await;
-    deploy_demo(&st, "verb=demo:other", &demo).await;
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
+    deploy_demo_as(&st, "verb=demo:other", &alice, &demo).await;
 
     let post_key = |uri: &'static str, key: &'static str, body: &'static [u8]| {
-        let st = st.clone();
+        let (st, tok) = (st.clone(), alice.clone());
         async move {
             let req = Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header("idempotency-key", key)
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
                 .body(Body::from(body))
                 .unwrap();
             let (_, _, b) = send(&st, req).await;
@@ -716,6 +746,98 @@ async fn idempotency_key_replays_per_route() {
     assert!(post_key("/v1/demo:run", "K1", b"echo beta").await.contains("alpha"));
     // The same key on a DIFFERENT route re-executes (scoped to the route).
     assert!(post_key("/v1/demo:other", "K1", b"echo delta").await.contains("delta"));
+}
+
+/// M3 — an ANONYMOUS caller's Idempotency-Key is ignored (no stable identity, so
+/// replay would let one anonymous caller see/skip another's result). Each request
+/// re-executes; on a no-auth server anonymous may still invoke (open default).
+#[tokio::test]
+async fn idempotency_key_ignored_for_anonymous() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state(); // no auth → open; anonymous may invoke
+    deploy_demo(&st, "verb=demo:run", &demo).await;
+    let post_key = |key: &'static str, body: &'static [u8]| {
+        let st = st.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/demo:run")
+                .header("idempotency-key", key)
+                .body(Body::from(body))
+                .unwrap();
+            let (_, _, b) = send(&st, req).await;
+            String::from_utf8_lossy(&b).to_string()
+        }
+    };
+    assert!(post_key("K1", b"echo alpha").await.contains("alpha"));
+    // Same key, different body → RE-EXECUTES (no anonymous replay), so beta wins.
+    assert!(post_key("K1", b"echo beta").await.contains("beta"));
+}
+
+/// M3 — when auth is configured, an anonymous caller may not MUTATE anything it
+/// would own (deploy, `:verb` management write, data-plane write), so it can't seize
+/// anonymously-owned/bootstrapped resources. Reads and public action INVOCATION
+/// (execute-policy-gated, not owner-gated) stay open.
+#[tokio::test]
+async fn anonymous_mutations_blocked_when_auth_configured() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // Deploy: anonymous → 401; alice → 201.
+    let (s, _) = upload(&st, "verb=pub:run", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous deploy must be blocked");
+    deploy_demo_as(&st, "verb=pub:run", &alice, &demo).await;
+
+    // `:verb` management write (policy) by anonymous → 401.
+    assert_eq!(
+        send(&st, put_json("/v1/pub:run/policy", br#"{"execute":"public"}"#)).await.0,
+        StatusCode::UNAUTHORIZED,
+        "anonymous :verb management write must be blocked"
+    );
+
+    // Data-plane write by anonymous → 401; by alice → ok.
+    assert_eq!(send(&st, put_json("/v1/thing/1", br#"{"k":"v"}"#)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(delete(&st, "/v1/thing/1").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+
+    // Reads stay open for anonymous (default $policy.read = public).
+    assert_eq!(get(&st, "/v1/thing/1").await.0, StatusCode::OK, "anonymous read must not be blocked");
+    // A public action is still INVOKABLE anonymously (execute is public).
+    let (s, b) = post(&st, "/v1/pub:run", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "public action invokable anonymously: {b}");
+}
+
+/// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
+/// counter) and owner-scoped, so one caller can't poll another's work by guessing
+/// `op-N`.
+#[tokio::test]
+async fn async_op_id_is_unguessable_and_owner_scoped() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/demo:run")
+        .header("prefer", "respond-async")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(&b"echo hi"[..]))
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+    let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
+    let id = v["callId"].as_str().unwrap();
+    // op-<counter>-<~22-char random base64> — carries an unguessable suffix.
+    assert!(id.starts_with("op-"), "id: {id}");
+    assert!(id.len() >= "op-0-".len() + 16, "id must carry a random suffix: {id}");
+
+    // A DIFFERENT principal cannot poll alice's operation (owner-scoped 404).
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &bob).await.0, StatusCode::NOT_FOUND);
+    // alice can.
+    assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -853,14 +975,14 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
     // A verb on vault/{id} declaring a public-read prop and an alice-only-read prop
-    // (both publicly writable, so alice can seed the data).
-    deploy_demo(&st, "verb=vault/{id}:probe&kind=action", &obj).await;
-    let (s, _, _) = send(
+    // (both publicly writable, so alice can seed the data). Deployed + declared by
+    // alice — anonymous may not manage verbs when auth is on (M3).
+    deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action", &alice, &obj).await;
+    let s = put_json_as(
         &st,
-        put_json(
-            "/v1/vault/{id}:probe/props",
-            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#,
-        ),
+        "/v1/vault/{id}:probe/props",
+        &alice,
+        br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#,
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -1351,12 +1473,14 @@ async fn object_capability_shape_read_filters_properties_and_children() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
     // A probe on vault + vault/{id} declaring a public-read prop and an alice-only
-    // prop (both publicly writable so alice can seed).
-    deploy_demo(&st, "verb=vault:probe&kind=action", &obj).await;
-    deploy_demo(&st, "verb=vault/{id}:probe&kind=action", &obj).await;
+    // prop (both publicly writable so alice can seed). Deployed + property-declared
+    // by alice — with auth on, anonymous may not manage verbs (M3); execute stays
+    // public so bob can still invoke, and the property ACLs use explicit matchers.
+    deploy_demo_as(&st, "verb=vault:probe&kind=action", &alice, &obj).await;
+    deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action", &alice, &obj).await;
     let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
-    assert_eq!(send(&st, put_json("/v1/vault:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(send(&st, put_json("/v1/vault/{id}:probe/props", acl)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/vault/{id}:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
 
     // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
     assert_eq!(put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
@@ -2864,9 +2988,14 @@ async fn js_caller_identity() {
         if(i=='scopes') return caller.scopes().join(',');\
         if(i=='dept') return caller.claim('dept')||'<none>';\
         return 'x'; }";
-    let (s, b) =
-        upload_src(&st, "verb=jid:who&kind=action&lang=text/javascript", "text/javascript", src)
-            .await;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=jid:who&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let (s, b) = post_as(&st, "/v1/jid:who", &alice, b"who").await;
@@ -2911,7 +3040,8 @@ async fn py_caller_identity() {
         \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
         \x20   return 'x'\n";
     let (s, b) =
-        upload_src(&st, "verb=pid:who&kind=action&lang=text/x-python", "text/x-python", src).await;
+        upload_src_as(&st, "verb=pid:who&kind=action&lang=text/x-python", &alice, "text/x-python", src)
+            .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;

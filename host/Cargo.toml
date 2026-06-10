@@ -43,6 +43,9 @@ sha2 = "0.10"
 # components, never PEM). Keeps the auth TCB C-free.
 hmac = "0.12"
 base64 = "0.22"
+# Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
+# onto another (anonymous) caller's work. Already in the tree transitively.
+getrandom = "0.2"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
 

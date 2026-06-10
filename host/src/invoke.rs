@@ -7,6 +7,18 @@
 
 use super::*;
 
+/// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
+/// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
+/// impossible) failure the bytes stay zero, but the monotonic counter prefix still
+/// guarantees uniqueness, so id generation never panics.
+fn random_op_suffix() -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
 /// Run a wasm invocation on the blocking pool under the global in-flight cap (M2).
 /// The owned semaphore permit is moved INTO the blocking task, so it is held for
 /// the wasm's actual duration and released only when the wasm finishes — even if
@@ -88,7 +100,11 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
 ) -> Response {
-    let Some(key) = idem else {
+    // M3: idempotency replay needs a STABLE identity, which an anonymous caller
+    // does not have — every unauthenticated request shares the label "anonymous", so
+    // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
+    // skip another's action. So an anonymous request ignores the key and just runs.
+    let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
         return invoke_op(state, route, VerbKind::Action, principal, body, None).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
@@ -96,8 +112,24 @@ pub(crate) async fn invoke_action(
     // replaying an unrelated verb's result (SEC-M1). A repeat on the same route
     // replays per the idempotency contract, regardless of body.
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    if let Some(bytes) = state.idempotency.lock_safe().get(&ck).cloned() {
-        return produced_response(state, route, bytes); // replay
+    // M4 single-flight: under the lock, replay a completed result, refuse a
+    // concurrent in-flight one (409), or CLAIM the key (`Pending`) before dispatch —
+    // so two concurrent requests with the same key can't both execute the side
+    // effect (the double-submit the header exists to prevent).
+    {
+        let mut cache = state.idempotency.lock_safe();
+        match cache.get(&ck) {
+            Some(IdemEntry::Done(bytes)) => return produced_response(state, route, bytes.clone()),
+            Some(IdemEntry::Pending) => {
+                return problem(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    format!("a request with Idempotency-Key '{key}' is already in progress"),
+                    route,
+                )
+            }
+            None => cache.insert(ck.clone(), IdemEntry::Pending),
+        }
     }
     let input = body.to_vec();
     let st = state.clone();
@@ -108,16 +140,23 @@ pub(crate) async fn invoke_action(
     .await;
     match result {
         Ok(Ok(bytes)) => {
-            state.idempotency.lock_safe().insert(ck, bytes.clone());
+            state.idempotency.lock_safe().insert(ck, IdemEntry::Done(bytes.clone()));
             produced_response(state, route, bytes)
         }
-        Ok(Err(e)) => invoke_error_to_problem(route, e),
-        Err(join) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
-            format!("execution task failed: {join}"),
-            route,
-        ),
+        // The side effect did not complete; RELEASE the claim so a retry can run.
+        Ok(Err(e)) => {
+            state.idempotency.lock_safe().remove(&ck);
+            invoke_error_to_problem(route, e)
+        }
+        Err(join) => {
+            state.idempotency.lock_safe().remove(&ck);
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                format!("execution task failed: {join}"),
+                route,
+            )
+        }
     }
 }
 
@@ -131,7 +170,12 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
         return invoke_error_to_problem(route, InvokeError::Quota);
     }
     let owner = principal.label().to_string();
-    let id = format!("op-{}", state.op_counter.fetch_add(1, Ordering::Relaxed));
+    // M3: an unguessable id. The monotonic counter keeps it unique; the random
+    // suffix keeps it unguessable, so a sequential id can't be used to enumerate
+    // another (anonymous) caller's operations (owner-scoping alone is insufficient
+    // when every anonymous caller shares the owner label).
+    let id =
+        format!("op-{}-{}", state.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
     state
         .operations
         .lock_safe()

@@ -31,6 +31,15 @@ impl Client {
         Self { agent, base, token }
     }
 
+    /// A clone of this client with NO bearer token — for asserting the anonymous
+    /// case. The default conformance client may be authenticated (M3: a host with
+    /// auth configured refuses anonymous mutations, so the fixture-deploying client
+    /// authenticates), in which case it would otherwise carry its token on every
+    /// request and mask the anonymous denial.
+    pub fn anonymous(&self) -> Client {
+        Client::new(self.base.clone(), None)
+    }
+
     /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
     /// a `Location` header returned by the server).
     pub fn send(

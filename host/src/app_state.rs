@@ -51,6 +51,22 @@ impl<V> BoundedMap<V> {
         }
         self.map.insert(k, v);
     }
+    /// Remove a key (M4: release an idempotency `Pending` claim when the action
+    /// failed, so a retry can execute).
+    pub(crate) fn remove(&mut self, k: &str) {
+        if self.map.remove(k).is_some() {
+            self.order.retain(|x| x != k);
+        }
+    }
+}
+
+/// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` under
+/// the lock before the side effect runs, then replaced with `Done` (the cached
+/// result) on success — so two concurrent requests with the same key can't both
+/// execute, and a repeat replays. A `Pending` claim is released if the action fails.
+pub(crate) enum IdemEntry {
+    Pending,
+    Done(Vec<u8>),
 }
 
 pub(crate) struct AppState {
@@ -71,7 +87,7 @@ pub(crate) struct AppState {
     /// (F-3). Size-bounded, and scoped to the route so a key reused on a
     /// different route re-executes rather than replaying an unrelated result
     /// (SEC-M1).
-    pub(crate) idempotency: Mutex<BoundedMap<Vec<u8>>>,
+    pub(crate) idempotency: Mutex<BoundedMap<IdemEntry>>,
     /// Asynchronous operation resources, by id (F-4, AIP-151).
     pub(crate) operations: Mutex<BoundedMap<Operation>>,
     pub(crate) op_counter: AtomicU64,
@@ -104,6 +120,17 @@ pub(crate) struct AppState {
     /// disable server-initiated invocation entirely with `RESTACT_LIFECYCLE_HOOKS=off`
     /// (a denial-of-wallet / amplification surface). Advertised in discovery.
     pub(crate) lifecycle_hooks: bool,
+}
+
+impl AppState {
+    /// Is some authentication mechanism configured (HS256 secret or OIDC)? When it
+    /// is, the deployment is multi-tenant and an unauthenticated (anonymous) caller
+    /// must not be able to MUTATE — otherwise it would match the `owner` matcher of
+    /// anonymously-owned/bootstrapped resources and seize them (M3). With no auth
+    /// configured the deployment is intentionally open and anonymous may write.
+    pub(crate) fn auth_configured(&self) -> bool {
+        self.jwt_secret.is_some() || self.oidc.is_some()
+    }
 }
 
 /// An asynchronous operation resource (AIP-151).
