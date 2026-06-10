@@ -13,7 +13,8 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin"
+# MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
+TC="$(ls -d "$HOME"/.rustup/toolchains/stable-*/bin 2>/dev/null | head -1)"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 command -v node >/dev/null 2>&1 || { echo "this test needs node to serve JWKS + mint RS256 tokens"; exit 2; }
 

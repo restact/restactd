@@ -83,7 +83,13 @@ fn contains(hay: &str, needle: &str) -> Result<(), String> {
 }
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
-        format!("{}…", &s[..160])
+        // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
+        // UTF-8 character doesn't panic.
+        let mut end = 160;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
     } else {
         s.to_string()
     }

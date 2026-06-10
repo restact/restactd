@@ -340,13 +340,12 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   is granted (`discovery.rs:128-158`).
 - [ ] **MIN-12** `object_list`/`object-query` (`filter=`/`read_mask=`) has no unit-test coverage; the
   ACL no-leak-oracle property untested.
-- [ ] **MIN-13** conformance `truncate()` can panic on a non-UTF-8 char boundary
-  (`conformance/src/main.rs:84-90`).
+- [x] **MIN-13** conformance `truncate()` backs off to the nearest char boundary ≤160 before slicing, so a multi-byte UTF-8 char in an error body can't panic the runner.
 - [ ] **MIN-14** Weak whole-document substring assertions in spike-smoke (e.g. `who:me` checked against
   the whole discovery doc, line 575).
 - [ ] **MIN-15** `quota-test.sh` proceeds without verifying the host started; spike-smoke uses
   `python3` unconditionally for oversize fixtures while guarding it elsewhere.
-- [ ] **MIN-16** Hardcoded macOS-arm64 rustup toolchain path copied into ten scripts.
+- [x] **MIN-16** The hardcoded `stable-aarch64-apple-darwin` rustup path in all 10 scripts → a portable `stable-*/bin` glob (any host triple), so the toolchain-bin convenience works on Linux/other arches too.
 - [ ] **MIN-17** `auth-test.sh` covers only `role:`/`group:` matchers — `scope:`/`claim:`/`sub:`
   uncovered.
 - [x] **MIN-18** The stale "~77 assertions" spike-smoke count → "~290" in CLAUDE.md/Makefile/
