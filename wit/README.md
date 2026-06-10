@@ -15,7 +15,9 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-compose` | `host`, `compose` | `invoke` | a verb that composes other verbs (`plugin` ⊕ gated `compose`) |
 | `plugin-identity` | `host`, `identity` | `invoke` | a verb that reads its caller (`plugin` ⊕ ambient `identity`; ADR-0027) |
 | `plugin-object` | `host`, `object`, `identity` | `invoke` | a verb that reads/writes its object's data (`plugin` ⊕ gated `object`; ADR-0023) |
-| `plugin-object-compose` | `host`, `compose`, `object`, `identity` | `invoke` | data access **and** composition — the superset the host binds |
+| `plugin-object-compose` | `host`, `compose`, `object`, `identity` | `invoke` | data access **and** composition |
+| `plugin-object-event` | `host`, `object`, `identity`, `event` | `invoke` | data access **and** event publish (`plugin-object` ⊕ gated `event`; ADR-0039) |
+| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | the full superset the reference host binds (data access, composition, **and** event publish) |
 
 The `object` interface and the two `*-object*` worlds are defined additively in
 [`object.wit`](object.wit), and the `identity` interface + `plugin-identity` world in
@@ -39,6 +41,9 @@ additions rather than a version bump or a sibling package.
   `roles`/`scopes`/`claim`); **ambient** like `host`, not gated (ADR-0027). It reveals no new
   authority — the verb already executes *as* this caller — so it is linked with no deploy-time
   grant or attenuation; a verb still imports it, so it stays visible in the manifest.
+- **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`
+  (ADR-0039), and subject to function purity (a `function` may not publish). Added additively in
+  [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition and ADR-0009).
@@ -59,9 +64,9 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 The package is **frozen at `0.1.0`** (Phase 3). The freeze split the earlier combined world — which
 imported `compose` unconditionally, contradicting the "composition is optional and gated" design
 (ADR-0009) — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
-reference host binds the superset (`plugin-object-compose`, which transitively imports `host`,
-`compose`, `object`, and the ambient `identity`) and can instantiate verbs built against any world,
-since Wasmtime wires only the imports a component actually declares.
+reference host binds the superset (`plugin-object-compose-event`, which transitively imports `host`,
+`compose`, `object`, the ambient `identity`, and `event`) and can instantiate verbs built against any
+world, since Wasmtime wires only the imports a component actually declares.
 
 Imports are designed so the WASI 0.3 async upgrade (`stream<T>` / `future<T>`) is a refactor, not a
 rewrite. Publishing the frozen package to an OCI registry via `wkg` is tracked as a release/tooling

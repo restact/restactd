@@ -109,6 +109,7 @@ fn mk_state_bound(
         object_binding,
         accessor_dispatch: true,
         lifecycle_hooks: true,
+        events_enabled: true,
     })
 }
 
@@ -276,7 +277,21 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: false,
+        events_enabled: true,
     })
+}
+
+/// A fresh ephemeral state with eventing DISABLED (the `RESTACT_DISABLE_EVENTS`
+/// kill-switch, M5) captured in the AppState flag — WITHOUT mutating the process
+/// env, so it can't race a parallel test that expects eventing on (M18.4).
+fn fresh_state_no_events() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let mut st = mk_state(Arc::new(exec), None, Default::default());
+    // `mk_state` just built this Arc, so it is the sole owner — flip the captured
+    // flag in place before the state is shared with the router.
+    Arc::get_mut(&mut st).expect("sole owner of fresh AppState").events_enabled = false;
+    st
 }
 
 // =========================================================================
@@ -851,10 +866,9 @@ async fn discovery_redacts_property_defaults_and_acls() {
 /// SAME flag that suppresses the discovery token + auto-publish).
 #[tokio::test]
 async fn sse_endpoint_inert_when_events_disabled() {
-    // RESTACT_DISABLE_EVENTS is process-global; set → assert → unset in one test
-    // (edition 2021, `set_var` is safe — cf. cors_tests).
-    std::env::set_var("RESTACT_DISABLE_EVENTS", "1");
-    let st = fresh_state();
+    // The kill-switch is captured in the AppState flag (M18.4) — no process-global
+    // env mutation, so this can't race a parallel SSE test that expects events on.
+    let st = fresh_state_no_events();
     let put = send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0;
     let req = Request::builder()
         .method("GET")
@@ -863,7 +877,6 @@ async fn sse_endpoint_inert_when_events_disabled() {
         .body(Body::empty())
         .unwrap();
     let (s, h, b) = send(&st, req).await;
-    std::env::remove_var("RESTACT_DISABLE_EVENTS");
     assert_eq!(put, StatusCode::NO_CONTENT);
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -1617,14 +1630,23 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy b");
     exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"])).expect("deploy a");
 
+    // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
+    // its K from the ~0.5K remaining, so the tree fails rather than overspending.
     let input = format!("burncall {n} burn:b burn {n}").into_bytes();
     let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
-    // The child can't get its K from the ~0.5K remaining, so the tree fails rather
-    // than overspending — this is the C3 fix (pre-fix the child saw the full budget
-    // and the call succeeded).
     assert!(r.is_err(), "two K-sized frames must not both run under a ~1.5K budget: {r:?}");
-    // The whole tree is bounded by the shared budget (no ~2K overspend).
     assert!(consumed <= budget, "tree consumed {consumed} > budget {budget} (overspend)");
+
+    // Ordering 2 — compose THEN burn (the adversarial case the boundary-debit missed,
+    // C3): `a` composes `b` (which burns K) BEFORE `a` burns its own K. With a pure
+    // boundary debit, `a` debited ~0 at the compose call, so `b` saw the full budget
+    // and BOTH frames ran — a ~2× overspend reported as a saturated `budget`. With
+    // reserve/lend/reclaim, `a` reclaims only ~0.5K after `b` returns, so its own
+    // K-sized burn traps and the tree is bounded.
+    let input = format!("callburn {n} burn:b burn {n}").into_bytes();
+    let (r2, consumed2) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    assert!(r2.is_err(), "compose-before-burn must not let both frames run: {r2:?}");
+    assert!(consumed2 <= budget, "compose-first tree consumed {consumed2} > budget {budget}");
 }
 
 #[tokio::test]
@@ -3105,6 +3127,7 @@ fn oidc_state() -> Arc<AppState> {
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: true,
+        events_enabled: true,
     })
 }
 

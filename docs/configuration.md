@@ -105,6 +105,9 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
+| `RESTACT_MAX_VERB_FUEL` | `100000000000` | Server **ceiling** an uploader-requested per-verb `?fuel=` is clamped to, so a malicious upload can't self-grant unbounded compute (M1). High by default — the wall-clock ceiling is the real CPU-time bound. |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to (M1); an overflowing `mem_mb` is rejected `400`. |
+| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Server ceiling each uploader-requested per-verb `?wall_ms=` is clamped to (M1) — the real per-frame CPU-time bound. |
 
 ### Eventing, lifecycle & object features
 
@@ -125,10 +128,12 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 |---|---|---|
 | `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component to bootstrap on startup. |
 | `RESTACT_JS_RUNNER_WASM` | *(built `js-runner` path)* | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)). If absent, the host starts **without** the JavaScript tier (discovery omits it; a `text/javascript` upload returns `415`). Built by `scripts/build-js-runner.sh`. |
+| `RESTACT_JS_RUNNER_SHA` | *(unset)* | Optional sha256 **pin** for the JavaScript runner (the untrusted-JS TCB). If set, the runner's content hash must match or the host refuses to register it (JS tier stays off); unset → register whatever is at the path and print its sha to pin. |
 | `RESTACT_PY_RUNNER_WASM` | *(built `py-runner` path)* | The shared monty runner component for the `text/x-python` tier ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)). If absent, the host starts **without** the Python tier (discovery omits it; a `text/x-python` upload returns `415`). Built by `scripts/build-py-runner.sh`. |
 | `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 **pin** for the Python runner (the untrusted-Python TCB). If set, the runner's content hash must match or the host refuses to register it (Python tier stays off); unset → register whatever is at the path and print its sha to pin. |
 | `RESTACT_DOCS_DIR` | `docs` | Directory of `*.md` seeded as object data at startup (ADR-0023). |
 | `RESTACT_RENDER_WASM` | *(built `render-html` path)* | The markdown renderer deployed on `docs:renderHTML`; if absent, `bootstrap_docs` is skipped. |
+| `RESTACT_RENDER_PDF_WASM` | *(built `render-pdf` path)* | Optional PDF renderer used by the docs bootstrap; if absent, the PDF rendering route is skipped. |
 
 > ⚠️ **Breaking change (ADR-0024) — upgrading from the AssemblyScript tier.** The browser-compiled
 > AssemblyScript on-ramp and the core-module execution path it used are **retired**, replaced by the

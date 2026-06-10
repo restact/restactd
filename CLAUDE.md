@@ -178,7 +178,11 @@ identity/`object` capabilities — *not* the triggering caller's, so a hook can'
 authority or exfiltrate the writer's identity/data; the triggering subject rides in the payload as
 info only) through the normal invoke path (limits/owner-quota/execute-policy enforced), **synchronous +
 best-effort** (a hook error is logged and the mutation is kept), and bounded against a
-hook→write→hook chain by `MAX_HOOK_DEPTH` (hooks fire only on the HTTP data plane). **On by default**,
+hook→write→hook chain by `MAX_HOOK_DEPTH` (hooks fire on a data-plane PUT/DELETE **and** on an
+in-verb `object.set`/`set-at` capability write — both go through `on_object_write`/`on_object_delete`;
+MOD-C2 caveat: a hook fired from a capability write under `RESTACT_ISOLATION=process` runs in the
+worker, where its compute is **not** charged to the registrant's real quota — a bounded
+denial-of-wallet under-count, not a DoS). **On by default**,
 set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
 `lifecycle-hooks` feature)).
 
@@ -200,7 +204,7 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
-  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),

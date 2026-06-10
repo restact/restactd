@@ -116,7 +116,7 @@ impl WasmtimeExecutor {
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        // Event publish (ADR-0030): granted iff declared AND not denied at deploy
+        // Event publish (ADR-0039): granted iff declared AND not denied at deploy
         // (`?event=deny`), symmetric with compose/object.
         let granted_event = declares_event(&imports) && grant_event;
 
@@ -216,8 +216,6 @@ impl WasmtimeExecutor {
             oom: false,
             ctx: self.ctx.clone(),
             pool: Arc::new(AtomicU64::new(limits.fuel)),
-            sub_fuel: limits.fuel,
-            pre_debited: 0,
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
@@ -289,7 +287,7 @@ impl WasmtimeExecutor {
         // host still enforces allowed_calls + ACLs per verb at runtime.
         let granted_compose = declares_compose(&runtime.imports) && grant_compose;
         let granted_data = declares_data(&runtime.imports) && grant_data;
-        // Event publish (ADR-0030): granted iff the shared runner declares the
+        // Event publish (ADR-0039): granted iff the shared runner declares the
         // `event` import. The current prebuilt runners predate it, so source
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.

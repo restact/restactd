@@ -521,10 +521,14 @@ pub(crate) fn property_op(
                     );
                 }
             }
-            // Meter the source-replace path against the uploader's quota, like the
-            // POST upload (security-F1): replacing source re-validates (re-parses)
-            // it, so refuse an over-quota tenant and debit on success.
-            if !is_wasm && state.exec.quota_exceeded(principal.label()) {
+            // Meter the code-replace path against the uploader's quota, like the POST
+            // upload (security-F1 / MOD-D1): BOTH a wasm replace (`replace_code`
+            // re-compiles the component + writes a new content-addressed blob) and a
+            // source replace (`replace_source` re-validates/re-parses) do unbounded
+            // work, so refuse an over-quota tenant and debit on success either way —
+            // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
+            // disk-exhaustion channel parallel to `POST /v1/modules`.
+            if state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota);
             }
             let put_result = if is_wasm {
@@ -532,7 +536,7 @@ pub(crate) fn property_op(
             } else {
                 state.exec.replace_source(route, &body, media)
             };
-            if !is_wasm && matches!(put_result, Some(Ok(_))) {
+            if matches!(put_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
             }
             match put_result {

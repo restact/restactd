@@ -103,6 +103,32 @@ pub(crate) async fn invoke_op(
     }
 }
 
+/// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
+/// key for single-flight; this guard guarantees the claim is RELEASED if the request
+/// future is dropped before completion (request timeout or client disconnect) — the
+/// success/error arms of `invoke_action` run only if the await returns, so without
+/// the guard a dropped request would wedge every retry of that key at `409` forever.
+/// On success the caller marks it `committed` so the `Done` entry is left in place.
+struct IdemClaim {
+    state: Arc<AppState>,
+    ck: String,
+    committed: bool,
+}
+
+impl Drop for IdemClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut cache = self.state.idempotency.lock_safe();
+        // Only clear a still-`Pending` claim — never a `Done` result a racing path
+        // may have already committed under the same key.
+        if matches!(cache.get(&self.ck), Some(IdemEntry::Pending)) {
+            cache.remove(&self.ck);
+        }
+    }
+}
+
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
 /// the original successful result instead of re-executing the side effect.
 pub(crate) async fn invoke_action(
@@ -143,6 +169,9 @@ pub(crate) async fn invoke_action(
             None => cache.insert(ck.clone(), IdemEntry::Pending),
         }
     }
+    // Hold the claim across the await so a dropped request future (timeout /
+    // disconnect) releases it on Drop, not just the explicit error arms below (M4).
+    let mut claim = IdemClaim { state: state.clone(), ck: ck.clone(), committed: false };
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
@@ -153,22 +182,18 @@ pub(crate) async fn invoke_action(
     match result {
         Ok(Ok(bytes)) => {
             state.idempotency.lock_safe().insert(ck, IdemEntry::Done(bytes.clone()));
+            claim.committed = true;
             produced_response(state, route, bytes)
         }
-        // The side effect did not complete; RELEASE the claim so a retry can run.
-        Ok(Err(e)) => {
-            state.idempotency.lock_safe().remove(&ck);
-            invoke_error_to_problem(route, e)
-        }
-        Err(join) => {
-            state.idempotency.lock_safe().remove(&ck);
-            problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
-                format!("execution task failed: {join}"),
-                route,
-            )
-        }
+        // The side effect did not complete; the guard's Drop releases the claim so a
+        // retry can run (the action is replayable since nothing was committed).
+        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Err(join) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("execution task failed: {join}"),
+            route,
+        ),
     }
 }
 
@@ -190,12 +215,22 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
         format!("op-{}-{}", state.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
     // MOD-C5: evict only a SETTLED (done) operation when at cap, never an in-flight
     // one — otherwise a long-running op's result is silently lost when the worker
-    // later finds its entry gone. Concurrent in-flight ops are bounded by the wasm
-    // limiter (< the table cap), so a done op is always available to evict.
-    state
-        .operations
-        .lock_safe()
-        .insert_evicting(id.clone(), Operation { owner, ..Operation::default() }, |op| op.done);
+    // later finds its entry gone. But the table FIFO-evicts only settled ops, so a
+    // flood of slow async actions could accumulate unbounded non-evictable entries.
+    // Check + insert under ONE lock: refuse (503) once the table is already full of
+    // in-flight ops, keeping it bounded by MAX_OPERATIONS (the client retries).
+    {
+        let mut ops = state.operations.lock_safe();
+        if ops.count_non_evictable(|op| op.done) >= crate::app_state::MAX_OPERATIONS {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many in-flight asynchronous operations; retry later".to_string(),
+                route,
+            );
+        }
+        ops.insert_evicting(id.clone(), Operation { owner, ..Operation::default() }, |op| op.done);
+    }
 
     let st = state.clone();
     let route_s = route.to_string();

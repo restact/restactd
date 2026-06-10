@@ -661,7 +661,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
     });
 
-    // Lifecycle hooks + event subscriptions (ADR-0030). The hook fixtures are JS
+    // Lifecycle hooks + event subscriptions (ADR-0039). The hook fixtures are JS
     // source, so they need a JS runtime; gate the hook block on that, and each
     // check on the `lifecycle-hooks` feature so it skips cleanly on a host without
     // it. The SSE existence/ACL gate needs no fixture.
@@ -697,7 +697,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
-        // Guest event.publish (ADR-0030) via a source runner: a granted verb may
+        // Guest event.publish (ADR-0039) via a source runner: a granted verb may
         // publish (200); the same source with ?event=deny is forbidden at publish
         // (403), proving the gated capability + the deny knob end to end. Requires
         // a runner that imports `event` (the reference runners do).
@@ -719,11 +719,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         r.skip("OPT/EVENT-PUBLISH", "§Event subscriptions", "no source runtime for the JS publish fixture");
     }
-    // SSE subscription endpoint (ADR-0030): a GET with `Accept: text/event-stream`
+    // SSE subscription endpoint (ADR-0039): a GET with `Accept: text/event-stream`
     // on a topic the caller cannot read (here, an absent object) is 404 — the same
     // read-ACL/existence gate as the data-plane GET, returned before any stream
-    // (so this is safe to assert with a non-streaming client). Live delivery is
-    // covered by the demo's browser e2e.
+    // (so this is safe to assert with a non-streaming client). Live delivery +
+    // Last-Event-ID replay are covered by the host test
+    // `sse_delivers_replay_and_honors_last_event_id` (M18.4).
     r.run("OPT/EVENT-SSE-GATE", "§Event subscriptions", Optional("event-subscriptions"), |c| {
         let r = c.send("GET", "/v1/conf-absent-topic/zzz", &[("accept", "text/event-stream")], None)?;
         status(&r, 404)

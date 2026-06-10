@@ -55,8 +55,9 @@ impl<V> BoundedMap<V> {
     /// `can_evict` is true rather than the oldest outright (MOD-C5: never evict a
     /// still-RUNNING async operation, whose result would then be lost when the
     /// worker later finds its entry gone). If nothing is evictable the map briefly
-    /// exceeds `cap` — acceptable because the only non-evictable entries here are
-    /// in-flight operations, already bounded by the wasm in-flight limiter.
+    /// exceeds `cap`; callers that can produce unboundedly many non-evictable
+    /// entries (e.g. `start_async`) MUST gate on `count_non_evictable` first so the
+    /// over-cap window stays bounded.
     pub(crate) fn insert_evicting(&mut self, k: String, v: V, can_evict: impl Fn(&V) -> bool) {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
@@ -74,6 +75,14 @@ impl<V> BoundedMap<V> {
             }
         }
         self.map.insert(k, v);
+    }
+    /// Count the entries `insert_evicting` may NOT drop (i.e. `can_evict` is false).
+    /// `start_async` consults this to refuse new work once the table is already
+    /// saturated with non-evictable (in-flight) operations, so a flood of slow async
+    /// actions can't grow the table without bound (MOD-C5) — the case where
+    /// `insert_evicting` would otherwise keep the map over `cap`.
+    pub(crate) fn count_non_evictable(&self, can_evict: impl Fn(&V) -> bool) -> usize {
+        self.map.values().filter(|v| !can_evict(v)).count()
     }
     /// Remove a key (M4: release an idempotency `Pending` claim when the action
     /// failed, so a retry can execute).
@@ -149,6 +158,13 @@ pub(crate) struct AppState {
     /// disable server-initiated invocation entirely with `RESTACT_LIFECYCLE_HOOKS=off`
     /// (a denial-of-wallet / amplification surface). Advertised in discovery.
     pub(crate) lifecycle_hooks: bool,
+    /// Is eventing enabled (`RESTACT_DISABLE_EVENTS` unset)? Captured ONCE at
+    /// construction rather than read from the process env per request, so the SSE
+    /// branch is deterministic — a parallel test (or a runtime env change) can't flip
+    /// it mid-flight (M18.4). Mirrors the executor's own `events_enabled` capture; the
+    /// complete kill-switch gates the SSE endpoint, host auto-publish, the guest
+    /// `event.publish`, and the discovery token on the same flag (M5).
+    pub(crate) events_enabled: bool,
 }
 
 impl AppState {
@@ -157,8 +173,16 @@ impl AppState {
     /// must not be able to MUTATE — otherwise it would match the `owner` matcher of
     /// anonymously-owned/bootstrapped resources and seize them (M3). With no auth
     /// configured the deployment is intentionally open and anonymous may write.
+    ///
+    /// M3: a configured trusted forwarded-identity header (ADR-0026 Phase 1) also
+    /// counts — it is an authentication mechanism (the perimeter proxy authenticates
+    /// and forwards the subject), so a trusted-header-only deployment must likewise
+    /// deny anonymous owner-gated mutation, matching the draft's "ANY authentication
+    /// configured" rule. Otherwise anonymous could seize anonymously-owned resources.
     pub(crate) fn auth_configured(&self) -> bool {
-        self.jwt_secret.is_some() || self.oidc.is_some()
+        self.jwt_secret.is_some()
+            || self.oidc.is_some()
+            || self.trusted_headers.subject_header.is_some()
     }
 }
 
@@ -216,6 +240,21 @@ mod tests {
         assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
         assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
         assert_eq!(m.get("done2"), Some(&true));
+    }
+
+    #[test]
+    fn count_non_evictable_tracks_in_flight_entries() {
+        // MOD-C5: `start_async` gates on this so a flood of in-flight (non-evictable)
+        // ops can't grow the table past `cap` — the over-cap window `insert_evicting`
+        // would otherwise allow.
+        let mut m: BoundedMap<bool> = BoundedMap::new(8);
+        m.insert_evicting("a".into(), false, |&done| done); // in-flight
+        m.insert_evicting("b".into(), false, |&done| done); // in-flight
+        m.insert_evicting("c".into(), true, |&done| done); // settled
+        assert_eq!(m.count_non_evictable(|&done| done), 2, "two in-flight ops counted");
+        // Settling an entry drops it from the non-evictable count.
+        *m.get_mut("a").unwrap() = true;
+        assert_eq!(m.count_non_evictable(|&done| done), 1);
     }
 
     #[test]

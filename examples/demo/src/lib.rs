@@ -9,7 +9,8 @@
 //!   log   <text>        -> logs then echoes                (host.log capability)
 //!   loop                -> busy-loop forever               (epoch deadline test)
 //!   burn  <n>           -> bounded busy-loop n iterations  (shared-budget test)
-//!   burncall <n> <v> .. -> burn n, then compose.invoke(v)  (boundary-debit test)
+//!   burncall <n> <v> .. -> burn n, then compose.invoke(v)  (shared-budget test)
+//!   callburn <n> <v> .. -> compose.invoke(v), then burn n  (compose-before-burn)
 //!   grow  <MiB>         -> allocate <MiB> MiB              (memory-limiter test)
 //!   call  <verb> <text> -> compose.invoke(verb, text)      (composition test)
 //!   fanout <verb> <n>   -> compose.invoke(verb) n times    (fan-out bound test)
@@ -82,6 +83,25 @@ impl Guest for Component {
                     core::hint::black_box(i);
                 }
                 compose::invoke(verb, payload.as_bytes())
+            }
+            "callburn" => {
+                // `callburn <n> <verb> [rest]`: compose `verb` FIRST, THEN burn `n`
+                // iterations. The adversarial mirror of `burncall` — the frame
+                // delegates BEFORE consuming its budget, so a boundary-only debit
+                // would let the child see the full budget while this frame still
+                // holds (and then burns) its own slice (C3 compose-before-burn).
+                let mut it = rest.splitn(3, char::is_whitespace);
+                let n: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let verb = it.next().unwrap_or("");
+                let payload = it.next().unwrap_or("");
+                if verb.is_empty() {
+                    return Err(err("invalid-input", "callburn requires <n> <verb> [rest]"));
+                }
+                let out = compose::invoke(verb, payload.as_bytes())?;
+                for i in 0..n {
+                    core::hint::black_box(i);
+                }
+                Ok(out)
             }
             "grow" => {
                 let mb: usize = rest.trim().parse().unwrap_or(1).max(1);

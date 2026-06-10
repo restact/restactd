@@ -116,6 +116,28 @@ Boundaries (ADR-0023):
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
+### Event streams (SSE)
+
+With eventing enabled (the `event-subscriptions` feature, ADR-0039), a bare-object `GET` content-
+negotiated with `Accept: text/event-stream` returns a long-lived **Server-Sent Events** stream of the
+object's events instead of its representation:
+
+```sh
+curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
+```
+
+- **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
+- **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
+  `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
+  carrying the dropped count, signalling it should reconnect.
+- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
+  stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
+- **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
+  request falls through to the normal data-plane representation (the complete kill-switch, M5).
+
+A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
+also auto-publishes data-plane changes. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+
 ## Management plane
 
 ### Deploy a verb

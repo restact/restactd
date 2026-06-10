@@ -232,8 +232,16 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-C4** Resolved by the consistency model: §consistency-txn now states the `conditional` level's If-Match is BEST-EFFORT (the check + write are not one atomic CAS, so concurrent writers can both pass → last-writer-wins); a guaranteed atomic CAS requires the `transactional` level. The impl honestly advertises `conditional` (matching the in-code comment).
 
 ### DoS / resource hardening
-- [x] **MOD-D1** Every deploy (wasm OR source) is now metered against the per-tenant quota — pre-checked (over-quota → 429 before the validate/compile work) and debited `DEPLOY_FUEL` on success (was source-only). So a tenant with a quota can't deploy unlimited verbs (denial-of-wallet / disk exhaustion); inert without a configured quota. quota-test asserts wasm-deploy-over-quota → 429 (7/7).grow` can exhaust host
-  memory.
+- [x] **MOD-D1** Every deploy (wasm OR source) is now metered against the per-tenant quota —
+  pre-checked (over-quota → 429 before the validate/compile work) and debited `DEPLOY_FUEL` on success
+  (was source-only). So a tenant with a quota can't deploy unlimited verbs (denial-of-wallet / disk
+  exhaustion); inert without a configured quota. quota-test asserts wasm-deploy-over-quota → 429 (7/7).
+  **Follow-up (review-2):** the `PUT :verb/code` **wasm**-replace path was still `!is_wasm`-guarded
+  (recompiles + writes a new blob unmetered); now metered/debited like the source path and `POST
+  /v1/modules` (`management.rs`).
+- [x] **MOD-D2** `table_growing` is bounded at `MAX_TABLE_ELEMENTS` (100k); `memory_growing` was
+  already bounded. The `ResourceLimiter` is consulted on every grow, so the on-demand allocator
+  fallback is covered too — a malicious `table.grow` can no longer exhaust host memory.
 - [x] **MOD-D3** `object_shape` now caps direct-child enumeration at `MAX_SHAPE_CHILDREN` (10k), with
   the `take` BEFORE the per-child `read_object`, so the store I/O is bounded to ≤10k reads per call
   regardless of match rate. A host call isn't interrupted by the epoch mid-call, so this closes the
@@ -278,8 +286,13 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-R2** ADR-0035 superseded note done in C4; ADR-0012 now carries an amendment note that ADR-0031 reversed its dispatch-default (opt-in → on-by-default, justified by the accessor-kind gate).
 
 ### Docs / tests drift
-- [x] **MOD-T1** Events/lifecycle/object env vars are now documented: a new "Eventing, lifecycle & object features" section in docs/configuration.md (RESTACT_DISABLE_EVENTS/DURABLE_EVENTS/MAX_SSE_STREAMS/SSE_MAX_SECS/LIFECYCLE_HOOKS/OBJECT_BINDING/ACCESSOR_DISPATCH/ACCESS_LOG, links fixed) + RESTACT_DURABLE_EVENTS added to CLAUDE.md (the other 3 landed in M5).md` (also missing `RESTACT_JS_RUNNER_SHA`/`ACCESS_LOG`/`OBJECT_BINDING`/
-  `ACCESSOR_DISPATCH`/`LIFECYCLE_HOOKS`) incomplete; no SSE section in `docs/http-api.md`.
+- [x] **MOD-T1** Events/lifecycle/object env vars are documented: a new "Eventing, lifecycle & object
+  features" section in docs/configuration.md (RESTACT_DISABLE_EVENTS/DURABLE_EVENTS/MAX_SSE_STREAMS/
+  SSE_MAX_SECS/LIFECYCLE_HOOKS/OBJECT_BINDING/ACCESSOR_DISPATCH/ACCESS_LOG, links fixed) +
+  RESTACT_DURABLE_EVENTS added to CLAUDE.md (the other 3 landed in M5). **Follow-up (review-2):** the
+  remaining undocumented vars are now in configuration.md too — `RESTACT_JS_RUNNER_SHA`,
+  `RESTACT_MAX_VERB_FUEL`/`_MEMORY_MB`/`_WALL_MS`, `RESTACT_RENDER_PDF_WASM` — and `docs/http-api.md`
+  gained an "Event streams (SSE)" subsection.
 - [x] **MOD-T2** development.md §"Against an arbitrary server" now points at the runner BINARY (which honors RESTACT_BASE_URL) instead of the wrapper script (which starts its own localhost host and pins 127.0.0.1), and lists the relevant token/fixture env vars.
 - [x] **MOD-T3** Added `durable_log_persists_and_repopulates_on_reopen` (the durable global log round-trips through FsStore, resumes the seq cursor, and repopulates per-topic replay rings) — the clear events.rs gap. (event=deny grant is covered by lifecycle-test's object=deny case + deploy gating; disable suppression by `sse_endpoint_inert_when_events_disabled`.)
 - [x] **MOD-T4** The restact-sdk now has an `event` feature (implies `object`) selecting the `plugin-object-event` / `plugin-object-compose-event` worlds, with an ergonomic `publish(topic,name,data)` wrapper + doc-table rows. Builds for host + wasm32-wasip2 across default/event/compose,event; clippy clean.
@@ -329,6 +342,66 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `({{consistency-txn}})` (+ swept for other misused `({#...})` refs: none) — and the README/development
   ADR counts (MOD-T6). Residual editorial nits (MOO-lineage target, concepts.md empty-segment rule,
   appendix §Limits defaults, OPTIONS-reports-properties wording, a §Security CORS paragraph) remain.
+
+---
+
+## Review-2 — deficiencies found re-verifying the remediation (2026-06-10)
+
+A second adversarial pass over the commits above (six parallel reviewers + hand-checks) found a few
+fixes that were marked done/`[verified]` but were only partial, plus newly-introduced regressions.
+All fixed:
+
+- [x] **C3 (was `[verified]`, actually PARTIAL)** The boundary-debit only reconciled fuel a frame
+  burned BEFORE it composed; a `compose(child); burn(B)` chain debited ~0 at the boundary, so a
+  depth-8 tree could still burn ~8× the budget and under-count the quota (`saturating_sub`). Replaced
+  with **reserve-on-entry + refund-on-exit + lend/reclaim at the compose boundary** (`reserve_fuel`/
+  `refund_fuel`/`compose_invoke_trampoline`): every frame draws its slice from the one pool and the
+  trampoline lends the suspended parent's unburned fuel to the pool (zeroing the parent so it can't be
+  double-spent) then reclaims it. The tree is now bounded for EVERY burn/compose ordering and
+  `run_tree`'s `budget - pool` is exact. New `callburn` demo command + a second assertion in
+  `composition_shares_one_fuel_budget_across_frames` (compose-before-burn must fail, not overspend).
+- [x] **M18.4 (was DEFICIENT — flaky)** `events_enabled()` was read from process env per request, so
+  `sse_endpoint_inert_when_events_disabled` (which `set_var`'d `RESTACT_DISABLE_EVENTS`) raced the
+  replay test under cargo's parallel runner. Captured the flag in `AppState.events_enabled` at
+  construction; the kill-switch test uses a new `fresh_state_no_events()` helper with NO env mutation.
+- [x] **M4 (was PARTIAL)** The `Pending` idempotency claim leaked if the request future was dropped
+  (timeout/disconnect) → retries wedged at 409. Added an RAII `IdemClaim` guard that releases the
+  claim on Drop unless committed.
+- [x] **MOD-C5 (was PARTIAL — regression)** `start_async` registered `done=false` before acquiring a
+  wasm permit, so a flood of slow async actions grew the non-evictable operations table without bound.
+  Added `BoundedMap::count_non_evictable`; `start_async` refuses (`503`) when the table is saturated
+  with in-flight ops (check+insert under one lock). Fixed the wrong "wasm limiter bounds in-flight
+  ops" invariant comment. Unit test `count_non_evictable_tracks_in_flight_entries`.
+- [x] **MOD-C2 (was DEFICIENT — comment lied)** The metering comment claimed hooks are charged under
+  isolation "too"; true only for data-plane-triggered hooks (delegated in-host). A capability-write-
+  triggered hook under `RESTACT_ISOLATION=process` runs in the worker (ephemeral quota), so it is NOT
+  charged to the registrant — corrected the comment + CLAUDE.md to state this known residual honestly
+  (bounded by the worker wall-clock; a denial-of-wallet under-count, not a DoS).
+- [x] **M2 (was PARTIAL)** `is_sse_subscribe` exemption now also requires `events_enabled()` (a
+  disabled-events `text/event-stream` GET falls through to accessor/data-plane and must stay bounded);
+  the data-plane op (which can fire hook wasm) now runs through `run_wasm_blocking` so the hook wasm is
+  bounded by `RESTACT_MAX_WASM_INFLIGHT`.
+- [x] **MOD-D1 (was PARTIAL)** Metered the `PUT :verb/code` **wasm**-replace path (was `!is_wasm`-only).
+- [x] **C1 residual** `persist_object_data` now re-checks the object's CURRENT `$policy.write` for an
+  UNDECLARED write under the lock (narrowing the buffered-path TOCTOU to match the atomic data plane).
+- [x] **M3 residual** `auth_configured()` now also counts a configured trusted forwarded-identity
+  header, so a trusted-header-only deployment denies anonymous owner-gated mutation.
+- [x] **MOD-S10 (was DEFICIENT)** `is_addressable_object_path` rejects ANY `@`-prefixed segment (was
+  leading-only); the draft's status language aligned to the impl's `400` (a server MAY use `404`).
+- [x] **MOD-S6 (was DEFICIENT)** The draft mandated parse-before-decode but the reference decodes-then-
+  splits; softened §Addressing to allow both orders (authz applies to the resolved target either way),
+  describing the reference's actual behavior — rather than a deep, risky routing rewrite.
+- [x] **M7 / M12 / M14 (were PARTIAL)** Corrected the reference deployment-profile param names
+  (`verb`/`mem_mb`/`wall_ms`/named grant flags); added the 4 advertised-but-unregistered feature
+  tokens (`data-properties`/`object-data-access`/`object-query`/`object-policy-read`) + the missing
+  error-code rows (`method-not-allowed`/`object-binding`/`invalid-filter`/`invalid-component`/
+  `invalid-source`) to the IANA registries; fixed the appendix WIT world list to match the frozen
+  `wit/` (`plugin` is host-only; identity rides the object/identity worlds; `-event` extends only the
+  two object worlds).
+- [x] **MOD-T5 / MOD-T6 (overclaimed)** Swept the 11 lingering event/hook `ADR-0030`→`ADR-0039` refs
+  (incl. all of `conformance/`); fixed the stale `plugin-object-compose` "superset the host binds"
+  claim in `wit/README.md` + `CLAUDE.md` (it's `plugin-object-compose-event`) and added the event
+  worlds to the wit/README table; CI now compiles the SDK `event`/`compose,event` combos.
 
 ---
 

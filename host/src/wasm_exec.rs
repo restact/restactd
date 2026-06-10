@@ -114,7 +114,7 @@ struct ExecCtx {
     /// Bounded; keyed by `source_sha256`.
     source_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
     /// Per-tenant quota ledger. Shared here (not just on `WasmtimeExecutor`) so
-    /// server-initiated invocations (lifecycle hooks, ADR-0030) can charge their
+    /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
     quotas: Arc<Quotas>,
     /// The in-memory event bus (ADR-0039): the `event.publish` capability and the
@@ -228,7 +228,7 @@ impl Drop for HookDepthGuard {
     }
 }
 
-/// Fire the lifecycle hook `hook` on the concrete object `object_path` (ADR-0030)
+/// Fire the lifecycle hook `hook` on the concrete object `object_path` (ADR-0039)
 /// if an `on<Event>` verb resolves for it via the standard ancestry walk. A no-op
 /// when no such verb is deployed (the common case — including all pre-hook tests
 /// and host-initiated seeding) or when hook firing is disabled
@@ -280,12 +280,22 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant);
-    // MOD-C2: charge the registrant on BOTH executor backends. A hook fires from the
-    // data-write path (`on_object_write`/`on_object_delete`), which runs in the host
-    // process even under process isolation — `ProcessExecutor::object_put`/`_delete`
-    // delegate to the inner `WasmtimeExecutor`, so `fire_hook` runs in-process and
-    // debits THIS `ctx.quotas`, the same ledger `ProcessExecutor` enforces (its quota
-    // methods delegate to `self.inner`). So the hook is metered under isolation too.
+    // MOD-C2: charge the hook's compute to the REGISTRANT against this `ctx.quotas`.
+    // This meters correctly when `fire_hook` runs IN the host process:
+    //   * a data-plane PUT/DELETE (`on_object_write`/`on_object_delete` via
+    //     `object_put`/`object_delete`) always does — `ProcessExecutor` delegates
+    //     those to the inner `WasmtimeExecutor`, so it holds even under isolation; and
+    //   * any invocation under the in-process backend.
+    // KNOWN RESIDUAL (backend divergence): a hook triggered by an in-verb capability
+    // write (`object.set`/`set-at` → `persist_object_data`/`write_object_props`) runs
+    // wherever the verb tree runs. Under `RESTACT_ISOLATION=process` that is the WORKER
+    // subprocess, whose `ctx.quotas` is ephemeral (its env-configured caps are stripped
+    // at spawn and its debits don't reach the parent ledger), so such a hook is NOT
+    // charged to the registrant's real quota and the over-quota gate above is inert
+    // there. It stays bounded by the worker wall-clock deadline (`RESTACT_WORKER_
+    // TIMEOUT_MS`), so this is a denial-of-wallet under-count, not an unbounded DoS.
+    // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
+    // side-channel in the worker protocol; tracked as a refinement.
     ctx.quotas.debit(&owner, consumed);
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
@@ -336,16 +346,11 @@ struct HostState {
     oom: bool,
     // Shared execution context (engine, linker, pre-cache, registry).
     ctx: ExecCtx,
-    /// Shared fuel pool for the entire call tree.
+    /// Shared fuel pool for the entire call tree. Each frame reserves its slice from
+    /// this pool on entry and refunds the unburned remainder on exit; the compose
+    /// trampoline lends/reclaims across each boundary, so the tree is bounded to one
+    /// budget regardless of burn/compose ordering (C3).
     pool: Arc<AtomicU64>,
-    /// The fuel this frame's store was given (`sub_fuel`). With `pre_debited`, the
-    /// compose trampoline computes how much this frame has consumed so far and
-    /// debits the shared `pool` at each compose call, so a composed child sees the
-    /// TRUE remaining budget rather than the not-yet-reconciled parent (C3).
-    sub_fuel: u64,
-    /// Fuel already debited from `pool` for THIS frame via compose-boundary
-    /// reconciliation; the final per-frame debit subtracts it to avoid double count.
-    pre_debited: u64,
     /// Verb ids currently on the call stack (for cycle/depth checks).
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
@@ -397,7 +402,7 @@ struct ObjData {
 /// object is not clobbered), write back. Locks are never held across guest
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
-fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
+fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
     // write-back erase every other key on the object (review M-int1). Bail and
@@ -436,24 +441,42 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
                 let created = fresh.is_empty();
                 for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
+                        let prop = ctx.registry.resolve_property(&d.object_path, name);
                         // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
                         // buffered `object.set` checked `final` against the stale
                         // per-invocation snapshot; a concurrent writer may have set
                         // the property since. If a `final` property is already present
                         // on the fresh reload, it was set by the winner of the race —
                         // do NOT overwrite it (the data plane re-checks identically).
-                        let final_already_set = fresh.contains_key(name)
-                            && ctx
-                                .registry
-                                .resolve_property(&d.object_path, name)
-                                .map(|(p, _, _)| p.final_)
-                                .unwrap_or(false);
+                        let final_already_set =
+                            fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
                         if final_already_set {
                             eprintln!(
                                 "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
                                 d.object_path
                             );
                             continue;
+                        }
+                        // C1 residual: re-check the object's CURRENT `$policy.write`
+                        // for an UNDECLARED write, on the fresh reload UNDER THE LOCK.
+                        // The buffered gate used the (possibly stale) snapshot; if a
+                        // concurrent data-plane PUT has since OWNED the object with a
+                        // restrictive write policy, drop the racing write rather than
+                        // landing it — narrowing the capability path's TOCTOU to match
+                        // the atomic data plane. (A DECLARED property keeps its own
+                        // registry-owner ACL, immutable and already checked at snapshot.)
+                        if prop.is_none() {
+                            if let Some(owner) = fresh.get("$owner") {
+                                if !crate::store::object_policy_from_attrs(&fresh)
+                                    .allows_write(principal, owner)
+                                {
+                                    eprintln!(
+                                        "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
+                                        d.object_path
+                                    );
+                                    continue;
+                                }
+                            }
                         }
                         fresh.insert(name.clone(), v.clone());
                     }
@@ -481,7 +504,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, subject: Option<&str>) {
     // Lifecycle reaction (ADR-0035/0039) for the `object.set` write path — auto-
     // publish + fire guest hooks. Done after the lock is released (see above).
     if let Some(created) = instance_change {
-        on_object_write(ctx, &d.object_path, created, subject);
+        on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
 }
 
@@ -892,29 +915,54 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     Ok(linker)
 }
 
-/// Manual host wrapper for `compose.invoke`. Before dispatching, it reconciles the
-/// shared fuel budget at the composition boundary (C3): it reads how much fuel the
-/// CALLING frame's store has burned so far and debits the shared `pool` by the
-/// newly-consumed delta, so the composed child reads a `remaining` budget that
-/// reflects this frame's (and its ancestors') in-flight consumption — rather than
-/// the stale, not-yet-reconciled value that let a call tree overspend ~depth×.
+/// Atomically reserve up to `want` fuel from the shared `pool`, returning the amount
+/// actually taken (`min(pool, want)`) and reducing the pool by it. The basis of the
+/// C3 bound: every frame draws its slice from the one pool, so concurrent/descendant
+/// frames see a budget that already accounts for it.
+fn reserve_fuel(pool: &AtomicU64, want: u64) -> u64 {
+    let mut granted = 0;
+    let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        granted = cur.min(want);
+        Some(cur - granted)
+    });
+    granted
+}
+
+/// Return `amount` fuel to the shared `pool` (saturating, so a refund can't wrap).
+fn refund_fuel(pool: &AtomicU64, amount: u64) {
+    if amount > 0 {
+        let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.saturating_add(amount))
+        });
+    }
+}
+
+/// Manual host wrapper for `compose.invoke`. To keep the whole call tree bounded by
+/// ONE shared fuel budget regardless of whether a frame burns before or after it
+/// composes (C3), the wrapper LENDS the calling frame's currently-unburned store fuel
+/// back to the shared `pool` before dispatching the child (so the child and its
+/// descendants can draw on it), zeroes the suspended parent's store so the same fuel
+/// can't be spent twice, then RECLAIMS up to that amount when the child returns. Net
+/// effect: `pool` always reflects the TRUE free budget, so a composed child can never
+/// re-grant itself fuel the parent still holds — the depth× overspend (and the
+/// matching quota under-count) is closed for every burn/compose ordering.
 fn compose_invoke_trampoline(
     mut caller: wasmtime::StoreContextMut<'_, HostState>,
     (verb, input): (String, Vec<u8>),
 ) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
-    let fuel_now = caller.get_fuel().unwrap_or(0);
-    {
-        let st = caller.data_mut();
-        let consumed_so_far = st.sub_fuel.saturating_sub(fuel_now);
-        let delta = consumed_so_far.saturating_sub(st.pre_debited);
-        if delta > 0 {
-            let _ = st.pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(delta))
-            });
-            st.pre_debited = consumed_so_far;
-        }
+    let pool = caller.data().pool.clone();
+    let lent = caller.get_fuel().unwrap_or(0);
+    // Only lend if we could zero the parent first — otherwise the same fuel would be
+    // counted in both the pool and the (still-fueled) parent store (double-spend).
+    if lent > 0 && caller.set_fuel(0).is_ok() {
+        refund_fuel(&pool, lent);
+        let out = caller.data_mut().compose_invoke_inner(verb, input);
+        let reclaim = reserve_fuel(&pool, lent);
+        let _ = caller.set_fuel(reclaim);
+        Ok((out,))
+    } else {
+        Ok((caller.data_mut().compose_invoke_inner(verb, input),))
     }
-    Ok((caller.data_mut().compose_invoke_inner(verb, input),))
 }
 
 /// Instantiate `pre` into a fresh `Store` under the given fuel/epoch/memory
@@ -1032,13 +1080,11 @@ fn invoke_core(
         }
     }
 
-    // Shared budget: this invocation may use at most what remains in the pool.
-    // Acquire so a concurrent debit (composed sub-invocation) is observed.
-    let remaining = pool.load(Ordering::Acquire);
-    if remaining == 0 {
+    // Shared budget: cheap early-out if the pool is already drained (skips the
+    // compile below). The actual reservation is atomic, just before instantiation.
+    if pool.load(Ordering::Acquire) == 0 {
         return Err(InvokeError::BudgetExhausted);
     }
-    let sub_fuel = remaining.min(dv.limits.fuel);
     // MIN-2: the wall-clock (epoch) deadline is PER-FRAME — each composed child's
     // store gets its own `wall_clock_ms` deadline, unlike fuel (C3: one shared budget
     // across the tree). So a depth-D tree can take up to D× the per-frame wall in the
@@ -1054,10 +1100,22 @@ fn invoke_core(
     call_stack.lock_safe().push(route.to_string());
 
     // Instantiate + run the verb component under the same Store-level
-    // fuel/epoch/memory limits; report the fuel it consumed.
-    let (run, consumed): (std::result::Result<Vec<u8>, InvokeError>, u64) = match ctx.verb_pre(&dv) {
-        Err(e) => (Err(e), 0),
+    // fuel/epoch/memory limits.
+    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&dv) {
+        Err(e) => Err(e),
         Ok(pre) => {
+            // Reserve this frame's fuel slice from the shared pool (C3): take
+            // min(remaining, this verb's limit) OUT of the pool now, so a composed
+            // child — and any concurrent sibling — sees the reduced budget. The
+            // unburned remainder is refunded on return, and the trampoline
+            // lends/reclaims across each compose boundary; the tree is therefore
+            // bounded to one budget for every burn/compose ordering.
+            let grant = reserve_fuel(pool, dv.limits.fuel);
+            if grant == 0 {
+                // A concurrent sibling drained the pool after the load above.
+                call_stack.lock_safe().pop();
+                return Err(InvokeError::BudgetExhausted);
+            }
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -1120,8 +1178,6 @@ fn invoke_core(
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
-                sub_fuel,
-                pre_debited: 0,
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
@@ -1132,32 +1188,24 @@ fn invoke_core(
                 data,
             };
             let (r, store) =
-                instantiate_and_call(&ctx.engine, &pre, state, deadline, sub_fuel, input);
+                instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
             // Persist buffered object-data writes only on success. The lifecycle
-            // reaction (ADR-0030) inside fires as the triggering caller's subject.
+            // reaction (ADR-0039) inside fires under registrant authority.
             if r.is_ok() {
                 if let Some(d) = store.data().data.as_ref() {
-                    persist_object_data(ctx, d, principal.subject.as_deref());
+                    persist_object_data(ctx, d, principal);
                 }
             }
-            // Fuel actually burned; `map_or(0, …)` keeps consumed at 0 if the
-            // store never had fuel set (the set_fuel error path above). The compose
-            // trampoline may have already debited part of it from the pool at each
-            // compose boundary (`pre_debited`) so descendants saw the true remaining
-            // (C3); the final debit below subtracts only the unreconciled remainder.
-            let pre_debited = store.data().pre_debited;
-            let consumed = store.get_fuel().map_or(0, |left| sub_fuel.saturating_sub(left));
-            (r, consumed.saturating_sub(pre_debited))
+            // Refund this frame's unburned fuel to the shared pool. Combined with the
+            // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
+            // net effect on the pool is exactly `-consumed`, so after the whole tree
+            // unwinds `pool == budget - total_consumed`. The tenant quota (run_tree)
+            // is therefore debited the TRUE total with no saturation loss (C3).
+            let leftover = store.get_fuel().unwrap_or(0);
+            refund_fuel(pool, leftover);
+            r
         }
     };
-
-    // Debit the shared pool by the still-unreconciled remainder this invocation
-    // consumed (its compose-boundary pre-debits already landed). Atomic
-    // read-modify-write so concurrent debits within a tree can't lose updates and
-    // overspend the shared budget (A-H4).
-    let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        Some(cur.saturating_sub(consumed))
-    });
 
     call_stack.lock_safe().pop();
     run

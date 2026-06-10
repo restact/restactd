@@ -235,9 +235,10 @@ when the name is empty, i.e. an unbound verb on the current object). `pchar-nc` 
 production of {{RFC3986}} §3.3 with the colon (`:`) excluded. The leading **`@`** character is
 **reserved**: a server uses `@`-prefixed names for internal storage (for example a verb's `shared`
 property state) that is NOT a client-addressable object, and MUST reject a client request whose object
-path contains a segment beginning with `@` (`404`), so a client can never name internal storage
-directly and bypass the declaring property's ACL. (`$`-prefixed names are likewise reserved for
-system fields, {{representations}}.)
+path contains a segment beginning with `@` (the reference returns `400 invalid-input`; a server MAY
+instead treat it as `404`), so a client can never name internal storage directly and bypass the
+declaring property's ACL. (`$`-prefixed names are likewise reserved for system fields,
+{{representations}}.)
 
 **Concrete paths vs. definition patterns.** The grammar above is for a **concrete** request path; a
 concrete `name` never contains an unescaped `{` or `}`. A verb **definition pattern** (used when
@@ -248,17 +249,19 @@ the literal text `{id}`, matching any one concrete segment:
 pattern-name = name / "{id}"
 ~~~
 
-The braces are **structural in a definition pattern only**. **Parsing precedes percent-decoding**:
-because the verb-separator colon and the segment delimiter `/` are also percent-encodable name
-characters (`%3A`, `%2F`), a server MUST split a path into segments and split a segment's `name` from
-its `:verb` on the RAW (still-encoded) path, THEN percent-decode each `name`/`verb`. So an encoded
-colon `%3A` inside a name decodes to a literal colon and never acts as the verb separator, and the
-un-encoded literal `{id}` is the wildcard in a definition pattern while `%7Bid%7D` decodes to a
-concrete object literally named `{id}` (so a deployer can address such an object without it being read
-as the wildcard). A concrete request path is always matched literally against deployed patterns
-({{resolution}}); it is never re-interpreted as a pattern, so `%7Bid%7D` in a request addresses the
-literal object `{id}` and can never shadow a `{id}` wildcard definition. Name comparison is
-case-sensitive.
+The braces are **structural in a definition pattern only**. **Decoding and the verb separator.** The
+verb-separator colon and the segment delimiter `/` are also percent-encodable name characters (`%3A`,
+`%2F`). A server MAY split on the RAW path before decoding (so an encoded `%3A`/`%2F` is preserved as a
+literal in a name) OR — as the reference implementation does — percent-decode the path first and THEN
+split it into segments and split each segment's `name` from its `:verb`. Both are conformant because
+authorization is always applied to the fully-resolved target ({{authz}}), so neither order lets a
+request reach a resource the client could not also name directly; the only observable difference is
+that under decode-then-split an object whose name literally contains `:` or `/` is not addressable
+(such names SHOULD be avoided). Independent of order, the un-encoded literal `{id}` is the wildcard in
+a definition pattern while `%7Bid%7D` denotes a concrete object literally named `{id}`: a concrete
+request path is always matched literally against deployed patterns ({{resolution}}) and never
+re-interpreted as a pattern, so `%7Bid%7D` in a request addresses the literal object `{id}` and can
+never shadow a `{id}` wildcard definition. Name comparison is case-sensitive.
 
 The grammar is **recursive**: because a verb is an object, a `:verb` segment MAY be followed by
 further `/name` and `/name:verb` segments addressing the verb's properties and the verbs of those
@@ -580,11 +583,12 @@ Beyond the code itself, deploying a verb declares: its **kind** (function/action
 invocation response. A server MUST provide an interface to set these at deployment and MUST reflect
 them faithfully in discovery ({{discovery}}); a deployer and a second implementation MUST be able to
 declare them identically. These declarations are part of a verb's authoritative `meta`
-({{verb-properties}}). The reference deployment profile carries them as query parameters on the
-upload (`kind`, `calls`, `fuel`/`mem`/`wall`, the per-capability grant flags, `produces`, and the
-source `lang`) alongside the code body; a server MAY offer an equivalent manifest form, but MUST
-document a profile through which every declaration above is expressible, so a verb's deployment is
-portable rather than reference-only.
+({{verb-properties}}). The reference deployment profile (`POST /v1/modules`) carries them as query
+parameters on the upload — `verb` (the route id), `kind`, `calls`, the limits `fuel`/`mem_mb`/`wall_ms`,
+the per-capability grant flags (`compose`/`object`/`event`, each set to `deny` to WITHHOLD an otherwise
+granted import), `produces`, and the source `lang` — alongside the code body; a server MAY offer an
+equivalent manifest form, but MUST document a profile through which every declaration above is
+expressible, so a verb's deployment is portable rather than reference-only.
 
 # Capability Model {#capabilities}
 
@@ -1097,6 +1101,11 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `property-final` | 409 | write to a write-once (`final`) data property |
 | `object-too-large` | 413 | object data exceeds a per-object size/key cap |
 | `not-found` | 404 | no such verb, object, or operation |
+| `method-not-allowed` | 405 | the method does not match the verb kind, or is unsupported on a bare object |
+| `object-binding` | 409 | a coupled object-binding mode ({{object-binding}}) refused the deploy/bind |
+| `invalid-filter` | 400 | a malformed collection/listing `filter` ({{object-listing}}) |
+| `invalid-component` | 400 | the uploaded bytes are not a valid Wasm component |
+| `invalid-source` | 422 | source rejected by the runtime (parse/validation) |
 | `invalid-input` | 400/422 | malformed or rejected input |
 
 Additional values MAY be registered ({{iana}}). For multi-field validation failures, a response MAY
@@ -1201,7 +1210,8 @@ This document requests the following registrations (details to be completed in a
   ({{languages}}), registration policy Specification Required.
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
   discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
-  `data-plane`, `object-listing`, `object-policy`, `property-inheritance`, `code-management`,
+  `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
+  `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
   `caller-identity`, `object-binding`, `lifecycle-hooks`, and `event-subscriptions`.
@@ -1233,11 +1243,20 @@ component targets to declare its capability manifest. The package comprises:
 * `event` — `publish(topic, name, data) -> result<_, invocation-error>` (feature
   `event-subscriptions`, gated; {{event-publish}}).
 
-Worlds compose these for a component to target: `plugin` (host + identity), `plugin-compose` (adds
-`compose`), `plugin-object` / `plugin-object-compose` (add `object`), and `…-event` variants (add
-`event`). New capabilities are added as new interfaces and new worlds in the SAME package WITHOUT
-changing an existing interface ({{wit-contract}}); a server links the superset of worlds it supports
-and advertises the corresponding feature tokens.
+Worlds compose these for a component to target, exactly as in `wit/*.wit`:
+
+* `plugin` — `host` only (the frozen base world, `world.wit`).
+* `plugin-compose` — `plugin` plus `compose`.
+* `plugin-identity` — `plugin` plus `identity`.
+* `plugin-object` / `plugin-object-compose` — the object worlds; each adds `object` AND the ambient
+  `identity` view (`plugin-object-compose` also has `compose`).
+* `plugin-object-event` / `plugin-object-compose-event` — add `event` to the two object worlds.
+
+The ambient `identity` interface is thus reachable from the `plugin-identity` and object worlds, not
+from bare `plugin`/`plugin-compose`, and the `event` capability extends only the two object worlds. New
+capabilities are added as new interfaces and new worlds in the SAME package WITHOUT changing an
+existing interface ({{wit-contract}}); a server links the superset of worlds it supports and advertises
+the corresponding feature tokens.
 
 # Implementation Status and Experience
 

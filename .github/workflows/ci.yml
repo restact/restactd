@@ -51,14 +51,17 @@ jobs:
           cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
           cargo build --release --target wasm32-wasip2 --manifest-path examples/summarize-sdk/Cargo.toml
       # The examples cover only the plugin + plugin-compose worlds; compile the SDK
-      # under ALL four feature combos so the object / plugin-object-compose `generate!`
-      # arms + per-world export-macro wiring are guarded too (ADR-0036).
+      # under ALL world feature combos so the object / plugin-object-compose /
+      # plugin-object-event `generate!` arms + per-world export-macro wiring are
+      # guarded too (ADR-0036, the `event` worlds added in MOD-T4).
       - name: restact-sdk compiles under all world features (ADR-0036)
         run: |
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
       - name: unit tests (workspace)
         run: cargo test --workspace
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)

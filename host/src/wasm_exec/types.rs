@@ -23,7 +23,7 @@ pub struct CapSet {
     pub compose: bool,
     /// Object-graph data access (the `object` interface; ADR-0023).
     pub data: bool,
-    /// Event publish (the `event` interface; ADR-0030).
+    /// Event publish (the `event` interface; ADR-0039).
     pub event: bool,
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn declares_data(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/object"))
 }
 
-/// Does this import set declare the (gated) event-publish capability (ADR-0030)?
+/// Does this import set declare the (gated) event-publish capability (ADR-0039)?
 pub(crate) fn declares_event(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/event"))
 }
@@ -62,14 +62,16 @@ pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
 pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
 
 /// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// in the reserved `@`-namespace (the internal `@shared/<def>` storage keys), and
-/// any path with an empty segment. This is the confinement boundary for the data
-/// plane and `object.get-at`: a client/verb must never name an internal storage
-/// key directly and thereby bypass the declaring property's ACL (review C1/C2).
+/// with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// storage keys), and any path with an empty segment. This is the confinement
+/// boundary for the data plane and `object.get-at`: a client/verb must never name
+/// an internal storage key directly and thereby bypass the declaring property's ACL
+/// (review C1/C2). MOD-S10: the `@` check is per-SEGMENT (not just leading), so a
+/// path like `foo/@bar` is rejected too — matching the draft's "a segment beginning
+/// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
     !path.is_empty()
-        && !path.starts_with('@')
-        && !path.split('/').any(|seg| seg.is_empty())
+        && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@'))
 }
 
 /// A verb's invocation taxonomy (draft §HTTP Method Semantics).
@@ -205,7 +207,7 @@ pub struct DeployOptions {
     /// (ADR-0023). Same rule: a grant only ever withholds, never adds.
     pub grant_data: bool,
     /// Grant the (gated) event-publish capability if the component declares it
-    /// (ADR-0030). Same rule: a grant only ever withholds, never adds.
+    /// (ADR-0039). Same rule: a grant only ever withholds, never adds.
     pub grant_event: bool,
     /// Output media type the verb's invocation response carries (e.g.
     /// `text/html`). `None` → the default `application/octet-stream`.

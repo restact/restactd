@@ -84,7 +84,9 @@ use app_state::{AppState, BoundedMap, IdemEntry, MAX_IDEMPOTENCY_ENTRIES, MAX_OP
 use data_plane::{data_plane_op, meta_op, options_data_plane};
 use object_list::list_objects_op;
 use discovery::discovery;
-use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, start_async};
+use invoke::{
+    cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
+};
 use management::{options_for, property_op, upload_module};
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
@@ -265,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
+        events_enabled: events_enabled(),
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -334,9 +337,14 @@ async fn main() -> anyhow::Result<()> {
         // (`is_sse_subscribe`, M2.1) so a verb invocation can't bypass the deadline
         // by spoofing the Accept header. Everything else is bounded (408 on elapse).
         let dur = std::time::Duration::from_millis(request_timeout_ms);
+        // M2: only exempt the SSE subscribe path when eventing is actually ENABLED.
+        // With `RESTACT_DISABLE_EVENTS` set, an `Accept: text/event-stream` GET falls
+        // through to accessor/data-plane handling instead of a long-lived stream, so
+        // it MUST stay bounded by the request timeout like any other request.
+        let events_on = events_enabled();
         app.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                if is_sse_subscribe(&req) {
+                if events_on && is_sse_subscribe(&req) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -1031,7 +1039,7 @@ async fn handle_v1(
             // that gates the discovery `event-subscriptions` token and host
             // auto-publish. When disabled, a `text/event-stream` GET falls through to
             // the normal data-plane representation (the kill-switch is complete).
-            if method == Method::GET && wants_event_stream(&headers) && events_enabled() {
+            if method == Method::GET && wants_event_stream(&headers) && state.events_enabled {
                 let last_id = last_event_id(&headers, &params);
                 let resp = sse_subscribe(&state, &path, &principal, last_id);
                 access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
@@ -1123,12 +1131,15 @@ async fn handle_v1(
             }
             // No accessor (or dispatch off): serve stored object data. The data
             // plane does synchronous FsStore I/O; run it off the async runtime
-            // thread, like the invoke handlers (review M1).
+            // thread, like the invoke handlers (review M1). M2: route it through the
+            // wasm in-flight limiter too — a PUT/DELETE can fire a lifecycle-hook
+            // verb (wasm), so the permit bounds that work alongside the invoke paths
+            // (a write itself is cheap; over-acquiring a permit for it is harmless).
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
             let if_match = header_str(&headers, IF_MATCH).map(String::from);
             let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
-            let resp = tokio::task::spawn_blocking(move || {
+            let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match)
             })
             .await
