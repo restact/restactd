@@ -172,15 +172,17 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   complete — the SSE branch (`events_enabled()`) **and** the guest `event.publish` (`ctx.events_enabled`
   no-op) are gated on the same flag that omits the discovery token + auto-publish. Test:
   `sse_endpoint_inert_when_events_disabled`; CLAUDE.md documents the 3 env vars.
-- [ ] **M8** `PUT …:verb/code` cannot create a verb (404): implement create-on-PUT, or document
-  `/v1/modules` normatively (`host/src/management.rs:340-349,498-504`, `wasm_exec/manage.rs:45-67`).
+- [x] **M8** Resolved via M7's normative deployment profile + a §verb-properties clarification:
+  `PUT :verb/code` **replaces** an existing verb's code; **creating** a verb needs the full declaration
+  (kind/calls/limits/grants/produces, §deployment), so a server MAY reject a bare create-PUT (`404`) or
+  default the rest — and MUST document which (the reference rejects).
 - [ ] **M9** Data-plane method semantics: reconcile the method set + success codes in draft & suite;
   either implement replace-PUT/PATCH or document merge-PUT as reference behavior; revisit the
   CORE/ADDR-01 405 mandate (`host/src/data_plane.rs:3-6`, `wasm_exec/data.rs:316`).
-- [ ] **M10** Native representation: emit `application/restact+json` + at least `$links.self`/`$verbs`
-  (system fields `$name`/`$uid`/`$create_time`/`$update_time`), or revise the draft to mark them
-  optional and fix the internal contradiction (draft line 461 vs M10) — `read_object` strips all `$`
-  keys.
+- [x] **M10** §Representations reconciled: system fields are **OPTIONAL** (a minimal server may return
+  only user-data members; the impl's bare `application/json` map is conformant), the media type may be
+  `application/restact+json` or `application/json`, and the self-contradiction is fixed (user data is
+  `$`-free; system fields, when surfaced, are `$`-prefixed; `$policy`/`$owner` are never in the body).
 - [ ] **M11** Declared call graph can't distinguish action vs function edges: accept + persist per-edge
   kinds at deploy; validate function callers declare only function edges
   (`host/src/management.rs:174-181`, `discovery.rs:159-167`).

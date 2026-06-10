@@ -334,7 +334,7 @@ HTTP methods. This is how a client reads, uploads, or removes a verb's program a
 
 ~~~
 GET    /obj:verb/code     read code (Accept picks the form)
-PUT    /obj:verb/code     create/replace code (Content-Type=language)
+PUT    /obj:verb/code     replace code (Content-Type=language; see below for create)
 DELETE /obj:verb/code     remove the verb on this object
 GET    /obj:verb/policy   read the authorization policy
 PUT    /obj:verb/policy   replace the authorization policy
@@ -375,9 +375,13 @@ deeper definition is a wildcard and the shorter one is a literal; specificity or
 candidates that match at the same level.
 
 Writing a verb property targets the **specific object** in the request path: `PUT /a/b/c:verb/code`
-defines (or overrides) the verb on `c`, shadowing any inherited definition. `GET /a/b/c:verb/code`
-returns the *effective* definition (resolving up) and, when the definition is inherited, SHOULD
-include a header identifying the defining object.
+replaces (or overrides onto `c`) the code of an existing verb, shadowing any inherited definition.
+**Creating** a verb requires more than code — its kind, declared call graph, limits, capability
+grants, and produced media type ({{deployment}}) — so a server need not let a bare `PUT …:verb/code`
+on a not-yet-defined verb create it; it MAY instead require the deployment profile ({{deployment}})
+and reject the bare write (`404`), or accept it and default the remaining declarations. A server MUST
+document which. `GET /a/b/c:verb/code` returns the *effective* definition (resolving up) and, when
+the definition is inherited, SHOULD include a header identifying the defining object.
 
 By convention, an object's *data properties* MAY also be inherited from ancestors; the precise
 semantics of data-property inheritance and overriding are implementation-defined in this version.
@@ -447,9 +451,11 @@ existence, exactly as under `implicit`.
 ## Native representation
 
 The native representation of object data is a JSON object {{RFC8259}} whose members are the
-object's user-defined data; its media type is `application/restact+json`. Server-managed system
-fields are distinguished by a `$` prefix; user data MUST NOT use `$`-prefixed member names. Defined
-system fields include:
+object's user-defined data; its media type is `application/restact+json` (a server MAY serve it as
+`application/json`). User data MUST NOT use `$`-prefixed member names, which are reserved for the
+server-managed system fields below. A server **MAY** surface these system fields in the
+representation (each `$`-prefixed); they are OPTIONAL, so a minimal server MAY return only the
+user-data members. The defined system fields are:
 
 | Field | Meaning |
 |-------|---------|
@@ -469,9 +475,10 @@ replacing it; `?meta=policy&raw=1` returns instead only the dimensions explicitl
 empty), distinguishing a default-by-omission from an explicit default. The read is gated on **manage
 authority** — the same `write` policy that authorizes
 *setting* `$policy` — and an unauthorized caller, like a non-existent object, MUST receive a not-found
-response (no existence or authorization oracle), consistent with the object read gate. The
-representation itself remains free of `$`-prefixed fields. Servers MAY
-additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
+response (no existence or authorization oracle), consistent with the object read gate. Note that
+`$policy` and `$owner`, even on a server that surfaces other system fields, are NOT returned in the
+representation (they are authorization metadata, read back only through the gated channel above).
+Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
 `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 
 ## Optional JSON:API representation
