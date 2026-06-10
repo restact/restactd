@@ -128,28 +128,27 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   bounded retention, disableable); subscriptions/schedules stay deferred.
 - [x] **M6.2** §taxonomy now specifies **GET-function input** (`?input=`, body-wins, `query-input`
   token, part of the cache key) + an anonymous-idempotency note (M3).
-- [ ] **M7.1** Normatively specify at least one **deployment profile** (kind, call graph, limits,
-  capability grants, response media type / `produces` + invocation Content-Type) and route all
-  conformance deploys through it — currently only `POST /v1/modules` (the "upload shim").
-- [ ] **M7.2** Make every conformance `fixture()` **probe-and-skip** rather than `exit(2)` when
-  `RESTACT_FIX_*` unset; move inline deploys into skippable `setup()` so optional checks can run on a
-  non-reference server.
-- [ ] **M12.1** Make discovery a **MUST** (or define a no-discovery class) — §Conformance says MUST,
-  §Discovery says SHOULD.
-- [ ] **M12.2** Fix a **minimal normative schema** for the discovery document (don't delegate entirely
-  to the unpublished OpenAPI extension).
-- [ ] **M12.3** Add a "REST/ACT Feature Tokens" registry to §IANA seeded with every token
-  (`code-management`, `composition`, `async-operations`, `conditional-requests`, `source-languages`,
-  `query-input`, …).
-- [ ] **M13.1** Define the **canonical policy schema** + wire format.
-- [ ] **M13.2** Define the exact **simple→canonical profile expansion** mapping.
-- [ ] **M13.3** Define **deterministic claim binding** — which JWT claim `role:`/`group:`/`scope:`/
-  `claim:` read.
-- [ ] **M13.4** Reconcile "deny-overrides/default-deny" prose with the reference's per-action OR-lists;
-  specify how a deny-rule-free subset advertises itself.
-- [ ] **M14.1** Publish the **WIT package** as a normative appendix bound to feature tokens.
-- [ ] **M14.2** Define the additive-evolution / advertisement policy + a pre-upload way to detect
-  world-link incompatibility (e.g. `plugin-object-compose-event` vs older host).
+- [x] **M7.1** New §deployment normatively specifies the deployment profile (kind, call-graph edges +
+  kinds, limits, per-capability grants, `produces`) reflected in discovery + `meta`; the reference
+  query-param upload is named as the reference profile, and a server MUST document a profile expressing
+  every declaration.
+- [~] **M7.2** Deferred to M18 (conformance `fixture()` probe-and-skip + skippable setup).
+- [x] **M12.1** §Discovery now says a conformant server **MUST** publish the document (aligned with
+  §Conformance).
+- [x] **M12.2** §Discovery specifies the **minimal normative shape** (`service.features`/`consistency`/
+  `limits` + `verbs[].route`/`kind`/`binding`/`capabilities`/`callGraph`/`limits`), full schema in the
+  OpenAPI extension.
+- [x] **M12.3** §IANA adds a **"REST/ACT Feature Tokens"** registry (seeded with all 17 tokens) + a
+  **"REST/ACT Error Codes"** registry; the §Errors table gained `forbidden-side-effect`,
+  `invalid-call-graph`, `unauthorized`, `object-too-large`, `not-found`.
+- [x] **M13.1–M13.4** §Authorization now gives the matcher→claim binding (`roles`/`groups`/`scope`/
+  scalar claim), the exact simple→canonical expansion (one allow-rule per action, OR-list), and the
+  deny-free-subset advertisement rule (reject `deny` with `400` + advertise).
+- [x] **M14.1** New normative §appendix-wit publishes the `rest-act:plugin` package (interfaces +
+  worlds) bound to feature tokens.
+- [x] **M14.2** §wit-contract defines the additive-evolution policy + pre-upload incompatibility
+  detection (a server advertises granted interfaces; an unsupported import is rejected `403` at upload,
+  never a silent link failure).
 - [ ] **M18.1** Add behavioral conformance checks for the five advertised-but-untested tokens:
   `object-policy` (enforcement), `caller-identity`,
   `active-properties`/`bare-path-accessor-dispatch`/`set-list-accessors` (dispatch),

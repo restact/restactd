@@ -501,6 +501,21 @@ representation is the one available). A server MUST be able to produce and execu
 representation; support for any non-`application/wasm` source language is OPTIONAL and advertised via
 discovery ({{discovery}}).
 
+## Verb declaration (deployment profile) {#deployment}
+
+Beyond the code itself, deploying a verb declares: its **kind** (function/action, {{taxonomy}}); its
+**call graph** (the verbs it may compose, with each edge's kind, {{composition}}); its per-invocation
+**limits** ({{limits}}); which gated **capabilities** ({{capabilities}}) it is granted (deny-by-default
+— a grant may only WITHHOLD a declared import, never add one); and the **produced media type** of its
+invocation response. A server MUST provide an interface to set these at deployment and MUST reflect
+them faithfully in discovery ({{discovery}}); a deployer and a second implementation MUST be able to
+declare them identically. These declarations are part of a verb's authoritative `meta`
+({{verb-properties}}). The reference deployment profile carries them as query parameters on the
+upload (`kind`, `calls`, `fuel`/`mem`/`wall`, the per-capability grant flags, `produces`, and the
+source `lang`) alongside the code body; a server MAY offer an equivalent manifest form, but MUST
+document a profile through which every declaration above is expressible, so a verb's deployment is
+portable rather than reference-only.
+
 # Capability Model {#capabilities}
 
 A verb executes as a WebAssembly component {{WASI}} whose interface declares exactly the host
@@ -519,6 +534,20 @@ On upload, a server MUST reject a component that imports an interface the server
 and the policy for granting them are implementation-defined; this document defines only the
 declaration-and-granting mechanism and reserves a registry for standard capability interfaces
 ({{iana}}).
+
+### The guest contract (WIT) {#wit-contract}
+
+The standard host interfaces are defined as a WebAssembly Interface Types (WIT) package,
+`rest-act:plugin`, normatively given in {{appendix-wit}}. A verb's imported interfaces ARE its
+capability manifest, statically inspectable from the component without running it. The package
+**evolves additively**: a new capability is a NEW interface (and a NEW WIT *world* composing it) added
+to the package WITHOUT removing or changing any existing interface, so a component built against an
+earlier interface set keeps linking. Each interface is bound to a **feature token** ({{iana}}); a
+server advertises the interfaces it grants in discovery ({{discovery}}), so a client can determine
+**before upload** whether a component's imported interfaces are all supported (an unsupported import
+is rejected with `403` at upload, never a silent link failure). A server MUST NOT make a
+breaking change under the same package version; a breaking change requires a new package version and
+a new feature token.
 
 ## Object Data Access {#object-data}
 
@@ -730,14 +759,19 @@ Authorization is governed by a **policy** attached to an object or verb: a set o
 Each rule has an effect (`allow` or `deny`), a set of subject matchers, and a set of actions.
 Subject matchers bind directly to the authenticated token:
 
-| Matcher | Matches |
-|---------|---------|
-| `owner` | the resource owner |
-| `public` | any principal, including anonymous |
-| `sub:<id>` | a specific subject |
-| `role:<r>`, `group:<g>` | a role/group claim |
-| `scope:<s>` | a token bearing OAuth scope `<s>` |
-| `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` |
+| Matcher | Matches | Bound to |
+|---------|---------|----------|
+| `owner` | the resource owner | the principal's `sub` equals the resource's `$owner` (an anonymous principal matches `owner` only when `$owner` is the anonymous identity) |
+| `public` | any principal, including anonymous | — |
+| `sub:<id>` | a specific subject | the `sub` claim |
+| `role:<r>` | a role claim | a member of the `roles` claim (a JSON array of strings) |
+| `group:<g>` | a group claim | a member of the `groups` claim (a JSON array of strings) |
+| `scope:<s>` | a token bearing OAuth scope `<s>` | a member of the space-delimited `scope` claim ({{RFC8693}}) |
+| `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` | the scalar claim named `<k>` |
+
+The bound claim names are fixed so two implementations evaluate a policy identically; a server MAY
+map a differently-named identity-provider claim onto these at the authentication boundary, but the
+matcher vocabulary above is normative.
 
 Actions include `read` (with `read-data` / `read-code` refinements), `write`, `execute`, and
 `manage` (changing policy/ownership). Evaluation is **deny-overrides with default-deny**: access is
@@ -755,10 +789,21 @@ execute: public
 write: owner
 ~~~
 
-This profile is a **bidirectional projection** of the canonical policy: it expands to canonical
-rules by a defined mapping, and a canonical policy that matches the profile's shape MAY be rendered
-back as the profile. An implementation MAY accept and present only the simple profile and store
-canonical rules internally.
+This profile is a **bidirectional projection** of the canonical policy. The expansion is: each
+profile field whose name is an action (`read`, `write`, `execute`, `delete`) maps to a single
+canonical **`allow`** rule for that action whose subject-matcher set is the field's value — a single
+matcher token or an array of them (an OR-list: the action is permitted if any matcher admits the
+caller). The `owner` field sets the resource's `$owner`; an omitted action field takes that action's
+default (`read: public`, `execute: public`, `write: owner`, `delete: owner`). The profile emits **no
+`deny` rules**, so its expansion is a deny-free policy on which deny-overrides reduces to "allow if
+any matcher matches, else deny" — exactly the OR-list evaluation a simple-profile server performs.
+Rendering back to the profile is the inverse and is defined only for a canonical policy of this
+deny-free, one-allow-rule-per-action shape; any other canonical policy has no profile form.
+
+A server that implements only the deny-free simple subset MUST advertise that it does not accept
+`deny` rules (rejecting a canonical policy that carries one with `400` `invalid-input`), so a client
+knows a deny-bearing policy will not be honored. An implementation MAY accept and present only the
+simple profile and store canonical rules internally.
 
 ## Execution identity {#exec-identity}
 
@@ -920,9 +965,14 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `disallowed-import` | 403 | module imports a forbidden capability |
 | `not-declared` | 403 | undeclared composition target |
 | `forbidden` | 403 | caller not authorized for the action |
+| `forbidden-side-effect` | 403 | a function attempted a side effect (write/publish/action call) |
+| `invalid-call-graph` | 400 | a function declared a call to an action at deploy |
+| `unauthorized` | 401 | authentication required (or invalid credential) |
 | `unsupported-feature` | 501 | optional feature/level not supported |
 | `conflict` | 409 | unresolved write conflict (transactional level) |
 | `property-final` | 409 | write to a write-once (`final`) data property |
+| `object-too-large` | 413 | object data exceeds a per-object size/key cap |
+| `not-found` | 404 | no such verb, object, or operation |
 | `invalid-input` | 400/422 | malformed or rejected input |
 
 Additional values MAY be registered ({{iana}}). For multi-field validation failures, a response MAY
@@ -934,18 +984,28 @@ members (the convention of {{JSONAPI}}). For gRPC interoperability a server MAY 
 # Discovery {#discovery}
 
 A server MUST support `OPTIONS` on object, verb, and verb-property paths, reporting the methods and
-properties it supports there. A server SHOULD publish a discovery document at
+properties it supports there. A conformant server MUST publish a discovery document at
 `/.well-known/restact` describing the **optional features it supports**, its **consistency
 level** ({{conformance}}, {{consistency-txn}}), and its **object-binding mode** ({{object-binding}}),
 and the available verbs — their kind (function/action), binding, declared capabilities and call
-graph, applicable limits, and accepted source languages.
+graph, applicable limits, and accepted source languages. The document is a JSON object and, at a
+minimum, MUST carry:
+
+* a `service` object with a `features` array (the advertised feature tokens, from the registry in
+  {{iana}}), a `consistency` string, and the per-verb default `limits`; and
+* a `verbs` array, each entry naming a verb's `route` and a `verb` object giving its `kind`
+  (`function`/`action`), `binding`, declared `capabilities` (the interface ids) and `callGraph`, and
+  `limits`.
+
+A server MAY add further fields; clients MUST ignore unknown ones. The full schema (including each
+optional feature's fields) is defined by the companion OpenAPI extension ({{iana}}), which extends
+but does not contradict this minimum.
 
 These channels have defined roles: **`OPTIONS`** is authoritative for the capabilities of a
 specific path (mandatory, evaluated live); the **`/.well-known/restact`** document is the
 service-level manifest (and MAY be cached); the **`$verbs`** representation field
 ({{representations}}) is a convenience link map into each verb's **`meta`** ({{verb-properties}}),
-which is the per-verb authoritative record. The concrete schema of the discovery document and of
-verb declarations is defined by the companion OpenAPI extension and is not fixed in this version.
+which is the per-verb authoritative record.
 
 # Relationship to Google AIP and JSON:API
 
@@ -1015,11 +1075,45 @@ This document requests the following registrations (details to be completed in a
   registration policy Specification Required.
 * A **"REST/ACT Source Languages"** registry mapping source media types to handling requirements
   ({{languages}}), registration policy Specification Required.
+* A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
+  discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
+  `data-plane`, `object-listing`, `object-policy`, `property-inheritance`, `code-management`,
+  `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
+  `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
+  `caller-identity`, `object-binding`, `lifecycle-hooks`, and `event-subscriptions`.
+* A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
+  policy Specification Required, seeded with the values in the {{errors}} table (including
+  `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/
+  `object-binding`/`unsupported-feature` conditions).
 
 If no registrations are ultimately required, this section will state that this document has no IANA
 actions.
 
 --- back
+
+# Guest Contract (WIT package `rest-act:plugin`) {#appendix-wit}
+
+This appendix is normative. The standard host interfaces a verb may import are defined by the WIT
+package `rest-act:plugin@0.1.0`. The full WIT text is the authoritative artifact (carried in the
+reference distribution as `wit/*.wit`); this appendix summarizes its interfaces and worlds, which a
+component targets to declare its capability manifest. The package comprises:
+
+* `types` — shared types (`payload = list<u8>`, the structured `invocation-error`, `log-level`).
+* `host` — the ambient minimal interface: `log(level, message)`. Always granted.
+* `identity` — the ambient read-only caller view (feature `caller-identity`):
+  `subject`/`is-anonymous`/`roles`/`scopes`/`claim`. Ungated; grants no authority.
+* `compose` — `invoke(verb, input) -> result<payload, invocation-error>` (feature `composition`,
+  gated; deny-by-default per the declared call graph and {{composition}}).
+* `object` — the object-data capability (feature `object-data-access`, gated):
+  `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at` ({{object-data}}).
+* `event` — `publish(topic, name, data) -> result<_, invocation-error>` (feature
+  `event-subscriptions`, gated; {{event-publish}}).
+
+Worlds compose these for a component to target: `plugin` (host + identity), `plugin-compose` (adds
+`compose`), `plugin-object` / `plugin-object-compose` (add `object`), and `…-event` variants (add
+`event`). New capabilities are added as new interfaces and new worlds in the SAME package WITHOUT
+changing an existing interface ({{wit-contract}}); a server links the superset of worlds it supports
+and advertises the corresponding feature tokens.
 
 # Implementation Status and Experience
 
