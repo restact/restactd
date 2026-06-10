@@ -143,6 +143,18 @@ jobs:
       # + demo/lifecycle-hook guests (no scripting tier required). Mirror of `make suites`.
       - name: lifecycle hooks (ADR-0035)
         run: bash scripts/lifecycle-test.sh
+      # Store back-compat across a host restart: an uploaded verb + its object data
+      # survive a durable FsStore restart (the only coverage of the persistence path).
+      - name: durable persistence across restart
+        run: bash scripts/persistence-test.sh
+      # Per-tenant quota fail-closed gate (RESTACT_QUOTA_FUEL/_CALLS): the breaker
+      # trips at the cap on both planes (the only quota-enforcement coverage).
+      - name: per-tenant quota gate
+        run: bash scripts/quota-test.sh
+      # Process-isolation worker boundary: fuel consumed in a worker subprocess is
+      # debited to the parent's quota ledger (the only worker-boundary fuel coverage).
+      - name: process-isolation worker fuel debiting
+        run: bash scripts/isolation-test.sh
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)

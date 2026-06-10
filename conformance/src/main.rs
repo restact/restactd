@@ -953,6 +953,23 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
         status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)
     });
+    // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
+    // an object with `$policy.read:[owner]`; the owner reads it, a non-owner is
+    // denied — indistinguishable from absent (404, no existence oracle). Gated on
+    // the object-policy feature. Draft §Authorization, §Representations.
+    r.run("AUTHZ/OBJPOL-ENFORCE", "§Authorization", Level::Optional("object-policy"), |c| {
+        let jh = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let put = c.send(
+            "PUT",
+            "/v1/confpol/1",
+            &jh,
+            Some(br#"{"secret":"s","$policy":{"read":["owner"]}}"#),
+        )?;
+        status(&put, 204)?;
+        // The owner reads it; a non-owner gets 404 (denied, absent-indistinguishable).
+        status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
+        status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
+    });
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /v1` (listing ⊆
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft

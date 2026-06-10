@@ -154,7 +154,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle/persistence/quota/isolation black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -162,6 +162,9 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
 	./scripts/lifecycle-test.sh
+	./scripts/persistence-test.sh
+	./scripts/quota-test.sh
+	./scripts/isolation-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

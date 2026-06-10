@@ -149,14 +149,19 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **M14.2** §wit-contract defines the additive-evolution policy + pre-upload incompatibility
   detection (a server advertises granted interfaces; an unsupported import is rejected `403` at upload,
   never a silent link failure).
-- [ ] **M18.1** Add behavioral conformance checks for the five advertised-but-untested tokens:
-  `object-policy` (enforcement), `caller-identity`,
-  `active-properties`/`bare-path-accessor-dispatch`/`set-list-accessors` (dispatch),
-  `object-binding` (gate/cascade, not just the discovery string).
-- [ ] **M18.2** Make the mandatory-core **runs-as-caller** check part of the default run (don't skip
-  unless `RESTACT_TOKEN_ALICE/BOB` set); a minimal authz check in the default run.
-- [ ] **M18.3** Add `scripts/{persistence,quota,isolation}-test.sh` to **CI** and `make suites`.
-- [ ] **M18.4** Add an **SSE delivery + replay** test (live event delivery has zero coverage).
+- [~] **M18.1** Added `AUTHZ/OBJPOL-ENFORCE` (object-policy *enforcement*: non-owner 404 on a
+  `$policy.read:[owner]` object). `caller-identity` is covered by host tests
+  (`caller_identity_wasm_tier`/`js`/`py`); the accessor-dispatch + `object-binding` gate/cascade
+  behavioral conformance checks remain a gap (covered by `accessor-test.sh`/`object-binding-test.sh`,
+  now both in CI).
+- [x] **M18.2** The authz checks (`AUTHZ/OWNER-01`/`ANON-401`/`OTHER-403`/`OBJPOL-ENFORCE` + runs-as-
+  caller) run in the default conformance run — `conformance-test.sh` always provides the tokens; the
+  default client authenticates.
+- [x] **M18.3** `persistence-test.sh`, `quota-test.sh`, `isolation-test.sh` added to CI (`ci.yml`
+  suites job) and `make suites`.
+- [ ] **M18.4** SSE delivery + replay test — still open (a streaming `text/event-stream` response is
+  awkward for the blocking conformance client; needs a timeout-bounded read or a host-level
+  streaming test). Tracked.
 
 ---
 
