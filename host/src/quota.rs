@@ -7,6 +7,17 @@
 //! enforcement), preserving the open spike behavior. Accounting is in-memory
 //! and cumulative for the process; a windowed/persistent variant is a later
 //! refinement.
+//!
+//! **Soft cap, bounded overshoot (MOD-C1).** The cap is a cumulative-usage circuit
+//! breaker, not a hard rate limit: admission is check-then-debit (the check reads the
+//! current total; the debit lands after the request's compute is known), so several
+//! requests in flight for the same tenant can each pass the check before any debits.
+//! The overshoot is therefore bounded by the tenant's concurrent in-flight requests
+//! (≤ `RESTACT_MAX_INFLIGHT`); once the debits land the breaker fail-closes and stays
+//! closed. This is acceptable for a *lifetime cumulative* quota — a tenant cannot run
+//! away, only briefly exceed the line — and avoids a hot-path reservation on every
+//! invocation. A deployment needing an EXACT cap sets a stricter limit, or pairs the
+//! quota with the global in-flight cap to bound the window.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
