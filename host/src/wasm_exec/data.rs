@@ -197,6 +197,11 @@ impl WasmtimeExecutor {
     }
 }
 
+/// Max direct children a single `shape`/`shape-at` call enumerates (MOD-D3) —
+/// bounds the per-call `read_object` store I/O, which a host call (not interrupted
+/// by the epoch deadline) would otherwise run unbounded over a huge child set.
+const MAX_SHAPE_CHILDREN: usize = 10_000;
+
 /// The shape of an object (ADR-0033): readable data-property names, readable
 /// direct child object paths, and invokable verb names. Mapped to the WIT
 /// `object-shape` record by the `object` capability's `shape`/`shape-at`.
@@ -477,10 +482,20 @@ impl ExecCtx {
         // property only to its owner; a read-denied object (read_object → None)
         // never.
         let prefix = format!("{object_path}/");
-        let children = self
+        // MOD-D3: cap the number of children enumerated. Each kept child costs a
+        // `read_object` (store I/O), and a host call is NOT interrupted by the epoch
+        // deadline mid-call — so without a bound, `shape` on an object with a huge
+        // child set is an unmetered I/O amplification (cheap guest call → O(children)
+        // host reads). `take` stops the per-child reads once the cap is reached; a
+        // truncated result is acceptable (shape is advisory enumeration).
+        let children: Vec<String> = self
             .object_paths()
             .into_iter()
             .filter(|p| matches!(p.strip_prefix(&prefix), Some(rest) if !rest.is_empty() && !rest.contains('/')))
+            // Cap the CANDIDATES (a cheap in-memory prefix filter, no I/O) before the
+            // per-child `read_object`, so the I/O is bounded to ≤ MAX_SHAPE_CHILDREN
+            // reads regardless of how many candidates are read-denied.
+            .take(MAX_SHAPE_CHILDREN)
             .filter(|p| match self.read_object(p, principal) {
                 Some(readable) if !readable.is_empty() => true,
                 Some(_) => self
