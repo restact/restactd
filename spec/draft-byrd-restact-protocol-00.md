@@ -235,6 +235,23 @@ when the name is empty, i.e. an unbound verb on the current object). `pchar-nc` 
 production of {{RFC3986}} §3.3 with the colon (`:`) excluded; `@` is permitted in names but reserved
 for future annotation use.
 
+**Concrete paths vs. definition patterns.** The grammar above is for a **concrete** request path; a
+concrete `name` never contains an unescaped `{` or `}`. A verb **definition pattern** (used when
+deploying a bound entity verb, {{resolution}}) extends a `name` with one form of wildcard segment,
+the literal text `{id}`, matching any one concrete segment:
+
+~~~ abnf
+pattern-name = name / "{id}"
+~~~
+
+The braces are **structural in a definition pattern only**. Parsing therefore precedes
+percent-decoding: in a definition pattern the un-encoded literal `{id}` is the wildcard, while the
+percent-encoded form `%7Bid%7D` decodes to a concrete object literally named `{id}` (so a deployer can
+address such an object without it being read as the wildcard). A concrete request path is always
+matched literally against deployed patterns ({{resolution}}); it is never re-interpreted as a pattern,
+so `%7Bid%7D` in a request addresses the literal object `{id}` and can never shadow a `{id}` wildcard
+definition.
+
 The grammar is **recursive**: because a verb is an object, a `:verb` segment MAY be followed by
 further `/name` and `/name:verb` segments addressing the verb's properties and the verbs of those
 properties. Examples:
@@ -247,9 +264,15 @@ properties. Examples:
 /:bulkImport                       an unbound verb on the service root
 ~~~
 
-Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a noun, MUST use
-`camelCase` if word separation is required, MUST NOT be one of the standard data-method verbs
-(get, list, create, update, delete), and MUST NOT contain prepositions.
+Verb names follow {{AIP136}}: an **application** verb name SHOULD be a verb optionally followed by a
+noun, MUST match the `verb` production above (`lalpha *( ALPHA / DIGIT )`, i.e. `camelCase`), and
+SHOULD NOT contain prepositions. The names `get`, `list`, `create`, `update`, `set`, and `delete` are
+**reserved for representation accessors** ({{active-properties}}), and any name matching `on*` (e.g.
+`onCreate`, `onChange`, `onDelete`, `onEnter`) is **reserved for lifecycle hooks** ({{events}}); an
+application verb MUST NOT use a reserved name, and a reserved name may be deployed only as the
+accessor or hook it names (with the kind that role requires). A server MUST validate a verb name at
+deployment and reject one outside this grammar with `400`, so an out-of-grammar name can never reach
+the discovery document.
 
 ## The three addressing forms
 

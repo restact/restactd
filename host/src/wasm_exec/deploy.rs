@@ -34,6 +34,25 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
     Ok(())
 }
 
+/// Validate a verb NAME against the draft §Addressing grammar (`lalpha *( ALPHA /
+/// DIGIT )` — lowercase start, then ASCII alphanumerics): camelCase, no separators,
+/// braces, or other characters (M17). This keeps a deployed name from making the
+/// host's own discovery document violate the x-restact schema, and it covers the
+/// reserved accessor/hook names too (`get`/`onCreate`/… all match the grammar;
+/// their KIND is checked separately by `validate_accessor_kind`).
+fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
+    let (_object_path, verb) = split_route(route);
+    let mut chars = verb.chars();
+    let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_alphanumeric());
+    if !ok {
+        return Err(DeployError::InvalidAccessor(format!(
+            "verb name '{verb}' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)"
+        )));
+    }
+    Ok(())
+}
+
 /// Function purity (C2 / draft §HTTP Method Semantics: "a function MUST NOT invoke
 /// an action"): a `function` may declare calls only to other functions. Reject a
 /// `function` whose declared call graph names a CURRENTLY-DEPLOYED action — so the
@@ -84,6 +103,7 @@ impl WasmtimeExecutor {
             grant_event,
             produces,
         } = opts;
+        validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         // Validate + introspect the component.
@@ -229,6 +249,7 @@ impl WasmtimeExecutor {
             grant_event,
             produces,
         } = opts;
+        validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         let runtime = self

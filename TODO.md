@@ -199,9 +199,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `acl` tokens (recon) are stripped; the read-gated `:meta` channel keeps full detail. Test:
   `discovery_redacts_property_defaults_and_acls`. (Per-caller verb filtering left as a further
   hardening.)
-- [ ] **M17** Reserved-name + `{id}`-pattern grammar gaps: add a pattern ABNF + deploy encoding rule;
-  align the reserved-name lists (`set` missing from the ban list; `on*` scope unstated); validate the
-  route/verb-name grammar at upload (`host/src/wasm_exec/deploy.rs`).
+- [x] **M17** Spec: §Addressing reserved-name list now includes `set` + reserves `on*` for hooks (and
+  clarifies the names are reserved FOR accessors/hooks, not banned for them), adds a `pattern-name`
+  ABNF + the `{id}`-vs-`%7Bid%7D` parse-before-decode rule (no shadowing). Code: `validate_verb_name`
+  rejects an out-of-grammar verb name (`[a-z][a-zA-Z0-9]*`) at deploy (`400`), in both deploy paths.
+  Test: `deploy_rejects_invalid_verb_name`.
 
 ---
 

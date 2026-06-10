@@ -1288,6 +1288,22 @@ async fn function_call_graph_edges_are_function_kind() {
     assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
 }
 
+/// M17 — a verb name is validated against the §Addressing grammar at deploy, so an
+/// out-of-grammar name can never reach (and invalidate) the discovery document.
+#[tokio::test]
+async fn deploy_rejects_invalid_verb_name() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    for bad in ["Run", "my-verb", "1st", "a_b"] {
+        let (s, b) = upload(&st, &format!("verb=obj:{bad}"), Some("application/wasm"), &demo).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "name '{bad}' must be rejected: {b}");
+    }
+    // A valid camelCase application name still deploys, and so do the reserved
+    // accessor/hook names (with the kind their role requires).
+    deploy_demo(&st, "verb=obj:doThing&kind=action", &demo).await;
+    deploy_demo(&st, "verb=obj/{id}:onCreate&kind=action&object=allow", &demo).await;
+}
+
 /// C2 — function purity. A `function` (GET) verb must not mutate observable state
 /// and must not invoke an action. Object writes are refused at runtime with
 /// `403 forbidden-side-effect`; declaring a call to a deployed action is refused at
