@@ -935,7 +935,10 @@ claim a level it does not provide. From weakest to strongest:
 * **conditional** — single-resource operations are immediately consistent and support optimistic
   concurrency: a representation carries an `ETag` {{RFC7232}}, a mutating request (`PUT`, `PATCH`,
   `DELETE`, or an action) MAY carry `If-Match` / `If-None-Match`, and a precondition failure results
-  in `412`.
+  in `412`. At this level the precondition is **best-effort**: the check and the write are not
+  guaranteed to be one atomic compare-and-swap, so two concurrent writers MAY both pass `If-Match` and
+  the later write wins (last-writer-wins under the precondition). A guaranteed atomic CAS — where at
+  most one of two concurrent conditional writers succeeds — requires the **transactional** level.
 * **atomic-invocation** — additionally, all data a single verb invocation mutates is atomic: it
   commits on normal return and is discarded on trap or limit failure.
 * **transactional** — additionally, a same-server composition tree ({{composition}}) executes as one

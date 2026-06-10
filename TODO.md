@@ -229,9 +229,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **MOD-C2** Lifecycle-hook compute **unmetered under process isolation** *(moo-demo)*: in-process
   charges the registrant, isolated charges no one (`process_exec.rs:141-143`).
 - [x] **MOD-C3** A data-plane DELETE now honors `If-Match` (`412` on a stale tag, computed over the caller-readable representation like GET), instead of silently ignoring it. Test: `conditional_delete_honors_if_match`. (Conditional ACTION invocation applies to the bound object only — specified in MOD-S2.)
-- [ ] **MOD-C4** If-Match PUT is a non-atomic check-then-write — concurrent writers both passing
-  `If-Match: E` both write (`data_plane.rs:176-200`).
-- [x] **MOD-C5** The operations table now evicts only a SETTLED (done) operation at cap via `insert_evicting`, never an in-flight one (whose result would be lost when the worker found its entry gone). Running ops are bounded by the wasm limiter (< cap), so a done op is always evictable. Test: `insert_evicting_never_drops_a_non_evictable_entry`.
+- [x] **MOD-C4** Resolved by the consistency model: §consistency-txn now states the `conditional` level's If-Match is BEST-EFFORT (the check + write are not one atomic CAS, so concurrent writers can both pass → last-writer-wins); a guaranteed atomic CAS requires the `transactional` level. The impl honestly advertises `conditional` (matching the in-code comment).
 
 ### DoS / resource hardening
 - [ ] **MOD-D1** wasm deploys unmetered/unbounded: no per-tenant verb/object/disk cap; repeated
