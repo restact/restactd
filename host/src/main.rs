@@ -916,9 +916,10 @@ fn event_to_sse(
 /// events past `after`, then live-tail. Read-ACL gated like the data-plane GET —
 /// a topic whose object the caller can't read 404s (indistinguishable from
 /// absent), so a stream can never reveal what `GET /v1/<obj>` would withhold.
-/// The outer request-timeout layer will recycle a long-lived stream; a browser
-/// `EventSource` reconnects with `Last-Event-ID` and the ring buffer replays the
-/// gap, so delivery is seamless across the recycle.
+/// A long-lived stream is bounded by `RESTACT_SSE_MAX_SECS` (`take_until`, M5) — NOT
+/// the request timeout, which exempts the subscribe path (M2.1). When the stream
+/// ends (the cap, or a dropped connection), a browser `EventSource` reconnects with
+/// `Last-Event-ID` and the ring buffer replays the gap, so delivery is seamless.
 fn sse_subscribe(
     state: &Arc<AppState>,
     topic: &str,
@@ -956,8 +957,15 @@ fn sse_subscribe(
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx) = state.event_bus.subscribe(topic, after);
     let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
-    let live = tokio_stream::wrappers::BroadcastStream::new(rx)
-        .filter_map(|r| r.ok().map(event_to_sse));
+    let live = tokio_stream::wrappers::BroadcastStream::new(rx).map(|r| match r {
+        Ok(ev) => event_to_sse(ev),
+        // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
+        // `gap` signal (instead of silently dropping it) so the client knows it
+        // missed events and can reconnect with `Last-Event-ID` to replay the ring.
+        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+            Ok(axum::response::sse::Event::default().event("gap").data(n.to_string()))
+        }
+    });
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not
     // shadow the in-scope `tokio_stream::StreamExt` used for `chain`/`filter_map`/`map`).
     let bounded =

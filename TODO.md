@@ -320,14 +320,12 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   TCB; `*_RUNNER_SHA` only guards registration (`store.rs:475-488`).
 - [ ] **MIN-2** Wall-clock (epoch) deadline per-store, not shared across the tree — depth-8 ≈ 8× wall
   (`wasm_exec.rs:849`).
-- [ ] **MIN-3** `HOOK_DEPTH` thread-local can leak on host panic (no RAII guard) → permanently disables
-  hooks on a reused pool thread (`wasm_exec.rs:265-267`).
+- [x] **MIN-3** `HookDepthGuard` (RAII) restores `HOOK_DEPTH` on drop — incl. a panic during the hook tree — so a leaked counter can't permanently disable hooks on a reused blocking-pool thread.
 - [ ] **MIN-4** FsStore writes rename-atomic but not fsync'd — corrupt reads diverge (GET silently
   empty, PUT hard-traps) (`store.rs:583-587`).
 - [x] **MIN-5** The HS256 bearer scheme is now matched case-insensitively (`eq_ignore_ascii_case`,
   RFC 9110 §11.1), so `BEARER`/`bEaReR` authenticate (OIDC's `extract_bearer` was already correct).
-- [ ] **MIN-6** Lagging SSE subscribers silently lose events (`RecvError::Lagged` dropped) with no gap
-  signal (`main.rs:862-863`).
+- [x] **MIN-6** A lagging SSE subscriber now gets a `gap` event (with the dropped count) instead of silently losing events, so it knows to reconnect with `Last-Event-ID`; fixed the stale "request-timeout recycles the stream" doc comment too.
 - [ ] **MIN-7** Conditional-header parsing inconsistent — invocation/data-plane compare a single exact
   ETag (no list/`*`) while `:code` handles both (`invoke.rs:33`, `data_plane.rs:52`).
 - [~] **MIN-8** `201` module-upload now carries `Location` (the verb's path); `problem()` adds an

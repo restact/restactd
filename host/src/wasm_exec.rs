@@ -215,6 +215,19 @@ thread_local! {
     static HOOK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// RAII guard that restores `HOOK_DEPTH` to its saved value on drop (MIN-3). The
+/// hook fire bumps the thread-local depth before running the hook tree; if that run
+/// PANICS (a Rust unwind, not a wasm trap — which is a `Result`), a manual decrement
+/// would be skipped and the depth would leak, permanently elevated on the reused
+/// blocking-pool thread until no hook ever fires. The guard's `Drop` runs on the
+/// normal path AND during unwind, so the depth is always restored.
+struct HookDepthGuard(u32);
+impl Drop for HookDepthGuard {
+    fn drop(&mut self) {
+        HOOK_DEPTH.with(|d| d.set(self.0));
+    }
+}
+
 /// Fire the lifecycle hook `hook` on the concrete object `object_path` (ADR-0030)
 /// if an `on<Event>` verb resolves for it via the standard ancestry walk. A no-op
 /// when no such verb is deployed (the common case — including all pre-hook tests
@@ -262,9 +275,11 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     }
     let route = format!("{object_path}:{hook}");
     let input = serde_json::to_vec(&payload).unwrap_or_default();
+    // MIN-3: restore the depth on drop (incl. a panic during `run_tree`), so a leaked
+    // counter can't permanently disable hooks on a reused blocking-pool thread.
+    let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant);
-    HOOK_DEPTH.with(|d| d.set(depth));
     ctx.quotas.debit(&owner, consumed);
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
