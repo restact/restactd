@@ -196,6 +196,8 @@ impl WasmtimeExecutor {
             oom: false,
             ctx: self.ctx.clone(),
             pool: Arc::new(AtomicU64::new(limits.fuel)),
+            sub_fuel: limits.fuel,
+            pre_debited: 0,
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),

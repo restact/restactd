@@ -171,7 +171,11 @@ plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; 
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
   wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Fuel/epoch/memory
-  limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023 +
+  limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
+  in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
+  and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
+  bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
   and the capability). **The capability never exceeds caller authority (C1):** the bound `get`/`set`

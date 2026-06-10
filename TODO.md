@@ -57,12 +57,18 @@ functions.
 
 ## Phase 3 — Resource metering (C3 + M1 + M2)
 
-- [ ] **C3.1 [verified]** Atomically **reserve** a frame's `sub_fuel` from the pool (`fetch_sub`)
-  *before* running it, then refund the unused remainder on return — so descendants/concurrent frames
-  see reduced remaining (`host/src/wasm_exec.rs:844-848`, `:953-955`, `:1054-1059`). Alternative: one
-  shared store-level counter for the whole tree.
-- [ ] **C3.2** Verify the per-tenant **quota** is debited the true consumed fuel, not the
-  `saturating_sub`-clamped figure; ensure the process-isolation worker reports the real total.
+- [x] **C3.1 [verified]** Implemented **boundary-debit** (user-chosen over eager `fetch_sub`, which
+  would starve children since budget = root limit): `compose.invoke` is wrapped manually in
+  `build_linker` (`compose_invoke_trampoline`) so the host reads the calling frame's live store fuel
+  and debits the shared `pool` by the newly-consumed delta at each compose call (`HostState.sub_fuel`/
+  `pre_debited`); the final per-frame debit subtracts `pre_debited`. Children now see the TRUE
+  remaining → the tree is bounded to ~budget, composition preserved. New `burn`/`burncall` demo
+  commands + `composition_shares_one_fuel_budget_across_frames` test prove a 2-frame tree can't
+  overspend a ~1.5K budget.
+- [x] **C3.2** Satisfied by C3.1: the tree can no longer overspend, so `run_tree`'s
+  `budget - pool.load()` is the true total (no `saturating_sub` loss) and the process-isolation worker
+  reports it accurately (verified by `isolation-test.sh` worker-fuel-debit + conformance on both
+  backends).
 - [ ] **M1.1 [verified]** Clamp each uploader-set limit to a configured ceiling
   (`min(requested, max)`) for fuel/wall/memory (`host/src/management.rs:168-173`).
 - [ ] **M1.2 [verified]** Use `checked_mul` for `mem_mb * 1024 * 1024` and reject on overflow

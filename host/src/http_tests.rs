@@ -1139,6 +1139,60 @@ async fn function_purity_blocks_writes_and_action_composition() {
     assert!(b.contains("forbidden-side-effect"), "{b}");
 }
 
+/// C3 — the shared composition fuel budget is reserved at the compose boundary, so
+/// a call tree cannot overspend it ~depth×. We measure one frame's cost K for a
+/// bounded `burn`, then set the root's budget to ~1.5K: a parent that burns K and
+/// then composes a child wanting another K must fail, because the child is fueled
+/// from the REDUCED remaining (~0.5K). Before the fix, the child saw the full,
+/// not-yet-reconciled budget and both frames ran (~2K total).
+#[tokio::test]
+async fn composition_shares_one_fuel_budget_across_frames() {
+    use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let anon = crate::auth::Principal::anonymous();
+    let burn_opts = |fuel: u64, calls: &[&str]| DeployOptions {
+        kind: VerbKind::Action,
+        limits: Limits { fuel, ..Limits::default() },
+        allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
+        source_media_type: "application/wasm".into(),
+        policy: crate::policy::Policy::default_for("anonymous"),
+        grant_compose: true,
+        grant_data: false,
+        grant_event: false,
+        produces: None,
+    };
+    let n = 10_000_000u64;
+
+    // Measure one frame's cost K for `burn N` under a generous (default) budget.
+    exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy solo");
+    let (r, k) =
+        exec.invoke_metered("burn:solo", Some(VerbKind::Action), &anon, format!("burn {n}").into_bytes());
+    // Skip gracefully on an older demo build that predates the `burn`/`burncall`
+    // commands (the artifact is a gitignored build product; CI rebuilds it).
+    if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command") {
+        eprintln!("skip: demo.wasm has no `burn` command (rebuild examples)");
+        return;
+    }
+    assert!(r.is_ok(), "solo burn should fit a generous budget: {r:?}");
+    assert!(k > 10_000, "burn should consume measurable fuel; got {k}");
+
+    // Budget = ~1.5K: one such frame fits, two cannot.
+    let budget = k + k / 2;
+    exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy b");
+    exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"])).expect("deploy a");
+
+    let input = format!("burncall {n} burn:b burn {n}").into_bytes();
+    let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
+    // The child can't get its K from the ~0.5K remaining, so the tree fails rather
+    // than overspending — this is the C3 fix (pre-fix the child saw the full budget
+    // and the call succeeded).
+    assert!(r.is_err(), "two K-sized frames must not both run under a ~1.5K budget: {r:?}");
+    // The whole tree is bounded by the shared budget (no ~2K overspend).
+    assert!(consumed <= budget, "tree consumed {consumed} > budget {budget} (overspend)");
+}
+
 #[tokio::test]
 async fn object_property_acl_and_final() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");

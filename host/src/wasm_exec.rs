@@ -317,6 +317,14 @@ struct HostState {
     ctx: ExecCtx,
     /// Shared fuel pool for the entire call tree.
     pool: Arc<AtomicU64>,
+    /// The fuel this frame's store was given (`sub_fuel`). With `pre_debited`, the
+    /// compose trampoline computes how much this frame has consumed so far and
+    /// debits the shared `pool` at each compose call, so a composed child sees the
+    /// TRUE remaining budget rather than the not-yet-reconciled parent (C3).
+    sub_fuel: u64,
+    /// Fuel already debited from `pool` for THIS frame via compose-boundary
+    /// reconciliation; the final per-frame debit subtracts it to avoid double count.
+    pre_debited: u64,
     /// Verb ids currently on the call stack (for cycle/depth checks).
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
@@ -502,9 +510,12 @@ impl rest_act::plugin::identity::Host for HostState {
     }
 }
 
-// compose.invoke — gated, budgeted, deny-by-default composition.
-impl rest_act::plugin::compose::Host for HostState {
-    fn invoke(
+// compose.invoke — gated, budgeted, deny-by-default composition. NOT linked via
+// bindgen's `Host` trait: the import is wrapped manually in `build_linker` so the
+// trampoline can read the calling frame's live store fuel and debit the shared
+// budget at the compose boundary (C3 boundary-debit), then dispatch here.
+impl HostState {
+    fn compose_invoke_inner(
         &mut self,
         verb: String,
         input: Vec<u8>,
@@ -802,10 +813,46 @@ fn classify_trap(store: &Store<HostState>, err: wasmtime::Error) -> InvokeError 
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
+    use wasmtime::component::HasSelf;
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-    PluginObjectComposeEvent::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |s| s)?;
+    // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
+    // manually below so the trampoline gets a `StoreContextMut` and can read the
+    // calling frame's live store fuel — the bindgen `Host` trait only yields
+    // `&mut HostState`, with no fuel access (C3 boundary-debit needs it).
+    rest_act::plugin::host::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::object::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::event::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::identity::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    linker
+        .instance("rest-act:plugin/compose@0.1.0")?
+        .func_wrap("invoke", compose_invoke_trampoline)?;
     Ok(linker)
+}
+
+/// Manual host wrapper for `compose.invoke`. Before dispatching, it reconciles the
+/// shared fuel budget at the composition boundary (C3): it reads how much fuel the
+/// CALLING frame's store has burned so far and debits the shared `pool` by the
+/// newly-consumed delta, so the composed child reads a `remaining` budget that
+/// reflects this frame's (and its ancestors') in-flight consumption — rather than
+/// the stale, not-yet-reconciled value that let a call tree overspend ~depth×.
+fn compose_invoke_trampoline(
+    mut caller: wasmtime::StoreContextMut<'_, HostState>,
+    (verb, input): (String, Vec<u8>),
+) -> wasmtime::Result<(std::result::Result<Vec<u8>, InvocationError>,)> {
+    let fuel_now = caller.get_fuel().unwrap_or(0);
+    {
+        let st = caller.data_mut();
+        let consumed_so_far = st.sub_fuel.saturating_sub(fuel_now);
+        let delta = consumed_so_far.saturating_sub(st.pre_debited);
+        if delta > 0 {
+            let _ = st.pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
+            st.pre_debited = consumed_so_far;
+        }
+    }
+    Ok((caller.data_mut().compose_invoke_inner(verb, input),))
 }
 
 /// Instantiate `pre` into a fresh `Store` under the given fuel/epoch/memory
@@ -1001,6 +1048,8 @@ fn invoke_core(
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
+                sub_fuel,
+                pre_debited: 0,
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
@@ -1020,13 +1069,18 @@ fn invoke_core(
                 }
             }
             // Fuel actually burned; `map_or(0, …)` keeps consumed at 0 if the
-            // store never had fuel set (the set_fuel error path above).
+            // store never had fuel set (the set_fuel error path above). The compose
+            // trampoline may have already debited part of it from the pool at each
+            // compose boundary (`pre_debited`) so descendants saw the true remaining
+            // (C3); the final debit below subtracts only the unreconciled remainder.
+            let pre_debited = store.data().pre_debited;
             let consumed = store.get_fuel().map_or(0, |left| sub_fuel.saturating_sub(left));
-            (r, consumed)
+            (r, consumed.saturating_sub(pre_debited))
         }
     };
 
-    // Debit the shared pool by what this invocation actually consumed. Atomic
+    // Debit the shared pool by the still-unreconciled remainder this invocation
+    // consumed (its compose-boundary pre-debits already landed). Atomic
     // read-modify-write so concurrent debits within a tree can't lose updates and
     // overspend the shared budget (A-H4).
     let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {

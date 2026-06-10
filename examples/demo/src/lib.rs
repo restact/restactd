@@ -8,6 +8,8 @@
 //!   echo  <text>        -> <text>                          (pure compute)
 //!   log   <text>        -> logs then echoes                (host.log capability)
 //!   loop                -> busy-loop forever               (epoch deadline test)
+//!   burn  <n>           -> bounded busy-loop n iterations  (shared-budget test)
+//!   burncall <n> <v> .. -> burn n, then compose.invoke(v)  (boundary-debit test)
 //!   grow  <MiB>         -> allocate <MiB> MiB              (memory-limiter test)
 //!   call  <verb> <text> -> compose.invoke(verb, text)      (composition test)
 //!   fanout <verb> <n>   -> compose.invoke(verb) n times    (fan-out bound test)
@@ -52,6 +54,34 @@ impl Guest for Component {
                 loop {
                     core::hint::black_box(0u64);
                 }
+            }
+            "burn" => {
+                // Burn a BOUNDED amount of fuel: loop `n` times with black_box so
+                // the optimizer can't elide it. Unlike `loop` (infinite) it returns,
+                // so a test can measure one frame's consumption and build a chain
+                // whose SUM exceeds the shared budget (C3).
+                let n: u64 = rest.trim().parse().unwrap_or(0);
+                for i in 0..n {
+                    core::hint::black_box(i);
+                }
+                Ok(format!("burned {n}").into_bytes())
+            }
+            "burncall" => {
+                // `burncall <n> <verb> [rest]`: burn `n` iterations, THEN compose
+                // `verb` with `rest`. Lets a test build a frame that consumes a
+                // measurable chunk of the shared budget BEFORE it delegates, so the
+                // composed child sees the reduced remaining (C3 boundary-debit).
+                let mut it = rest.splitn(3, char::is_whitespace);
+                let n: u64 = it.next().unwrap_or("").trim().parse().unwrap_or(0);
+                let verb = it.next().unwrap_or("");
+                let payload = it.next().unwrap_or("");
+                if verb.is_empty() {
+                    return Err(err("invalid-input", "burncall requires <n> <verb> [rest]"));
+                }
+                for i in 0..n {
+                    core::hint::black_box(i);
+                }
+                compose::invoke(verb, payload.as_bytes())
             }
             "grow" => {
                 let mb: usize = rest.trim().parse().unwrap_or(1).max(1);
