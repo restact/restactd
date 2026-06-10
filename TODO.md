@@ -236,8 +236,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `Component::from_binary` + O(n) manifest rewrite (`management.rs:223-280`).
 - [x] **MOD-D2** `table_growing` now caps a guest table at `MAX_TABLE_ELEMENTS` (100k) instead of always `Ok(true)` (tables live outside the linear-memory limiter); the pooling allocator pre-reserves the same `table_elements`, and the on-demand fallback is bounded by the ResourceLimiter. spike-smoke 290 green.grow` can exhaust host
   memory.
-- [ ] **MOD-D3** `object.shape`/`get_at` do O(N) store I/O per host call that fuel doesn't account for
-  (`wasm_exec/data.rs:470-498`); worsened by uncapped `wall_ms`.
+- [x] **MOD-D3** `object_shape` now caps direct-child enumeration at `MAX_SHAPE_CHILDREN` (10k), with
+  the `take` BEFORE the per-child `read_object`, so the store I/O is bounded to ≤10k reads per call
+  regardless of match rate. A host call isn't interrupted by the epoch mid-call, so this closes the
+  unmetered I/O amplification (cheap guest call → O(children) host reads). `wall_ms` is also now
+  ceiling-clamped (M1).
 
 ### Error / header / status correctness
 - [x] **MOD-E1** The `:code` If-Match failure now returns `412` paired with `precondition-failed`
