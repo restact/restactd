@@ -710,6 +710,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
             status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
         });
+    } else {
+        // MOD-T10: the hook/publish fixtures are JS source. On a host without a
+        // source runtime, RECORD a SKIP for each so they appear in the report rather
+        // than silently vanishing (consistent with every other gated check).
+        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER"] {
+            r.skip(id, "§Lifecycle hooks", "no source runtime for the JS hook fixture");
+        }
+        r.skip("OPT/EVENT-PUBLISH", "§Event subscriptions", "no source runtime for the JS publish fixture");
     }
     // SSE subscription endpoint (ADR-0030): a GET with `Accept: text/event-stream`
     // on a topic the caller cannot read (here, an absent object) is 404 — the same

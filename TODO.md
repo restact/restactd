@@ -297,8 +297,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   the JS/Python runner-gated blocks), so a fresh checkout without either runner no longer aborts under
   `set -u`.
 - [x] **MOD-T9** The conformance runner now filters EMPTY `RESTACT_TOKEN_ALICE`/`_BOB` (the harness exports them empty when openssl is absent), so the AUTHZ checks SKIP cleanly instead of running with a `Bearer ` empty token and FAILing.
-- [ ] **MOD-T10** Conformance hook/event checks vanish with no SKIP record on a JS-less host (unlike
-  the Python block).
+- [x] **MOD-T10** The `if has_js` block wrapping OPT/HOOK-ONCREATE, OPT/HOOK-NO-FAIL-TRIGGER, OPT/EVENT-PUBLISH now has an `else` that records a SKIP for each on a host without a source runtime, so they appear in the report instead of silently vanishing (consistent with every other gated check).
 
 ---
 
