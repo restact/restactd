@@ -253,8 +253,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `auth_invalid_token_is_401`.
 - [ ] **MOD-E3** Data plane accepts only string-valued properties; draft allows unrestricted JSON
   object (`data_plane.rs:156-168`).
-- [ ] **MOD-E4** OPTIONS doesn't discover the `props` verb property (404) and reports no property names
-  (`management.rs:622-638`).
+- [x] **MOD-E4** OPTIONS on `:verb/props` now reports `GET, PUT, OPTIONS` instead of 404 (props is a GET/PUT property like code/policy/meta). Test: `put_code_preconditions_and_validation` (props OPTIONS).
 - [x] **MOD-E5** Resolved in the draft: the §object-listing "always at least one" over-constraint is
   removed — `properties: 0` is allowed ONLY when the caller could read the object directly anyway
   (e.g. an empty object the caller OWNS); a non-owned, fully-unreadable object MUST still be omitted.

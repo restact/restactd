@@ -690,6 +690,9 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
         Some("code") => options_response(&["GET", "PUT", "DELETE", "OPTIONS"]),
         Some("policy") => options_response(&["GET", "PUT", "OPTIONS"]),
         Some("meta") => options_response(&["GET", "OPTIONS"]),
+        // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
+        // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
+        Some("props") => options_response(&["GET", "PUT", "OPTIONS"]),
         Some(_) => problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route),
         None => match state.exec.resolve_kind(route) {
             Some(kind) => options_response(&[kind.method(), "OPTIONS"]),

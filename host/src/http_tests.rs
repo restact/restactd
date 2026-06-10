@@ -542,6 +542,16 @@ async fn management_plane_code_policy_meta_lifecycle() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
 
+    // MOD-E4: OPTIONS discovers the `props` property (GET/PUT) rather than 404-ing.
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("OPTIONS").uri("/v1/mgmt:op/props").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let allow = h.get(header::ALLOW).unwrap().to_str().unwrap();
+    assert!(allow.contains("GET") && allow.contains("PUT"), "props OPTIONS: {allow}");
+
     // PUT code with a non-wasm content type → 415 (no runtime for text/plain).
     let (s, _, _) = send(
         &st,
