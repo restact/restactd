@@ -1139,6 +1139,35 @@ async fn function_purity_blocks_writes_and_action_composition() {
     assert!(b.contains("forbidden-side-effect"), "{b}");
 }
 
+/// M1 — an uploader cannot self-grant unbounded per-verb limits. Absurd
+/// `fuel`/`mem_mb`/`wall_ms` are clamped to the server ceiling, and a `mem_mb` that
+/// overflows the byte count is rejected (`400`) rather than wrapping.
+#[tokio::test]
+async fn upload_limits_are_clamped_to_ceiling() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    let (s, b) = upload(
+        &st,
+        "verb=greedy:run&fuel=999999999999999&mem_mb=999999&wall_ms=999999999",
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    // The descriptor reports the clamped ceilings, not the requested values.
+    assert!(disc.contains("\"maxComputeUnits\":10000000000"), "fuel not clamped: {disc}");
+    assert!(disc.contains("\"maxMemoryBytes\":536870912"), "memory not clamped: {disc}"); // 512 MiB
+    assert!(disc.contains("\"maxDurationSeconds\":30.0"), "wall not clamped: {disc}"); // 30000 ms
+
+    // A `mem_mb` that overflows usize × 1 MiB is rejected, not wrapped (M1.2).
+    let overflow = 20_000_000_000_000_000u64; // ×1 MiB overflows usize on 64-bit
+    let (s, b) =
+        upload(&st, &format!("verb=ovf:run&mem_mb={overflow}"), Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("overflow"), "{b}");
+}
+
 /// C3 — the shared composition fuel budget is reserved at the compose boundary, so
 /// a call tree cannot overspend it ~depth×. We measure one frame's cost K for a
 /// bounded `burn`, then set the root's budget to ~1.5K: a parent that burns K and

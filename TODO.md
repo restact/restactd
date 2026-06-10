@@ -69,10 +69,12 @@ functions.
   `budget - pool.load()` is the true total (no `saturating_sub` loss) and the process-isolation worker
   reports it accurately (verified by `isolation-test.sh` worker-fuel-debit + conformance on both
   backends).
-- [ ] **M1.1 [verified]** Clamp each uploader-set limit to a configured ceiling
-  (`min(requested, max)`) for fuel/wall/memory (`host/src/management.rs:168-173`).
-- [ ] **M1.2 [verified]** Use `checked_mul` for `mem_mb * 1024 * 1024` and reject on overflow
-  (currently panics in debug / wraps in release).
+- [x] **M1.1 [verified]** `Limits::clamped_to(ceiling)` clamps each uploader-requested fuel/memory/wall
+  down to the server ceiling (`verb_limit_ceiling()`, env-overridable
+  `RESTACT_MAX_VERB_FUEL`/`_MEMORY_MB`/`_WALL_MS`, defaults 10G/512 MiB/30 s) at the management plane.
+- [x] **M1.2 [verified]** `mem_mb` now uses `checked_mul`; an overflowing byte count is rejected with
+  `400 invalid-input` instead of wrapping. Tests: `limits_clamped_to_ceiling` (unit) +
+  `upload_limits_are_clamped_to_ceiling` (clamp via discovery + overflow→400).
 - [ ] **M2.1** Scope the SSE timeout exemption to the **actual subscribe path**, not any request with
   `Accept: text/event-stream` (`host/src/main.rs:301-333`).
 - [ ] **M2.2** Bound total in-flight wasm work independent of the HTTP request; make the

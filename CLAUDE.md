@@ -116,6 +116,10 @@ refuse-on-mismatch behavior as the JS pin),
 is present (ADR-0023), else skips,
 `RESTACT_SITE_DIR` (default `site`), `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` (per-tenant
 cumulative caps; enforced on both backends — fuel is debited under isolation too, ADR-0022),
+`RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` / `RESTACT_MAX_VERB_WALL_MS` (M1: server
+ceiling each uploader-requested per-verb `?fuel=`/`?mem_mb=`/`?wall_ms=` is clamped to, so a malicious
+upload can't self-grant unbounded resources; defaults 10G fuel / 512 MiB / 30000 ms; an overflowing
+`mem_mb` is rejected `400`),
 `RESTACT_BIND` (bind address, default `127.0.0.1:8080`; set `0.0.0.0:8080` to expose),
 `RESTACT_CORS_ALLOW_ORIGIN` (ADR-0041: cross-origin access for browser clients — unset/empty → CORS
 off (same-origin only, the default, fully backward compatible); set to an exact origin (e.g.

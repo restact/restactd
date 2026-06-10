@@ -49,6 +49,25 @@ pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
     }
 }
 
+/// The server-side ceiling for uploader-requested per-verb limits (M1), read from
+/// the environment (`RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` /
+/// `RESTACT_MAX_VERB_WALL_MS`) with the published defaults. Read at upload time —
+/// uploads are infrequent, so the per-call env read is negligible and avoids
+/// threading another config field through `AppState`.
+fn verb_limit_ceiling() -> Limits {
+    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let mem_mb = std::env::var("RESTACT_MAX_VERB_MEMORY_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or(crate::wasm_exec::DEFAULT_MAX_VERB_MEMORY_BYTES);
+    Limits {
+        fuel: env_u64("RESTACT_MAX_VERB_FUEL", crate::wasm_exec::DEFAULT_MAX_VERB_FUEL),
+        memory_bytes: mem_mb,
+        wall_clock_ms: env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    }
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -166,11 +185,30 @@ pub(crate) async fn upload_module(
     let bytes = body.to_vec();
 
     let d = Limits::default();
+    // M1.2: `mem_mb` is attacker-controlled — reject an overflowing byte count
+    // rather than wrapping (a wrap would bypass metering or spuriously OOM).
+    let memory_bytes = match p.mem_mb {
+        Some(m) => match m.checked_mul(1024 * 1024) {
+            Some(b) => b,
+            None => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!("mem_mb={m} overflows the byte count"),
+                    &p.verb,
+                )
+            }
+        },
+        None => d.memory_bytes,
+    };
+    // M1.1: clamp each uploader-requested limit to the server ceiling so a malicious
+    // upload can't self-grant unbounded fuel/memory/wall (per-verb confinement).
     let limits = Limits {
         fuel: p.fuel.unwrap_or(d.fuel),
-        memory_bytes: p.mem_mb.map(|m| m * 1024 * 1024).unwrap_or(d.memory_bytes),
+        memory_bytes,
         wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
-    };
+    }
+    .clamped_to(&verb_limit_ceiling());
     let allowed_calls: HashSet<String> = p
         .calls
         .unwrap_or_default()

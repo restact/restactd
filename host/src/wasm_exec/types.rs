@@ -264,6 +264,28 @@ impl Default for Limits {
     }
 }
 
+/// Default server-side ceilings for uploader-requested per-verb limits (M1). A
+/// malicious upload may name any `fuel`/`mem_mb`/`wall_ms`; the management plane
+/// clamps each to these (env-overridable) ceilings so a verb can't self-grant
+/// unbounded resources — the per-verb confinement central to the threat model.
+/// Generous for legitimate heavy verbs; the outer request timeout backstops wall.
+pub const DEFAULT_MAX_VERB_FUEL: u64 = 10_000_000_000; // 50× the default 200M
+pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
+pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
+
+impl Limits {
+    /// Clamp each field down to `ceiling` (M1): an uploader-requested limit may
+    /// never exceed the server's per-verb ceiling, so a malicious upload can't
+    /// self-grant unbounded fuel/memory/wall.
+    pub fn clamped_to(self, ceiling: &Limits) -> Limits {
+        Limits {
+            fuel: self.fuel.min(ceiling.fuel),
+            memory_bytes: self.memory_bytes.min(ceiling.memory_bytes),
+            wall_clock_ms: self.wall_clock_ms.min(ceiling.wall_clock_ms),
+        }
+    }
+}
+
 /// Why an invocation ended without a normal value.
 #[derive(Debug)]
 pub enum InvokeError {
@@ -435,6 +457,22 @@ mod tests {
         // side-effecting default, so an unknown record never becomes cacheable.
         assert_eq!(VerbKind::from_str("action"), VerbKind::Action);
         assert_eq!(VerbKind::from_str("whatever"), VerbKind::Action);
+    }
+
+    #[test]
+    fn limits_clamped_to_ceiling() {
+        // M1: each field is clamped DOWN to the ceiling; values already under it
+        // pass through unchanged.
+        let ceiling =
+            Limits { fuel: 1_000, memory_bytes: 2_048, wall_clock_ms: 100 };
+        let huge = Limits { fuel: u64::MAX, memory_bytes: usize::MAX, wall_clock_ms: u64::MAX };
+        let c = huge.clamped_to(&ceiling);
+        assert_eq!(c.fuel, 1_000);
+        assert_eq!(c.memory_bytes, 2_048);
+        assert_eq!(c.wall_clock_ms, 100);
+        let small = Limits { fuel: 10, memory_bytes: 20, wall_clock_ms: 5 };
+        let c = small.clamped_to(&ceiling);
+        assert_eq!((c.fuel, c.memory_bytes, c.wall_clock_ms), (10, 20, 5));
     }
 
     #[test]
