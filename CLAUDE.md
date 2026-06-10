@@ -174,7 +174,13 @@ plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; 
   limits, composition (shared budget, runs-as-caller), the gated `object` data capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
-  and the capability), the ambient `identity` capability (ADR-0027:
+  and the capability). **The capability never exceeds caller authority (C1):** the bound `get`/`set`
+  resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
+  `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
+  `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
+  `$owner` — identical to `read_object`/`write_object_props` — so a verb bound to a foreign object can
+  read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
+  (read-your-writes, merged on success). Then the ambient `identity` capability (ADR-0027:
   `subject`/`is-anonymous`/`roles`/`scopes`/`claim` — a trivial `identity::Host` reading
   `HostState.principal`, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a

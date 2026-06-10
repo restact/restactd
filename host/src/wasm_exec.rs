@@ -341,13 +341,13 @@ struct HostState {
 struct ObjData {
     /// The concrete bound object (`this`) — the instance-attr storage key.
     object_path: String,
-    /// The resolution-definition object — the `@shared/<def>` storage key.
+    /// The resolution-definition object — the `@shared/<def>` storage key, and the
+    /// def-path the buffered enforcement core compares against to tell THIS verb's
+    /// own `shared` state apart from another verb's (C1).
     def_path: String,
-    /// The verb's policy owner, for the `owner` subject matcher.
-    owner: String,
-    /// Declared data properties on this object, by name (ADR-0020).
-    props: HashMap<String, PropertyDef>,
-    /// `instance`-scoped snapshot, overlaid with this invocation's writes.
+    /// `instance`-scoped snapshot, overlaid with this invocation's writes. Carries
+    /// the object's reserved `$owner`/`$policy` keys too, so the buffered read/write
+    /// decision applies the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: BTreeMap<String, String>,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
     shared_attrs: BTreeMap<String, String>,
@@ -538,19 +538,28 @@ impl rest_act::plugin::compose::Host for HostState {
 // object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
 // The interface is only linked for verbs whose world imports `object`, and is
 // additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
-// `compose`. Reads/writes operate on the bound object `this`; the per-property
-// scope (`instance`/`shared`), `final`, and read/write ACLs are enforced by the
-// shared `prop_read`/`prop_write_check` decision logic against the runs-as-caller
-// principal.
+// `compose`. Reads/writes operate on the bound object `this`; the authorization
+// (whole-object `$policy`, per-property scope/`final`/ACL resolved REGISTRY-WIDE,
+// using the OBJECT's `$owner`) is the SAME decision core the data plane applies —
+// `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` mirror
+// `read_object`/`write_object_props` (C1) — so the capability can never read or
+// write what the runs-as-caller could not. The VALUES are served from this
+// invocation's buffered snapshot (read-your-writes; merged back on success).
 impl rest_act::plugin::object::Host for HostState {
     fn get(&mut self, name: String) -> Option<String> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
             return None;
         }
-        let principal = &self.principal;
         let d = self.data.as_ref()?;
-        prop_read(&d.props, principal, &d.owner, &d.instance_attrs, &d.shared_attrs, &name)
+        self.ctx.buffered_prop_read(
+            &d.object_path,
+            &d.instance_attrs,
+            &d.shared_attrs,
+            &d.def_path,
+            &self.principal,
+            &name,
+        )
     }
 
     fn set(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
@@ -560,13 +569,27 @@ impl rest_act::plugin::object::Host for HostState {
                 format!("verb '{}' is not granted the object-data capability", self.verb),
             ));
         }
-        let principal = &self.principal;
+        // Decide first (immutable view of the buffer + the shared enforcement core),
+        // then route the write into the buffer (mutable) — the borrows don't overlap.
+        let decision = {
+            let d = match self.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
+            self.ctx.buffered_prop_write_check(
+                &d.object_path,
+                &d.instance_attrs,
+                &d.shared_attrs,
+                &d.def_path,
+                &self.principal,
+                &name,
+            )
+        };
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
-        match prop_write_check(&d.props, principal, &d.owner, &d.instance_attrs, &d.shared_attrs, &name)
-        {
+        match decision {
             Ok(true) => {
                 d.shared_attrs.insert(name.clone(), value);
                 d.wrote_shared.insert(name);
@@ -902,12 +925,6 @@ fn invoke_core(
                 Some(ObjData {
                     object_path: instance_key,
                     def_path: def_path.clone(),
-                    owner: dv.policy.owner.clone(),
-                    props: dv
-                        .data_properties
-                        .iter()
-                        .map(|p| (p.name.clone(), p.clone()))
-                        .collect(),
                     instance_attrs,
                     shared_attrs,
                     wrote_instance: HashSet::new(),

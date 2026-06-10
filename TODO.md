@@ -1,0 +1,331 @@
+# REST/ACT — Remediation TODO
+
+Derived from [`QUALITY_REPORT.md`](QUALITY_REPORT.md) (2026-06-09, branch `moo-demo`).
+Ordered by the report's **Suggested order of work**, then the remaining Major / Moderate /
+Minor findings grouped so the full set is covered. Each item keeps its report ID and the
+`file:line` cite so it stays actionable. Check items off as they land; every observable
+behavior change must extend `scripts/spike-smoke.sh` + the conformance suite and stay green on
+**both** executor backends.
+
+Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **[verified]** = hand-re-verified in report.
+
+---
+
+## Phase 1 — Object capability ↔ data-plane enforcement (C1)  **[verified]**
+
+Unify the `object` capability with the data-plane enforcement core so a verb can never read/write
+what the caller could not.
+
+- [x] **C1.1** Route bound `object.get`/`set` through the data plane's enforcement: apply
+  `object_policy_from_attrs(...).allows_read/_write(principal, owner)` in the snapshot path
+  (`host/src/wasm_exec.rs` `Host::get`/`set` → `ExecCtx::buffered_prop_read`/`buffered_prop_write_check`).
+- [x] **C1.2** Resolve property declarations **registry-wide** via `registry.resolve_property` (not
+  from the single invoking verb's `d.props`, now removed from `ObjData`), so another verb's declared
+  ACL on the object is honored (`host/src/wasm_exec/data.rs` buffered methods).
+- [x] **C1.3** Use the **object's `$owner`** for the `owner` matcher, not the verb's `dv.policy.owner`
+  (`object_read_allowed` + the undeclared-write gate read `$owner` from the object's attrs).
+- [x] **C1.4** Apply `object_policy_from_attrs` inside `object_get_at`
+  (`host/src/wasm_exec/data.rs` — instance reads now gated by `object_read_allowed`).
+- [x] **C1.5** Apply `$policy` + registry-wide ACL in the **buffered undeclared-write** path
+  (`buffered_prop_write_check` None branch gates undeclared writes on `$policy.write`, first-writer-owns
+  preserved).
+- [x] **C1.6** Coverage: 7 executor unit tests (cross-tenant `get_at`/bound `get`/`set` denial +
+  registry-wide ACL + happy path) in `data.rs`; black-box C1 block in `spike-smoke.sh` (bound get +
+  foreign get-at gated by `$policy.read`). Broader conformance `object-policy` enforcement check tracked
+  in M18.1.
+
+## Phase 2 — GET-function purity (C2)  **[verified]**
+
+Make "safe, cacheable GET" sound: thread invocation kind through composition and deny writes from
+functions.
+
+- [ ] **C2.1** Thread the **root invocation kind** down the composition tree; refuse function→action
+  edges in `compose::invoke` (`host/src/wasm_exec.rs:500-540`).
+- [ ] **C2.2** Deny `object.set`/`set-at` and `event.publish` (and the buffered persist) when the root
+  kind is `function` (`wasm_exec.rs:556-636`) — or refuse the write-bearing grant to a function at
+  deploy (`host/src/wasm_exec/deploy.rs:15-31`).
+- [ ] **C2.3** Specify the chosen mechanism + error code (deploy-refusal vs runtime trap, which
+  `restact_code`) in the draft (`spec/draft-byrd-restact-protocol-00.md:309`, `:592-596`).
+- [ ] **C2.4** Add conformance checks for **both** purity MUSTs (GET-no-mutate; function-MUST-NOT-invoke-action).
+
+## Phase 3 — Resource metering (C3 + M1 + M2)
+
+- [ ] **C3.1 [verified]** Atomically **reserve** a frame's `sub_fuel` from the pool (`fetch_sub`)
+  *before* running it, then refund the unused remainder on return — so descendants/concurrent frames
+  see reduced remaining (`host/src/wasm_exec.rs:844-848`, `:953-955`, `:1054-1059`). Alternative: one
+  shared store-level counter for the whole tree.
+- [ ] **C3.2** Verify the per-tenant **quota** is debited the true consumed fuel, not the
+  `saturating_sub`-clamped figure; ensure the process-isolation worker reports the real total.
+- [ ] **M1.1 [verified]** Clamp each uploader-set limit to a configured ceiling
+  (`min(requested, max)`) for fuel/wall/memory (`host/src/management.rs:168-173`).
+- [ ] **M1.2 [verified]** Use `checked_mul` for `mem_mb * 1024 * 1024` and reject on overflow
+  (currently panics in debug / wraps in release).
+- [ ] **M2.1** Scope the SSE timeout exemption to the **actual subscribe path**, not any request with
+  `Accept: text/event-stream` (`host/src/main.rs:301-333`).
+- [ ] **M2.2** Bound total in-flight wasm work independent of the HTTP request; make the
+  `spawn_blocking` wasm work cancellable or deadline-capped (`host/src/invoke.rs:23-26`).
+- [ ] **M2.3** Ensure clamped `wall_ms` (M1.1) actually bounds the epoch deadline used by the blocking
+  pool.
+
+## Phase 4 — Lifecycle-hook authority model (C4)  **[verified]**
+
+Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039) contradiction.
+
+- [ ] **C4.1** Decide the authority model (caller vs registrant).
+- [ ] **C4.2** Mark the losing ADR **superseded** (ADR-0035 ↔ ADR-0039; ADR-0035 status line still
+  "accepted").
+- [ ] **C4.3** Reconcile the docs to the decision: draft §Events
+  (`spec/draft-byrd-restact-protocol-00.md:~829-838`), `spec/concepts.md §6`, `CLAUDE.md`
+  (RESTACT_LIFECYCLE_HOOKS), `scripts/lifecycle-test.sh:2-4`.
+- [ ] **C4.4** Fix `fire_hook` to match the decision (`host/src/wasm_exec.rs:218-272`); ensure the hook
+  can never exceed caller authority once C1/C2 land (closes the confused-deputy path).
+- [ ] **C4.5** Add a **two-principal** hook test (owner ≠ mutating caller) asserting the chosen
+  semantics (today `http_tests.rs:1465` can't distinguish: "caller == registrant == anonymous").
+
+## Phase 5 — Anonymous isolation + idempotency (M3 + M4)
+
+- [ ] **M3.1** Stop treating anonymous as one principal for **idempotency** replay (per-request nonce,
+  or disable idempotency for anonymous) — cache key `label\0route\0key` (`host/src/invoke.rs:74`).
+- [ ] **M3.2** Stop sharing anonymous **async-operation** ownership + guessable `op-N` ids
+  (`invoke.rs:109,186-191,205-222`).
+- [ ] **M3.3** Treat the anonymous identity as **un-ownable for writes**, or require auth for any
+  mutation once a secret/OIDC is configured — `Subject::Owner.matches` is true for
+  `subject==None && owner=="anonymous"` (`host/src/policy.rs:196-199`); fixes `PUT
+  /v1/docs:renderHTML/code` takeover.
+- [ ] **M4.1** Add idempotency **single-flight**: insert a "pending" placeholder under the lock before
+  dispatch; second concurrent request with the same key waits/replays
+  (`invoke.rs:75-88`).
+
+## Phase 6 — Spec catch-up + conformance (M6/M7/M12/M13/M14/M18)
+
+- [ ] **M6.1** Add the **eventing** increment to the draft: publish interface, topic semantics, SSE
+  negotiation + read-ACL gate + `Last-Event-ID` replay, `?event=deny` (currently "reserved for a
+  future profile" while `wit/event.wit` + SSE ship).
+- [ ] **M6.2** Add the **GET-function input** paragraph (`?input=`, body-wins, `query-input` token) —
+  absent from the draft.
+- [ ] **M7.1** Normatively specify at least one **deployment profile** (kind, call graph, limits,
+  capability grants, response media type / `produces` + invocation Content-Type) and route all
+  conformance deploys through it — currently only `POST /v1/modules` (the "upload shim").
+- [ ] **M7.2** Make every conformance `fixture()` **probe-and-skip** rather than `exit(2)` when
+  `RESTACT_FIX_*` unset; move inline deploys into skippable `setup()` so optional checks can run on a
+  non-reference server.
+- [ ] **M12.1** Make discovery a **MUST** (or define a no-discovery class) — §Conformance says MUST,
+  §Discovery says SHOULD.
+- [ ] **M12.2** Fix a **minimal normative schema** for the discovery document (don't delegate entirely
+  to the unpublished OpenAPI extension).
+- [ ] **M12.3** Add a "REST/ACT Feature Tokens" registry to §IANA seeded with every token
+  (`code-management`, `composition`, `async-operations`, `conditional-requests`, `source-languages`,
+  `query-input`, …).
+- [ ] **M13.1** Define the **canonical policy schema** + wire format.
+- [ ] **M13.2** Define the exact **simple→canonical profile expansion** mapping.
+- [ ] **M13.3** Define **deterministic claim binding** — which JWT claim `role:`/`group:`/`scope:`/
+  `claim:` read.
+- [ ] **M13.4** Reconcile "deny-overrides/default-deny" prose with the reference's per-action OR-lists;
+  specify how a deny-rule-free subset advertises itself.
+- [ ] **M14.1** Publish the **WIT package** as a normative appendix bound to feature tokens.
+- [ ] **M14.2** Define the additive-evolution / advertisement policy + a pre-upload way to detect
+  world-link incompatibility (e.g. `plugin-object-compose-event` vs older host).
+- [ ] **M18.1** Add behavioral conformance checks for the five advertised-but-untested tokens:
+  `object-policy` (enforcement), `caller-identity`,
+  `active-properties`/`bare-path-accessor-dispatch`/`set-list-accessors` (dispatch),
+  `object-binding` (gate/cascade, not just the discovery string).
+- [ ] **M18.2** Make the mandatory-core **runs-as-caller** check part of the default run (don't skip
+  unless `RESTACT_TOKEN_ALICE/BOB` set); a minimal authz check in the default run.
+- [ ] **M18.3** Add `scripts/{persistence,quota,isolation}-test.sh` to **CI** and `make suites`.
+- [ ] **M18.4** Add an **SSE delivery + replay** test (live event delivery has zero coverage).
+
+---
+
+## Remaining Major findings (not in the suggested order)
+
+- [ ] **M5** SSE subscriptions unbounded + incomplete kill-switch *(moo-demo)*: cap concurrent
+  subscriptions + max stream duration; gate the SSE branch **and** guest `event.publish` on the same
+  flag that suppresses the discovery token; fix the false "recycles SSE streams" doc comment
+  (`host/src/main.rs:843-865,896-901,308-330`, `wasm_exec.rs:685`).
+- [ ] **M8** `PUT …:verb/code` cannot create a verb (404): implement create-on-PUT, or document
+  `/v1/modules` normatively (`host/src/management.rs:340-349,498-504`, `wasm_exec/manage.rs:45-67`).
+- [ ] **M9** Data-plane method semantics: reconcile the method set + success codes in draft & suite;
+  either implement replace-PUT/PATCH or document merge-PUT as reference behavior; revisit the
+  CORE/ADDR-01 405 mandate (`host/src/data_plane.rs:3-6`, `wasm_exec/data.rs:316`).
+- [ ] **M10** Native representation: emit `application/restact+json` + at least `$links.self`/`$verbs`
+  (system fields `$name`/`$uid`/`$create_time`/`$update_time`), or revise the draft to mark them
+  optional and fix the internal contradiction (draft line 461 vs M10) — `read_object` strips all `$`
+  keys.
+- [ ] **M11** Declared call graph can't distinguish action vs function edges: accept + persist per-edge
+  kinds at deploy; validate function callers declare only function edges
+  (`host/src/management.rs:174-181`, `discovery.rs:159-167`).
+- [ ] **M15** Async operations underspecified: specify opt-in / server-elected rules, operation
+  fields/states, retention, owner-scoping/404 rule, and the `Prefer: respond-async` header the suite
+  requires.
+- [ ] **M16** Unauthenticated discovery enumerates every tenant's verbs/routes/ACLs/property defaults:
+  filter discovery to the caller's readable/executable verbs, or omit owner-sensitive fields
+  (`default` values can leak secrets) — `host/src/discovery.rs:13-101,191-202`.
+- [ ] **M17** Reserved-name + `{id}`-pattern grammar gaps: add a pattern ABNF + deploy encoding rule;
+  align the reserved-name lists (`set` missing from the ban list; `on*` scope unstated); validate the
+  route/verb-name grammar at upload (`host/src/wasm_exec/deploy.rs`).
+
+---
+
+## Moderate findings (~30)
+
+### Auth / authz edges
+- [ ] **MOD-A1** OIDC on a custom header falls **open to anonymous** instead of 401 when the token is
+  invalid and HS256 absent (`host/src/main.rs:687-721`, `oidc.rs:124-126`).
+- [ ] **MOD-A2** Trusted forwarded-identity header consulted first with no source-IP/secret binding,
+  silently wins over OIDC/HS256; warn when configured alongside OIDC (`main.rs:683-686`).
+- [ ] **MOD-A3** `final` (write-once) checked against stale per-invocation snapshot in the buffered
+  capability path; never re-checked under the lock in `persist_object_data` — two concurrent
+  `object.set`s both write a `final` prop (`props.rs:91-100`, `wasm_exec.rs:402-406`).
+- [ ] **MOD-A4** Per-property policy actions (`read-code`/`write-code`/`manage`) not implemented — one
+  coarse read/write pair gates all verb properties (`host/src/policy.rs`).
+
+### Concurrency / consistency
+- [ ] **MOD-C1** Quota is check-then-act with no reservation — up to `RESTACT_MAX_INFLIGHT` (256)
+  concurrent requests overshoot the cap (`quota.rs:44-63`, `wasm_exec.rs:1005-1016`).
+- [ ] **MOD-C2** Lifecycle-hook compute **unmetered under process isolation** *(moo-demo)*: in-process
+  charges the registrant, isolated charges no one (`process_exec.rs:141-143`).
+- [ ] **MOD-C3** If-Match silently ignored on data-plane DELETE and on actions/accessor-PATCH though
+  `consistency: conditional` is advertised (`data_plane.rs:214-233`, `main.rs:1068-1084`).
+- [ ] **MOD-C4** If-Match PUT is a non-atomic check-then-write — concurrent writers both passing
+  `If-Match: E` both write (`data_plane.rs:176-200`).
+- [ ] **MOD-C5** Async-operation results silently lost when `BoundedMap` FIFO-evicts a still-running
+  entry → 404 forever (`app_state.rs:43-53`).
+
+### DoS / resource hardening
+- [ ] **MOD-D1** wasm deploys unmetered/unbounded: no per-tenant verb/object/disk cap; repeated
+  `Component::from_binary` + O(n) manifest rewrite (`management.rs:223-280`).
+- [ ] **MOD-D2** Guest table growth unbounded (`table_growing` always `Ok(true)`,
+  `wasm_exec.rs:454-461`); on the on-demand fallback (`deploy.rs:41-48`) `table.grow` can exhaust host
+  memory.
+- [ ] **MOD-D3** `object.shape`/`get_at` do O(N) store I/O per host call that fuel doesn't account for
+  (`wasm_exec/data.rs:470-498`); worsened by uncapped `wall_ms`.
+
+### Error / header / status correctness
+- [ ] **MOD-E1** 412 vs 409 collision: PUT `:code` If-Match failure returns 412 +
+  `restact_code:"conflict"` while data plane uses `"precondition-failed"`; `http_util.rs:81` maps
+  `"conflict"`→409 (`management.rs:437-444`).
+- [ ] **MOD-E2** 401 responses omit `WWW-Authenticate` (RFC 9110/6750) (`http_util.rs:111-118`).
+- [ ] **MOD-E3** Data plane accepts only string-valued properties; draft allows unrestricted JSON
+  object (`data_plane.rs:156-168`).
+- [ ] **MOD-E4** OPTIONS doesn't discover the `props` verb property (404) and reports no property names
+  (`management.rs:622-638`).
+- [ ] **MOD-E5** Object listing emits `"properties": 0` for owner-visible empty objects; draft says
+  "always at least one" / fully-unreadable objects MUST be omitted (`object_list.rs:107-118`).
+- [ ] **MOD-E6** auto-create binding doesn't apply to property writes — `PUT …:verb/code` onto a
+  missing object refused 409 where spec says materialize (`management.rs:355-385`).
+
+### Spec underspecification / logic
+- [ ] **MOD-S1** No cache-correctness story for GET functions over mutable, ACL-filtered state — add
+  `Cache-Control: private`/`Vary`/validator guidance; stop conflating "function" with "pure/stateless".
+- [ ] **MOD-S2** `set-at` "commits at the call" contradicts atomic-invocation (draft §542 vs §780);
+  define trap rollback + action `If-Match` against a multi-object verb.
+- [ ] **MOD-S3** `restact_code` values unregistered; add an §IANA error-code registry
+  (`object-binding` 409, `invalid-filter` 400, kind/method-mismatch 405, 400-vs-422 `invalid-input`).
+- [ ] **MOD-S4** Pagination naming inconsistent (`pageSize`/`pageToken` vs `page_size`/`page_token`,
+  `read_mask`); define token opacity/lifetime/mutation.
+- [ ] **MOD-S5** Idempotency underspecified — retention, key scope, payload-mismatch rule; REC/IDEM-01
+  contradicts the cited IETF idempotency-key draft.
+- [ ] **MOD-S6** Colon encoding / percent-decoding order / case sensitivity unspecified — `%3A` legal
+  in names while `:` is the separator, so parsing MUST precede decoding (smuggling surface).
+- [ ] **MOD-S7** Anonymous-principal semantics absent from the draft (single shared identity,
+  anonymous-as-owner, ADR-0034 denial-of-control hazard).
+- [ ] **MOD-S8** Cross-server composition has no loop-prevention / budget propagation (distributed
+  amplification).
+- [ ] **MOD-S9** Ambient identity + auto-fired hooks/accessors vs the §security cross-principal MUST —
+  document the exfiltration risk + coupled-mode mitigation.
+- [ ] **MOD-S10** The `@` namespace is tri-state; make the reference's security-motivated rejection of
+  `@`-prefixed paths normative.
+- [ ] **MOD-S11** Capability model doesn't hold for JS/Python tiers (shared runner imports everything);
+  document that the per-script grant/manifest property is reference-only.
+
+### Registries / ADR hygiene
+- [ ] **MOD-R1** Registries lag/overclaim: `rest-act:plugin/event` listed "reserved" though shipped;
+  `text/x-rust` listed upload-compiled though server-side compilation is deferred.
+- [ ] **MOD-R2** ADR-0035 not marked superseded by ADR-0039 (see C4); ADR-0012's "dispatch default
+  off" reversed by ADR-0031's "on by default" with no amendment note.
+
+### Docs / tests drift
+- [ ] **MOD-T1** Events feature undocumented outside the ADR: `RESTACT_DISABLE_EVENTS`,
+  `RESTACT_DURABLE_EVENTS`, `RESTACT_RENDER_PDF_WASM` in no doc; CLAUDE.md env list +
+  `docs/configuration.md` (also missing `RESTACT_JS_RUNNER_SHA`/`ACCESS_LOG`/`OBJECT_BINDING`/
+  `ACCESSOR_DISPATCH`/`LIFECYCLE_HOOKS`) incomplete; no SSE section in `docs/http-api.md`.
+- [ ] **MOD-T2** `docs/development.md` says conformance-test an arbitrary server but the command
+  hardcodes `127.0.0.1:8080` (`conformance-test.sh:86-87`).
+- [ ] **MOD-T3** No unit coverage for events plumbing (durable log, `event=deny` grant, disable
+  suppression, worker republish).
+- [ ] **MOD-T4** SDK lags the WIT contract: no `event` feature, `plugin-object-event*` worlds
+  unreachable from `restact-sdk`; track in DEFERRED.md.
+- [ ] **MOD-T5** Stale ADR-0030→ADR-0039 references throughout event-related code/comments (events.rs,
+  event.wit, main.rs, discovery.rs, conformance, wasm_exec.rs).
+- [ ] **MOD-T6** README/wit-README/CLAUDE/examples-README stale: README "ADRs 0001–0024" (41 exist),
+  omits Python tier/events/CORS/accessors/SDK; wit/README + CLAUDE call `plugin-object-compose` the
+  bound superset (now `plugin-object-compose-event`); examples/README documents 5 of 13; conformance
+  README stale.
+- [ ] **MOD-T7** CORS allow-headers omits `last-event-id` (breaks cross-origin SSE resume);
+  comma-separated multi-origin branch untested (`main.rs:449-451`).
+- [ ] **MOD-T8** `spike-smoke.sh` aborts with "JA: unbound variable" on a fresh checkout without either
+  script runner (`set -u` + `JA` assigned only in runner-gated blocks) — ~150 assertions never run.
+- [ ] **MOD-T9** `conformance-test.sh` exports empty-string tokens when openssl absent and the runner
+  doesn't filter them → AUTHZ checks FAIL instead of SKIP.
+- [ ] **MOD-T10** Conformance hook/event checks vanish with no SKIP record on a JS-less host (unlike
+  the Python block).
+
+---
+
+## Minor findings (~25)
+
+- [ ] **MIN-1** Content-addressed blobs not re-verified against SHA on read — incl. JS/Python runner
+  TCB; `*_RUNNER_SHA` only guards registration (`store.rs:475-488`).
+- [ ] **MIN-2** Wall-clock (epoch) deadline per-store, not shared across the tree — depth-8 ≈ 8× wall
+  (`wasm_exec.rs:849`).
+- [ ] **MIN-3** `HOOK_DEPTH` thread-local can leak on host panic (no RAII guard) → permanently disables
+  hooks on a reused pool thread (`wasm_exec.rs:265-267`).
+- [ ] **MIN-4** FsStore writes rename-atomic but not fsync'd — corrupt reads diverge (GET silently
+  empty, PUT hard-traps) (`store.rs:583-587`).
+- [ ] **MIN-5** HS256 bearer parsing case-sensitive (`Bearer `/`bearer ` only); `BEARER` falls through
+  to anonymous (`main.rs:717-720`).
+- [ ] **MIN-6** Lagging SSE subscribers silently lose events (`RecvError::Lagged` dropped) with no gap
+  signal (`main.rs:862-863`).
+- [ ] **MIN-7** Conditional-header parsing inconsistent — invocation/data-plane compare a single exact
+  ETag (no list/`*`) while `:code` handles both (`invoke.rs:33`, `data_plane.rs:52`).
+- [ ] **MIN-8** 405 omits `Allow`; 201 module-upload omits `Location`; 429/408 omit `Retry-After`
+  (`http_util.rs`, `management.rs:281-289`).
+- [ ] **MIN-9** `restact_verb` carries non-verb values (bare object paths) on data-plane/listing errors
+  (`http_util.rs:91-96`).
+- [ ] **MIN-10** GET `:verb/code` on an inherited definition omits the SHOULD-level defining-object
+  header (`management.rs:389-416`).
+- [ ] **MIN-11** Discovery world taxonomy never reports the event worlds even when the event capability
+  is granted (`discovery.rs:128-158`).
+- [ ] **MIN-12** `object_list`/`object-query` (`filter=`/`read_mask=`) has no unit-test coverage; the
+  ACL no-leak-oracle property untested.
+- [ ] **MIN-13** conformance `truncate()` can panic on a non-UTF-8 char boundary
+  (`conformance/src/main.rs:84-90`).
+- [ ] **MIN-14** Weak whole-document substring assertions in spike-smoke (e.g. `who:me` checked against
+  the whole discovery doc, line 575).
+- [ ] **MIN-15** `quota-test.sh` proceeds without verifying the host started; spike-smoke uses
+  `python3` unconditionally for oversize fixtures while guarding it elsewhere.
+- [ ] **MIN-16** Hardcoded macOS-arm64 rustup toolchain path copied into ten scripts.
+- [ ] **MIN-17** `auth-test.sh` covers only `role:`/`group:` matchers — `scope:`/`claim:`/`sub:`
+  uncovered.
+- [ ] **MIN-18** DEFERRED.md stale (Phase 5 shipped, "~84 assertions" seed); "~77 assertions" for
+  spike-smoke stale ~3.5× (actual ~270) in CLAUDE.md/Makefile/development.md.
+- [ ] **MIN-19** Editorial/cross-ref drift in the spec: broken `{#consistency}` anchor (draft:543);
+  "MOO lineage, {{terminology}}" mis-targeted; concepts.md parse rule permits an empty segment
+  contradicting the ABNF; README ADR counts inconsistent; appendix claims §Limits RECOMMENDED defaults
+  that aren't there; OPTIONS "reports properties" with no mechanism; no CORS paragraph in §Security.
+
+---
+
+## Cross-cutting themes (keep in mind throughout)
+
+1. The `object` capability is the heart of REST/ACT and the weakest link — make it literally call the
+   same enforcement core as the data plane (C1/C2 fix; also closes the C4 hook confused-deputy path).
+2. Function purity is asserted but not enforced (C2) — GET caching cannot be safely enabled until the
+   kind is threaded through composition + write capabilities.
+3. The spec has fallen ~a year behind the implementation — biggest *adoption* risk, distinct from the
+   security bugs (Phase 6).
+4. Default-open + "anonymous is one principal" is a recurring footgun (M3) across idempotency, async
+   ops, ownership, listing.
+5. Resource metering has systematic "after the fact" gaps (C3 + quota check-then-act + uncapped
+   uploader limits + unmetered deploys + untracked host I/O) — together they weaken the
+   denial-of-wallet story.

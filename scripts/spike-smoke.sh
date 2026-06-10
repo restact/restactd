@@ -469,6 +469,16 @@ check_code "final 2nd set -> 409"           409 -X POST --data-binary 'set once 
 check_code "data-plane PUT @shared -> 400"  400 -gX PUT -H "$JA" -d '{"x":"pwn"}' "$B/v1/@shared/op%2F%7Bid%7D"
 check_code "data-plane GET @shared -> 400"  400 -gX GET "$B/v1/@shared/op%2F%7Bid%7D"
 check_body "get-at into @shared -> <none>"  "<none>" -X POST --data-binary 'getat @shared/op secret' "$B/v1/op/1:probe"
+# Review C1: the bound `get` and a foreign `get-at` apply the SAME whole-object
+# `$policy.read` gate as the data plane — a verb can never read what the caller
+# could not. Anonymous owns op/1, so it may set `$policy`; with read:[sub:nobody]
+# (which anonymous can't match) both the bound get and the cross-object get-at are
+# denied (pre-C1 they leaked the value); reopening to public restores the read.
+check_code "C1 lock op/1 \$policy read=nobody -> 204"   204 -gX PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/op/1"
+check_body "C1 bound get gated by \$policy -> <none>"   "<none>" -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
+check_body "C1 foreign get-at gated by \$policy"        "<none>" -X POST --data-binary 'getat op/1 greeting' "$B/v1/op/2:probe"
+check_code "C1 reopen op/1 \$policy read=public -> 204" 204 -gX PUT -H "$JA" -d '{"$policy":{"read":["public"]}}' "$B/v1/op/1"
+check_body "C1 bound get readable again"                "hello" -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
 # Review H-sec1: a shared-scoped property may not be written via the data plane,
 # but a VERB may write it (object::set) and it is visible across instances.
 check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action"
