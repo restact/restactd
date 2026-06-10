@@ -26,6 +26,7 @@ normative:
   RFC8288:
   RFC6749:
   RFC6750:
+  RFC7240:
   RFC8259:
   RFC5234:
   RFC3986:
@@ -264,13 +265,18 @@ Verb names follow {{AIP136}}: they SHOULD be a verb optionally followed by a nou
 
 The standard HTTP methods on an object path have their usual {{RFC9110}} meanings and follow the
 standard-method conventions of {{AIP122}}: `GET` retrieves the representation (or, on a collection,
-lists members; see {{collections}}); `PUT` creates or replaces; `PATCH` partially updates (see
-{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. These
-operations are gated by the object's authorization policy ({{representations}}, the `$policy`
-system field): `GET` by `read`, `PUT`/`PATCH`/`POST` by `write` (for undeclared members; a declared
-member additionally follows its own ACL, {{data-properties}}), and `DELETE` by `delete`. A server MAY
-instead mediate any of these methods through a defined accessor verb ({{active-properties}}), in which
-case the accessor's `execute` policy governs. Under a coupled object-binding mode ({{object-binding}}),
+lists members; see {{collections}}); `PUT` writes the object's data; `PATCH` partially updates (see
+{{collections}} for field masks); `POST` creates a subordinate resource; `DELETE` removes. `PUT`
+**creates or updates**: a server MAY implement it as a full replace (absent members removed) OR as a
+**member-wise merge/upsert** (the provided members are written and absent members are retained) —
+the reference host merges, so a partial `PUT` does not erase unsent members; a server MUST document
+which. `PATCH` and `POST` member-level semantics on a bare object are OPTIONAL: a server that does
+not support them on the data plane directly returns `405` (and a client uses a defined accessor verb,
+below, or `PUT`). These operations are gated by the object's authorization policy
+({{representations}}, the `$policy` system field): `GET` by `read`, `PUT`/`PATCH`/`POST` by `write`
+(for undeclared members; a declared member additionally follows its own ACL, {{data-properties}}),
+and `DELETE` by `delete`. A server MAY instead mediate any of these methods through a defined
+accessor verb ({{active-properties}}), in which case the accessor's `execute` policy governs. Under a coupled object-binding mode ({{object-binding}}),
 `DELETE` on an object also removes the verbs bound to that object (the object owns its verbs); under
 the default `implicit` mode it removes only the object's stored data and leaves its verbs in place.
 
@@ -773,7 +779,7 @@ Subject matchers bind directly to the authenticated token:
 | `sub:<id>` | a specific subject | the `sub` claim |
 | `role:<r>` | a role claim | a member of the `roles` claim (a JSON array of strings) |
 | `group:<g>` | a group claim | a member of the `groups` claim (a JSON array of strings) |
-| `scope:<s>` | a token bearing OAuth scope `<s>` | a member of the space-delimited `scope` claim ({{RFC8693}}) |
+| `scope:<s>` | a token bearing OAuth scope `<s>` | a member of the space-delimited `scope` claim ({{RFC6749}}) |
 | `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` | the scalar claim named `<k>` |
 
 The bound claim names are fixed so two implementations evaluate a policy identically; a server MAY
@@ -874,11 +880,30 @@ support field masks {{AIP161}}: a `read_mask` query parameter selecting fields o
 
 # Asynchronous Operations {#operations}
 
-A verb whose execution may exceed an interactive time bound MAY be invoked asynchronously: the
-server responds `202 Accepted` with a `Location` header naming an operation resource under
-`/operations/`. The operation resource, following {{AIP151}}, reports at least `done` (boolean),
-and on completion either `result` or `error`, plus OPTIONAL `metadata`. A client polls the
-operation with `GET`; `DELETE` requests cancellation.
+A verb whose execution may exceed an interactive time bound MAY be invoked asynchronously.
+
+**Election.** A client requests asynchronous handling with the `Prefer: respond-async` header
+{{RFC7240}} on the invocation; a server MAY also elect async on its own for a verb it advertises as
+always-asynchronous (the per-verb `asyncOperation` discovery field, {{discovery}}). When async
+handling occurs the server responds `202 Accepted` with a `Location` header naming an operation
+resource under `/operations/`. A server that does not support async handling ignores the preference
+and runs the verb synchronously.
+
+**Resource and states.** The operation resource, following {{AIP151}}, reports at least `done`
+(boolean); while running, `done` is false; on completion `done` is true with either a `result` or an
+`error` (Problem Details, {{errors}}), plus OPTIONAL `metadata`. A client polls with `GET`. `DELETE`
+requests **best-effort cancellation** and returns `200`; a cancelled operation completes `done` with
+an `error`.
+
+**Access scoping.** An operation is **owner-scoped**: only the principal that started it may poll or
+cancel it. Any other principal — and a non-existent or expired id — MUST receive `404` (absent-
+indistinguishable: the id is not a cross-tenant handle, and the response is no existence oracle). The
+operation id MUST be opaque and SHOULD be unguessable, so a sequential value cannot be used to
+enumerate other callers' operations.
+
+**Retention.** Completed operations are retained for a bounded, server-defined window and MAY be
+evicted; an evicted id reads as `404`. A server SHOULD retain a completed operation long enough for
+the initiating client to retrieve its result at least once.
 
 # Events, Triggers, and Scheduling {#events}
 

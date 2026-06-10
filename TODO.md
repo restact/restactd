@@ -176,9 +176,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `PUT :verb/code` **replaces** an existing verb's code; **creating** a verb needs the full declaration
   (kind/calls/limits/grants/produces, §deployment), so a server MAY reject a bare create-PUT (`404`) or
   default the rest — and MUST document which (the reference rejects).
-- [ ] **M9** Data-plane method semantics: reconcile the method set + success codes in draft & suite;
-  either implement replace-PUT/PATCH or document merge-PUT as reference behavior; revisit the
-  CORE/ADDR-01 405 mandate (`host/src/data_plane.rs:3-6`, `wasm_exec/data.rs:316`).
+- [x] **M9** §Object-data now documents `PUT` as **create-or-update** (a server MAY full-replace OR
+  member-wise merge/upsert — the reference merges; MUST document which), and `PATCH`/`POST` member
+  semantics on a bare object as OPTIONAL (`405` if unsupported, use an accessor or `PUT`) — aligning
+  the draft with the reference + the suite's 405 mandate.
 - [x] **M10** §Representations reconciled: system fields are **OPTIONAL** (a minimal server may return
   only user-data members; the impl's bare `application/json` map is conformant), the media type may be
   `application/restact+json` or `application/json`, and the self-contradiction is fixed (user data is
@@ -186,9 +187,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **M11** Declared call graph can't distinguish action vs function edges: accept + persist per-edge
   kinds at deploy; validate function callers declare only function edges
   (`host/src/management.rs:174-181`, `discovery.rs:159-167`).
-- [ ] **M15** Async operations underspecified: specify opt-in / server-elected rules, operation
-  fields/states, retention, owner-scoping/404 rule, and the `Prefer: respond-async` header the suite
-  requires.
+- [x] **M15** §Async Operations now specifies election (`Prefer: respond-async` {{RFC7240}} +
+  server-elected `asyncOperation`), the resource fields/states (`done`/`result`/`error`/`metadata`),
+  DELETE-cancel→200, **owner-scoping** (non-owner/expired → 404, opaque+unguessable id), and bounded
+  retention.
 - [x] **M16** The unauthenticated discovery document now **redacts owner-sensitive fields**
   (`verb_descriptor_redacted`): each property's `default` value (may hold a secret) and read/write
   `acl` tokens (recon) are stripped; the read-gated `:meta` channel keeps full detail. Test:
