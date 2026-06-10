@@ -313,12 +313,19 @@ Invoking a verb uses the bare `:verb` form. The method MUST follow the function/
   `object` capability's `set`/`set-at`, publishing an event, or invoking an action) MUST be refused
   with status `403` and `restact_code` `forbidden-side-effect`, and the mutation MUST NOT occur.
   Because a `GET` always resolves to a function and a function's tree is function-only, a `GET` is
-  therefore side-effect-free end to end.
+  therefore side-effect-free end to end. A function reads its input from the request body; because a
+  browser cannot attach a body to a `GET` (the Fetch standard forbids it), a server MAY also accept
+  the input in an `?input=` query parameter. When both are present the **body wins**. A server that
+  accepts query input advertises it with the `query-input` feature token ({{discovery}}); the input
+  is part of the cache key, so two `GET`s with different `?input=` are distinct cacheable resources.
 * A verb declared as an **action** (possible side effects) is invoked with `POST`. The request
   body is the verb's input. Actions are not cacheable.
 
 For retry-safe actions, clients SHOULD send an `Idempotency-Key` header {{IDEMPOTENCY}}; a server
-that honors it MUST return the original result for a repeated key within its retention window.
+that honors it MUST return the original result for a repeated key within its retention window. A key
+is meaningful only for a caller with a stable identity: a server MAY decline to honor an
+`Idempotency-Key` from an unauthenticated (anonymous) caller, since every such caller shares one
+identity and replaying across them would leak or skip side effects.
 
 ## Verb properties (the program itself) {#verb-properties}
 
@@ -865,12 +872,36 @@ distinct invocation, atomic where the server's consistency level provides it ({{
 bounded by the usual limits ({{limits}}) and, for fan-out, by the composition rules
 ({{composition}}).
 
-Delivery of events to *clients* (rather than to verbs) is a transport concern left to the server; a
-server SHOULD support Server-Sent Events, delivering a topic's events to a client that requests the
-topic's path with `Accept: text/event-stream`. Servers advertise eventing support in discovery
-({{discovery}}). The wire representations of subscription and schedule resources, and the
-event-publish capability interface, are reserved for a future profile; a server that advertises
-eventing MUST document its schemas.
+## Publishing events {#event-publish}
+
+The **event-publish capability** is a gated host capability ({{capabilities}}), granted to a verb the
+same way as composition and object-data access (deny-by-default; a deployment MAY withhold it from a
+verb that declares it). It exposes one operation, `publish(topic, name, data)`, which appends an
+event (a name and an opaque payload) to the named topic's event log. The topic MUST be a
+client-addressable object path. Because publishing is an observable side effect, a **function MUST
+NOT publish** ({{taxonomy}}); a server MUST refuse a publish attempt by a function with `403`
+`forbidden-side-effect`. A server MAY additionally **auto-publish** a system event to an object's
+topic when that object is mutated through the data plane, so subscribers observe mutations without a
+guest hook. A server that supports the publish capability advertises it in discovery
+({{discovery}}); a deployment MAY disable eventing entirely, in which case the capability and the
+SSE surface ({{event-sse}}) are both withdrawn and the discovery token is omitted.
+
+## Delivering events to clients (SSE) {#event-sse}
+
+Delivery of events to *clients* (rather than to verbs) is a transport concern. A server that supports
+eventing SHOULD support Server-Sent Events (the WHATWG/W3C `text/event-stream` mechanism): a `GET` on a topic's object path
+with `Accept: text/event-stream` opens a live stream of that topic's events instead of returning the
+object's representation (content negotiation on the data-plane `GET`). The stream is **read-gated by
+the same authorization as reading the object** ({{authz}}): a client that could not `GET` the
+object's representation MUST NOT receive its events. Each event carries a monotonic id; a client MAY
+request **replay** of retained events it missed by sending `Last-Event-ID` (or an equivalent query
+parameter), and the server resumes after that id. Retention is bounded and server-defined; a server
+MAY drop the oldest events and SHOULD signal a gap to a lagging subscriber. A server MAY bound the
+number and lifetime of concurrent subscriptions.
+
+The wire representations of **subscription and schedule** resources (binding a topic or a time to a
+target verb) remain reserved for a future profile; a server that advertises them MUST document their
+schemas.
 
 # Errors {#errors}
 

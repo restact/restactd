@@ -123,11 +123,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 
 ## Phase 6 — Spec catch-up + conformance (M6/M7/M12/M13/M14/M18)
 
-- [ ] **M6.1** Add the **eventing** increment to the draft: publish interface, topic semantics, SSE
-  negotiation + read-ACL gate + `Last-Event-ID` replay, `?event=deny` (currently "reserved for a
-  future profile" while `wit/event.wit` + SSE ship).
-- [ ] **M6.2** Add the **GET-function input** paragraph (`?input=`, body-wins, `query-input` token) —
-  absent from the draft.
+- [x] **M6.1** Draft §Events now specifies the **event-publish capability** (gated, function-purity,
+  auto-publish) + §event-sse (SSE on the bare-object GET, read-ACL gated, `Last-Event-ID` replay,
+  bounded retention, disableable); subscriptions/schedules stay deferred.
+- [x] **M6.2** §taxonomy now specifies **GET-function input** (`?input=`, body-wins, `query-input`
+  token, part of the cache key) + an anonymous-idempotency note (M3).
 - [ ] **M7.1** Normatively specify at least one **deployment profile** (kind, call graph, limits,
   capability grants, response media type / `produces` + invocation Content-Type) and route all
   conformance deploys through it — currently only `POST /v1/modules` (the "upload shim").
