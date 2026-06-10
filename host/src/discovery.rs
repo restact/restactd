@@ -18,7 +18,7 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         .exec
         .descriptors()
         .iter()
-        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_json(&state, vi) }))
+        .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
         .collect();
     // Accepted source languages (ADR-0010): the executable `application/wasm`
     // plus any source language with a registered interpreter runtime (ADR-0024).
@@ -114,6 +114,19 @@ fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> ser
 
 /// Render a deployed verb as an x-restact-verb descriptor.
 pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(state, vi, false)
+}
+
+/// Like [`verb_descriptor_json`] but **redacts owner-sensitive fields** (M16): each
+/// declared data property's `default` value (which may hold a secret) and its
+/// read/write `acl` tokens (cross-tenant authorization reconnaissance) are omitted.
+/// Used for the UNAUTHENTICATED discovery document; the read-gated `:meta` channel
+/// uses the full descriptor.
+pub(crate) fn verb_descriptor_redacted(state: &AppState, vi: &VerbInfo) -> serde_json::Value {
+    verb_descriptor_json_inner(state, vi, true)
+}
+
+fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> serde_json::Value {
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
@@ -194,8 +207,17 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
             .data_properties
             .iter()
             .map(|p| {
-                serde_json::to_value(store::PropertyDefRecord::from_def(p))
-                    .unwrap_or(serde_json::Value::Null)
+                let mut v = serde_json::to_value(store::PropertyDefRecord::from_def(p))
+                    .unwrap_or(serde_json::Value::Null);
+                // M16: in the unauthenticated document, strip the property `default`
+                // (may carry a secret) and the read/write `acl` tokens (recon).
+                if redact {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("default");
+                        obj.remove("acl");
+                    }
+                }
+                v
             })
             .collect();
         desc["dataProperties"] = serde_json::Value::Array(props);

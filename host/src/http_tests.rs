@@ -808,6 +808,31 @@ async fn anonymous_mutations_blocked_when_auth_configured() {
     assert_eq!(s, StatusCode::OK, "public action invokable anonymously: {b}");
 }
 
+/// M16 — the UNAUTHENTICATED discovery document does not leak owner-sensitive
+/// fields: a declared property's `default` value (which may hold a secret) and its
+/// read/write ACL tokens are redacted, while the property name + the read-gated
+/// `:meta` channel keep full detail.
+#[tokio::test]
+async fn discovery_redacts_property_defaults_and_acls() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=conf:probe&kind=action", &obj).await;
+    let props = br#"[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]"#;
+    assert_eq!(send(&st, put_json("/v1/conf:probe/props", props)).await.0, StatusCode::NO_CONTENT);
+
+    // Public discovery: the property NAME is advertised but NOT its default/acl.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("apikey"), "property name still advertised: {disc}");
+    assert!(!disc.contains("SECRET-XYZ"), "M16: the default value must be redacted: {disc}");
+    assert!(!disc.contains("sub:alice"), "M16: the ACL tokens must be redacted: {disc}");
+
+    // The read-gated `:meta` channel keeps full detail for an authorized reader.
+    let (s, meta) = get(&st, "/v1/conf:probe/meta").await;
+    assert_eq!(s, StatusCode::OK, "{meta}");
+    assert!(meta.contains("SECRET-XYZ"), "meta keeps the default: {meta}");
+    assert!(meta.contains("sub:alice"), "meta keeps the acl: {meta}");
+}
+
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
 /// counter) and owner-scoped, so one caller can't poll another's work by guessing
 /// `op-N`.

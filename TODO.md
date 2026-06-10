@@ -186,9 +186,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **M15** Async operations underspecified: specify opt-in / server-elected rules, operation
   fields/states, retention, owner-scoping/404 rule, and the `Prefer: respond-async` header the suite
   requires.
-- [ ] **M16** Unauthenticated discovery enumerates every tenant's verbs/routes/ACLs/property defaults:
-  filter discovery to the caller's readable/executable verbs, or omit owner-sensitive fields
-  (`default` values can leak secrets) — `host/src/discovery.rs:13-101,191-202`.
+- [x] **M16** The unauthenticated discovery document now **redacts owner-sensitive fields**
+  (`verb_descriptor_redacted`): each property's `default` value (may hold a secret) and read/write
+  `acl` tokens (recon) are stripped; the read-gated `:meta` channel keeps full detail. Test:
+  `discovery_redacts_property_defaults_and_acls`. (Per-caller verb filtering left as a further
+  hardening.)
 - [ ] **M17** Reserved-name + `{id}`-pattern grammar gaps: add a pattern ABNF + deploy encoding rule;
   align the reserved-name lists (`set` missing from the ban list; `on*` scope unstated); validate the
   route/verb-name grammar at upload (`host/src/wasm_exec/deploy.rs`).
