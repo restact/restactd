@@ -177,7 +177,7 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST/ACT event-publish capability (ADR-0030, implementing ADR-0014).
+        /// REST/ACT event-publish capability (ADR-0039, implementing ADR-0014).
         ///
         /// A verb publishes a named event on a topic (an object path); the host appends
         /// it to the topic's in-memory event log and pushes it to live subscribers
