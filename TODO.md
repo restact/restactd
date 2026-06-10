@@ -332,8 +332,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   advisory `Retry-After` to every `429`/`408`. Test: `deploy_location_and_budget_retry_after_headers`.
   (The `405` `Allow` header is context-dependent — OPTIONS already reports methods; a residual on the
   method-mismatch 405.)
-- [ ] **MIN-9** `restact_verb` carries non-verb values (bare object paths) on data-plane/listing errors
-  (`http_util.rs:91-96`).
+- [x] **MIN-9** `colon_verb` returns empty for a path with no verb (a bare-object data-plane/listing error), so `restact_verb` no longer echoes a non-verb object path (draft §Errors: "the path from the colon onward").
 - [ ] **MIN-10** GET `:verb/code` on an inherited definition omits the SHOULD-level defining-object
   header (`management.rs:389-416`).
 - [x] **MIN-11** Discovery world taxonomy now reports the `event` worlds (`plugin-object-event` / `plugin-object-compose-event`) when a verb is granted the event capability, instead of dropping the `-event` suffix.

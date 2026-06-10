@@ -91,11 +91,13 @@ fn restact_status(code: &str) -> StatusCode {
 }
 
 /// The `restact_verb` field is "the path from the colon onward" (draft §Errors),
-/// e.g. the route `docs/1:summarize` reports `:summarize`.
+/// e.g. the route `docs/1:summarize` reports `:summarize`. MIN-9: a path with no
+/// verb (a bare-object data-plane / listing error) has NO `restact_verb` — return
+/// empty rather than echoing the object path, which is not a verb.
 fn colon_verb(route: &str) -> String {
     match route.rsplit_once(':') {
         Some((_, v)) => format!(":{v}"),
-        None => route.to_string(),
+        None => String::new(),
     }
 }
 
@@ -182,8 +184,10 @@ mod tests {
         assert_eq!(colon_verb(":bulkImport"), ":bulkImport");
         // Splits on the LAST colon, like the route grammar.
         assert_eq!(colon_verb("a:b:c"), ":c");
-        // No colon (e.g. a bare site-asset name) → echoed verbatim.
-        assert_eq!(colon_verb("index.html"), "index.html");
+        // MIN-9: no colon (a bare-object data-plane path, or a site-asset name) → no
+        // verb, so restact_verb is empty rather than echoing a non-verb path.
+        assert_eq!(colon_verb("index.html"), "");
+        assert_eq!(colon_verb("room/1"), "");
     }
 
     #[test]
