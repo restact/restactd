@@ -117,15 +117,18 @@ for mode in implicit auto-create strict; do
 done
 
 say "auto-create object minting is quota-bounded (SEC-3 / R-1)"
-# A deploy that MINTS a new object (auto-create) is metered + refused over quota, so
-# even valid components can't squat unbounded objects. QUOTA_CALLS=2 → 2 mints, then 429.
+# Every deploy is metered against the per-tenant call quota (MOD-D1); a deploy that
+# also MINTS a new object (auto-create) is no exception — it costs exactly one call
+# (no double-charge for the mint), so objects can't be squatted unbounded even via
+# valid components. QUOTA_CALLS=2 → 2 deploys, then 429.
 start_host auto-create RESTACT_QUOTA_CALLS=2 || true
 code "[quota] mint o1 (1st) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v&kind=action"
 code "[quota] mint o2 (2nd) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o2:v&kind=action"
 code "[quota] mint o3 over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o3:v&kind=action"
 code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
-# A re-deploy onto an already-existing object is not a mint → still allowed.
-code "[quota] re-deploy onto existing o1 -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action"
+# Over quota, even a re-deploy onto an existing object is refused — MOD-D1 meters every
+# deploy, not just object mints.
+code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action"
 
 say "Parity: the same matrix under process isolation (ADR-0019)"
 for mode in implicit auto-create strict; do

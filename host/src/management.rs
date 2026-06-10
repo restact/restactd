@@ -298,11 +298,12 @@ pub(crate) async fn upload_module(
             GateDecision::AutoCreate(obj) => Some(obj),
             GateDecision::Proceed => None,
         };
-        // Minting a NEW backing object (auto-create) is metered like a data-plane
-        // write: refuse an over-quota tenant up front, so object creation can't be
-        // squatted unbounded even via valid components (review SEC-3/R-1). Deploys
-        // that do not mint an object (re-deploys, or deploys onto an existing object)
-        // are unaffected, preserving behavior.
+        // Minting a NEW backing object (auto-create) must respect quota too, so an
+        // object can't be squatted unbounded even via valid components (review
+        // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
+        // itself needs no separate debit — an auto-create IS a deploy, already metered
+        // by the per-deploy debit below (MOD-D1), so charging again here would
+        // double-count it against the call quota.
         if auto_obj.is_some() && exec.quota_exceeded(&tenant) {
             return Err(GateOrDeploy::Gate {
                 status: StatusCode::TOO_MANY_REQUESTS,
@@ -320,7 +321,6 @@ pub(crate) async fn upload_module(
             if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new()) {
                 eprintln!("warning: auto-create object '{obj}' failed: {e}");
             }
-            exec.quota_debit(&tenant, 0); // one metered op, so creation can't be squatted unbounded
         }
         Ok(info)
     })
