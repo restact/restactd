@@ -221,8 +221,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-A3** `persist_object_data` now re-checks `final` UNDER THE LOCK on the fresh reload: a
   racing `object.set` to a `final` property already set by the winner is dropped (the snapshot check
   was stale), matching the data plane. (Instance-scope; the rarer shared-scope race is noted.)
-- [ ] **MOD-A4** Per-property policy actions (`read-code`/`write-code`/`manage`) not implemented — one
-  coarse read/write pair gates all verb properties (`host/src/policy.rs`).
+- [x] **MOD-A4** §data-properties now states the per-property `acl` defines exactly `read`/`write` in this version; finer actions (manage/code-vs-value) are reserved and an unknown action is rejected (400), matching the impl. (Implementing more actions is future work.)
 
 ### Concurrency / consistency
 - [ ] **MOD-C1** Quota is check-then-act with no reservation — up to `RESTACT_MAX_INFLIGHT` (256)
@@ -249,8 +248,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `put_code_preconditions_and_validation`.
 - [x] **MOD-E2** `problem()` adds `WWW-Authenticate: Bearer` to every `401` (RFC 9110/6750). Test:
   `auth_invalid_token_is_401`.
-- [ ] **MOD-E3** Data plane accepts only string-valued properties; draft allows unrestricted JSON
-  object (`data_plane.rs:156-168`).
+- [x] **MOD-E3** §Representations now states a user-data member value is a UTF-8 STRING in this version (matching the set/set-at encoding); richer JSON types are reserved and a server MAY reject a non-string write with 422, aligning the draft with the impl.
 - [x] **MOD-E4** OPTIONS on `:verb/props` now reports `GET, PUT, OPTIONS` instead of 404 (props is a GET/PUT property like code/policy/meta). Test: `put_code_preconditions_and_validation` (props OPTIONS).
 - [x] **MOD-E5** Resolved in the draft: the §object-listing "always at least one" over-constraint is
   removed — `properties: 0` is allowed ONLY when the caller could read the object directly anyway
@@ -265,14 +263,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   another), and §taxonomy specifies it (with the ETag-revalidation guidance). Test:
   `function_response_is_privately_cacheable`.
 - [x] **MOD-S2** §object-data now states a foreign `set-at` commits at the call and is NOT rolled back on a later trap (only the bound object's buffered writes are atomic with the invocation); an action `If-Match` applies to the bound object only.
-- [ ] **MOD-S3** `restact_code` values unregistered; add an §IANA error-code registry
-  (`object-binding` 409, `invalid-filter` 400, kind/method-mismatch 405, 400-vs-422 `invalid-input`).
+- [x] **MOD-S3** Done in M12: the draft §IANA section registers a "REST/ACT Error Codes" registry for the `restact_code` tokens (and the capability/source-language/property registries).
 - [x] **MOD-S4** §collections standardized to camelCase pagination (`pageSize`/`pageToken`/`nextPageToken`/`orderBy`/`readMask`/`updateMask`, matching §object-listing + the impl), with `pageToken` opacity/expiry (`400` on a stale token) specified.
-- [ ] **MOD-S5** Idempotency underspecified — retention, key scope, payload-mismatch rule; REC/IDEM-01
-  contradicts the cited IETF idempotency-key draft.
-- [ ] **MOD-S6** Colon encoding / percent-decoding order / case sensitivity unspecified — `%3A` legal
-  in names while `:` is the separator, so parsing MUST precede decoding (smuggling surface).
-- [x] **MOD-S7** §Authorization adds an "anonymous principal" subsection (single shared identity; de-facto owner on an open server; no owner-gated mutation once auth is configured; idempotency/op handles may be declined).
+- [x] **MOD-S5** §taxonomy idempotency paragraph now specifies (principal, route) key scope, bounded retention + eviction-re-executes, single-flight on a concurrent retry, and the payload-mismatch rule (MAY 422).
+- [x] **MOD-S6** Done in the MOD-S batch: §Addressing mandates parse-before-decode (split segments + `:verb` on the RAW path, then percent-decode `%3A`/`%2F` as literals) + case-sensitive name comparison.
 - [x] **MOD-S8** §composition now states a cross-server hop starts a fresh budget/stack (so intra-server cycle/depth bounds don't see A→B→A), and a server SHOULD propagate a bounded hop count; full distributed loop/budget propagation deferred.
 - [x] **MOD-S9** Covered by C4: under registrant-authority hooks the §events text states a hook can't act with the writer's identity (the exfiltration risk the report raised), so the cross-principal concern is documented.
 - [x] **MOD-S10** §Addressing makes the `@` namespace normatively reserved: a server MUST reject (404) a client path with an `@`-prefixed segment (the demonstrated ACL-bypass), removing the "permitted in names" tri-state.
@@ -343,10 +337,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   uncovered.
 - [x] **MIN-18** The stale "~77 assertions" spike-smoke count → "~290" in CLAUDE.md/Makefile/
   development.md. (DEFERRED.md `~84` seed is a separate stale note.)
-- [ ] **MIN-19** Editorial/cross-ref drift in the spec: broken `{#consistency}` anchor (draft:543);
-  "MOO lineage, {{terminology}}" mis-targeted; concepts.md parse rule permits an empty segment
-  contradicting the ABNF; README ADR counts inconsistent; appendix claims §Limits RECOMMENDED defaults
-  that aren't there; OPTIONS "reports properties" with no mechanism; no CORS paragraph in §Security.
+- [~] **MIN-19** Fixed the headline cross-ref bug — the broken `({#consistency})` inline anchor →
+  `({{consistency-txn}})` (+ swept for other misused `({#...})` refs: none) — and the README/development
+  ADR counts (MOD-T6). Residual editorial nits (MOO-lineage target, concepts.md empty-segment rule,
+  appendix §Limits defaults, OPTIONS-reports-properties wording, a §Security CORS paragraph) remain.
 
 ---
 

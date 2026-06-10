@@ -366,8 +366,16 @@ Invoking a verb uses the bare `:verb` form. The method MUST follow the function/
   body is the verb's input. Actions are not cacheable.
 
 For retry-safe actions, clients SHOULD send an `Idempotency-Key` header {{IDEMPOTENCY}}; a server
-that honors it MUST return the original result for a repeated key within its retention window. A key
-is meaningful only for a caller with a stable identity: a server MAY decline to honor an
+that honors it MUST return the original result for a repeated key within its retention window. The
+key is **scoped to the (principal, route)**: the same key on a different route, or from a different
+principal, is a distinct request and re-executes — so one caller's key can never replay another's
+result, nor a result from an unrelated verb. The cached result is retained for a bounded,
+server-defined window and MAY be evicted; a key whose entry has been evicted re-executes. While a
+first request bearing a key is still in flight, a concurrent retry with the same key MUST NOT execute
+a second time (single-flight) — it waits for, or is rejected in favor of, the first. A server MAY
+treat a repeat whose request payload differs from the original under the same key as a client error
+(`422 invalid-input`) rather than replaying a result that does not correspond to the new payload. A
+key is meaningful only for a caller with a stable identity: a server MAY decline to honor an
 `Idempotency-Key` from an unauthenticated (anonymous) caller, since every such caller shares one
 identity and replaying across them would leak or skip side effects.
 
@@ -496,8 +504,11 @@ existence, exactly as under `implicit`.
 
 The native representation of object data is a JSON object {{RFC8259}} whose members are the
 object's user-defined data; its media type is `application/restact+json` (a server MAY serve it as
-`application/json`). User data MUST NOT use `$`-prefixed member names, which are reserved for the
-server-managed system fields below. A server **MAY** surface these system fields in the
+`application/json`). In this version a user-data member VALUE is a **UTF-8 string** (matching the
+`set`/`set-at` capability encoding, {{capabilities}}); richer JSON value types (numbers, booleans,
+nested objects/arrays) are a reserved increment, and a server MAY reject a write whose member value is
+not a string with `422 invalid-input` rather than coercing it silently. User data MUST NOT use
+`$`-prefixed member names, which are reserved for the server-managed system fields below. A server **MAY** surface these system fields in the
 representation (each `$`-prefixed); they are OPTIONAL, so a minimal server MAY return only the
 user-data members. The defined system fields are:
 
@@ -641,7 +652,7 @@ semantics (scope `instance`/`shared`, `final`, ACL) are those of {{data-properti
 encoding in this increment is a UTF-8 string.
 
 Whether mutations are durable, and their consistency across a composition tree, follow the server's
-advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
+advertised consistency level ({{consistency-txn}}); a server advertising only `conditional` MAY treat a
 verb's writes as last-writer-wins per property rather than as one atomic invocation. A `set-at` write
 to a foreign object commits at the call rather than as part of the verb's bound-object transaction —
 so on a server advertising only `conditional`, a foreign `set-at` is NOT rolled back if the invoking
@@ -802,7 +813,10 @@ the following modifiers:
   caller (the runs-as-caller principal, {{authz}}) matches a listed subject; an omitted list defaults
   to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the verb's
   own `execute` policy — it can only further restrict. A denied read behaves as if the property is
-  absent; a denied write MUST fail with `forbidden` (403) and MUST NOT mutate state.
+  absent; a denied write MUST fail with `forbidden` (403) and MUST NOT mutate state. This version
+  defines exactly the two property actions `read` and `write`; finer per-property actions (e.g. a
+  separate `manage`, or distinct code-vs-value actions) are a reserved increment, and a server MUST
+  reject an `acl` naming an unknown action with `400 invalid-input` rather than silently ignoring it.
 
 An **undeclared** property is equivalent to `{ scope: instance, final: false, acl: { read:
 [public], write: [owner-or-anyone-the-verb-admits] } }` — i.e. the pre-existing behavior — so adding
