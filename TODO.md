@@ -332,8 +332,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   signal (`main.rs:862-863`).
 - [ ] **MIN-7** Conditional-header parsing inconsistent — invocation/data-plane compare a single exact
   ETag (no list/`*`) while `:code` handles both (`invoke.rs:33`, `data_plane.rs:52`).
-- [ ] **MIN-8** 405 omits `Allow`; 201 module-upload omits `Location`; 429/408 omit `Retry-After`
-  (`http_util.rs`, `management.rs:281-289`).
+- [~] **MIN-8** `201` module-upload now carries `Location` (the verb's path); `problem()` adds an
+  advisory `Retry-After` to every `429`/`408`. Test: `deploy_location_and_budget_retry_after_headers`.
+  (The `405` `Allow` header is context-dependent — OPTIONS already reports methods; a residual on the
+  method-mismatch 405.)
 - [ ] **MIN-9** `restact_verb` carries non-verb values (bare object paths) on data-plane/listing errors
   (`http_util.rs:91-96`).
 - [ ] **MIN-10** GET `:verb/code` on an inherited definition omits the SHOULD-level defining-object

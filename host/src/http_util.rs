@@ -126,6 +126,12 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
             HeaderValue::from_static("Bearer"),
         );
     }
+    // MIN-8: a rate/budget rejection (`429`) and a server-side timeout (`408`) carry
+    // an advisory `Retry-After` (RFC 9110 §10.2.3) so a client backs off.
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     resp
 }
 

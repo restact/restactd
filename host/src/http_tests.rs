@@ -1288,6 +1288,33 @@ async fn function_call_graph_edges_are_function_kind() {
     assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
 }
 
+/// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
+/// rejection (`429`) carries an advisory `Retry-After`.
+#[tokio::test]
+async fn deploy_location_and_budget_retry_after_headers() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=loc:run")
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(demo.clone()))
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(h.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/v1/loc:run"));
+
+    // An infinite loop trips the compute budget → 429 with Retry-After.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/loc:run")
+        .body(Body::from(&b"loop"[..]))
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(h.get(header::RETRY_AFTER).is_some(), "429 carries Retry-After");
+}
+
 /// M17 — a verb name is validated against the §Addressing grammar at deploy, so an
 /// out-of-grammar name can never reach (and invalidate) the discovery document.
 #[tokio::test]

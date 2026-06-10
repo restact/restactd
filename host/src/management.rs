@@ -328,15 +328,23 @@ pub(crate) async fn upload_module(
         state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
     }
     match result {
-        Ok(info) => json_response(
-            StatusCode::CREATED,
-            serde_json::json!({
-                "verb": p.verb,
-                "kind": kind.as_str(),
-                "sha256": info.sha256,
-                "imports": info.imports,
-            }),
-        ),
+        Ok(info) => {
+            // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
+            // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
+            let mut resp = json_response(
+                StatusCode::CREATED,
+                serde_json::json!({
+                    "verb": p.verb,
+                    "kind": kind.as_str(),
+                    "sha256": info.sha256,
+                    "imports": info.imports,
+                }),
+            );
+            if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
+                resp.headers_mut().insert(axum::http::header::LOCATION, loc);
+            }
+            resp
+        }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
