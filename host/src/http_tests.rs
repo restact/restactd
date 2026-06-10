@@ -1197,6 +1197,30 @@ async fn object_policy_raw_vs_effective_read() {
 }
 
 #[tokio::test]
+async fn object_query_filter_and_read_mask() {
+    // MIN-12: the object-query (`filter=`/`read_mask=`, ADR-0038) had no unit coverage.
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    // filter keeps only the matching object; read_mask projects the named property.
+    let (s, b) = get(&st, "/v1?filter=group=a&read_mask=name").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let objs = v["objects"].as_array().unwrap();
+    assert_eq!(objs.len(), 1, "filter group=a keeps only q/1: {b}");
+    assert_eq!(objs[0]["path"], "q/1");
+    assert_eq!(objs[0]["values"]["name"], "one", "read_mask projects name: {b}");
+    // A malformed filter (no `=`) is a client error, not an empty result.
+    assert_eq!(get(&st, "/v1?filter=oops").await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn object_listing_paginates() {
     // pageSize caps per-request work; a full page carries a continuation token and
     // resuming after it returns the rest with no further token (review PERF-1).

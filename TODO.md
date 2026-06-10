@@ -322,8 +322,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MIN-9** `colon_verb` returns empty for a path with no verb (a bare-object data-plane/listing error), so `restact_verb` no longer echoes a non-verb object path (draft §Errors: "the path from the colon onward").
 - [x] **MIN-10** `GET :verb/code` on an INHERITED verb now adds `Content-Location: /v1/<defining-route>/code` (new `Executor::resolve_defining_route` via `registry.resolve_def`), per draft §verb-properties. Test: `inherited_code_read_names_defining_object`.
 - [x] **MIN-11** Discovery world taxonomy now reports the `event` worlds (`plugin-object-event` / `plugin-object-compose-event`) when a verb is granted the event capability, instead of dropping the `-event` suffix.
-- [ ] **MIN-12** `object_list`/`object-query` (`filter=`/`read_mask=`) has no unit-test coverage; the
-  ACL no-leak-oracle property untested.
+- [x] **MIN-12** Added `object_query_filter_and_read_mask` unit test (`filter=` keeps the matching object, `read_mask=` projects the named property into `values`, malformed `filter` → 400) — the object-query (ADR-0038) was conformance-only.
 - [x] **MIN-13** conformance `truncate()` backs off to the nearest char boundary ≤160 before slicing, so a multi-byte UTF-8 char in an error body can't panic the runner.
 - [ ] **MIN-14** Weak whole-document substring assertions in spike-smoke (e.g. `who:me` checked against
   the whole discovery doc, line 575).
