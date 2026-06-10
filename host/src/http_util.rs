@@ -117,6 +117,14 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
+    // MOD-E2: a `401` MUST carry a `WWW-Authenticate` challenge (RFC 9110 §11 / RFC
+    // 6750). REST/ACT authenticates with a bearer token, so advertise `Bearer`.
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer"),
+        );
+    }
     resp
 }
 

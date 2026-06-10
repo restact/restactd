@@ -210,8 +210,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 ## Moderate findings (~30)
 
 ### Auth / authz edges
-- [ ] **MOD-A1** OIDC on a custom header falls **open to anonymous** instead of 401 when the token is
-  invalid and HS256 absent (`host/src/main.rs:687-721`, `oidc.rs:124-126`).
+- [x] **MOD-A1** OIDC now fails CLOSED: a real OIDC-token verification failure (bad sig / expired /
+  wrong aud / unknown kid / JWKS down — any non-benign `OidcError`) returns `401`, not a silent
+  fall-through to anonymous; only "wasn't an OIDC token" falls through so HS256 can try it. Verified by
+  oidc-test ("invalid tokens all fail closed").
 - [ ] **MOD-A2** Trusted forwarded-identity header consulted first with no source-IP/secret binding,
   silently wins over OIDC/HS256; warn when configured alongside OIDC (`main.rs:683-686`).
 - [ ] **MOD-A3** `final` (write-once) checked against stale per-invocation snapshot in the buffered
@@ -245,7 +247,8 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [ ] **MOD-E1** 412 vs 409 collision: PUT `:code` If-Match failure returns 412 +
   `restact_code:"conflict"` while data plane uses `"precondition-failed"`; `http_util.rs:81` maps
   `"conflict"`→409 (`management.rs:437-444`).
-- [ ] **MOD-E2** 401 responses omit `WWW-Authenticate` (RFC 9110/6750) (`http_util.rs:111-118`).
+- [x] **MOD-E2** `problem()` adds `WWW-Authenticate: Bearer` to every `401` (RFC 9110/6750). Test:
+  `auth_invalid_token_is_401`.
 - [ ] **MOD-E3** Data plane accepts only string-valued properties; draft allows unrestricted JSON
   object (`data_plane.rs:156-168`).
 - [ ] **MOD-E4** OPTIONS doesn't discover the `props` verb property (404) and reports no property names

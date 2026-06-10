@@ -737,14 +737,22 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<P
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
                 Ok(Ok(p)) => return Ok(p),
                 Ok(Err(e)) => {
-                    // Fall through to HS256/anonymous so an HS256 service token on
-                    // the same header still authenticates. Surface *why* OIDC
-                    // declined for operator forensics (host-side only; the
-                    // `OidcError` Display carries no token internals), but skip the
-                    // benign "wasn't an OIDC token" case (e.g. an HS256 service
-                    // token) so the log isn't noise.
+                    // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
+                    // verification (bad signature, expired, wrong audience, unknown
+                    // kid, JWKS unavailable, …) is a `401` — NOT a fall-through to
+                    // anonymous, which would silently downgrade an authenticated
+                    // request to unauthenticated. Only the benign "wasn't an OIDC
+                    // token" case (e.g. an HS256 service token on the same header)
+                    // falls through, so HS256 can still try it. (`OidcError` Display
+                    // carries no token internals.)
                     if !e.is_benign_fallthrough() {
-                        eprintln!("auth: OIDC declined token, falling through: {e}");
+                        eprintln!("auth: OIDC rejected token: {e}");
+                        return Err(problem(
+                            StatusCode::UNAUTHORIZED,
+                            "unauthorized",
+                            "OIDC token verification failed".into(),
+                            "",
+                        ));
                     }
                 }
                 Err(join) => {

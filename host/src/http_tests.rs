@@ -2609,9 +2609,15 @@ async fn auth_invalid_token_is_401() {
         .header(header::AUTHORIZATION, "Bearer not.a.jwt")
         .body(Body::from(&b"x"[..]))
         .unwrap();
-    let (s, _, body) = send(&st, req).await;
+    let (s, h, body) = send(&st, req).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert!(String::from_utf8_lossy(&body).contains("unauthorized"));
+    // MOD-E2: a 401 carries a WWW-Authenticate challenge (RFC 9110 / 6750).
+    assert_eq!(
+        h.get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
+        Some("Bearer"),
+        "401 must carry WWW-Authenticate"
+    );
 }
 
 #[tokio::test]
