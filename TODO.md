@@ -323,8 +323,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MIN-11** Discovery world taxonomy now reports the `event` worlds (`plugin-object-event` / `plugin-object-compose-event`) when a verb is granted the event capability, instead of dropping the `-event` suffix.
 - [x] **MIN-12** Added `object_query_filter_and_read_mask` unit test (`filter=` keeps the matching object, `read_mask=` projects the named property into `values`, malformed `filter` → 400) — the object-query (ADR-0038) was conformance-only.
 - [x] **MIN-13** conformance `truncate()` backs off to the nearest char boundary ≤160 before slicing, so a multi-byte UTF-8 char in an error body can't panic the runner.
-- [ ] **MIN-14** Weak whole-document substring assertions in spike-smoke (e.g. `who:me` checked against
-  the whole discovery doc, line 575).
+- [x] **MIN-14** Added a `check_json` helper (python3 bool-expr over the parsed JSON, skips where python3 is absent) and scoped the weak whole-document `who:me world is plugin-identity` check to the who:me ENTRY specifically (was a doc-wide substring that any identity-world verb would satisfy). spike-smoke 290 green.
 - [x] **MIN-15** `quota-test.sh` now fails loudly (exit 2 + log dump) if the host never came up after the readiness loop, instead of running every assertion against a dead host (matching conformance-test.sh).
 - [x] **MIN-16** The hardcoded `stable-aarch64-apple-darwin` rustup path in all 10 scripts → a portable `stable-*/bin` glob (any host triple), so the toolchain-bin convenience works on Linux/other arches too.
 - [x] **MIN-17** auth-test.sh now exercises the `scope:`/`claim:<k>=<v>`/`sub:` matchers (match + non-match → 403) alongside the existing `role:`/`group:`, covering the full canonical vocabulary. auth-test 45/45.

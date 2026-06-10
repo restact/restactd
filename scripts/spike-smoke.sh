@@ -75,6 +75,19 @@ check_code_any() {
   esac
 }
 
+# check_json <desc> <python-bool-expr over `d`> <url> — MIN-14: scope an assertion to
+# a SPECIFIC field of a JSON document instead of a whole-document substring (which can
+# false-pass on unrelated content). Skips (passes) where python3 is unavailable.
+check_json() {
+  local desc="$1" expr="$2" url="$3"
+  command -v python3 >/dev/null 2>&1 || { ok "$desc (skipped: no python3)"; return; }
+  if curl -gs "$url" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(0 if ($expr) else 1)" 2>/dev/null; then
+    ok "$desc"
+  else
+    bad "$desc — assertion failed: $expr"
+  fi
+}
+
 say "Building host + guests"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -603,7 +616,11 @@ IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/v1/modules?verb=who:me&kind=action"
 check_body "anonymous subject -> anonymous"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 check_body "anonymous is-anonymous -> true"   "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
-check_body "who:me world is plugin-identity"  "plugin-identity" "$B/.well-known/restact"
+# MIN-14: scope the world check to the who:me ENTRY (a whole-document substring
+# would pass if ANY verb had the identity world).
+check_json "who:me world is plugin-identity (scoped)" \
+  "any(v['route']=='who:me' and v['verb']['capabilities']['world']=='plugin-identity' for v in d['verbs'])" \
+  "$B/.well-known/restact"
 check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
 
 say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
