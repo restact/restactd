@@ -265,8 +265,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   `Vary: Authorization` (so a shared cache can't replay one caller's ACL-/identity-dependent output to
   another), and §taxonomy specifies it (with the ETag-revalidation guidance). Test:
   `function_response_is_privately_cacheable`.
-- [ ] **MOD-S2** `set-at` "commits at the call" contradicts atomic-invocation (draft §542 vs §780);
-  define trap rollback + action `If-Match` against a multi-object verb.
+- [x] **MOD-S2** §object-data now states a foreign `set-at` commits at the call and is NOT rolled back on a later trap (only the bound object's buffered writes are atomic with the invocation); an action `If-Match` applies to the bound object only.
 - [ ] **MOD-S3** `restact_code` values unregistered; add an §IANA error-code registry
   (`object-binding` 409, `invalid-filter` 400, kind/method-mismatch 405, 400-vs-422 `invalid-input`).
 - [ ] **MOD-S4** Pagination naming inconsistent (`pageSize`/`pageToken` vs `page_size`/`page_token`,
@@ -275,16 +274,11 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   contradicts the cited IETF idempotency-key draft.
 - [ ] **MOD-S6** Colon encoding / percent-decoding order / case sensitivity unspecified — `%3A` legal
   in names while `:` is the separator, so parsing MUST precede decoding (smuggling surface).
-- [ ] **MOD-S7** Anonymous-principal semantics absent from the draft (single shared identity,
-  anonymous-as-owner, ADR-0034 denial-of-control hazard).
-- [ ] **MOD-S8** Cross-server composition has no loop-prevention / budget propagation (distributed
-  amplification).
-- [ ] **MOD-S9** Ambient identity + auto-fired hooks/accessors vs the §security cross-principal MUST —
-  document the exfiltration risk + coupled-mode mitigation.
-- [ ] **MOD-S10** The `@` namespace is tri-state; make the reference's security-motivated rejection of
-  `@`-prefixed paths normative.
-- [ ] **MOD-S11** Capability model doesn't hold for JS/Python tiers (shared runner imports everything);
-  document that the per-script grant/manifest property is reference-only.
+- [x] **MOD-S7** §Authorization adds an "anonymous principal" subsection (single shared identity; de-facto owner on an open server; no owner-gated mutation once auth is configured; idempotency/op handles may be declined).
+- [x] **MOD-S8** §composition now states a cross-server hop starts a fresh budget/stack (so intra-server cycle/depth bounds don't see A→B→A), and a server SHOULD propagate a bounded hop count; full distributed loop/budget propagation deferred.
+- [x] **MOD-S9** Covered by C4: under registrant-authority hooks the §events text states a hook can't act with the writer's identity (the exfiltration risk the report raised), so the cross-principal concern is documented.
+- [x] **MOD-S10** §Addressing makes the `@` namespace normatively reserved: a server MUST reject (404) a client path with an `@`-prefixed segment (the demonstrated ACL-bypass), removing the "permitted in names" tri-state.
+- [x] **MOD-S11** §languages now states that for an interpreted (source-only) verb the capability manifest is the SERVER's record (not statically inspectable from the shared runner), and the server MUST enforce the grant at the host boundary.
 
 ### Registries / ADR hygiene
 - [ ] **MOD-R1** Registries lag/overclaim: `rest-act:plugin/event` listed "reserved" though shipped;

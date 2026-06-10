@@ -232,8 +232,12 @@ lalpha     = %x61-7A                      ; a-z
 A `segment` is a name, a `:verb`, or `name:verb`, but never empty. The colon binds the verb to the
 object identified by the path up to and including that segment's `name` (or to the preceding object
 when the name is empty, i.e. an unbound verb on the current object). `pchar-nc` is the `pchar`
-production of {{RFC3986}} §3.3 with the colon (`:`) excluded; `@` is permitted in names but reserved
-for future annotation use.
+production of {{RFC3986}} §3.3 with the colon (`:`) excluded. The leading **`@`** character is
+**reserved**: a server uses `@`-prefixed names for internal storage (for example a verb's `shared`
+property state) that is NOT a client-addressable object, and MUST reject a client request whose object
+path contains a segment beginning with `@` (`404`), so a client can never name internal storage
+directly and bypass the declaring property's ACL. (`$`-prefixed names are likewise reserved for
+system fields, {{representations}}.)
 
 **Concrete paths vs. definition patterns.** The grammar above is for a **concrete** request path; a
 concrete `name` never contains an unescaped `{` or `}`. A verb **definition pattern** (used when
@@ -244,13 +248,17 @@ the literal text `{id}`, matching any one concrete segment:
 pattern-name = name / "{id}"
 ~~~
 
-The braces are **structural in a definition pattern only**. Parsing therefore precedes
-percent-decoding: in a definition pattern the un-encoded literal `{id}` is the wildcard, while the
-percent-encoded form `%7Bid%7D` decodes to a concrete object literally named `{id}` (so a deployer can
-address such an object without it being read as the wildcard). A concrete request path is always
-matched literally against deployed patterns ({{resolution}}); it is never re-interpreted as a pattern,
-so `%7Bid%7D` in a request addresses the literal object `{id}` and can never shadow a `{id}` wildcard
-definition.
+The braces are **structural in a definition pattern only**. **Parsing precedes percent-decoding**:
+because the verb-separator colon and the segment delimiter `/` are also percent-encodable name
+characters (`%3A`, `%2F`), a server MUST split a path into segments and split a segment's `name` from
+its `:verb` on the RAW (still-encoded) path, THEN percent-decode each `name`/`verb`. So an encoded
+colon `%3A` inside a name decodes to a literal colon and never acts as the verb separator, and the
+un-encoded literal `{id}` is the wildcard in a definition pattern while `%7Bid%7D` decodes to a
+concrete object literally named `{id}` (so a deployer can address such an object without it being read
+as the wildcard). A concrete request path is always matched literally against deployed patterns
+({{resolution}}); it is never re-interpreted as a pattern, so `%7Bid%7D` in a request addresses the
+literal object `{id}` and can never shadow a `{id}` wildcard definition. Name comparison is
+case-sensitive.
 
 The grammar is **recursive**: because a verb is an object, a `:verb` segment MAY be followed by
 further `/name` and `/name:verb` segments addressing the verb's properties and the verbs of those
@@ -540,7 +548,15 @@ declares the source language:
 
 If the server does not support the supplied language it MUST return `415`. On `GET …:verb/code`,
 the server selects the representation by `Accept` (for a source-only language, the source
-representation is the one available). A server MUST be able to produce and execute the WebAssembly
+representation is the one available).
+
+For a **source-only (interpreted) language**, the component that actually runs is the server's shared
+runtime, whose imports are the union of capabilities any script might use — so a script's capability
+grant is NOT statically inspectable from that component as it is for a hand-written `application/wasm`
+verb. The per-verb capability manifest is instead the **server's record** of what THIS script is
+granted, and the server MUST enforce that grant at the host boundary (denying a capability the verb's
+record withholds, exactly as if the runner had not imported it). A deployer therefore relies on the
+server, not on component introspection, for the confinement of an interpreted verb. A server MUST be able to produce and execute the WebAssembly
 representation; support for any non-`application/wasm` source language is OPTIONAL and advertised via
 discovery ({{discovery}}).
 
@@ -627,8 +643,13 @@ encoding in this increment is a UTF-8 string.
 Whether mutations are durable, and their consistency across a composition tree, follow the server's
 advertised consistency level ({#consistency}); a server advertising only `conditional` MAY treat a
 verb's writes as last-writer-wins per property rather than as one atomic invocation. A `set-at` write
-to a foreign object commits at the call rather than as part of the verb's bound-object transaction.
-Binary (non-UTF-8) property values are a reserved increment of the same interface.
+to a foreign object commits at the call rather than as part of the verb's bound-object transaction —
+so on a server advertising only `conditional`, a foreign `set-at` is NOT rolled back if the invoking
+verb later traps; only the verb's OWN bound-object writes (buffered and committed on success) are
+atomic with the invocation. An action's `If-Match` precondition therefore applies to the bound object
+only and does not extend to foreign objects a `set-at` touches. A server providing a transactional
+consistency level MAY make the whole tree atomic. Binary (non-UTF-8) property values are a reserved
+increment of the same interface.
 
 ## Caller Identity {#caller-identity}
 
@@ -685,7 +706,14 @@ server that permits composition MUST enforce all of the following:
    accessors.
 
 Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
-request, and the same rules apply at each server boundary.
+request, and the same rules apply at each server boundary. A cross-server hop starts a fresh budget
+and call stack on the remote server, so the intra-server cycle and depth bounds (rules 4–5) do NOT
+see a cycle that crosses servers (A→B→A) and the shared compute budget does NOT propagate across the
+hop. A server SHOULD therefore propagate a bounded **hop count** (decremented at each boundary,
+refusing at zero) to cap distributed depth, and MAY propagate a budget hint; absent that, the remote
+request's own request timeout ({{limits}}) and the caller's per-tenant quota are the backstops against
+distributed amplification. A full distributed loop-prevention and budget-propagation mechanism is
+left to a future revision.
 
 # Active Properties (Accessor Verbs) {#active-properties}
 
@@ -815,6 +843,18 @@ Subject matchers bind directly to the authenticated token:
 The bound claim names are fixed so two implementations evaluate a policy identically; a server MAY
 map a differently-named identity-provider claim onto these at the authentication boundary, but the
 matcher vocabulary above is normative.
+
+**The anonymous principal.** A request without an authenticated identity carries the **anonymous**
+principal, which has no `sub` and is a single shared identity — every unauthenticated caller is the
+*same* anonymous principal. This has consequences a deployment MUST account for: (1) on an open
+server (no authentication configured), the anonymous principal is the de-facto owner of resources it
+creates, and the `owner` matcher admits it for those resources; (2) because the identity is shared, a
+server that has ANY authentication configured MUST NOT allow the anonymous principal to perform an
+owner-gated MUTATION (deploy, verb-property write, or data-plane write), since one unauthenticated
+caller could otherwise seize a resource owned by "anonymous" that another created — reads and
+execute-policy-gated invocation of public verbs remain available; and (3) an `Idempotency-Key` and an
+asynchronous-operation handle are meaningful only with a stable identity, so a server MAY decline to
+honor them for the anonymous principal ({{taxonomy}}, {{operations}}).
 
 Actions include `read` (with `read-data` / `read-code` refinements), `write`, `execute`, and
 `manage` (changing policy/ownership). Evaluation is **deny-overrides with default-deny**: access is
