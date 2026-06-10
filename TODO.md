@@ -281,8 +281,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 ### Docs / tests drift
 - [x] **MOD-T1** Events/lifecycle/object env vars are now documented: a new "Eventing, lifecycle & object features" section in docs/configuration.md (RESTACT_DISABLE_EVENTS/DURABLE_EVENTS/MAX_SSE_STREAMS/SSE_MAX_SECS/LIFECYCLE_HOOKS/OBJECT_BINDING/ACCESSOR_DISPATCH/ACCESS_LOG, links fixed) + RESTACT_DURABLE_EVENTS added to CLAUDE.md (the other 3 landed in M5).md` (also missing `RESTACT_JS_RUNNER_SHA`/`ACCESS_LOG`/`OBJECT_BINDING`/
   `ACCESSOR_DISPATCH`/`LIFECYCLE_HOOKS`) incomplete; no SSE section in `docs/http-api.md`.
-- [ ] **MOD-T2** `docs/development.md` says conformance-test an arbitrary server but the command
-  hardcodes `127.0.0.1:8080` (`conformance-test.sh:86-87`).
+- [x] **MOD-T2** development.md §"Against an arbitrary server" now points at the runner BINARY (which honors RESTACT_BASE_URL) instead of the wrapper script (which starts its own localhost host and pins 127.0.0.1), and lists the relevant token/fixture env vars.
 - [ ] **MOD-T3** No unit coverage for events plumbing (durable log, `event=deny` grant, disable
   suppression, worker republish).
 - [ ] **MOD-T4** SDK lags the WIT contract: no `event` feature, `plugin-object-event*` worlds
@@ -330,8 +329,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MIN-13** conformance `truncate()` backs off to the nearest char boundary ≤160 before slicing, so a multi-byte UTF-8 char in an error body can't panic the runner.
 - [ ] **MIN-14** Weak whole-document substring assertions in spike-smoke (e.g. `who:me` checked against
   the whole discovery doc, line 575).
-- [ ] **MIN-15** `quota-test.sh` proceeds without verifying the host started; spike-smoke uses
-  `python3` unconditionally for oversize fixtures while guarding it elsewhere.
+- [x] **MIN-15** `quota-test.sh` now fails loudly (exit 2 + log dump) if the host never came up after the readiness loop, instead of running every assertion against a dead host (matching conformance-test.sh).
 - [x] **MIN-16** The hardcoded `stable-aarch64-apple-darwin` rustup path in all 10 scripts → a portable `stable-*/bin` glob (any host triple), so the toolchain-bin convenience works on Linux/other arches too.
 - [ ] **MIN-17** `auth-test.sh` covers only `role:`/`group:` matchers — `scope:`/`claim:`/`sub:`
   uncovered.

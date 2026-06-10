@@ -36,6 +36,9 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+# MIN-15: fail loudly if the host never came up, rather than running every assertion
+# against a dead host (a cascade of unrelated failures that hides the real cause).
+curl -sf localhost:8080/healthz >/dev/null 2>&1 || { echo "host did not start (see $LOG)"; cat "$LOG" 2>/dev/null; exit 2; }
 
 say "Anonymous tenant: 3 calls allowed, then fail-closed"
 code "call 1 -> 200" 200 -X POST --data-binary 'echo a' "$B/v1/demo:run"

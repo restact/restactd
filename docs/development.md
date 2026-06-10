@@ -90,9 +90,16 @@ host specifically. **Both must stay green on both executor backends.**
 
 ### Against an arbitrary server
 
+The `conformance-test.sh` wrapper builds + starts its **own** host on localhost and pins the runner
+to `http://127.0.0.1:8080`, so it ignores an externally-set `RESTACT_BASE_URL`. To test an **external**
+server, run the runner **binary** directly (it honors `RESTACT_BASE_URL`):
+
 ```sh
-RESTACT_BASE_URL=https://your-host ./scripts/conformance-test.sh
-# optional: RESTACT_CONFORMANCE_TOKEN=<bearer>, RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures)
+cargo build -p restact-conformance
+RESTACT_BASE_URL=https://your-host ./target/debug/restact-conformance
+# optional: RESTACT_CONFORMANCE_TOKEN=<bearer> (the default client), RESTACT_TOKEN_ALICE/BOB
+# (the AUTHZ checks; empty → skipped), RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures),
+# RESTACT_FIX_DEMO/_WC/_NET/_COUNTER (fixture component paths the runner deploys).
 ```
 
 ## Docker
