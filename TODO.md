@@ -232,9 +232,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-C4** Resolved by the consistency model: §consistency-txn now states the `conditional` level's If-Match is BEST-EFFORT (the check + write are not one atomic CAS, so concurrent writers can both pass → last-writer-wins); a guaranteed atomic CAS requires the `transactional` level. The impl honestly advertises `conditional` (matching the in-code comment).
 
 ### DoS / resource hardening
-- [ ] **MOD-D1** wasm deploys unmetered/unbounded: no per-tenant verb/object/disk cap; repeated
-  `Component::from_binary` + O(n) manifest rewrite (`management.rs:223-280`).
-- [x] **MOD-D2** `table_growing` now caps a guest table at `MAX_TABLE_ELEMENTS` (100k) instead of always `Ok(true)` (tables live outside the linear-memory limiter); the pooling allocator pre-reserves the same `table_elements`, and the on-demand fallback is bounded by the ResourceLimiter. spike-smoke 290 green.grow` can exhaust host
+- [x] **MOD-D1** Every deploy (wasm OR source) is now metered against the per-tenant quota — pre-checked (over-quota → 429 before the validate/compile work) and debited `DEPLOY_FUEL` on success (was source-only). So a tenant with a quota can't deploy unlimited verbs (denial-of-wallet / disk exhaustion); inert without a configured quota. quota-test asserts wasm-deploy-over-quota → 429 (7/7).grow` can exhaust host
   memory.
 - [x] **MOD-D3** `object_shape` now caps direct-child enumeration at `MAX_SHAPE_CHILDREN` (10k), with
   the `take` BEFORE the per-child `read_object`, so the store I/O is bounded to ≤10k reads per call

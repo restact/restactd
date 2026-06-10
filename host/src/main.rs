@@ -101,10 +101,11 @@ const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Representative fuel cost debited to a tenant per accepted source deploy, so the
-/// validation-parse work on the upload path is metered (security-F1). Matches the
-/// compile-only validation budget; the actual parse is bounded well under it.
-const SOURCE_DEPLOY_FUEL: u64 = 50_000_000;
+/// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
+/// so the validate/compile work + durable storage on the upload path is metered
+/// against the per-tenant quota (security-F1 / MOD-D1). Matches the compile-only
+/// validation budget; the actual work is bounded well under it.
+const DEPLOY_FUEL: u64 = 50_000_000;
 
 
 #[tokio::main]

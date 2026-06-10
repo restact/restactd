@@ -51,6 +51,9 @@ case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact
 # Data-plane writes are metered too (ADR-0023 / review H-sec3): once the call
 # cap is hit, PUT /v1/<obj> is refused, bounding an unauthenticated disk-fill.
 code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/v1/qobj/1"
+# MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
+# verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
+code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=qd:op"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

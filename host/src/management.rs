@@ -270,11 +270,13 @@ pub(crate) async fn upload_module(
     // wasm work; run it off the async runtime thread like the invoke/data-plane
     // handlers, so an upload can't stall the runtime (perf-F5).
     let want_wasm = source_media_type == "application/wasm";
-    // Meter the source-deploy path against the uploader's quota: validating a
-    // source runs the interpreter over untrusted bytes, so an over-quota tenant is
-    // refused before that work, and each accepted source deploy is debited a
-    // representative cost (closes the denial-of-wallet, security-F1).
-    if !want_wasm && state.exec.quota_exceeded(principal.label()) {
+    // MOD-D1: meter EVERY deploy against the uploader's quota — a wasm deploy also
+    // does validation/compilation over untrusted bytes and consumes durable storage,
+    // so without metering a tenant could deploy unlimited verbs (denial-of-wallet /
+    // disk exhaustion). An over-quota tenant is refused before that work, and each
+    // accepted deploy is debited a representative cost (security-F1). With no quota
+    // configured this is a no-op (the open default).
+    if state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(&p.verb, InvokeError::Quota);
     }
     // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
@@ -324,8 +326,9 @@ pub(crate) async fn upload_module(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    if !want_wasm && result.is_ok() {
-        state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
+    if result.is_ok() {
+        // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
+        state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
     }
     match result {
         Ok(info) => {
@@ -530,7 +533,7 @@ pub(crate) fn property_op(
                 state.exec.replace_source(route, &body, media)
             };
             if !is_wasm && matches!(put_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), SOURCE_DEPLOY_FUEL);
+                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
             }
             match put_result {
                 Some(Ok(info)) => {
