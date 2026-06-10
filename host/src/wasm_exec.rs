@@ -280,6 +280,12 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant);
+    // MOD-C2: charge the registrant on BOTH executor backends. A hook fires from the
+    // data-write path (`on_object_write`/`on_object_delete`), which runs in the host
+    // process even under process isolation — `ProcessExecutor::object_put`/`_delete`
+    // delegate to the inner `WasmtimeExecutor`, so `fire_hook` runs in-process and
+    // debits THIS `ctx.quotas`, the same ledger `ProcessExecutor` enforces (its quota
+    // methods delegate to `self.inner`). So the hook is metered under isolation too.
     ctx.quotas.debit(&owner, consumed);
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");

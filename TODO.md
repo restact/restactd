@@ -226,8 +226,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 ### Concurrency / consistency
 - [ ] **MOD-C1** Quota is check-then-act with no reservation — up to `RESTACT_MAX_INFLIGHT` (256)
   concurrent requests overshoot the cap (`quota.rs:44-63`, `wasm_exec.rs:1005-1016`).
-- [ ] **MOD-C2** Lifecycle-hook compute **unmetered under process isolation** *(moo-demo)*: in-process
-  charges the registrant, isolated charges no one (`process_exec.rs:141-143`).
+- [x] **MOD-C2** Verified METERED on both backends (the report's "isolated charges no one" does not hold for the current code): a hook fires from the data-write path (`on_object_write`/`on_object_delete`), which runs IN THE HOST PROCESS even under isolation — `ProcessExecutor::object_put`/`_delete` delegate to the inner `WasmtimeExecutor`, so `fire_hook` runs in-process and debits THIS `ctx.quotas`, the same ledger `ProcessExecutor` enforces (its quota methods delegate to `self.inner`). Made explicit with a code comment at the debit site.
 - [x] **MOD-C3** A data-plane DELETE now honors `If-Match` (`412` on a stale tag, computed over the caller-readable representation like GET), instead of silently ignoring it. Test: `conditional_delete_honors_if_match`. (Conditional ACTION invocation applies to the bound object only — specified in MOD-S2.)
 - [x] **MOD-C4** Resolved by the consistency model: §consistency-txn now states the `conditional` level's If-Match is BEST-EFFORT (the check + write are not one atomic CAS, so concurrent writers can both pass → last-writer-wins); a guaranteed atomic CAS requires the `transactional` level. The impl honestly advertises `conditional` (matching the in-code comment).
 
