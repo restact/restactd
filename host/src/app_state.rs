@@ -78,6 +78,13 @@ pub(crate) struct AppState {
     /// The event bus (ADR-0039): the same one the executor's verbs publish to and
     /// the host auto-publishes lifecycle events to; the SSE endpoint tails it.
     pub(crate) event_bus: Arc<crate::events::EventBus>,
+    /// Global cap on concurrently-executing wasm invocations (M2). The permit is
+    /// held by the blocking task itself, so it is released only when the wasm
+    /// actually finishes — even if the awaiting HTTP future was dropped by the
+    /// request timeout. This bounds in-flight wasm work INDEPENDENTLY of the HTTP
+    /// request, so a burst of slow invocations can't pin the blocking pool. Set by
+    /// `RESTACT_MAX_WASM_INFLIGHT`.
+    pub(crate) wasm_limiter: Arc<tokio::sync::Semaphore>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`), creates the object
     /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;

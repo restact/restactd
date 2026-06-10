@@ -104,6 +104,7 @@ fn mk_state_bound(
         // Tests that exercise SSE end-to-end go through the black-box conformance
         // suite; this in-process helper just needs a bus to satisfy the struct.
         event_bus: Arc::new(crate::events::EventBus::new()),
+        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding,
         accessor_dispatch: true,
         lifecycle_hooks: true,
@@ -244,6 +245,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         event_bus,
+        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: false,
@@ -1156,7 +1158,7 @@ async fn upload_limits_are_clamped_to_ceiling() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, disc) = get(&st, "/.well-known/restact").await;
     // The descriptor reports the clamped ceilings, not the requested values.
-    assert!(disc.contains("\"maxComputeUnits\":10000000000"), "fuel not clamped: {disc}");
+    assert!(disc.contains("\"maxComputeUnits\":100000000000"), "fuel not clamped: {disc}");
     assert!(disc.contains("\"maxMemoryBytes\":536870912"), "memory not clamped: {disc}"); // 512 MiB
     assert!(disc.contains("\"maxDurationSeconds\":30.0"), "wall not clamped: {disc}"); // 30000 ms
 
@@ -2644,6 +2646,7 @@ fn oidc_state() -> Arc<AppState> {
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         event_bus,
+        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: true,

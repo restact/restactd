@@ -118,7 +118,8 @@ is present (ADR-0023), else skips,
 cumulative caps; enforced on both backends — fuel is debited under isolation too, ADR-0022),
 `RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` / `RESTACT_MAX_VERB_WALL_MS` (M1: server
 ceiling each uploader-requested per-verb `?fuel=`/`?mem_mb=`/`?wall_ms=` is clamped to, so a malicious
-upload can't self-grant unbounded resources; defaults 10G fuel / 512 MiB / 30000 ms; an overflowing
+upload can't self-grant unbounded resources; defaults 100G fuel / 512 MiB / 30000 ms — the wall
+ceiling is the real CPU-time bound, so the fuel ceiling stays high; an overflowing
 `mem_mb` is rejected `400`),
 `RESTACT_BIND` (bind address, default `127.0.0.1:8080`; set `0.0.0.0:8080` to expose),
 `RESTACT_CORS_ALLOW_ORIGIN` (ADR-0041: cross-origin access for browser clients — unset/empty → CORS
@@ -128,8 +129,13 @@ preflight so a browser client served from another origin can call the API. Metho
 DELETE/OPTIONS; request headers authorization/content-type/idempotency-key/if-match/if-none-match/prefer;
 exposes etag/location. **No credentials are reflected** — auth is bearer-token, not cookies, so `*`
 stays legal and CORS grants no new authority; deployment config, not advertised in discovery),
-`RESTACT_REQUEST_TIMEOUT_MS` (outer HTTP request timeout, default 60000; 0 disables),
+`RESTACT_REQUEST_TIMEOUT_MS` (outer HTTP request timeout, default 60000; 0 disables — the SSE
+*subscribe* path (a bare-object `GET` with `Accept: text/event-stream`) is exempt, scoped so a verb
+invocation can't bypass the deadline by spoofing the header, M2),
 `RESTACT_MAX_INFLIGHT` (global in-flight request cap, default 256; 0 disables),
+`RESTACT_MAX_WASM_INFLIGHT` (M2: global cap on concurrently-EXECUTING wasm invocations, held until the
+wasm actually finishes — independent of the HTTP request, so a burst of slow invocations can't pin the
+blocking pool even if their HTTP futures time out; default 256, 0 → unbounded),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
 `RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
 subject, status; never object values; off by default, ADR-0028),

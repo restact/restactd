@@ -75,12 +75,18 @@ functions.
 - [x] **M1.2 [verified]** `mem_mb` now uses `checked_mul`; an overflowing byte count is rejected with
   `400 invalid-input` instead of wrapping. Tests: `limits_clamped_to_ceiling` (unit) +
   `upload_limits_are_clamped_to_ceiling` (clamp via discovery + overflow→400).
-- [ ] **M2.1** Scope the SSE timeout exemption to the **actual subscribe path**, not any request with
-  `Accept: text/event-stream` (`host/src/main.rs:301-333`).
-- [ ] **M2.2** Bound total in-flight wasm work independent of the HTTP request; make the
-  `spawn_blocking` wasm work cancellable or deadline-capped (`host/src/invoke.rs:23-26`).
-- [ ] **M2.3** Ensure clamped `wall_ms` (M1.1) actually bounds the epoch deadline used by the blocking
-  pool.
+- [x] **M2.1** `is_sse_subscribe(req)` scopes the timeout exemption to a bare-object GET
+  (`/v1/<obj>`, no `:verb`, raw or `%3a`-encoded) with the event-stream Accept — a verb invocation
+  with a spoofed Accept now stays bounded. Unit-tested (`sse_exemption_is_scoped_to_the_subscribe_path`).
+- [x] **M2.2** `run_wasm_blocking` acquires a permit from a global `wasm_limiter` semaphore
+  (`RESTACT_MAX_WASM_INFLIGHT`, default 256) and moves it INTO the blocking task, so it's held until the
+  wasm actually finishes — bounding in-flight wasm independently of the HTTP request even when a request
+  times out. Applied to all three `invoke.rs` wasm sites; unit-tested
+  (`run_wasm_blocking_bounds_concurrency`). (Wasm is epoch-deadline-bounded, not truly cancellable
+  mid-run; the semaphore is the robust pool bound.)
+- [x] **M2.3** Satisfied by M1: the epoch deadline derives from the deployed (clamped) `wall_clock_ms`.
+  Fixed an M1 over-clamp the epoch test caught — raised the fuel ceiling to 100G (the wall ceiling is
+  the real CPU-time bound) so an epoch-dominant verb requesting high fuel still works.
 
 ## Phase 4 — Lifecycle-hook authority model (C4)  **[verified]**
 

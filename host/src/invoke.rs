@@ -7,6 +7,30 @@
 
 use super::*;
 
+/// Run a wasm invocation on the blocking pool under the global in-flight cap (M2).
+/// The owned semaphore permit is moved INTO the blocking task, so it is held for
+/// the wasm's actual duration and released only when the wasm finishes — even if
+/// the awaiting future is dropped (e.g. by the request timeout). This bounds
+/// concurrent wasm execution independently of the HTTP request, so a burst of slow
+/// invocations cannot pin the blocking pool. Waiters queue on the semaphore in the
+/// async context (no blocking thread consumed while waiting).
+pub(crate) async fn run_wasm_blocking<F, R>(
+    limiter: &Arc<tokio::sync::Semaphore>,
+    f: F,
+) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    // `acquire_owned` only errors if the semaphore is closed, which we never do.
+    let permit = limiter.clone().acquire_owned().await.ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit; // held until the wasm completes
+        f()
+    })
+    .await
+}
+
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
 pub(crate) async fn invoke_op(
@@ -20,7 +44,7 @@ pub(crate) async fn invoke_op(
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = run_wasm_blocking(&state.wasm_limiter, move || {
         st.exec.invoke(&route2, Some(required), &principal, input)
     })
     .await;
@@ -78,7 +102,7 @@ pub(crate) async fn invoke_action(
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = run_wasm_blocking(&state.wasm_limiter, move || {
         st.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
     })
     .await;
@@ -120,7 +144,7 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
     tokio::spawn(async move {
         let st_inner = st.clone();
         let r = route_s.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = run_wasm_blocking(&st.wasm_limiter, move || {
             st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input)
         })
         .await;
@@ -249,4 +273,38 @@ fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Resp
         );
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// M2.2: the wasm limiter bounds concurrent execution. With a 1-permit
+    /// semaphore, four tasks serialize — only one closure runs at a time — proving
+    /// the permit is held across the blocking work (a burst can't pin the pool).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_wasm_blocking_bounds_concurrency() {
+        let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        let running = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let (l, run, mx) = (limiter.clone(), running.clone(), max_seen.clone());
+            handles.push(tokio::spawn(async move {
+                run_wasm_blocking(&l, move || {
+                    let cur = run.fetch_add(1, Ordering::SeqCst) + 1;
+                    mx.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    run.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1, "a 1-permit limiter must serialize wasm");
+    }
 }

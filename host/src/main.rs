@@ -235,6 +235,14 @@ async fn main() -> anyhow::Result<()> {
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
         event_bus,
+        // M2: bound concurrently-running wasm independently of the HTTP request.
+        // Default 256 (≤ tokio's default 512-thread blocking pool); 0 → unbounded.
+        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(
+            match env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize {
+                0 => tokio::sync::Semaphore::MAX_PERMITS,
+                n => n,
+            },
+        )),
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
@@ -300,20 +308,16 @@ async fn main() -> anyhow::Result<()> {
     let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
         // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
-        // stream (Accept: text/event-stream, ADR-0030) is EXEMPT from the deadline
-        // — otherwise the outer timeout would cut it every RESTACT_REQUEST_TIMEOUT_MS
-        // (a browser EventSource reconnects, but it churns). Everything else is
-        // bounded exactly as before (408 on elapse).
+        // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0030) is
+        // EXEMPT from the deadline — otherwise the outer timeout would cut it every
+        // RESTACT_REQUEST_TIMEOUT_MS (a browser EventSource reconnects, but it
+        // churns). The exemption is scoped to the actual subscribe path
+        // (`is_sse_subscribe`, M2.1) so a verb invocation can't bypass the deadline
+        // by spoofing the Accept header. Everything else is bounded (408 on elapse).
         let dur = std::time::Duration::from_millis(request_timeout_ms);
         app.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                let is_sse = req
-                    .headers()
-                    .get(axum::http::header::ACCEPT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.contains("text/event-stream"))
-                    .unwrap_or(false);
-                if is_sse {
+                if is_sse_subscribe(&req) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -417,6 +421,32 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
+/// path (`/v1/<obj>`, no `:verb`) with `Accept: text/event-stream` is content-
+/// negotiated into a long-lived event stream (`sse_subscribe`, checked before any
+/// accessor dispatch), and only that is exempt from the request timeout. A colon
+/// (raw `:` or percent-encoded `%3a`) in the path means a verb invocation, which is
+/// NOT a stream and MUST stay bounded — so a spoofed `Accept` on a slow verb can no
+/// longer bypass the deadline.
+fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
+    if req.method() != Method::GET {
+        return false;
+    }
+    let accepts_stream = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("text/event-stream"))
+        .unwrap_or(false);
+    if !accepts_stream {
+        return false;
+    }
+    match req.uri().path().strip_prefix("/v1/") {
+        Some(rest) => !rest.contains(':') && !rest.to_ascii_lowercase().contains("%3a"),
+        None => false,
+    }
 }
 
 /// Build the env-gated CORS layer (ADR-0041), or `None` when CORS is off.
@@ -1208,5 +1238,40 @@ mod cors_tests {
     }
 }
 
+#[cfg(test)]
+mod sse_exemption_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request};
+
+    fn req(method: &str, uri: &str, accept: Option<&str>) -> axum::extract::Request {
+        let mut b = Request::builder().method(method).uri(uri);
+        if let Some(a) = accept {
+            b = b.header(header::ACCEPT, a);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    /// M2.1: only a bare-object GET (`/v1/<obj>`, no `:verb`) with the event-stream
+    /// Accept is the SSE subscribe — and only that is exempt from the request
+    /// timeout. A verb invocation (a colon, raw or encoded), a non-GET method, the
+    /// collection endpoint, or a missing Accept all stay bounded.
+    #[test]
+    fn sse_exemption_is_scoped_to_the_subscribe_path() {
+        let sse = Some("text/event-stream");
+        // The genuine subscribe → exempt.
+        assert!(is_sse_subscribe(&req("GET", "/v1/room/42", sse)));
+        assert!(is_sse_subscribe(&req("GET", "/v1/topic", sse)));
+        // A verb invocation must NOT be exempt, even with a spoofed Accept.
+        assert!(!is_sse_subscribe(&req("GET", "/v1/topic:run", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/v1/topic%3arun", sse))); // encoded colon
+        assert!(!is_sse_subscribe(&req("GET", "/v1/topic%3Arun", sse)));
+        // Not a GET, no Accept, or the collection endpoint → not exempt.
+        assert!(!is_sse_subscribe(&req("POST", "/v1/topic", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/v1/topic", None)));
+        assert!(!is_sse_subscribe(&req("GET", "/v1", sse)));
+        assert!(!is_sse_subscribe(&req("GET", "/.well-known/restact", sse)));
+    }
+}
 
 

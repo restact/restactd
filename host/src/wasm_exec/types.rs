@@ -269,7 +269,11 @@ impl Default for Limits {
 /// clamps each to these (env-overridable) ceilings so a verb can't self-grant
 /// unbounded resources — the per-verb confinement central to the threat model.
 /// Generous for legitimate heavy verbs; the outer request timeout backstops wall.
-pub const DEFAULT_MAX_VERB_FUEL: u64 = 10_000_000_000; // 50× the default 200M
+/// The fuel ceiling is deliberately high (the per-frame WALL deadline, capped at
+/// `DEFAULT_MAX_VERB_WALL_MS`, is the real CPU-time bound — fuel mainly guards the
+/// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
+/// fuel to let the wall deadline fire first still works.
+pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 
