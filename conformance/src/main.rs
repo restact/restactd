@@ -903,8 +903,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
-    let alice = std::env::var("RESTACT_TOKEN_ALICE").ok();
-    let bob = std::env::var("RESTACT_TOKEN_BOB").ok();
+    // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
+    // openssl is unavailable to mint them) so the AUTHZ checks SKIP cleanly rather
+    // than running with a `Bearer ` empty token and FAILing.
+    let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
+    let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py),
         _ => {

@@ -304,8 +304,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 - [x] **MOD-T8** `spike-smoke.sh` now sets `JA` unconditionally near the top (was assigned only inside
   the JS/Python runner-gated blocks), so a fresh checkout without either runner no longer aborts under
   `set -u`.
-- [ ] **MOD-T9** `conformance-test.sh` exports empty-string tokens when openssl absent and the runner
-  doesn't filter them → AUTHZ checks FAIL instead of SKIP.
+- [x] **MOD-T9** The conformance runner now filters EMPTY `RESTACT_TOKEN_ALICE`/`_BOB` (the harness exports them empty when openssl is absent), so the AUTHZ checks SKIP cleanly instead of running with a `Bearer ` empty token and FAILing.
 - [ ] **MOD-T10** Conformance hook/event checks vanish with no SKIP record on a JS-less host (unlike
   the Python block).
 
