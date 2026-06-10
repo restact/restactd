@@ -21,6 +21,7 @@ mod auth;
 mod bootstrap;
 mod data_plane;
 mod discovery;
+mod events;
 mod executors;
 mod http_util;
 mod invoke;
@@ -134,6 +135,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let wexec = WasmtimeExecutor::new(store)?;
+    // The event bus (ADR-0030) is owned by the executor; grab a handle before
+    // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
+    // same bus the in-process verbs publish to (and the host auto-publishes to).
+    let event_bus = wexec.event_bus();
 
     // Isolation backend (ADR-0019): RESTACT_ISOLATION=process runs each
     // invocation in a worker subprocess (needs a durable data dir).
@@ -211,15 +216,16 @@ async fn main() -> anyhow::Result<()> {
         "accessor dispatch: {} (ADR-0031)",
         if accessor_dispatch { "on" } else { "off" }
     );
-    // Lifecycle hooks (ADR-0035): a successful bare-object data-plane mutation
-    // fires the object's `on{Create,Change,Delete}` hook verb (if deployed), run
-    // as the mutating caller, best-effort. On by default (inert until a hook is
-    // deployed); `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated
-    // invocation entirely.
+    // Lifecycle hooks (ADR-0035/0039): a successful bare-object data-plane mutation
+    // fires the object's `on{Create,Change,Delete}` hook verb (if deployed) under
+    // registrant authority (the hook verb's owner, not the triggering caller) and
+    // auto-publishes the event to the bus for SSE subscribers, best-effort and
+    // depth-capped. On by default (inert until a hook is deployed);
+    // `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated invocation.
     let lifecycle_hooks = env_opt("RESTACT_LIFECYCLE_HOOKS")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(true);
-    println!("lifecycle hooks: {} (ADR-0035)", if lifecycle_hooks { "on" } else { "off" });
+    println!("lifecycle hooks: {} (ADR-0035/0039)", if lifecycle_hooks { "on" } else { "off" });
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
@@ -228,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        event_bus,
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
@@ -273,6 +280,18 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
 
+    // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
+    // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
+    // same-origin-only posture (the bundled site + playground call the API
+    // same-origin, so they never need it). Enable it ONLY when a browser client
+    // served from another origin must call the API directly. Safe to enable
+    // because the host authenticates with bearer tokens, not ambient cookies: we
+    // never set `allow_credentials`, so no credentials are reflected and CORS
+    // grants no new authority (an attacker page could already make these requests
+    // from a non-browser client — CORS only governs whether a *browser* lets the
+    // page read the response). `*` therefore stays legal.
+    let app = if let Some(cors) = cors_layer() { app.layer(cors) } else { app };
+
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
     // applied OUTERMOST so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
@@ -280,9 +299,34 @@ async fn main() -> anyhow::Result<()> {
     let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
     let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
-        app.layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_millis(request_timeout_ms),
+        // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
+        // stream (Accept: text/event-stream, ADR-0030) is EXEMPT from the deadline
+        // — otherwise the outer timeout would cut it every RESTACT_REQUEST_TIMEOUT_MS
+        // (a browser EventSource reconnects, but it churns). Everything else is
+        // bounded exactly as before (408 on elapse).
+        let dur = std::time::Duration::from_millis(request_timeout_ms);
+        app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let is_sse = req
+                    .headers()
+                    .get(axum::http::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.contains("text/event-stream"))
+                    .unwrap_or(false);
+                if is_sse {
+                    next.run(req).await
+                } else {
+                    match tokio::time::timeout(dur, next.run(req)).await {
+                        Ok(resp) => resp,
+                        Err(_) => problem(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "timeout",
+                            "request exceeded the deadline".into(),
+                            "/v1",
+                        ),
+                    }
+                }
+            },
         ))
     } else {
         app
@@ -373,6 +417,66 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Build the env-gated CORS layer (ADR-0041), or `None` when CORS is off.
+///
+/// Returns `None` (CORS disabled, same-origin-only) when `RESTACT_CORS_ALLOW_ORIGIN`
+/// is unset or empty. When set:
+/// - `*` → allow **any** origin (`Any`).
+/// - one or more origins (comma-separated) → allow exactly those (each parsed to a
+///   `HeaderValue`; unparseable entries are dropped). An all-unparseable list still
+///   yields a layer that simply matches no origin.
+///
+/// The method + request-header + exposed-header allowlists are fixed (they cover the
+/// REST/ACT surface). `allow_credentials` is intentionally NEVER set: auth is by
+/// bearer token, not cookies, so no credentials are reflected — which is what keeps
+/// `*` legal (the CORS spec forbids `*` together with credentials).
+fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
+    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION};
+    use axum::http::HeaderName;
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+
+    let raw = std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let origin = if raw == "*" {
+        AllowOrigin::any()
+    } else {
+        let origins: Vec<HeaderValue> =
+            raw.split(',').map(str::trim).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        AllowOrigin::list(origins)
+    };
+
+    let layer = CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        // Request headers a browser client may send on a REST/ACT call: bearer
+        // auth, the body type, the idempotency key, and the conditional/prefer
+        // headers the data + invocation planes honor.
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            HeaderName::from_static("idempotency-key"),
+            IF_MATCH,
+            IF_NONE_MATCH,
+            HeaderName::from_static("prefer"),
+        ])
+        // Response headers a browser client must be able to read.
+        .expose_headers([ETAG, LOCATION]);
+    // NB: no `.allow_credentials(true)` — see the call site in `run()`.
+
+    Some(layer)
 }
 
 /// Read an optional string env var, treating unset *or* empty as absent.
@@ -506,6 +610,11 @@ fn run_worker() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR"))?;
         let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
         let exec = WasmtimeExecutor::new(store)?;
+        // Capture events the verb publishes (guest event.publish or host
+        // auto-publish during the invoke) so they can be forwarded to the parent's
+        // SSE bus — the worker's own bus is ephemeral (ADR-0030).
+        let bus = exec.event_bus();
+        bus.start_capture();
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -518,6 +627,7 @@ fn run_worker() -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
+        let events = bus.drain_captured();
         Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -526,6 +636,7 @@ fn run_worker() -> anyhow::Result<()> {
                 code: None,
                 detail: None,
                 consumed_fuel,
+                events,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -536,6 +647,7 @@ fn run_worker() -> anyhow::Result<()> {
                     code: Some(code),
                     detail: Some(detail),
                     consumed_fuel,
+                    events,
                 }
             }
         })
@@ -620,9 +732,10 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<P
 
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
-/// paginated via `?pageSize`/`?pageToken` (AIP-158). Mirrors the data-plane arm of
-/// `handle_v1` — authenticate, then run the listing (which does synchronous FsStore
-/// I/O) off the async runtime thread.
+/// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
+/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0029.
+/// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
+/// (which does synchronous FsStore I/O) off the async runtime thread.
 async fn list_objects_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -634,10 +747,20 @@ async fn list_objects_handler(
     };
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
+    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0029).
+    let filter = params.get("filter").cloned();
+    let read_mask = params.get("read_mask").or_else(|| params.get("readMask")).cloned();
     let who = principal.label().to_string();
     let st = state.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        list_objects_op(&st, &principal, page_size, page_token.as_deref())
+        list_objects_op(
+            &st,
+            &principal,
+            page_size,
+            page_token.as_deref(),
+            filter.as_deref(),
+            read_mask.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|j| {
@@ -681,6 +804,66 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     }
 }
 
+/// Does the request accept an SSE stream (ADR-0030 event subscription)?
+fn wants_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+/// The SSE replay cursor: the `Last-Event-ID` header (set automatically by a
+/// reconnecting `EventSource`) or an `?after=` query fallback; 0 (replay all
+/// retained) if absent or unparsable.
+fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| params.get("after").cloned())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
+fn event_to_sse(
+    ev: crate::events::Event,
+) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(ev.data))
+}
+
+/// Subscribe to a topic's events as an SSE stream (ADR-0030): replay the retained
+/// events past `after`, then live-tail. Read-ACL gated like the data-plane GET —
+/// a topic whose object the caller can't read 404s (indistinguishable from
+/// absent), so a stream can never reveal what `GET /v1/<obj>` would withhold.
+/// The outer request-timeout layer will recycle a long-lived stream; a browser
+/// `EventSource` reconnects with `Last-Event-ID` and the ring buffer replays the
+/// gap, so delivery is seamless across the recycle.
+fn sse_subscribe(
+    state: &Arc<AppState>,
+    topic: &str,
+    principal: &crate::auth::Principal,
+    after: u64,
+) -> Response {
+    use axum::response::sse::{KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    use tokio_stream::StreamExt;
+    if state.exec.object_get(topic, principal).is_none() {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no readable topic at '{topic}'"),
+            topic,
+        );
+    }
+    let (replay, rx) = state.event_bus.subscribe(topic, after);
+    let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
+    let live = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(|r| r.ok().map(event_to_sse));
+    Sse::new(replay_stream.chain(live)).keep_alive(KeepAlive::default()).into_response()
+}
+
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
@@ -706,6 +889,16 @@ async fn handle_v1(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            // Event subscription (ADR-0039): a GET on the bare object path with
+            // `Accept: text/event-stream` tails that topic's events over SSE
+            // instead of returning the JSON representation — content negotiation
+            // on the data-plane path. Read-ACL gated like the data-plane GET.
+            if method == Method::GET && wants_event_stream(&headers) {
+                let last_id = last_event_id(&headers, &params);
+                let resp = sse_subscribe(&state, &path, &principal, last_id);
+                access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
+                return resp;
+            }
             let who = principal.label().to_string();
             // Object metadata channel (ADR-0031): `GET /v1/<obj>?meta=<facet>` reads
             // object-level info kept OUT of the representation (today `?meta=policy`,
@@ -795,8 +988,10 @@ async fn handle_v1(
             // thread, like the invoke handlers (review M1).
             let st = state.clone();
             let (p2, m2) = (path.clone(), method.clone());
+            let if_match = header_str(&headers, IF_MATCH).map(String::from);
+            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
             let resp = tokio::task::spawn_blocking(move || {
-                data_plane_op(&st, &p2, &m2, &principal, body)
+                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match)
             })
             .await
             .unwrap_or_else(|j| {
@@ -925,6 +1120,91 @@ fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static 
         Method::POST => Some((VerbKind::Action, &["create"])),
         Method::DELETE => Some((VerbKind::Action, &["delete"])),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    // `RESTACT_CORS_ALLOW_ORIGIN` is process-global, so all assertions that touch
+    // it live in ONE test (set → assert → unset) to avoid cross-test env races.
+    #[test]
+    fn cors_layer_env_gated() {
+        // `RESTACT_CORS_ALLOW_ORIGIN` is process-global; set/clear it within this
+        // single test (set → assert → unset) to avoid cross-test env races. This
+        // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
+        const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+
+        // 1. Unset → no layer.
+        std::env::remove_var(VAR);
+        assert!(cors_layer().is_none(), "unset env var → CORS off");
+
+        // 2. Empty → still no layer.
+        std::env::set_var(VAR, "  ");
+        assert!(cors_layer().is_none(), "empty/whitespace env var → CORS off");
+
+        // 3. A specific origin → a layer that emits the allow-origin header on a
+        //    preflight. Drive it through a tiny router via `oneshot`.
+        std::env::set_var(VAR, "http://localhost:8090");
+        let layer = cors_layer().expect("set env var → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        // tower-http auto-handles the preflight (200/204) and reflects the origin.
+        assert!(
+            resp.status() == StatusCode::OK || resp.status() == StatusCode::NO_CONTENT,
+            "preflight handled, got {}",
+            resp.status()
+        );
+        let allow_origin = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        assert_eq!(allow_origin.as_deref(), Some("http://localhost:8090"), "allow-origin reflects the configured origin");
+
+        // 4. `*` → wildcard allow-origin.
+        std::env::set_var(VAR, "*");
+        let layer = cors_layer().expect("`*` → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://anywhere.example")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "`*` → wildcard allow-origin"
+        );
+
+        // Clean up so other tests see the var unset.
+        std::env::remove_var(VAR);
     }
 }
 

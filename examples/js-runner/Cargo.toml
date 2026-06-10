@@ -28,10 +28,11 @@ package = "rest-act:js-runner"
 
 [package.metadata.component.target]
 path = "../../wit"
-# Superset world: the runner bridges host.log, compose.invoke, and object.* to
-# JS globals, so an interpreted script can reach every capability a hand-written
-# wasm verb can. Per-verb authority is still gated by allowed_calls + ACLs.
-world = "plugin-object-compose"
+# Superset world: the runner bridges host.log, compose.invoke, object.*, and
+# event.publish (ADR-0030) to JS globals, so an interpreted script can reach every
+# capability a hand-written wasm verb can. Per-verb authority is still gated by
+# allowed_calls + grants + ACLs.
+world = "plugin-object-compose-event"
 
 [profile.release]
 opt-level = "s"

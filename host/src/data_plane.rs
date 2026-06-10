@@ -6,45 +6,6 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::wasm_exec::{HOOK_ON_CHANGE, HOOK_ON_CREATE, HOOK_ON_DELETE};
-
-/// Fire an object's lifecycle hook (ADR-0035) after a successful data-plane
-/// mutation: resolve `<object_path>:<event>` up the ancestry and, if a hook verb
-/// is deployed, invoke it as an **action**, run as the mutating `principal`, under
-/// the usual limits + that principal's quota (`Executor::invoke` enforces all of
-/// these, incl. the hook's OWN execute policy — so the hook author can gate who
-/// triggers it). **Synchronous + best-effort:** a hook error/trap is logged to
-/// stderr and the mutation is kept (a buggy hook can't brick writes). No
-/// recursion: hooks fire only on the HTTP data plane, and a hook's own object
-/// writes go through the `object` capability (not the data plane), so invoking a
-/// hook never dispatches further hooks.
-///
-/// A hook is also an ordinary action: `POST /v1/<obj>:onChange` invokes it
-/// directly (subject to its `execute` policy), so the host-supplied event payload
-/// is NOT a trust signal — a hook must not treat the `event` field as proof a
-/// mutation occurred (ADR-0035 Security considerations).
-fn fire_lifecycle_hook(state: &Arc<AppState>, object_path: &str, event: &str, principal: &Principal) {
-    if !state.lifecycle_hooks {
-        return;
-    }
-    let route = format!("{object_path}:{event}");
-    // Inert unless a hook verb actually resolves on the object (or an ancestor).
-    if state.exec.resolve_kind(&route).is_none() {
-        return;
-    }
-    let payload = serde_json::json!({
-        "event": event,
-        "path": object_path,
-        "subject": principal.subject,
-    })
-    .to_string()
-    .into_bytes();
-    if let Err(e) = state.exec.invoke(&route, Some(VerbKind::Action), principal, payload) {
-        // Best-effort: the mutation already succeeded; never propagate. Worker
-        // stdout is sacred — diagnostics go to stderr.
-        eprintln!("lifecycle hook '{route}' declined/failed (best-effort; mutation kept): {e:?}");
-    }
-}
 
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
@@ -52,12 +13,23 @@ fn fire_lifecycle_hook(state: &Arc<AppState>, object_path: &str, event: &str, pr
 /// honoring per-property write ACL and `final`. Values are strings (the v1
 /// property model). Object-level ownership/policy is intentionally minimal in v1
 /// (reads filtered by per-property ACL; undeclared properties are public).
+/// A weak ETag over an object's representation: the sha256 of its canonical
+/// (BTreeMap-ordered) JSON. Stable for a given stored state + caller view, so it
+/// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
+/// concurrency on the data plane (ADR-0013 `conditional` level).
+fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
+    let canonical = serde_json::to_vec(attrs).unwrap_or_default();
+    format!("\"{}\"", crate::store::sha256_hex(&canonical))
+}
+
 pub(crate) fn data_plane_op(
     state: &Arc<AppState>,
     object_path: &str,
     method: &Method,
     principal: &Principal,
     body: Bytes,
+    if_match: Option<String>,
+    if_none_match: Option<String>,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
@@ -74,11 +46,25 @@ pub(crate) fn data_plane_op(
     match *method {
         Method::GET => match state.exec.object_get(object_path, principal) {
             Some(attrs) => {
+                // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
+                // representation; an `If-None-Match` hit is a 304 (cache revalidation).
+                let etag = object_etag(&attrs);
+                if if_none_match.as_deref() == Some(etag.as_str()) {
+                    let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        r.headers_mut().insert(axum::http::header::ETAG, hv);
+                    }
+                    return r;
+                }
                 let map: serde_json::Map<String, serde_json::Value> = attrs
                     .into_iter()
                     .map(|(k, v)| (k, serde_json::Value::String(v)))
                     .collect();
-                json_response(StatusCode::OK, serde_json::Value::Object(map))
+                let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert(axum::http::header::ETAG, hv);
+                }
+                resp
             }
             None => problem(
                 StatusCode::NOT_FOUND,
@@ -181,6 +167,28 @@ pub(crate) fn data_plane_op(
                     }
                 }
             }
+            // Conditional PUT (ADR-0013 `conditional`): `If-Match` is optimistic
+            // concurrency — the write proceeds only if the caller's ETag still
+            // matches the current representation, else 412 (someone else changed
+            // it). `If-Match: *` requires the object to already exist. The
+            // check→write window is not locked (last-writer-wins underneath), which
+            // is honest for the advertised `conditional` level.
+            if let Some(want) = if_match.as_deref() {
+                let current = state.exec.object_get(object_path, principal);
+                let matches = match (&current, want) {
+                    (Some(_), "*") => true,
+                    (Some(attrs), w) => object_etag(attrs) == w,
+                    (None, _) => false, // absent object can't satisfy If-Match
+                };
+                if !matches {
+                    return problem(
+                        StatusCode::PRECONDITION_FAILED,
+                        "precondition-failed",
+                        format!("If-Match did not match the current state of /v1/{object_path}"),
+                        object_path,
+                    );
+                }
+            }
             // Meter client data-plane writes against the per-tenant quota so an
             // unauthenticated caller can't fill the store unbounded (review
             // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
@@ -190,15 +198,14 @@ pub(crate) fn data_plane_op(
                 return invoke_error_to_problem(object_path, InvokeError::Quota);
             }
             match state.exec.object_put(object_path, principal, incoming) {
-                // `object_put` reports whether the object was newly created (it had
-                // no stored data before this write), decided under the object lock —
-                // so the create-vs-change classification can't race a concurrent
-                // first PUT, and we avoid a second store read.
-                Ok(was_created) => {
+                // The create-vs-change classification and the `on{Create,Change}`
+                // hook (registrant authority + event auto-publish, ADR-0035/0039)
+                // both happen INSIDE the executor's write path, under the object
+                // lock — so they can't race a concurrent first PUT and behave
+                // identically on both executor backends. The returned flag is unused
+                // here.
+                Ok(_was_created) => {
                     state.exec.quota_debit(tenant, 0);
-                    // Lifecycle hook (ADR-0035), best-effort, after the commit.
-                    let event = if was_created { HOOK_ON_CREATE } else { HOOK_ON_CHANGE };
-                    fire_lifecycle_hook(state, object_path, event, principal);
                     empty_response(StatusCode::NO_CONTENT)
                 }
                 Err(e) => invoke_error_to_problem(object_path, e),
@@ -215,15 +222,12 @@ pub(crate) fn data_plane_op(
             // is foreign-owned; `implicit` deletes only data.
             let cascade = state.object_binding.is_coupled();
             match state.exec.object_delete(object_path, principal, cascade) {
-                Ok(()) => {
-                    // Lifecycle hook (ADR-0035): onDelete fires AFTER the delete
-                    // (and any coupled-mode cascade), so it can't read the gone
-                    // data — it acts on `path`/elsewhere. A hook bound EXACTLY to a
-                    // cascaded object won't resolve (it was removed); a `{id}`/
-                    // ancestor hook survives and fires.
-                    fire_lifecycle_hook(state, object_path, HOOK_ON_DELETE, principal);
-                    empty_response(StatusCode::NO_CONTENT)
-                }
+                // The `onDelete` hook (registrant authority + event auto-publish,
+                // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
+                // coupled-mode cascade) commits — so a hook bound EXACTLY to a
+                // cascaded object won't resolve (it was removed) while a `{id}`/
+                // ancestor hook survives and fires.
+                Ok(()) => empty_response(StatusCode::NO_CONTENT),
                 Err(e) => invoke_error_to_problem(object_path, e),
             }
         }

@@ -40,9 +40,13 @@ Short records of significant, hard-to-reverse decisions, in
 | [0032](0032-canonical-verb-policy-matchers.md) | Canonical verb-policy matchers (`role:`/`group:`/`scope:`/`claim:`, OR-lists) + `Principal.groups`/`group:` matcher | accepted |
 | [0033](0033-object-capability-shape-and-set-at.md) | Object-data capability increment: `set-at` (cross-object write) + `shape`/`shape-at` (properties/children/verbs introspection) | accepted |
 | [0034](0034-object-ownership-transfer-and-raw-policy.md) | Object ownership transfer (`$owner`, owner-only) + raw `$policy` read (`?meta=policy&raw=1`) | accepted |
-| [0035](0035-lifecycle-hooks-on-crud.md) | Lifecycle hooks on the data plane (`onCreate`/`onChange`/`onDelete`; feature `lifecycle-hooks`, ADR-0014 MVP slice) | accepted |
+| [0035](0035-lifecycle-hooks-on-crud.md) | Lifecycle hooks on the data plane (`onCreate`/`onChange`/`onDelete`; feature `lifecycle-hooks`, ADR-0014 MVP slice) — mechanics reconciled into ADR-0039 (registrant authority, depth-cap, auto-publish) | accepted |
 | [0036](0036-rust-guest-sdk.md) | Reusable Rust guest SDK (`restact-sdk`: `Verb` trait + `log`/`compose` + `export_verb!`; feature-gated worlds; module-wrapped `pub_export_macro`) | accepted |
 | [0037](0037-set-list-accessors.md) | The `:set` (PATCH, partial/property write) + `:list` (GET, collection enumeration) accessors complete ADR-0031's dispatch set (feature `set-list-accessors`) | accepted |
+| [0038](0038-object-collection-query.md) | Object collection query: `filter=`/`read_mask=` on `GET /v1` (feature `object-query`; renumbered from 0029 on merge) | accepted |
+| [0039](0039-lifecycle-hooks-and-events.md) | Lifecycle hooks (general `onCreate`/`onChange`/`onDelete`, registrant authority, depth-capped, auto-publish) + the gated `event.publish` capability + SSE (features `lifecycle-hooks`/`event-subscriptions`; renumbered from 0030; supersedes 0035's authority model; domain hooks like enter/leave/look stay in the demo) | accepted |
+| [0040](0040-property-value-inheritance.md) | Property-value inheritance via a declared `default` — folded into ADR-0031's `inherit` superset (renumbered from 0031) | superseded |
+| [0041](0041-cors-for-browser-clients.md) | Env-gated CORS (`RESTACT_CORS_ALLOW_ORIGIN`) for browser clients on another origin — off by default, no credentials | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

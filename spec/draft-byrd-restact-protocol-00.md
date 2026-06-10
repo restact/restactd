@@ -292,6 +292,15 @@ request cannot force unbounded work. Because the listing reflects only what the 
 read, on an anonymous, public-read deployment it is anonymously enumerable (as the data plane itself
 is); a server exposing it to untrusted callers SHOULD require authentication and apply rate limiting.
 
+A server that advertises the `object-query` token MAY further accept a `filter` parameter
+({{AIP160}}) and a `read_mask` parameter ({{AIP161}}) on the listing. The `filter` restricts the
+result to objects matching the expression — at minimum a single `key=value` property equality — and
+`read_mask` is a comma-separated set of property names whose values are projected into a `values`
+member on each entry. Both MUST operate over only the caller-readable members: a property the caller
+cannot read MUST NOT match a `filter` and MUST NOT be projected by `read_mask`, so neither parameter
+reveals a value the caller could not already read with `GET` on the object. A malformed `filter`
+SHOULD be rejected with a `400` problem rather than answered with an empty result.
+
 ## Verb invocation (the bare verb) {#taxonomy}
 
 Invoking a verb uses the bare `:verb` form. The method MUST follow the function/action taxonomy:

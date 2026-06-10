@@ -117,6 +117,13 @@ is present (ADR-0023), else skips,
 `RESTACT_SITE_DIR` (default `site`), `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` (per-tenant
 cumulative caps; enforced on both backends — fuel is debited under isolation too, ADR-0022),
 `RESTACT_BIND` (bind address, default `127.0.0.1:8080`; set `0.0.0.0:8080` to expose),
+`RESTACT_CORS_ALLOW_ORIGIN` (ADR-0041: cross-origin access for browser clients — unset/empty → CORS
+off (same-origin only, the default, fully backward compatible); set to an exact origin (e.g.
+`http://localhost:8090`, or a comma-separated list) or `*` → emit `Access-Control-*` headers + answer
+preflight so a browser client served from another origin can call the API. Methods GET/POST/PUT/PATCH/
+DELETE/OPTIONS; request headers authorization/content-type/idempotency-key/if-match/if-none-match/prefer;
+exposes etag/location. **No credentials are reflected** — auth is bearer-token, not cookies, so `*`
+stays legal and CORS grants no new authority; deployment config, not advertised in discovery),
 `RESTACT_REQUEST_TIMEOUT_MS` (outer HTTP request timeout, default 60000; 0 disables),
 `RESTACT_MAX_INFLIGHT` (global in-flight request cap, default 256; 0 disables),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
@@ -219,7 +226,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0035); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0041); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

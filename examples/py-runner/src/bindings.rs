@@ -75,7 +75,7 @@ pub trait Guest {
     fn invoke(input: Payload) -> Result<Payload, InvocationError>;
 }
 #[doc(hidden)]
-macro_rules! __export_world_plugin_object_compose_cabi {
+macro_rules! __export_world_plugin_object_compose_event_cabi {
     ($ty:ident with_types_in $($path_to_types:tt)*) => {
         const _ : () = { #[unsafe (export_name = "invoke")] unsafe extern "C" fn
         export_invoke(arg0 : * mut u8, arg1 : usize,) -> * mut u8 { unsafe {
@@ -86,7 +86,7 @@ macro_rules! __export_world_plugin_object_compose_cabi {
     };
 }
 #[doc(hidden)]
-pub(crate) use __export_world_plugin_object_compose_cabi;
+pub(crate) use __export_world_plugin_object_compose_event_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea([::core::mem::MaybeUninit<u8>; 5 * ::core::mem::size_of::<*const u8>()]);
@@ -176,6 +176,145 @@ pub mod rest_act {
             /// Opaque request/response payloads. Encoding (JSON by default, or a
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
+        }
+        /// REST/ACT event-publish capability (ADR-0030, implementing ADR-0014).
+        ///
+        /// A verb publishes a named event on a topic (an object path); the host appends
+        /// it to the topic's in-memory event log and pushes it to live subscribers
+        /// (Server-Sent Events on the topic path, `Accept: text/event-stream`). This is
+        /// the one genuinely new primitive ADR-0014 reserved — everything else
+        /// (lifecycle hooks, handlers) is ordinary verbs.
+        ///
+        /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+        /// package, exactly like `object` (ADR-0023) and `identity` (ADR-0027): the
+        /// frozen `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
+        /// worlds in world.wit are byte-unchanged, so already-compiled components keep
+        /// linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
+        /// `event` can reach it, exactly as for `compose`/`object`.
+        /// Event-publish capability: emit a named event on a topic. GATED — the host
+        /// links and grants it only for verbs whose world imports it, attenuated down a
+        /// composition tree like `compose`/`object`, and subject to the publisher's
+        /// quota and per-topic bounds.
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod event {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
+            pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            #[allow(unused_unsafe, clippy::all)]
+            /// Publish event `name` carrying opaque `data` (a UTF-8 string, JSON by
+            /// convention) on `topic` (an object path). Returns an error if the verb is
+            /// not granted the capability (`forbidden`) or the topic is not an
+            /// addressable object path (`invalid-input`).
+            pub fn publish(
+                topic: &str,
+                name: &str,
+                data: &str,
+            ) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = topic;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let vec2 = data;
+                    let ptr2 = vec2.as_ptr().cast::<u8>();
+                    let len2 = vec2.len();
+                    let ptr3 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/event@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "publish"]
+                        fn wit_import4(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import4(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import4(
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1.cast_mut(),
+                            len1,
+                            ptr2.cast_mut(),
+                            len2,
+                            ptr3,
+                        )
+                    };
+                    let l5 = i32::from(*ptr3.add(0).cast::<u8>());
+                    let result12 = match l5 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l6 = *ptr3
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr3
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                let bytes8 = _rt::Vec::from_raw_parts(
+                                    l6.cast(),
+                                    len8,
+                                    len8,
+                                );
+                                let l9 = *ptr3
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l10 = *ptr3
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len11 = l10;
+                                let bytes11 = _rt::Vec::from_raw_parts(
+                                    l9.cast(),
+                                    len11,
+                                    len11,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes8),
+                                    message: _rt::string_lift(bytes11),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result12
+                }
+            }
         }
         /// REST/ACT object-data access capability (ADR-0023).
         ///
@@ -1326,48 +1465,51 @@ mod _rt {
 /// ```
 #[allow(unused_macros)]
 #[doc(hidden)]
-macro_rules! __export_plugin_object_compose_impl {
+macro_rules! __export_plugin_object_compose_event_impl {
     ($ty:ident) => {
         self::export!($ty with_types_in self);
     };
     ($ty:ident with_types_in $($path_to_types_root:tt)*) => {
-        $($path_to_types_root)*:: __export_world_plugin_object_compose_cabi!($ty
+        $($path_to_types_root)*:: __export_world_plugin_object_compose_event_cabi!($ty
         with_types_in $($path_to_types_root)*);
     };
 }
 #[doc(inline)]
-pub(crate) use __export_plugin_object_compose_impl as export;
+pub(crate) use __export_plugin_object_compose_event_impl as export;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(
-    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose:encoded world"
+    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose-event:encoded world"
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1043] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x87\x07\x01A\x02\x01\
-A\x12\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1158] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf4\x07\x01A\x02\x01\
+A\x14\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B\x13\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05verbs\x02\x04\0\x0cobje\
-ct-shape\x03\0\x03\x01ks\x01@\x01\x04names\0\x05\x04\0\x03get\x01\x06\x01j\0\x01\
-\x01\x01@\x02\x04names\x05values\0\x07\x04\0\x03set\x01\x08\x01@\x02\x04paths\x04\
-names\0\x05\x04\0\x06get-at\x01\x09\x01@\x03\x04paths\x04names\x05values\0\x07\x04\
-\0\x06set-at\x01\x0a\x01@\0\0\x04\x04\0\x05shape\x01\x0b\x01@\x01\x04paths\0\x04\
-\x04\0\x08shape-at\x01\x0c\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\x01B\x0b\
-\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\
-\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x01@\x01\x04\
-names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x03\
-\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x04\x04\0\x07payload\x03\0\0\x02\
-\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\
-\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/co\
-mpose@0.1.0\x05\x05\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\0\x01\
-\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x08\x04\0\x09log-level\x03\0\0\
-\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:\
-plugin/host@0.1.0\x05\x09\x01j\x01\x06\x01\x07\x01@\x01\x05input\x06\0\x0a\x04\0\
-\x06invoke\x01\x0b\x04\0+rest-act:plugin/plugin-object-compose@0.1.0\x04\0\x0b\x1b\
-\x01\0\x15plugin-object-compose\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0d\
-wit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+\0\0\x10invocation-error\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
+\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x02\x01B\x13\x02\x03\x02\x01\x01\x04\
+\0\x10invocation-error\x03\0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05\
+verbs\x02\x04\0\x0cobject-shape\x03\0\x03\x01ks\x01@\x01\x04names\0\x05\x04\0\x03\
+get\x01\x06\x01j\0\x01\x01\x01@\x02\x04names\x05values\0\x07\x04\0\x03set\x01\x08\
+\x01@\x02\x04paths\x04names\0\x05\x04\0\x06get-at\x01\x09\x01@\x03\x04paths\x04n\
+ames\x05values\0\x07\x04\0\x06set-at\x01\x0a\x01@\0\0\x04\x04\0\x05shape\x01\x0b\
+\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x0c\x03\0\x1crest-act:plugin/obje\
+ct@0.1.0\x05\x03\x01B\x0b\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\
+\x04\0\x0cis-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06\
+scopes\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-act:pl\
+ugin/identity@0.1.0\x05\x04\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x05\x04\
+\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01\
+j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\
+\0\x1drest-act:plugin/compose@0.1.0\x05\x06\x03\0\x07payload\x03\0\x05\x03\0\x10\
+invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x09\
+\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\
+\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0a\x01j\x01\x07\x01\x08\x01@\x01\
+\x05input\x07\0\x0b\x04\0\x06invoke\x01\x0c\x04\01rest-act:plugin/plugin-object-\
+compose-event@0.1.0\x04\0\x0b!\x01\0\x1bplugin-object-compose-event\x03\0\0\0G\x09\
+producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rus\
+t\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

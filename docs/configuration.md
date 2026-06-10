@@ -10,6 +10,7 @@ every variable, explains the security posture, and gives a production checklist.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. Set `0.0.0.0:8080` to expose beyond localhost — **only with auth enabled** (see [Security](#security)). |
+| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Cross-origin access for browser clients ([ADR-0041](../spec/decisions/0041-cors-for-browser-clients.md)). **Absent/empty → CORS off** (same-origin only — the bundled site/playground call same-origin and need nothing). Set to an exact origin (e.g. `http://localhost:8090`, or a comma-separated list) or `*` to emit `Access-Control-*` headers + answer preflight `OPTIONS`, so a browser client on another origin can call the API. Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`; exposes `etag`/`location`. **No credentials reflected** (bearer-token auth, not cookies) — so `*` is legal and CORS grants no new authority. |
 | `RESTACT_SITE_DIR` | `site` | Directory served as the static website + playground. |
 | `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart). |
 

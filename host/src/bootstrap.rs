@@ -66,6 +66,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             policy: Policy::default_for("anonymous"),
             grant_compose: true,
             grant_data: true,
+            grant_event: true,
             produces: None,
         },
     )?;
@@ -81,6 +82,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             policy: Policy::default_for("anonymous"),
             grant_compose: true,
             grant_data: true,
+            grant_event: true,
             produces: None,
         },
     )?;
@@ -180,6 +182,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 policy: Policy::default_for("anonymous"),
                 grant_compose: false,
                 grant_data: true,
+                grant_event: true,
                 produces: None,
             },
         ) {
@@ -222,6 +225,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
                 policy: Policy::default_for("anonymous"),
                 grant_compose: false,
                 grant_data: true,
+                grant_event: true,
                 produces: None,
             },
         ) {
@@ -271,6 +275,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
                 policy: Policy::default_for("anonymous"),
                 grant_compose: false,
                 grant_data: true,
+                grant_event: true,
                 produces: Some(produces.to_string()),
             },
         ) {

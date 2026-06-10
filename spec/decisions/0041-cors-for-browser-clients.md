@@ -1,0 +1,97 @@
+# ADR-0041 — Env-gated CORS for browser clients on another origin
+
+- Status: accepted
+- Date: 2026-06-09
+
+## Context
+
+REST/ACT verbs and object data are addressed over plain HTTP, so the most natural client for a
+verb is a browser: a single-page app authors, deploys, and invokes verbs and reads/writes object
+data. The bundled site + playground (`site/`, served by the host) call the API **same-origin**, so
+they need no CORS — and historically the host emitted no `Access-Control-*` headers at all, keeping
+a strict same-origin-only posture.
+
+That posture breaks the moment a browser client is served from a **different origin** than the API.
+A world-building application on REST/ACT (a multiplayer MOO, now maintained as a separate demo repo)
+surfaced this with two deployment shapes:
+
+1. **Local reverse-proxy** — the SPA and the REST/ACT API are reverse-proxied under one origin
+   (`/` → static client, `/v1` → host). Same-origin; no CORS needed. Simple to run locally.
+2. **Direct cross-origin** — the SPA is hosted on its own origin (a static-site host, a different
+   port) and talks to the REST/ACT host directly. The browser's same-origin policy then **blocks the
+   verb calls** unless the host returns CORS headers (and answers the preflight `OPTIONS`).
+
+Mode (2) is the realistic production shape for a decoupled front end, and the only way to support it
+is for the host to opt into CORS. But CORS must stay **off by default** so the existing same-origin
+deployments (and the bundled playground) keep their tighter posture, and so a fresh host never
+silently relaxes its cross-origin stance.
+
+## Decision
+
+Add an **environment-gated** `tower_http::cors::CorsLayer`, controlled by a single variable
+`RESTACT_CORS_ALLOW_ORIGIN`, applied in `run()` between `build_router` and the outer hardening
+layers (request timeout / concurrency cap):
+
+- **Unset or empty → CORS off** (no layer, no `Access-Control-*` headers — the same same-origin-only
+  behavior as before; fully backward compatible).
+- **`*` → allow any origin** (`AllowOrigin::any()`).
+- **A specific origin** (e.g. `http://localhost:8090`), or a comma-separated list, → allow exactly
+  those origins (each parsed to a `HeaderValue`).
+
+Fixed allowlists cover the REST/ACT surface:
+
+- **Methods:** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`.
+- **Request headers:** `authorization`, `content-type`, `idempotency-key`, `if-match`,
+  `if-none-match`, `prefer`.
+- **Exposed response headers:** `etag`, `location`.
+
+`allow_credentials` is **intentionally never set**. `tower_http`'s `CorsLayer` auto-handles the
+preflight `OPTIONS` request, so no per-route work is needed.
+
+This is purely host/deployment configuration: it is **not** advertised in the discovery document and
+is **not** a conformance feature (like the auth-mode env vars, it changes the transport posture, not
+the protocol).
+
+## Threat-model rationale
+
+The host's threat model is **untrusted, possibly malicious uploads from day one**
+([ADR-0003](0003-untrusted-upload-trust-model.md)), and authorization is **bearer-token, runs-as-caller**
+([ADR-0008](0008-execution-identity-runs-as-caller.md) / [ADR-0017](0017-auth-depth-reference-host.md)) —
+there are **no ambient cookies or session credentials**. That is what makes CORS safe to enable here:
+
+- **CORS grants no new authority.** The same-origin policy only governs whether a *browser* lets a
+  page **read** a cross-origin response; it never was a server-side access control. Any non-browser
+  client (curl, a server, the conformance suite) could already make these requests. Enabling CORS
+  only lets a browser page on the configured origin read the response — it does not bypass the policy
+  engine, ownership, ACLs, or quotas, which still gate every request by the caller's bearer identity.
+- **No credentials are reflected.** Because auth is a bearer token the page must explicitly attach
+  (not an ambient cookie the browser sends automatically), there is no CSRF-style "the browser
+  authenticates for the attacker" risk. We never set `allow_credentials`, so the browser never sends
+  cookies on these cross-origin requests and the host never reflects credentials.
+- **`*` is acceptable.** The CORS spec forbids `*` together with credentials; since we never use
+  credentials, `*` stays legal and means exactly "any origin may read a response to a request it was
+  already able to make as an anonymous/bearer caller."
+
+The operator still controls exposure with the existing knobs (`RESTACT_BIND`, `RESTACT_JWT_SECRET`,
+quotas): CORS does not change who may *call* the API, only whether a browser on another origin may
+*read* the result.
+
+## Consequences
+
+- A decoupled front end on its own origin can call a REST/ACT host directly by setting one env var;
+  the local reverse-proxy shape remains the zero-config default (CORS off).
+- The default posture is unchanged — existing same-origin deployments and the bundled playground emit
+  no CORS headers and behave exactly as before.
+- The allowlists are fixed to the REST/ACT surface; a new request/response header used by a future
+  feature must be added to `cors_layer()` to be reachable from a cross-origin browser client.
+- Because it is deployment config (not advertised, not a conformance feature), there is no discovery
+  or schema change, and the frozen WIT world is untouched.
+
+## Alternatives considered
+
+- **Always-on CORS with `*`:** rejected — it would silently relax every existing host's posture on
+  upgrade, including localhost spikes; opt-in is safer and matches how the auth modes are gated.
+- **Reflect-any-origin only (no explicit allowlist):** rejected — an operator should be able to pin a
+  single front-end origin; the variable supports both an exact origin (or list) and the `*` wildcard.
+- **Per-route CORS config:** rejected as needless — the policy is uniform across the API surface, so
+  one global layer is simpler and `tower_http` handles preflight centrally.

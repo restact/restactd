@@ -77,6 +77,11 @@ pub struct DeploymentRecord {
     // unaffected (granted_data is AND-ed with declares_data at index time).
     #[serde(default = "grant_true")]
     pub granted_data: bool,
+    // Capability grant: whether the host grants event publish (⊆ declared;
+    // ADR-0030). Default true; AND-ed with declares_event at index time, so a
+    // verb that never imports `event` is unaffected.
+    #[serde(default = "grant_true")]
+    pub granted_event: bool,
     // Output media type the invocation response carries (e.g. `text/html`);
     // absent → default `application/octet-stream` (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +789,7 @@ mod tests {
             write: vec!["owner".to_string()],
             granted_compose: true,
             granted_data: true,
+            granted_event: true,
             produces: Some("text/html".to_string()),
             source_sha256: None,
             data_properties: vec![],

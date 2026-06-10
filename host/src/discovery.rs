@@ -35,6 +35,8 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "data-properties",
         "object-data-access",
         "object-listing",
+        // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
+        "object-query",
         "object-binding",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
@@ -59,11 +61,19 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         // with the same on-by-default kill-switch as the base accessors.
         features.push("set-list-accessors");
     }
-    // Lifecycle hooks (ADR-0035): a data-plane mutation fires the object's
-    // `onCreate`/`onChange`/`onDelete` hook verb. Advertised only when enabled
+    // Lifecycle hooks (ADR-0035/0039): a data-plane mutation fires the object's
+    // reserved `onCreate`/`onChange`/`onDelete` hook verb under registrant authority
+    // and auto-publishes to the event bus. Advertised only when enabled
     // (RESTACT_LIFECYCLE_HOOKS); inert until a hook verb is deployed.
     if state.lifecycle_hooks {
         features.push("lifecycle-hooks");
+    }
+    // Event subscriptions / SSE (ADR-0039): a guest publishes via the gated `event`
+    // capability and clients tail a topic over Server-Sent Events. Independently
+    // suppressible so the optional-feature contract is provable.
+    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
+    if !disabled("RESTACT_DISABLE_EVENTS") {
+        features.push("event-subscriptions");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
@@ -115,6 +125,10 @@ pub(crate) fn verb_descriptor_json(state: &AppState, vi: &VerbInfo) -> serde_jso
         }
         if vi.granted_data {
             ifaces.push("rest-act:plugin/object".to_string());
+        }
+        // Event publish (ADR-0030), gated like object/compose — shown when granted.
+        if vi.granted_event {
+            ifaces.push("rest-act:plugin/event".to_string());
         }
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.

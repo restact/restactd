@@ -75,6 +75,9 @@ pub(crate) struct AppState {
     /// Asynchronous operation resources, by id (F-4, AIP-151).
     pub(crate) operations: Mutex<BoundedMap<Operation>>,
     pub(crate) op_counter: AtomicU64,
+    /// The event bus (ADR-0039): the same one the executor's verbs publish to and
+    /// the host auto-publishes lifecycle events to; the SSE endpoint tails it.
+    pub(crate) event_bus: Arc<crate::events::EventBus>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
     /// not-yet-existing object is a no-op (`Implicit`), creates the object
     /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
@@ -103,6 +106,10 @@ pub(crate) struct Operation {
     pub(crate) result: Option<Vec<u8>>,
     pub(crate) error: Option<serde_json::Value>,
     pub(crate) cancelled: bool,
+    /// The principal that started the operation (its `label()`). Poll/cancel are
+    /// owner-scoped: only this caller may observe or cancel it, so sequential
+    /// `op-N` ids are not a cross-tenant handle (ADR-0031 hardening).
+    pub(crate) owner: String,
 }
 
 #[cfg(test)]

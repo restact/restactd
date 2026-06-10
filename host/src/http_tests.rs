@@ -101,6 +101,9 @@ fn mk_state_bound(
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        // Tests that exercise SSE end-to-end go through the black-box conformance
+        // suite; this in-process helper just needs a bus to satisfy the struct.
+        event_bus: Arc::new(crate::events::EventBus::new()),
         object_binding,
         accessor_dispatch: true,
         lifecycle_hooks: true,
@@ -226,7 +229,12 @@ fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
 /// data-plane mutation and discovery omits the `lifecycle-hooks` feature.
 fn fresh_state_no_hooks() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+    // The kill-switch lives in the executor now (firing happens in the engine);
+    // disable it here so this state's hooks are truly inert, matching the AppState
+    // flag the discovery document advertises.
+    exec.set_hooks_enabled(false);
+    let event_bus = exec.event_bus();
     Arc::new(AppState {
         exec: Arc::new(exec),
         jwt_secret: None,
@@ -235,6 +243,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        event_bus,
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: false,
@@ -1426,10 +1435,11 @@ async fn discovery_advertises_set_list_accessor_feature() {
 
 #[tokio::test]
 async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
-    // ADR-0037 × ADR-0035: a write SERVED BY AN ACCESSOR returns before the data
-    // plane, so the object's lifecycle hook does NOT fire — the accessor IS the
-    // write now and owns any side effects (it could invoke the hook itself via
-    // composition). Here a `:update` accessor handles the PATCH; `onChange` is inert.
+    // ADR-0037 × ADR-0035/0039: lifecycle hooks fire on the underlying OBJECT WRITE,
+    // not on the HTTP verb. A PATCH served by a `:update` accessor returns before the
+    // data plane; the accessor verb here (the `demo` echo, NOT granted `object`)
+    // performs no object-data write, so no `onChange` fires. (An accessor that DID
+    // write via `object.set` would fire `onChange` — the hook reacts to the write.)
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state();
@@ -1438,8 +1448,8 @@ async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
     let req = Request::builder().method("PATCH").uri("/v1/acct/1").body(Body::from(&b"echo X"[..])).unwrap();
     let (s, _, body) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    // The accessor handled the write; onChange did not fire → no hooklog object.
-    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "accessor-mediated write must not fire onChange");
+    // The accessor wrote no object data → no onChange → no hooklog object.
+    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "non-writing accessor fires no onChange");
 }
 
 // =========================================================================
@@ -1448,11 +1458,12 @@ async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
 
 #[tokio::test]
 async fn lifecycle_hooks_fire_on_create_change_and_delete() {
-    // ADR-0035: a data-plane PUT/DELETE fires the bound object's
-    // onCreate/onChange/onDelete hook verb (an action, run as the mutating
-    // caller). The example hook records the event payload on a SEPARATE `hooklog`
-    // object (via set-at), so the firing is observable without writing back to the
-    // mutated object.
+    // ADR-0035/0039: a data-plane PUT/DELETE fires the bound object's
+    // onCreate/onChange/onDelete hook verb (an action, run under registrant
+    // authority — the hook verb's owner). The example hook records the event payload
+    // on a SEPARATE `hooklog` object (via set-at), so the firing is observable
+    // without writing back to the mutated object. (Here caller == registrant ==
+    // anonymous, so the recorded subject is unchanged.)
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
@@ -1479,30 +1490,34 @@ async fn lifecycle_hooks_fire_on_create_change_and_delete() {
 
 #[tokio::test]
 async fn lifecycle_hook_onchange_after_nonput_creation() {
-    // ADR-0035: `was_created` is "no `$owner` before THIS write", decided under the
-    // object lock — independent of HOW the object first appeared. An object
-    // materialized via the `object` capability (a verb's `set`, which does NOT fire
-    // a hook), then mutated via the data plane, must fire onChange — not onCreate.
-    // Guards against a regression that keyed create/change off "did this PUT body
-    // introduce $owner" instead of the prior-existence check.
+    // ADR-0035/0039: `was_created` is "no stored data before THIS write", decided
+    // under the object lock — independent of HOW the object first appeared. Hooks
+    // fire on ANY object write (the data plane AND the `object` capability), so a
+    // capability `set` that first materializes the object fires onCreate; a later
+    // data-plane PUT to it fires onChange, never onCreate. Guards against a
+    // regression that keyed create/change off "did this PUT body introduce $owner"
+    // instead of the prior-existence check.
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = fresh_state();
-    deploy_demo(&st, "verb=gizmo/{id}:probe&kind=action", &obj).await;
+    deploy_demo(&st, "verb=gizmo/{id}:probe&kind=action&object=allow", &obj).await;
     deploy_demo(&st, "verb=gizmo/{id}:onCreate&kind=action", &hook).await;
     deploy_demo(&st, "verb=gizmo/{id}:onChange&kind=action", &hook).await;
 
-    // Create gizmo/1 via the object capability (NOT the data plane → no hook fires).
+    // Create gizmo/1 via the object capability → its first write fires onCreate.
     let (_, b) = post(&st, "/v1/gizmo/1:probe", b"set k v").await;
     assert!(b.contains("ok"), "{b}");
-    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "capability write fires no hook");
+    let (s, log) = get(&st, "/v1/hooklog").await;
+    assert_eq!(s, StatusCode::OK, "capability creation fires onCreate: {log}");
+    assert!(log.contains("onCreate"), "capability creation fired onCreate: {log}");
 
     // A data-plane PUT to the already-existing object → onChange, never onCreate.
+    // The hook records only the LAST event, so onChange overwrites the onCreate.
     assert_eq!(send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#)).await.0, StatusCode::NO_CONTENT);
     let (s, log) = get(&st, "/v1/hooklog").await;
     assert_eq!(s, StatusCode::OK, "{log}");
-    assert!(log.contains("onChange"), "must be onChange after prior capability creation: {log}");
-    assert!(!log.contains("onCreate"), "onCreate must NOT fire on a pre-existing object: {log}");
+    assert!(log.contains("onChange"), "must be onChange after prior creation: {log}");
+    assert!(!log.contains("onCreate"), "the last event must be onChange, not onCreate: {log}");
 }
 
 #[tokio::test]
@@ -2475,6 +2490,7 @@ async fn verb_policy_canonical_matchers() {
 fn oidc_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
+    let event_bus = exec.event_bus();
     let cfg = crate::oidc::OidcConfig {
         issuer: "https://issuer.test/".into(),
         jwks_url: "https://issuer.test/unused".into(),
@@ -2494,6 +2510,7 @@ fn oidc_state() -> Arc<AppState> {
         idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
         operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
         op_counter: AtomicU64::new(0),
+        event_bus,
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: true,

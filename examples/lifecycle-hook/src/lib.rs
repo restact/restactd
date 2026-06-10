@@ -18,8 +18,9 @@ impl Guest for Component {
         let event = String::from_utf8(input)
             .map_err(|_| InvocationError { code: "invalid-input".into(), message: "not UTF-8".into() })?;
         // Record the event payload on the shared `hooklog` object so the firing is
-        // observable. `set-at` runs as the (mutating) caller, so the hook can only
-        // write where that caller could — it is never a confused deputy.
+        // observable. The hook runs under registrant authority (the hook verb's
+        // owner), so `set-at` can only write where that OWNER could — never the
+        // triggering caller; the hook is never a confused deputy.
         object::set_at("hooklog", "last", &event)
             .map_err(|e| InvocationError { code: e.code, message: e.message })?;
         Ok(b"ok".to_vec())

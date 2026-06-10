@@ -152,6 +152,7 @@ fn setup(c: &Client) {
     // pick the wildcard — the override only holds with the most-specific rule. Demo
     // `echo` gives an output (the echoed token) word-count never produces.
     deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
+    deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
     deploy(":rootping", &demo); // unbound at root
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
@@ -373,6 +374,35 @@ fn checks(r: &mut Runner, disc: &Resp) {
             _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {}", got.body)),
         }
     });
+    // Object collection query (ADR-0029): `filter=key=value` keeps only objects
+    // whose readable property matches, and `read_mask=a,b` projects those values.
+    // Gated on the object-query feature. Draft §Object collection listing.
+    r.run("OPT/OBJQUERY-01", "§Object collection listing", Optional("object-query"), |c| {
+        let h = [("content-type", "application/json")];
+        // Two objects share a `group`; a third differs. Filtering on the shared
+        // value must return exactly the first two, with names projected.
+        status(&c.send("PUT", "/v1/confq/1", &h, Some(br#"{"group":"g","name":"one"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confq/2", &h, Some(br#"{"group":"g","name":"two"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confq/3", &h, Some(br#"{"group":"h","name":"three"}"#))?, 204)?;
+        let got = c.send("GET", "/v1?filter=group=g&read_mask=name", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        let arr = v["objects"].as_array().ok_or("`objects` must be an array")?;
+        // confq/3 (group=h) must be absent; confq/1 and confq/2 present with a
+        // projected `values.name`.
+        if arr.iter().any(|o| o["path"] == "confq/3") {
+            return Err(format!("filter group=g must exclude confq/3: {}", got.body));
+        }
+        let one = arr
+            .iter()
+            .find(|o| o["path"] == "confq/1")
+            .ok_or_else(|| format!("confq/1 missing from filtered listing: {}", got.body))?;
+        if one["values"]["name"] != "one" {
+            return Err(format!("read_mask must project confq/1 name=one: {}", got.body));
+        }
+        // A malformed filter (no `=`) is a client error, not an empty result.
+        status(&c.send("GET", "/v1?filter=oops", &[], None)?, 400)
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {
@@ -544,6 +574,37 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
     }
 
+    // Property-value inheritance (ADR-0031): an `inherit` property's `default` is
+    // read on a CHILD object that has stored no value of its own (inherited from
+    // the prototype via the ancestor walk), and a stored value shadows it. Uses a
+    // collection carrier (`dp-default:carry`) so `dp-default/<id>` inherits it.
+    // Gated on the `property-inheritance` feature.
+    r.run("OPT/PROPDEF-01", "§Data Properties", Optional("property-inheritance"), |c| {
+        dp_props(
+            c,
+            "dp-default:carry",
+            r#"[{"name":"hue","default":"amber","inherit":true,"acl":{"read":["public"],"write":["public"]}}]"#,
+        )?;
+        let h = [("content-type", "application/json")];
+        // A child with its OWN unrelated data and no `hue` stored.
+        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"x":"1"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/dp-default/1", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v["hue"] != "amber" {
+            return Err(format!("expected inherited default hue=amber: {}", got.body));
+        }
+        // A stored value shadows the default.
+        status(&c.send("PUT", "/v1/dp-default/1", &h, Some(br#"{"hue":"violet"}"#))?, 204)?;
+        let got2 = c.send("GET", "/v1/dp-default/1", &[], None)?;
+        status(&got2, 200)?;
+        let v2: serde_json::Value = serde_json::from_str(&got2.body).map_err(|e| e.to_string())?;
+        if v2["hue"] != "violet" {
+            return Err(format!("override did not shadow the default: {}", got2.body));
+        }
+        Ok(())
+    });
+
     // JavaScript scripting tier (ADR-0024): a source verb gets the runner's full
     // surface but is contained by the SAME per-verb gates as a wasm verb. Gated on
     // the `source-languages` feature (advertised only when a runtime is registered)
@@ -567,6 +628,66 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&dep, 201)?;
         let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
+    });
+
+    // Lifecycle hooks + event subscriptions (ADR-0030). The hook fixtures are JS
+    // source, so they need a JS runtime; gate the hook block on that, and each
+    // check on the `lifecycle-hooks` feature so it skips cleanly on a host without
+    // it. The SSE existence/ACL gate needs no fixture.
+    let has_js = r.features.contains("source-languages");
+    if has_js {
+        // A deployed `onCreate` verb fires on a data-plane create and writes its
+        // own object's data (registrant authority) — observable on a later GET.
+        r.run("OPT/HOOK-ONCREATE", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
+            let hook = br#"function invoke(i){ obj.set("hooked","yes"); return "ok"; }"#;
+            dp_deploy(c, "confhook/%7Bid%7D:onCreate", hook)?;
+            let put = c.send(
+                "PUT",
+                "/v1/confhook/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"x":"1"}"#),
+            )?;
+            status(&put, 204)?;
+            let got = c.send("GET", "/v1/confhook/1", &[], None)?;
+            status(&got, 200).and_then(|_| contains(&got.body, "hooked"))
+        });
+        // A hook that traps must NOT fail the triggering write (fire-and-observe):
+        // the create still succeeds (204) and the object persists.
+        r.run("OPT/HOOK-NO-FAIL-TRIGGER", "§Lifecycle hooks", Optional("lifecycle-hooks"), |c| {
+            let hook = br#"function invoke(i){ throw new Error("boom"); }"#;
+            dp_deploy(c, "confhookfail/%7Bid%7D:onCreate", hook)?;
+            let put = c.send(
+                "PUT",
+                "/v1/confhookfail/1",
+                &[("content-type", "application/json")],
+                Some(br#"{"x":"1"}"#),
+            )?;
+            status(&put, 204)?;
+            // The primary write persisted despite the hook trap.
+            status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
+        });
+        // Guest event.publish (ADR-0030) via a source runner: a granted verb may
+        // publish (200); the same source with ?event=deny is forbidden at publish
+        // (403), proving the gated capability + the deny knob end to end. Requires
+        // a runner that imports `event` (the reference runners do).
+        r.run("OPT/EVENT-PUBLISH", "§Event subscriptions", Optional("event-subscriptions"), |c| {
+            let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript", &h, Some(src))?, 201)?;
+            status(&c.send("POST", "/v1/confpub:go", &[], Some(b""))?, 200)?;
+            status(&c.send("POST", "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript", &h, Some(src))?, 201)?;
+            let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
+            status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
+        });
+    }
+    // SSE subscription endpoint (ADR-0030): a GET with `Accept: text/event-stream`
+    // on a topic the caller cannot read (here, an absent object) is 404 — the same
+    // read-ACL/existence gate as the data-plane GET, returned before any stream
+    // (so this is safe to assert with a non-streaming client). Live delivery is
+    // covered by the demo's browser e2e.
+    r.run("OPT/EVENT-SSE-GATE", "§Event subscriptions", Optional("event-subscriptions"), |c| {
+        let r = c.send("GET", "/v1/conf-absent-topic/zzz", &[("accept", "text/event-stream")], None)?;
+        status(&r, 404)
     });
 
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
@@ -789,6 +910,21 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // Async operations are OWNER-SCOPED (ADR-0031 hardening): the sequential
+    // operation id is not a cross-tenant handle. alice starts an async op; bob
+    // gets 404 polling it (indistinguishable from absent), alice gets 200.
+    r.run("AUTHZ/ASYNC-OWNER", "§Async Operations", Level::Optional("async-operations"), |c| {
+        let start = c.send(
+            "POST",
+            "/v1/conf:run",
+            &[("authorization", ah.as_str()), ("prefer", "respond-async")],
+            Some(b"echo owned"),
+        )?;
+        status(&start, 202)?;
+        let loc = start.location.ok_or("no Location for async op")?;
+        status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
+        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)
     });
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /v1` (listing ⊆

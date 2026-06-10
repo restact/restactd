@@ -69,8 +69,30 @@ impl WasmtimeExecutor {
             tick_ms,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
+            quotas: Arc::new(Quotas::from_env()),
+            // Opt-in durable event log (ADR-0039): persist a bounded global log so
+            // SSE replay survives a restart. Off by default — events are ephemeral
+            // push notifications and per-publish persistence is write-heavy.
+            event_bus: Arc::new(
+                if std::env::var("RESTACT_DURABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false) {
+                    crate::events::EventBus::with_store(store.clone())
+                } else {
+                    crate::events::EventBus::new()
+                },
+            ),
+            // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
+            // is off/0/false/no. Mirrors the AppState flag the discovery document
+            // advertises, but lives here because firing happens in the engine.
+            hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
+                .ok()
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+                .unwrap_or(true),
+            // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
+            events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false),
         };
-        let exec = Self { ctx, store, quotas: Quotas::from_env() };
+        let exec = Self { ctx, store };
         exec.load_from_store();
         Ok(exec)
     }
@@ -160,6 +182,7 @@ impl WasmtimeExecutor {
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
+        let granted_event = rec.granted_event && declares_event(&imports);
         let data_properties: Vec<PropertyDef> =
             rec.data_properties.iter().map(|p| p.to_def()).collect();
         let (object_path, verb) = split_route(&rec.route);
@@ -175,6 +198,7 @@ impl WasmtimeExecutor {
                 policy,
                 granted_compose,
                 granted_data,
+                granted_event,
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),

@@ -186,7 +186,14 @@ impl WasmtimeExecutor {
         self.ctx
             .store
             .delete_attrs(object_path)
-            .map_err(|e| InvokeError::Trap(e.to_string()))
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        // Release the per-object lock BEFORE firing the onDelete hook (a hook that
+        // writes via `object.set` re-acquires `lock_for`; the std mutex is not
+        // reentrant). Then auto-publish + fire under registrant authority (ADR-0035/
+        // 0039), best-effort.
+        drop(_held);
+        on_object_delete(&self.ctx, object_path, principal.subject.as_deref());
+        Ok(())
     }
 }
 
@@ -433,7 +440,21 @@ impl ExecCtx {
                 "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
             )));
         }
-        self.store.put_attrs(object_path, &fresh).map_err(|e| InvokeError::Trap(e.to_string()))?;
+        // Persist, then release the per-object lock BEFORE firing hooks: a hook may
+        // write this same object via `object.set`/`set-at`, whose persist re-acquires
+        // `lock_for` (a non-reentrant std mutex) — holding it across the synchronous
+        // hook would self-deadlock.
+        let put_result =
+            self.store.put_attrs(object_path, &fresh).map_err(|e| InvokeError::Trap(e.to_string()));
+        drop(_held);
+        put_result?;
+        // Lifecycle reaction (ADR-0035/0039), after the write persisted: auto-publish
+        // to the bus (so SSE subscribers see the mutation) and fire any guest
+        // `on<Event>` hook under registrant authority. Synchronous, fire-and-observe —
+        // a hook failure is logged, never failing this write; a no-op when no hook is
+        // deployed (the common case, incl. host-initiated seeding). The triggering
+        // subject rides in the payload for information only.
+        on_object_write(self, object_path, was_created, principal.subject.as_deref());
         Ok(was_created)
     }
 
@@ -608,8 +629,9 @@ mod tests {
         assert_eq!(ancestor_paths("/x/y/"), vec!["x".to_string()]);
     }
 
-    /// An `inherit`-declared property with a default, like moo's `aura` on the root
-    /// `moo:examine` verb — the shape that surfaced the phantom-existence bug.
+    /// An `inherit`-declared property with a default, like an `aura` declared on a
+    /// prototype verb such as `things:show` — the shape that surfaced the
+    /// phantom-existence bug.
     fn inherit_pdef(name: &str, default: &str) -> PropertyDef {
         PropertyDef {
             name: name.to_string(),
@@ -632,6 +654,7 @@ mod tests {
             policy: Policy::default_for("anonymous"),
             granted_compose: false,
             granted_data: false,
+            granted_event: false,
             source_media_type: "application/wasm".into(),
             source_sha256: None,
             produces: None,
@@ -643,7 +666,7 @@ mod tests {
     /// prototype that declares an `inherit` default must be ABSENT (`read_object`
     /// → `None`, the data plane 404 and the SSE gate's `object_get` denial), while
     /// an object that DOES have stored data still inherits the unset default. This
-    /// is the bug where `GET /v1/moo/anything` returned 200 `{"aura": …}` for a
+    /// is the bug where `GET /v1/things/anything` returned 200 `{"aura": …}` for a
     /// path that was never created.
     #[test]
     fn inherited_default_never_resurrects_a_phantom_path() {
