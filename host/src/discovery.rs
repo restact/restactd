@@ -139,7 +139,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         if vi.granted_data {
             ifaces.push("rest-act:plugin/object".to_string());
         }
-        // Event publish (ADR-0030), gated like object/compose — shown when granted.
+        // Event publish (ADR-0039), gated like object/compose — shown when granted.
         if vi.granted_event {
             ifaces.push("rest-act:plugin/event".to_string());
         }

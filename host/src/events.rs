@@ -1,4 +1,4 @@
-//! In-memory event bus for server-initiated events (ADR-0030, implementing
+//! In-memory event bus for server-initiated events (ADR-0039, implementing
 //! ADR-0014).
 //!
 //! A topic is an object path. Each topic has a bounded ring buffer of recent
@@ -88,7 +88,7 @@ impl EventBus {
         }
     }
 
-    /// A bus that persists a bounded global log to `store` (opt-in, ADR-0030), and
+    /// A bus that persists a bounded global log to `store` (opt-in, ADR-0039), and
     /// repopulates the rings + the seq counter from it on construction so SSE
     /// replay survives a restart.
     pub fn with_store(store: std::sync::Arc<dyn Store>) -> Self {

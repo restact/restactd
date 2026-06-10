@@ -760,7 +760,7 @@ fn object_shape_to_wit(s: data::ObjShape) -> rest_act::plugin::object::ObjectSha
     }
 }
 
-// event.publish — gated event emission on a topic (ADR-0030). Linked only for a
+// event.publish — gated event emission on a topic (ADR-0039). Linked only for a
 // verb whose world imports `event`, and additionally gated on the EFFECTIVE
 // capability set (attenuated down the tree like `compose`/`object`). The host
 // appends to the topic's ring buffer and fans out to SSE subscribers; the

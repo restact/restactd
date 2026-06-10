@@ -135,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let wexec = WasmtimeExecutor::new(store)?;
-    // The event bus (ADR-0030) is owned by the executor; grab a handle before
+    // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
     let event_bus = wexec.event_bus();
@@ -326,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
     let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
         // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
-        // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0030) is
+        // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0039) is
         // EXEMPT from the deadline — otherwise the outer timeout would cut it every
         // RESTACT_REQUEST_TIMEOUT_MS (a browser EventSource reconnects, but it
         // churns). The exemption is scoped to the actual subscribe path
@@ -526,6 +526,9 @@ fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
             IF_MATCH,
             IF_NONE_MATCH,
             HeaderName::from_static("prefer"),
+            // MOD-T7: an EventSource resuming a cross-origin SSE stream sends
+            // `Last-Event-ID`; without it in the allow-list the preflight blocks resume.
+            HeaderName::from_static("last-event-id"),
         ])
         // Response headers a browser client must be able to read.
         .expose_headers([ETAG, LOCATION]);
@@ -667,7 +670,7 @@ fn run_worker() -> anyhow::Result<()> {
         let exec = WasmtimeExecutor::new(store)?;
         // Capture events the verb publishes (guest event.publish or host
         // auto-publish during the invoke) so they can be forwarded to the parent's
-        // SSE bus — the worker's own bus is ephemeral (ADR-0030).
+        // SSE bus — the worker's own bus is ephemeral (ADR-0039).
         let bus = exec.event_bus();
         bus.start_capture();
         let principal = Principal {
@@ -894,7 +897,7 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     }
 }
 
-/// Does the request accept an SSE stream (ADR-0030 event subscription)?
+/// Does the request accept an SSE stream (ADR-0039 event subscription)?
 fn wants_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::ACCEPT)
@@ -923,7 +926,7 @@ fn event_to_sse(
     Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(ev.data))
 }
 
-/// Subscribe to a topic's events as an SSE stream (ADR-0030): replay the retained
+/// Subscribe to a topic's events as an SSE stream (ADR-0039): replay the retained
 /// events past `after`, then live-tail. Read-ACL gated like the data-plane GET —
 /// a topic whose object the caller can't read 404s (indistinguishable from
 /// absent), so a stream can never reveal what `GET /v1/<obj>` would withhold.

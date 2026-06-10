@@ -296,16 +296,14 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   suppression, worker republish).
 - [ ] **MOD-T4** SDK lags the WIT contract: no `event` feature, `plugin-object-event*` worlds
   unreachable from `restact-sdk`; track in DEFERRED.md.
-- [ ] **MOD-T5** Stale ADR-0030→ADR-0039 references throughout event-related code/comments (events.rs,
-  event.wit, main.rs, discovery.rs, conformance, wasm_exec.rs).
+- [x] **MOD-T5** Event-related code/WIT comments now cite ADR-0039 (the eventing ADR) instead of ADR-0030 (which is object-binding); the SDK-vendored event.wit re-synced. Object-binding ADR-0030 refs preserved.
 - [~] **MOD-T6** ADR counts fixed (README + development.md → 0001–0041). Residual: the README/wit-README/
   examples-README feature lists still omit some features (Python tier/events/CORS/accessors/SDK).
   ORIGINAL: README/wit-README/CLAUDE/examples-README stale: README "ADRs 0001–0024" (41 exist),
   omits Python tier/events/CORS/accessors/SDK; wit/README + CLAUDE call `plugin-object-compose` the
   bound superset (now `plugin-object-compose-event`); examples/README documents 5 of 13; conformance
   README stale.
-- [ ] **MOD-T7** CORS allow-headers omits `last-event-id` (breaks cross-origin SSE resume);
-  comma-separated multi-origin branch untested (`main.rs:449-451`).
+- [x] **MOD-T7** The CORS allow-headers list now includes `last-event-id`, so a browser EventSource can resume a cross-origin SSE stream (the preflight previously blocked the resume header).
 - [x] **MOD-T8** `spike-smoke.sh` now sets `JA` unconditionally near the top (was assigned only inside
   the JS/Python runner-gated blocks), so a fresh checkout without either runner no longer aborts under
   `set -u`.
