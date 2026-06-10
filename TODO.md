@@ -92,16 +92,18 @@ functions.
 
 Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039) contradiction.
 
-- [ ] **C4.1** Decide the authority model (caller vs registrant).
-- [ ] **C4.2** Mark the losing ADR **superseded** (ADR-0035 ↔ ADR-0039; ADR-0035 status line still
-  "accepted").
-- [ ] **C4.3** Reconcile the docs to the decision: draft §Events
-  (`spec/draft-byrd-restact-protocol-00.md:~829-838`), `spec/concepts.md §6`, `CLAUDE.md`
-  (RESTACT_LIFECYCLE_HOOKS), `scripts/lifecycle-test.sh:2-4`.
-- [ ] **C4.4** Fix `fire_hook` to match the decision (`host/src/wasm_exec.rs:218-272`); ensure the hook
-  can never exceed caller authority once C1/C2 land (closes the confused-deputy path).
-- [ ] **C4.5** Add a **two-principal** hook test (owner ≠ mutating caller) asserting the chosen
-  semantics (today `http_tests.rs:1465` can't distinguish: "caller == registrant == anonymous").
+- [x] **C4.1** Decided: **registrant authority** (keep the implemented ADR-0039 behavior — it avoids the
+  confused-deputy exfiltration risk; no runtime change).
+- [x] **C4.2** ADR-0035 status line now reads "superseded by ADR-0039" with a superseded-in-part note
+  (the authority/billing model is replaced; the hook mechanism/triggers/bounds stand).
+- [x] **C4.3** Reconciled to registrant authority: draft §Events, `spec/concepts.md §6`, `CLAUDE.md`
+  (RESTACT_LIFECYCLE_HOOKS + the data_plane + script-list references), `scripts/lifecycle-test.sh` header.
+- [x] **C4.4** No code change — `fire_hook` already runs as the registrant through `invoke_core`, so the
+  C1/C2-fixed `object` capability bounds the hook to the REGISTRANT's authority (it can never read/write
+  what the registrant couldn't; the writer's identity is payload-only).
+- [x] **C4.5** Added `lifecycle_hook_runs_as_registrant_not_caller`: bob owns a write-gated `hooklog`
+  and registers an `onCreate` hook; alice triggers it; the hook still writes bob's hooklog (proving it
+  ran as bob — caller authority would be denied), with alice's subject in the payload as info only.
 
 ## Phase 5 — Anonymous isolation + idempotency (M3 + M4)
 

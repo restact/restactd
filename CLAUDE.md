@@ -72,7 +72,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
-./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035)
+./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -155,13 +155,17 @@ data unchanged. Advertised as `service.accessorDispatch` + the `active-propertie
 object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
 owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
 inheritance up the object ancestry (feature `property-inheritance`)),
-`RESTACT_LIFECYCLE_HOOKS` (ADR-0035: whether a data-plane mutation fires the bound object's
+`RESTACT_LIFECYCLE_HOOKS` (ADR-0035 + ADR-0039: whether a data-plane mutation fires the bound object's
 **lifecycle-hook** verb if deployed — `PUT`→`onCreate` (new object) / `onChange` (existing), `DELETE`→
-`onDelete`; reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, run-as-caller
-through the normal invoke path (limits/quota/execute-policy enforced), **synchronous + best-effort** (a
-hook error is logged and the mutation is kept), and non-recursive (hooks fire only on the HTTP data
-plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; advertised as
-`service.lifecycleHooks` + the `lifecycle-hooks` feature)).
+`onDelete`; reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, run under
+**registrant authority** (ADR-0039: as the hook's OWNER, charged to the owner's quota, with the owner's
+identity/`object` capabilities — *not* the triggering caller's, so a hook can't act with the writer's
+authority or exfiltrate the writer's identity/data; the triggering subject rides in the payload as
+info only) through the normal invoke path (limits/owner-quota/execute-policy enforced), **synchronous +
+best-effort** (a hook error is logged and the mutation is kept), and bounded against a
+hook→write→hook chain by `MAX_HOOK_DEPTH` (hooks fire only on the HTTP data plane). **On by default**,
+set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
+`lifecycle-hooks` feature)).
 
 ## Architecture (`host/src/`)
 
@@ -173,7 +177,8 @@ plane). **On by default**, set `off`/`0`/`false` to make a deployed hook inert; 
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; `fire_lifecycle_hook` fires the
-  bound object's `onCreate`/`onChange`/`onDelete` hook after a successful mutation, ADR-0035), and
+  bound object's `onCreate`/`onChange`/`onDelete` hook after a successful mutation under registrant
+  authority, ADR-0035 + ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
   `object-listing`, ADR-0028).

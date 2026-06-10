@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Lifecycle hooks (ADR-0035) — a data-plane mutation fires the bound object's
-# onCreate/onChange/onDelete hook verb (an action, run as the mutating caller,
-# synchronous + best-effort).
+# Lifecycle hooks (ADR-0035 + ADR-0039) — a data-plane mutation fires the bound
+# object's onCreate/onChange/onDelete hook verb (an action, run under REGISTRANT
+# authority — as the hook's owner, not the triggering caller; synchronous +
+# best-effort).
 #
 # Starts its own host over a durable store and asserts:
 #   (1) onCreate fires on first PUT, onChange on a re-PUT, onDelete on DELETE;

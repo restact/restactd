@@ -1623,6 +1623,47 @@ async fn lifecycle_hooks_fire_on_create_change_and_delete() {
     assert!(log.contains("onDelete"), "onDelete fired on delete: {log}");
 }
 
+/// C4 — lifecycle hooks run under REGISTRANT authority (ADR-0039), the decisive
+/// two-principal case the older anonymous tests can't distinguish. bob owns a
+/// `hooklog` object that only bob may write, and deploys an `onCreate` hook (which
+/// records the event on `hooklog` via `set-at`). When ALICE creates the bound
+/// object, the hook fires and STILL writes bob's hooklog — proving it ran as bob,
+/// not alice (under caller authority alice could not write bob's hooklog, so the
+/// log would be absent). The triggering subject (alice) appears in the payload as
+/// information only.
+#[tokio::test]
+async fn lifecycle_hook_runs_as_registrant_not_caller() {
+    let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // bob owns hooklog (default $policy.write = owner → only bob may write it).
+    assert_eq!(put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await, StatusCode::NO_CONTENT);
+    // Confirm the gate is real: alice cannot write bob's hooklog directly.
+    assert_eq!(
+        put_json_as(&st, "/v1/hooklog", &alice, br#"{"x":"y"}"#).await,
+        StatusCode::FORBIDDEN,
+        "alice must not be able to write bob's hooklog directly"
+    );
+
+    // bob registers the onCreate hook on widget/{id} (registrant = bob).
+    let (s, b) = upload_as(&st, "verb=widget/{id}:onCreate&kind=action&object=allow", &bob, &hook).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // alice creates widget/1 → onCreate fires. The hook records on bob's hooklog.
+    assert_eq!(put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await, StatusCode::NO_CONTENT);
+
+    // The hook's write LANDED on bob's hooklog → it ran as bob (registrant). Under
+    // caller authority it would have run as alice and been denied (no `last` key).
+    let (s, log) = get_as(&st, "/v1/hooklog", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{log}");
+    assert!(log.contains("last"), "registrant-authority hook wrote bob's hooklog: {log}");
+    assert!(log.contains("onCreate"), "the recorded event: {log}");
+    // The triggering caller's subject rides in the payload as info only.
+    assert!(log.contains("alice"), "the triggering subject is conveyed in the payload: {log}");
+}
+
 #[tokio::test]
 async fn lifecycle_hook_onchange_after_nonput_creation() {
     // ADR-0035/0039: `was_created` is "no stored data before THIS write", decided

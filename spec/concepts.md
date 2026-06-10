@@ -213,13 +213,17 @@ limits and composition rules. Client push is a transport concern (SHOULD: Server
 topic path). This makes "your code runs when others interact with you," NPC heartbeats, lifecycle
 triggers, and webhooks expressible with no new core machinery.
 
-The **lifecycle-hook CRUD subset is implemented [ADR-0035]** (feature `lifecycle-hooks`): a data-plane
-`PUT` fires the bound object's `onCreate` (new) / `onChange` (existing) verb and a `DELETE` fires
-`onDelete`, after the mutation commits. These hooks are reserved **actions**, run as the mutating
-caller through the ordinary invocation path (limits/quota/`execute`-policy enforced), and fire
-**best-effort** — a hook error never rolls back the mutation. Firing only on the bare data plane (not
-on accessor- or capability-mediated writes) keeps fan-out bounded with no recursion. The rest of
-eventing (the `publish` capability, subscriptions, schedules, SSE) stays deferred.
+The **lifecycle-hook CRUD subset is implemented [ADR-0035], [ADR-0039]** (feature `lifecycle-hooks`):
+a data-plane `PUT` fires the bound object's `onCreate` (new) / `onChange` (existing) verb and a
+`DELETE` fires `onDelete`, after the mutation commits. These hooks are reserved **actions** and run
+under **registrant authority [ADR-0039]** — as the principal who deployed the hook (its owner), billed
+to the owner's tenant, with the owner's identity and `object` capabilities, *not* the writer's. That
+is what makes "your code runs when I touch your object" safe: the triggering visitor's authority never
+leaks into the hook, so a hook can never read the writer's data/claims and exfiltrate them (the
+confined-deputy/owner-acts-as-owner rule, §8). They fire **best-effort** — a hook error never rolls
+back the mutation — through the ordinary invocation path (limits / the owner's quota / `execute`-policy
+enforced), and a hook→write→hook chain is bounded by a hook-depth cap. The rest of eventing (the
+`publish` capability, subscriptions, schedules, SSE) ships behind separate event tokens [ADR-0039].
 
 ## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 

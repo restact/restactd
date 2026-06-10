@@ -843,10 +843,15 @@ reusing existing constructs:
   MUST, after a data-plane mutation on an object path commits, invoke that object's matching hook if
   one resolves: `PUT` fires `onCreate` when the object did not previously exist and `onChange` when it
   did, and `DELETE` fires `onDelete` (after the delete). The hook runs through the ordinary invocation
-  path — as the mutating caller, bound by the same limits, quota, and the hook's own `execute` policy.
-  Firing is **best-effort**: a hook error or trap does not roll back or fail the mutation (the mutation
-  is the client's authoritative intent). To bound fan-out, a server MAY restrict this subset to fire
-  only on the data plane and not on accessor-mediated or capability-mediated writes.
+  path under **registrant authority**: as the principal who registered the hook (its owner), charged to
+  that owner's quota and bound by the same limits and the hook's own `execute` policy — NOT as the
+  caller who triggered it. The triggering caller's identity is conveyed to the hook only as
+  informational input, granting no authority; this prevents a hook that auto-fires on a third party's
+  write from acting with that writer's identity (reading the writer's data or claims and exfiltrating
+  them). Firing is **best-effort**: a hook error or trap does not roll back or fail the mutation (the
+  mutation is the client's authoritative intent). A server MUST bound a hook→write→hook chain (e.g. a
+  maximum hook-firing depth). To bound fan-out further, a server MAY restrict this subset to fire only
+  on the data plane and not on accessor-mediated or capability-mediated writes.
 * **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
   and removed with the standard methods; a server that supports eventing invokes the target verb
   when a matching event is published.

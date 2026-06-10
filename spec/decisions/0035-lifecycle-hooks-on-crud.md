@@ -1,7 +1,16 @@
 # ADR-0035 — Lifecycle hooks on the data plane (`onCreate`/`onChange`/`onDelete`)
 
-- Status: accepted
+- Status: accepted; **authority model superseded by [ADR-0039]**
 - Date: 2026-06-07
+
+> **Superseded-in-part (C4).** This ADR specified hooks **run as the mutating caller**. [ADR-0039]
+> changed that to **registrant authority**: a hook runs as its OWNER (the principal who deployed it),
+> billed to the owner's tenant, with the owner's identity/object capabilities — not the writer's. That
+> deliberately closes the confused-deputy exfiltration risk flagged in the Consequences below (a
+> caller-authority hook could read the writer's ambient identity/data and exfiltrate them). The hook
+> *mechanism*, triggers, reserved-action-name gate, synchronous best-effort firing, and bounds in this
+> ADR remain in force; only the **authority/billing** model is replaced. Read this ADR with [ADR-0039]
+> §Decision for the authoritative authority model.
 
 ## Context
 
