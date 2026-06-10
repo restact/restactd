@@ -22,6 +22,26 @@ fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
     format!("\"{}\"", crate::store::sha256_hex(&canonical))
 }
 
+/// Does the `If-Match` header value `want` admit the object's `current` state?
+/// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
+/// §13.1.1), consistent with the management `:code` path — the data plane previously
+/// compared a single exact ETag only. An absent object satisfies no `If-Match`.
+fn if_match_satisfied(
+    current: &Option<std::collections::BTreeMap<String, String>>,
+    want: &str,
+) -> bool {
+    match current {
+        Some(attrs) => {
+            if want.trim() == "*" {
+                return true;
+            }
+            let tag = object_etag(attrs);
+            want.split(',').any(|t| t.trim() == tag)
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn data_plane_op(
     state: &Arc<AppState>,
     object_path: &str,
@@ -175,12 +195,7 @@ pub(crate) fn data_plane_op(
             // is honest for the advertised `conditional` level.
             if let Some(want) = if_match.as_deref() {
                 let current = state.exec.object_get(object_path, principal);
-                let matches = match (&current, want) {
-                    (Some(_), "*") => true,
-                    (Some(attrs), w) => object_etag(attrs) == w,
-                    (None, _) => false, // absent object can't satisfy If-Match
-                };
-                if !matches {
+                if !if_match_satisfied(&current, want) {
                     return problem(
                         StatusCode::PRECONDITION_FAILED,
                         "precondition-failed",
@@ -220,12 +235,7 @@ pub(crate) fn data_plane_op(
             // delete's existence/policy gate stays atomic inside `object_delete`.
             if let Some(want) = if_match.as_deref() {
                 let current = state.exec.object_get(object_path, principal);
-                let matches = match (&current, want) {
-                    (Some(_), "*") => true,
-                    (Some(attrs), w) => object_etag(attrs) == w,
-                    (None, _) => false, // absent object can't satisfy If-Match
-                };
-                if !matches {
+                if !if_match_satisfied(&current, want) {
                     return problem(
                         StatusCode::PRECONDITION_FAILED,
                         "precondition-failed",
