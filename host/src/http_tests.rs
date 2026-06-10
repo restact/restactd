@@ -1267,6 +1267,28 @@ async fn object_capability_via_component() {
 }
 
 /// C2 — function purity. A `function` (GET) verb must not mutate observable state
+/// M11 — a function's call-graph edges are rendered `function`-kind in discovery,
+/// even to a not-yet-deployed callee (C2 guarantees a function only calls functions,
+/// so the old default-`action` synthesis would have produced a schema-invalid
+/// descriptor).
+#[tokio::test]
+async fn function_call_graph_edges_are_function_kind() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=fcg:caller&kind=function&calls=fcg:future", &demo).await;
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "fcg:caller").unwrap();
+    let edge = entry["verb"]["callGraph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["verb"] == "fcg:future")
+        .unwrap();
+    assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
+}
+
+/// C2 — function purity. A `function` (GET) verb must not mutate observable state
 /// and must not invoke an action. Object writes are refused at runtime with
 /// `403 forbidden-side-effect`; declaring a call to a deployed action is refused at
 /// deploy with `400 invalid-call-graph` (so a function's advertised call graph

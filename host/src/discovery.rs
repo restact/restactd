@@ -169,12 +169,21 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         (false, false) if has_identity => "plugin-identity",
         (false, false) => "plugin",
     };
-    // Declared call graph; resolve each callee's current kind (default action).
+    // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
+    // call functions — enforced at deploy + runtime (C2) — so its edges are always
+    // `function`, even for a not-yet-deployed callee whose kind can't be resolved
+    // (the prior default-`action` produced a schema-invalid descriptor for a
+    // function). An ACTION's edge kind is the callee's current kind (default action).
+    let caller_is_function = vi.kind.as_str() == "function";
     let call_graph: Vec<serde_json::Value> = vi
         .allowed_calls
         .iter()
         .map(|c| {
-            let kind = state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action");
+            let kind = if caller_is_function {
+                "function"
+            } else {
+                state.exec.resolve_kind(c).map(|k| k.as_str()).unwrap_or("action")
+            };
             serde_json::json!({ "verb": c, "kind": kind })
         })
         .collect();

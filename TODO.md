@@ -184,9 +184,12 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   only user-data members; the impl's bare `application/json` map is conformant), the media type may be
   `application/restact+json` or `application/json`, and the self-contradiction is fixed (user data is
   `$`-free; system fields, when surfaced, are `$`-prefixed; `$policy`/`$owner` are never in the body).
-- [ ] **M11** Declared call graph can't distinguish action vs function edges: accept + persist per-edge
-  kinds at deploy; validate function callers declare only function edges
-  (`host/src/management.rs:174-181`, `discovery.rs:159-167`).
+- [x] **M11** The safety-critical direction is enforced (C2: a function may declare only function
+  edges, at deploy + runtime), and discovery now renders a **function caller's edges as `function`**
+  (even to an undeployed callee — the old default-`action` made the descriptor schema-invalid). Test:
+  `function_call_graph_edges_are_function_kind`. (Full per-edge-kind *persistence* so an ACTION
+  distinguishes action-vs-function edges to undeployed callees is a residual; action edges synthesize
+  from the callee's current kind.)
 - [x] **M15** §Async Operations now specifies election (`Prefer: respond-async` {{RFC7240}} +
   server-elected `asyncOperation`), the resource fields/states (`done`/`result`/`error`/`metadata`),
   DELETE-cancel→200, **owner-scoping** (non-owner/expired → 404, opaque+unguessable id), and bounded
