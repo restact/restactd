@@ -1298,6 +1298,35 @@ async fn function_call_graph_edges_are_function_kind() {
     assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
 }
 
+/// MOD-C3 — a data-plane DELETE honors `If-Match`: a stale tag is `412`, the current
+/// tag deletes. (Previously If-Match was silently ignored on DELETE.)
+#[tokio::test]
+async fn conditional_delete_honors_if_match() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    // Stale If-Match → 412 (object not deleted).
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/widget/1")
+        .header(header::IF_MATCH, "\"deadbeef\"")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::PRECONDITION_FAILED);
+    let mk_get =
+        || Request::builder().method("GET").uri("/v1/widget/1").body(Body::empty()).unwrap();
+    assert_eq!(send(&st, mk_get()).await.0, StatusCode::OK, "still present");
+    // Current ETag → 204.
+    let (_, h, _) = send(&st, mk_get()).await;
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/widget/1")
+        .header(header::IF_MATCH, etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+}
+
 /// MOD-S1 — a function (GET) response is marked privately cacheable (`Cache-Control:
 /// private` + `Vary: Authorization`), so a SHARED cache can't replay one caller's
 /// (possibly identity-/ACL-dependent) representation to another.

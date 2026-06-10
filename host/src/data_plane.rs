@@ -212,6 +212,28 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::DELETE => {
+            // MOD-C3: honor a conditional DELETE (`If-Match`). Compute the ETag the
+            // same way GET does (over the caller-readable representation) and `412`
+            // on mismatch, so a client can refuse to delete an object that changed
+            // since it last read it. Best-effort like the PUT path (the check→delete
+            // window is not locked at the advertised `conditional` level); the
+            // delete's existence/policy gate stays atomic inside `object_delete`.
+            if let Some(want) = if_match.as_deref() {
+                let current = state.exec.object_get(object_path, principal);
+                let matches = match (&current, want) {
+                    (Some(_), "*") => true,
+                    (Some(attrs), w) => object_etag(attrs) == w,
+                    (None, _) => false, // absent object can't satisfy If-Match
+                };
+                if !matches {
+                    return problem(
+                        StatusCode::PRECONDITION_FAILED,
+                        "precondition-failed",
+                        format!("If-Match did not match the current state of /v1/{object_path}"),
+                        object_path,
+                    );
+                }
+            }
             // Existence (404) and the object-level delete gate (403, default
             // owner-only via `$policy.delete`; ADR-0031) are enforced inside
             // `object_delete` under the object lock — atomic with the delete, so the

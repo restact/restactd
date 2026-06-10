@@ -229,8 +229,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   concurrent requests overshoot the cap (`quota.rs:44-63`, `wasm_exec.rs:1005-1016`).
 - [ ] **MOD-C2** Lifecycle-hook compute **unmetered under process isolation** *(moo-demo)*: in-process
   charges the registrant, isolated charges no one (`process_exec.rs:141-143`).
-- [ ] **MOD-C3** If-Match silently ignored on data-plane DELETE and on actions/accessor-PATCH though
-  `consistency: conditional` is advertised (`data_plane.rs:214-233`, `main.rs:1068-1084`).
+- [x] **MOD-C3** A data-plane DELETE now honors `If-Match` (`412` on a stale tag, computed over the caller-readable representation like GET), instead of silently ignoring it. Test: `conditional_delete_honors_if_match`. (Conditional ACTION invocation applies to the bound object only — specified in MOD-S2.)
 - [ ] **MOD-C4** If-Match PUT is a non-atomic check-then-write — concurrent writers both passing
   `If-Match: E` both write (`data_plane.rs:176-200`).
 - [x] **MOD-C5** The operations table now evicts only a SETTLED (done) operation at cap via `insert_evicting`, never an in-flight one (whose result would be lost when the worker found its entry gone). Running ops are bounded by the wasm limiter (< cap), so a done op is always evictable. Test: `insert_evicting_never_drops_a_non_evictable_entry`.
