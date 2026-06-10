@@ -214,8 +214,10 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   wrong aud / unknown kid / JWKS down — any non-benign `OidcError`) returns `401`, not a silent
   fall-through to anonymous; only "wasn't an OIDC token" falls through so HS256 can try it. Verified by
   oidc-test ("invalid tokens all fail closed").
-- [ ] **MOD-A2** Trusted forwarded-identity header consulted first with no source-IP/secret binding,
-  silently wins over OIDC/HS256; warn when configured alongside OIDC (`main.rs:683-686`).
+- [x] **MOD-A2** Startup WARNS when the trusted forwarded-identity header is configured ALONGSIDE OIDC
+  (the unsigned header is consulted first and silently overrides the verified OIDC token — only safe
+  behind a sole-ingress proxy). The pre-existing single-header warning stays. (Source-IP/secret binding
+  of the trusted header is a larger feature, noted.)
 - [x] **MOD-A3** `persist_object_data` now re-checks `final` UNDER THE LOCK on the fresh reload: a
   racing `object.set` to a `final` property already set by the winner is dropped (the snapshot check
   was stale), matching the data plane. (Instance-scope; the rarer shared-scope race is noted.)
@@ -336,8 +338,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   (`http_util.rs:91-96`).
 - [ ] **MIN-10** GET `:verb/code` on an inherited definition omits the SHOULD-level defining-object
   header (`management.rs:389-416`).
-- [ ] **MIN-11** Discovery world taxonomy never reports the event worlds even when the event capability
-  is granted (`discovery.rs:128-158`).
+- [x] **MIN-11** Discovery world taxonomy now reports the `event` worlds (`plugin-object-event` / `plugin-object-compose-event`) when a verb is granted the event capability, instead of dropping the `-event` suffix.
 - [ ] **MIN-12** `object_list`/`object-query` (`filter=`/`read_mask=`) has no unit-test coverage; the
   ACL no-leak-oracle property untested.
 - [x] **MIN-13** conformance `truncate()` backs off to the nearest char boundary ≤160 before slicing, so a multi-byte UTF-8 char in an error body can't panic the runner.

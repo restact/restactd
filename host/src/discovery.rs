@@ -162,12 +162,24 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // it does not appear in the object/compose world names. It only distinguishes
     // a leaf verb that imports nothing else (`plugin-identity` vs bare `plugin`).
     let has_identity = interfaces.iter().any(|i| i == "rest-act:plugin/identity");
-    let world = match (has_object, has_compose) {
-        (true, true) => "plugin-object-compose",
-        (true, false) => "plugin-object",
-        (false, true) => "plugin-compose",
-        (false, false) if has_identity => "plugin-identity",
-        (false, false) => "plugin",
+    // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
+    // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
+    // worlds include object (`plugin-object-event` / `plugin-object-compose-event`).
+    let has_event = interfaces.iter().any(|i| i == "rest-act:plugin/event");
+    let world = if has_event {
+        if has_compose {
+            "plugin-object-compose-event"
+        } else {
+            "plugin-object-event"
+        }
+    } else {
+        match (has_object, has_compose) {
+            (true, true) => "plugin-object-compose",
+            (true, false) => "plugin-object",
+            (false, true) => "plugin-compose",
+            (false, false) if has_identity => "plugin-identity",
+            (false, false) => "plugin",
+        }
     };
     // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
     // call functions — enforced at deploy + runtime (C2) — so its edges are always

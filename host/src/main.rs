@@ -191,6 +191,17 @@ async fn main() -> anyhow::Result<()> {
         );
         std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
     });
+    // MOD-A2: the trusted forwarded-identity header is consulted FIRST and silently
+    // wins over OIDC (and HS256). Warn when both are configured — a deployment that
+    // expects OIDC to be authoritative would be quietly overridden by the unsigned,
+    // spoofable header unless the perimeter proxy is the sole ingress.
+    if trusted_headers.subject_header.is_some() && oidc.is_some() {
+        eprintln!(
+            "auth: WARNING — RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; \
+             the unsigned trusted header overrides the verified OIDC token. Only safe if the host \
+             is reachable solely via the proxy that sets/strips that header."
+        );
+    }
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
     // existing object is a no-op (`implicit`, the backward-compatible default),
     // creates an empty caller-owned object (`auto-create`), or is refused
