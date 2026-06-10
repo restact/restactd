@@ -481,7 +481,22 @@ impl Store for FsStore {
     }
     fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
         match fs::read(self.blob_path(sha256)) {
-            Ok(b) => Ok(Some(b)),
+            Ok(b) => {
+                // MIN-1: re-verify the content address on read. A content-addressed
+                // blob's bytes MUST hash to its key; a mismatch means on-disk
+                // corruption or tampering — and the blob IS the untrusted-code TCB
+                // (a verb component, or the JS/Python runner) — so refuse it rather
+                // than compiling and executing corrupt bytes. (Read is off the hot
+                // path: the compiled component is cached after the first read.)
+                let actual = sha256_hex(&b);
+                if actual != sha256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob {sha256} failed content-address verification (on-disk hash {actual})"),
+                    ));
+                }
+                Ok(Some(b))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -802,13 +817,29 @@ mod tests {
         let s = FsStore::open(dir.path()).unwrap();
         assert_eq!(s.label(), "filesystem (durable)");
         assert!(s.get_blob("nope").unwrap().is_none());
-        s.put_blob("aa", b"first").unwrap();
-        assert_eq!(s.get_blob("aa").unwrap().as_deref(), Some(&b"first"[..]));
+        // Use the REAL content address (MIN-1 verifies it on read).
+        let first = sha256_hex(b"first");
+        s.put_blob(&first, b"first").unwrap();
+        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // content-addressed: a second put under the same key is a no-op.
-        s.put_blob("aa", b"second").unwrap();
-        assert_eq!(s.get_blob("aa").unwrap().as_deref(), Some(&b"first"[..]));
+        s.put_blob(&first, b"second").unwrap();
+        assert_eq!(s.get_blob(&first).unwrap().as_deref(), Some(&b"first"[..]));
         // The blob lives at blobs/<sha>.wasm.
-        assert!(dir.path().join("blobs/aa.wasm").exists());
+        assert!(dir.path().join(format!("blobs/{first}.wasm")).exists());
+    }
+
+    #[test]
+    fn fsstore_get_blob_rejects_corrupt_content_address() {
+        // MIN-1: a blob whose on-disk bytes don't hash to its key is refused (disk
+        // corruption / tampering of the untrusted-code TCB), not served.
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        let key = sha256_hex(b"good");
+        s.put_blob(&key, b"good").unwrap();
+        // Corrupt the stored bytes in place.
+        fs::write(dir.path().join(format!("blobs/{key}.wasm")), b"tampered").unwrap();
+        let err = s.get_blob(&key).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

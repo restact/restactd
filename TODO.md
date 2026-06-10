@@ -305,8 +305,7 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
 
 ## Minor findings (~25)
 
-- [ ] **MIN-1** Content-addressed blobs not re-verified against SHA on read — incl. JS/Python runner
-  TCB; `*_RUNNER_SHA` only guards registration (`store.rs:475-488`).
+- [x] **MIN-1** `FsStore::get_blob` now re-verifies the content address on read (the bytes MUST hash to the key) and refuses a mismatch (InvalidData) — disk corruption/tampering of the untrusted-code TCB (verb component or JS/Python runner) is caught, not executed. Read is off the hot path (compiled component is cached). Tests: `fsstore_get_blob_rejects_corrupt_content_address` + round-trip uses real addresses.
 - [ ] **MIN-2** Wall-clock (epoch) deadline per-store, not shared across the tree — depth-8 ≈ 8× wall
   (`wasm_exec.rs:849`).
 - [x] **MIN-3** `HookDepthGuard` (RAII) restores `HOOK_DEPTH` on drop — incl. a panic during the hook tree — so a leaked counter can't permanently disable hooks on a reused blocking-pool thread.
