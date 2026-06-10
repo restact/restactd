@@ -244,9 +244,9 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   (`wasm_exec/data.rs:470-498`); worsened by uncapped `wall_ms`.
 
 ### Error / header / status correctness
-- [ ] **MOD-E1** 412 vs 409 collision: PUT `:code` If-Match failure returns 412 +
-  `restact_code:"conflict"` while data plane uses `"precondition-failed"`; `http_util.rs:81` maps
-  `"conflict"`→409 (`management.rs:437-444`).
+- [x] **MOD-E1** The `:code` If-Match failure now returns `412` paired with `precondition-failed`
+  (registered in `restact_status` + the draft §Errors table), not the 409-mapped `conflict`. Test:
+  `put_code_preconditions_and_validation`.
 - [x] **MOD-E2** `problem()` adds `WWW-Authenticate: Bearer` to every `401` (RFC 9110/6750). Test:
   `auth_invalid_token_is_401`.
 - [ ] **MOD-E3** Data plane accepts only string-valued properties; draft allows unrestricted JSON
@@ -326,8 +326,8 @@ Resolve the run-as-caller (spec/ADR-0035) vs registrant-authority (code/ADR-0039
   hooks on a reused pool thread (`wasm_exec.rs:265-267`).
 - [ ] **MIN-4** FsStore writes rename-atomic but not fsync'd — corrupt reads diverge (GET silently
   empty, PUT hard-traps) (`store.rs:583-587`).
-- [ ] **MIN-5** HS256 bearer parsing case-sensitive (`Bearer `/`bearer ` only); `BEARER` falls through
-  to anonymous (`main.rs:717-720`).
+- [x] **MIN-5** The HS256 bearer scheme is now matched case-insensitively (`eq_ignore_ascii_case`,
+  RFC 9110 §11.1), so `BEARER`/`bEaReR` authenticate (OIDC's `extract_bearer` was already correct).
 - [ ] **MIN-6** Lagging SSE subscribers silently lose events (`RecvError::Lagged` dropped) with no gap
   signal (`main.rs:862-863`).
 - [ ] **MIN-7** Conditional-header parsing inconsistent — invocation/data-plane compare a single exact

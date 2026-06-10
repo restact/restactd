@@ -769,7 +769,12 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<P
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+        // MIN-5: the `Bearer` auth-scheme is case-insensitive (RFC 9110 §11.1), so
+        // match it that way rather than only `Bearer `/`bearer `.
+        .and_then(|s| {
+            let (scheme, rest) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+        });
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
         Ok(p) => Ok(p),
         Err(AuthError::InvalidToken(m)) => Err(problem(

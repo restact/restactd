@@ -1025,6 +1025,7 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `unauthorized` | 401 | authentication required (or invalid credential) |
 | `unsupported-feature` | 501 | optional feature/level not supported |
 | `conflict` | 409 | unresolved write conflict (transactional level) |
+| `precondition-failed` | 412 | an `If-Match`/`If-None-Match` precondition failed |
 | `property-final` | 409 | write to a write-once (`final`) data property |
 | `object-too-large` | 413 | object data exceeds a per-object size/key cap |
 | `not-found` | 404 | no such verb, object, or operation |

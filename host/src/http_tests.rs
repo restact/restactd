@@ -2069,9 +2069,11 @@ async fn put_code_preconditions_and_validation() {
         }
     };
 
-    // If-Match against a non-matching ETag → 412 precondition failed.
-    let (s, _, _) = put_code("application/wasm", Some("\"deadbeef\""), demo.clone()).await;
+    // If-Match against a non-matching ETag → 412 precondition failed. MOD-E1: the
+    // code is `precondition-failed` (pairs with 412), not `conflict` (409).
+    let (s, _, body) = put_code("application/wasm", Some("\"deadbeef\""), demo.clone()).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED);
+    assert!(String::from_utf8_lossy(&body).contains("precondition-failed"), "{}", String::from_utf8_lossy(&body));
 
     // Invalid component bytes → 400 invalid-component.
     let (s, _, body) = put_code("application/wasm", None, b"not a component".to_vec()).await;

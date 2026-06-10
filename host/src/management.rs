@@ -488,8 +488,11 @@ pub(crate) fn property_op(
                 .unwrap_or_default();
                 if im != "*" && im.split(',').all(|t| t.trim() != cur) {
                     return problem(
+                        // MOD-E1: pair the 412 with `precondition-failed` (consistent
+                        // with the data plane), not `conflict` — which maps to 409 and
+                        // mispaired the code with the status.
                         StatusCode::PRECONDITION_FAILED,
-                        "conflict",
+                        "precondition-failed",
                         "If-Match precondition failed".into(),
                         route,
                     );

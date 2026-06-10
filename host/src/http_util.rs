@@ -82,6 +82,7 @@ fn restact_status(code: &str) -> StatusCode {
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
+        "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
         "not-found" => StatusCode::NOT_FOUND,                          // 404
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
