@@ -960,6 +960,57 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     assert!(!after_first.contains("enter"), "gap replay skips the acked 'enter': {after_first:?}");
 }
 
+/// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
+/// A topic whose object is not publicly readable answers an anonymous subscriber
+/// 404 (indistinguishable from absent — the same no-oracle contract as the
+/// data-plane GET), while the owner's authenticated subscribe streams. The stream
+/// response carries `Cache-Control: private` + `Vary: Authorization`, so an
+/// intermediary can never serve one principal's authenticated stream to another.
+/// (Browser `EventSource` cannot send `Authorization`; an authenticated client
+/// subscribes with a fetch()-based stream reader — the header contract is what
+/// makes that safe through caches.)
+#[tokio::test]
+async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Alice creates a PRIVATE topic object: $policy.read = owner only.
+    assert_eq!(
+        put_json_as(&st, "/v1/room/priv", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    st.event_bus.publish("room/priv", "enter", "{\"who\":\"a\"}");
+
+    // Anonymous subscribe → 404, no stream, no existence oracle.
+    let anon = Request::builder()
+        .method("GET")
+        .uri("/v1/room/priv")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send(&st, anon).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous subscribe to a private topic is not-found");
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(!ct.contains("event-stream"), "no stream for the anonymous caller (ct={ct})");
+
+    // The owner's authenticated subscribe streams — with the cache contract.
+    let authed = Request::builder()
+        .method("GET")
+        .uri("/v1/room/priv")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(&st).oneshot(authed).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the owner subscribes");
+    let h = resp.headers();
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "ct={ct}");
+    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(cc.contains("private"), "Cache-Control marks the stream private: {cc}");
+    let vary = h.get(header::VARY).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(vary.contains("Authorization"), "Vary: Authorization on the stream: {vary}");
+}
+
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
 /// counter) and owner-scoped, so one caller can't poll another's work by guessing
 /// `op-N`.
