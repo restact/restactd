@@ -516,6 +516,47 @@ impl FsStore {
         let objects_path = root.join("objects.json");
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
+        // Self-identifying store (ADR-0048): a `format.json` stamp names the
+        // layout this root holds, so a future host (or a different system) can
+        // tell what it is looking at instead of guessing — the LambdaMOO
+        // un-self-identifying-dump lesson. A foreign or unparseable stamp is
+        // refused outright (fail-closed); a missing stamp on a root that already
+        // holds data is ADOPTED (refusing would brick every pre-stamp
+        // deployment) and stamped going forward.
+        const STORE_FORMAT: &str = "restact-fsstore/1";
+        let stamp = root.join("format.json");
+        if stamp.is_file() {
+            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&stamp)?)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("state store at {} has an unparseable format.json ({e}); refusing to load", root.display()),
+                    )
+                })?;
+            if v.get("format").and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "state store at {} declares format {} — this host reads {STORE_FORMAT}; refusing to load",
+                        root.display(),
+                        v.get("format").map(|f| f.to_string()).unwrap_or_else(|| "<none>".into())
+                    ),
+                ));
+            }
+        } else {
+            if manifest_path.is_file() || objects_path.is_file() {
+                eprintln!(
+                    "restact: adopting pre-stamp state store at {} (writing format.json)",
+                    root.display()
+                );
+            }
+            write_atomic(
+                &stamp,
+                serde_json::json!({ "format": STORE_FORMAT, "createdAt": now_unix() })
+                    .to_string()
+                    .as_bytes(),
+            )?;
+        }
         let manifest = if manifest_path.exists() {
             let data = fs::read(&manifest_path)?;
             let recs: Vec<DeploymentRecord> = serde_json::from_slice(&data).unwrap_or_default();
@@ -1225,5 +1266,48 @@ mod tests {
         assert!(reopened.list_objects().unwrap().is_empty(), "object index gone on disk");
         assert!(reopened.get_attrs("things/2").unwrap().is_empty(), "state file gone on disk");
         assert!(reopened.registrations().unwrap().is_empty(), "registrations gone on disk");
+        // ADR-0048: the format stamp identifies the STORE LAYOUT, not the data —
+        // a reset empties the world but the root remains a restact store.
+        assert!(dir.path().join("format.json").is_file(), "format stamp survives wipe_all");
+    }
+
+    #[test]
+    fn fsstore_stamps_fresh_root_and_reloads() {
+        // ADR-0048: a fresh root gains a self-identifying format.json (the
+        // LambdaMOO un-self-identifying-dump lesson), and the store accepts its
+        // own stamp on reopen.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _s = FsStore::open(dir.path()).unwrap();
+        }
+        let v: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("format.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["format"], "restact-fsstore/1");
+        assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
+        let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
+    }
+
+    #[test]
+    fn fsstore_refuses_foreign_format() {
+        // A root stamped by some OTHER system must be refused, not silently
+        // adopted and overwritten — the whole point of self-identification.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("format.json"), r#"{"format":"something-else/9"}"#).unwrap();
+        assert!(FsStore::open(dir.path()).is_err());
+        // An unparseable stamp is equally foreign (fail-closed).
+        fs::write(dir.path().join("format.json"), "not json").unwrap();
+        assert!(FsStore::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn fsstore_adopts_prestamp_store_with_data() {
+        // Pre-stamp stores (every deployment before ADR-0048) are adopted, not
+        // refused — refusing would brick them. The stamp is written on adoption.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("objects.json"), "{}").unwrap(); // pre-stamp data
+        let _s = FsStore::open(dir.path()).unwrap();
+        assert!(dir.path().join("format.json").is_file());
     }
 }
