@@ -81,7 +81,9 @@
         "verb-subscriptions",
         "query-input",
         "source-languages",
-        "admin-reset"
+        "admin-reset",
+        "admin-checkpoint",
+        "operations-listing"
       ]
     },
     "world": {

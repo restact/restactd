@@ -1052,6 +1052,32 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&d, 200).and_then(|_| contains(&d.body, "admin-reset"))
     });
 
+    // Durable checkpoints (ADR-0048). Non-destructive (a snapshot only adds
+    // files), but gated identically to reset: 200 with a snapshot name when the
+    // caller matches, 401/403 when the gate refuses — all honest outcomes.
+    r.run("OPT/ADMIN-CKPT-01", "§Discovery", Level::Optional("admin-checkpoint"), |c| {
+        let resp = c.send("POST", "/admin/checkpoint", &[], None)?;
+        if !matches!(resp.status, 200 | 401 | 403) {
+            return Err(format!("expected 200/401/403, got {}", resp.status));
+        }
+        if resp.status == 200 {
+            contains(&resp.body, "\"checkpoint\":true")?;
+            contains(&resp.body, "\"snapshot\":\"checkpoint-")?;
+        }
+        // Advertised honestly after the call, like reset.
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        status(&d, 200).and_then(|_| contains(&d.body, "admin-checkpoint"))
+    });
+
+    // Operations listing (ADR-0049): GET /operations returns the caller's own
+    // operations envelope. With no async op started by this client the list may
+    // be empty — the contract checked here is the route + envelope shape.
+    r.run("OPT/OPS-LIST-01", "§Async Operations", Level::Optional("operations-listing"), |c| {
+        let resp = c.send("GET", "/operations", &[], None)?;
+        status(&resp, 200)?;
+        contains(&resp.body, "\"operations\"")
+    });
+
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
     // openssl is unavailable to mint them) so the AUTHZ checks SKIP cleanly rather
@@ -1110,7 +1136,22 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         status(&start, 202)?;
         let loc = start.location.ok_or("no Location for async op")?;
         status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
-        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)
+        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)?;
+        // The LISTING is owner-scoped the same way (ADR-0049): alice's op
+        // appears in her /operations and never in bob's.
+        let id = loc.trim_start_matches("/operations/");
+        let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
+        if mine.status == 404 {
+            return Ok(()); // pre-ADR-0049 host: no listing route, nothing to scope
+        }
+        status(&mine, 200)?;
+        contains(&mine.body, id)?;
+        let theirs = c.send("GET", "/operations", &[("authorization", bh.as_str())], None)?;
+        status(&theirs, 200)?;
+        if theirs.body.contains(id) {
+            return Err("another tenant's operation leaked into the listing".into());
+        }
+        Ok(())
     });
     // Object-level $policy is ENFORCED, not just read back (review C1): alice owns
     // an object with `$policy.read:[owner]`; the owner reads it, a non-owner is

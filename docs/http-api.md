@@ -292,9 +292,14 @@ A long-running invocation returns `202 Accepted` with `Location: /operations/{id
 operation resource; `DELETE` cancels it:
 
 ```sh
+GET    /operations           # the caller's own operations, oldest first (ADR-0049)
 GET    /operations/{id}      # AIP-151 fields: done, result, error, metadata
 DELETE /operations/{id}      # cancel
 ```
+
+Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
+absent from the listing). The listing is unpaginated by design — the table is bounded and
+owner-filtered (feature token `operations-listing`).
 
 ## Other endpoints
 
@@ -302,6 +307,7 @@ DELETE /operations/{id}      # cancel
 |---|---|
 | `GET /healthz` | Liveness probe (`ok`). |
 | `POST /admin/reset` | Operator clean-reset (ADR-0047, opt-in) — see below. |
+| `POST /admin/checkpoint` | Durable checkpoint (ADR-0048, opt-in) — see below. |
 | `GET /` and the site pages | The static website + in-browser playground. |
 | In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types. |
 
@@ -323,4 +329,24 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 
 ```sh
 POST /admin/reset              # → 200 {"reset":true}
+```
+
+### Durable checkpoint (`POST /admin/checkpoint`)
+
+Copies the durable store to `<checkpoint-dir>/checkpoint-<ts>-<seq>` — a best-effort
+point-in-time snapshot (crash-stop consistency; ADR-0048). The snapshot of a filesystem store is
+itself a valid store root: restore by pointing `RESTACT_DATA_DIR` at it (or copying it over a
+wiped root). Around each run the host publishes `checkpoint-started` /
+`checkpoint-finished {ok, snapshot, durationMs}` on the reserved **`@host/checkpoint`** topic —
+guests can subscribe (verb subscriptions, or SSE on `/v1/@host/checkpoint` as any authenticated
+principal) but can never publish there.
+
+**OFF by default.** Enable with `RESTACT_ADMIN_CHECKPOINT=<matcher-list>` (gating exactly as
+reset: unconfigured → `404` + no `admin-checkpoint` token; anonymous under auth → `401`;
+non-matching → `403`). `RESTACT_CHECKPOINT_INTERVAL_SECS=<n>` additionally runs an interval loop
+(floored at 30 s) — that alone also advertises the token. Retention:
+`RESTACT_CHECKPOINT_KEEP` newest snapshots (default 8). Snapshots survive `POST /admin/reset`.
+
+```sh
+POST /admin/checkpoint         # → 200 {"checkpoint":true,"snapshot":"checkpoint-…","durationMs":…}
 ```
