@@ -146,6 +146,18 @@ jobs:
       # + demo/lifecycle-hook guests (no scripting tier required). Mirror of `make suites`.
       - name: lifecycle hooks (ADR-0035)
         run: bash scripts/lifecycle-test.sh
+      # Schedules + topic subscriptions as registered resources (ADR-0045):
+      # registration CRUD/validation, live timer firing, burst-free restart
+      # resume, subscription delivery off the event bus tap, kill switch, M3 +
+      # owner scoping, and worker-backend parity. Needs the JS runner (built by
+      # the suites job's build-runners step). Mirror of `make suites`.
+      - name: schedules + subscriptions (ADR-0045)
+        run: bash scripts/schedule-test.sh
+      # Atomic-invocation consistency (ADR-0046): under RESTACT_CONSISTENCY the
+      # whole per-invocation write set (bound + foreign set-at) commits on return
+      # and discards on trap, on BOTH backends; the default stays `conditional`.
+      - name: atomic-invocation consistency (ADR-0046)
+        run: bash scripts/atomic-test.sh
       # Store back-compat across a host restart: an uploaded verb + its object data
       # survive a durable FsStore restart (the only coverage of the persistence path).
       - name: durable persistence across restart

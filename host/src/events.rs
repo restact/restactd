@@ -62,6 +62,10 @@ pub struct EventBus {
     /// Durable global log (opt-in): the bounded recent events + the backing store.
     /// `None` when durability is off (the default).
     durable: Option<DurableLog>,
+    /// Global tap (ADR-0045): every non-captured publish is ALSO sent here, so
+    /// the subscription-delivery loop observes all topics through one receiver.
+    /// Worker-captured publishes reach it when the parent republishes them.
+    tap: broadcast::Sender<Event>,
 }
 
 struct DurableLog {
@@ -85,6 +89,7 @@ impl EventBus {
             chan_cap: 256,
             capture: Mutex::new(None),
             durable: None,
+            tap: broadcast::channel(256).0,
         }
     }
 
@@ -154,10 +159,19 @@ impl EventBus {
             }
             let _ = t.tx.send(ev.clone());
         });
+        // Global tap (ADR-0045): the subscription-delivery loop sees every
+        // publish; a lagging/absent receiver is fine (send just returns Err).
+        let _ = self.tap.send(ev.clone());
         if let Some(d) = &self.durable {
             d.append(&ev);
         }
         ev
+    }
+
+    /// A receiver over EVERY published event (all topics), for the
+    /// subscription-delivery loop (ADR-0045).
+    pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
+        self.tap.subscribe()
     }
 
     /// Subscribe to `topic`: returns the retained events with `seq > after` (for

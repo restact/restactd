@@ -156,6 +156,8 @@ body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary
 body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "anonymous is anonymous"       "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
+# identity.groups() (ADR-0027 addendum): the JWT `groups` claim is verb-visible.
+body "group token sees its groups"  "platform"  "${GPH[@]}" -X POST --data-binary 'groups' "$B/v1/who:me"
 # Forwarded-identity precedence is covered in the trusted-header section below.
 
 say "Management plane: read public, write owner-gated (F-1)"

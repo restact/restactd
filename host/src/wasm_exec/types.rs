@@ -212,6 +212,9 @@ pub struct DeployOptions {
     /// Output media type the verb's invocation response carries (e.g.
     /// `text/html`). `None` → the default `application/octet-stream`.
     pub produces: Option<String>,
+    /// Runs-as-owner (ADR-0044): deploy the verb to execute with its OWNER's
+    /// authority (setuid-style opt-in via `?runs_as=owner`). Default false.
+    pub runs_as_owner: bool,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
@@ -221,6 +224,44 @@ pub fn split_route(route: &str) -> (&str, &str) {
     match route.rsplit_once(':') {
         Some((path, verb)) => (path, verb),
         None => ("", route),
+    }
+}
+
+/// Is `target` admitted by the declared call list (ADR-0043)? An exact route
+/// hit, or — for a declared `*:<verbName>` pattern — ANY route whose verb-name
+/// part is `<verbName>` (whole-object-path wildcard, fixed verb name; the only
+/// pattern form). Deny-by-default is preserved: a wildcard is itself an explicit
+/// deploy-time declaration.
+pub fn call_allowed(allowed: &std::collections::HashSet<String>, target: &str) -> bool {
+    if allowed.contains(target) {
+        return true;
+    }
+    let (_path, verb) = split_route(target);
+    !verb.is_empty() && allowed.contains(&format!("*:{verb}"))
+}
+
+/// The advertised consistency level (ADR-0013): `conditional` (the default) or
+/// `atomic-invocation` when `RESTACT_CONSISTENCY` selects it (ADR-0046). Read by
+/// the engine (commit strategy) and by discovery (the advertised value) from the
+/// same source, so the advert can't drift from the behavior. An unrecognized
+/// value falls back to the default (never claim a level the host doesn't provide).
+pub fn consistency_from_env() -> &'static str {
+    match std::env::var("RESTACT_CONSISTENCY").as_deref().map(str::trim) {
+        Ok("atomic-invocation") => "atomic-invocation",
+        _ => "conditional",
+    }
+}
+
+/// Is `token` a syntactically valid `*:<verbName>` compose pattern (ADR-0043)?
+/// The verb name follows the same camelCase grammar as a deployable verb name.
+pub fn is_valid_call_pattern(token: &str) -> bool {
+    match token.strip_prefix("*:") {
+        None => false,
+        Some(name) => {
+            let mut chars = name.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_alphanumeric())
+        }
     }
 }
 
@@ -360,6 +401,42 @@ impl std::fmt::Display for InvokeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_allowed_exact_and_wildcard() {
+        let allowed: std::collections::HashSet<String> =
+            ["box:put".to_string(), "*:accept".to_string()].into_iter().collect();
+        // Exact hit.
+        assert!(call_allowed(&allowed, "box:put"));
+        // Wildcard: any object path with the fixed verb name — incl. nested and
+        // unbound routes.
+        assert!(call_allowed(&allowed, "rooms/tavern:accept"));
+        assert!(call_allowed(&allowed, "box:accept"));
+        assert!(call_allowed(&allowed, ":accept"));
+        // A colon-less target splits as ("", verb) — the same route the unbound
+        // ":accept" names — so it matches the pattern, consistent with resolution.
+        assert!(call_allowed(&allowed, "accept"));
+        // Deny-by-default: a different verb name never matches the pattern.
+        assert!(!call_allowed(&allowed, "rooms/tavern:enter"));
+        assert!(!call_allowed(&allowed, "box:putx"));
+        let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert!(!call_allowed(&empty, "box:accept"));
+    }
+
+    #[test]
+    fn call_pattern_grammar_is_strict() {
+        assert!(is_valid_call_pattern("*:accept"));
+        assert!(is_valid_call_pattern("*:onEnter2"));
+        // Not patterns / malformed.
+        assert!(!is_valid_call_pattern("box:accept"));
+        assert!(!is_valid_call_pattern("*:"));
+        assert!(!is_valid_call_pattern("*:Accept")); // uppercase start
+        assert!(!is_valid_call_pattern("*:a-b")); // separators
+        assert!(!is_valid_call_pattern("*:a:b"));
+        assert!(!is_valid_call_pattern("*accept"));
+        assert!(!is_valid_call_pattern("*"));
+        assert!(!is_valid_call_pattern("rooms/*:accept")); // partial-path globs unsupported
+    }
 
     #[test]
     fn declares_compose_detects_capability() {

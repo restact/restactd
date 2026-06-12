@@ -1,0 +1,598 @@
+//! Schedules + topic subscriptions as registered resources (ADR-0045 — the
+//! ADR-0014 remainder).
+//!
+//! A **schedule** binds a recurrence (`intervalSeconds`) to a target action; a
+//! **subscription** binds an event topic (an object path, optionally filtered by
+//! event name) to a target action. Each firing is an ordinary invocation through
+//! the `Executor` seam — so authorization, limits, quota metering, and process
+//! isolation apply exactly as for an HTTP request — run under the REGISTRANT's
+//! attenuated authority (`registrant_principal`: the owning subject only) and
+//! billed to the registrant (ADR-0014).
+//!
+//! Resource shape: owner-scoped top-level collections (the `operations`
+//! precedent) — `POST/GET /v1/schedules`, `GET/DELETE /v1/schedules/{id}`, and
+//! the same under `/v1/subscriptions`. Records persist in the store's
+//! `registrations.json` and reload at startup, so a restart resumes firing
+//! without bursting missed intervals (at most ONE catch-up firing per schedule).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+
+use crate::app_state::AppState;
+use crate::auth::Principal;
+use crate::http_util::problem;
+use crate::invoke::{random_op_suffix, run_wasm_blocking};
+use crate::store::{now_unix, RegistrationRecord, Store};
+use crate::sync::{LockExt, RwLockExt};
+use crate::wasm_exec::{is_addressable_object_path, registrant_principal, VerbKind};
+
+/// Live registration state: the in-memory registry the firing loops consult,
+/// the persistence handle, and the env-configured bounds. One per host.
+pub(crate) struct RegState {
+    /// Persistence (the SAME store the executor uses, so `registrations.json`
+    /// lands beside `deployments.json`).
+    pub(crate) store: Arc<dyn Store>,
+    /// The live registry, keyed by id; loaded from the store at startup.
+    pub(crate) live: RwLock<HashMap<String, RegistrationRecord>>,
+    counter: AtomicU64,
+    /// Per-subscription last-firing instants (the min-gap rate limit, the
+    /// publish→fire→publish loop bound).
+    sub_last_fired: Mutex<HashMap<String, std::time::Instant>>,
+    /// `RESTACT_DISABLE_SCHEDULES` kill switch: registration → 501, no timer,
+    /// discovery token omitted. (Subscriptions are killed by the existing
+    /// `RESTACT_DISABLE_EVENTS`, which already stops all publishes.)
+    pub(crate) schedules_enabled: bool,
+    /// `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` (default 10): the floor a
+    /// registration's interval is validated against (denial-of-wallet bound).
+    pub(crate) min_interval_secs: u64,
+    /// `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32):
+    /// per-tenant caps on live registrations of each kind.
+    pub(crate) max_schedules: usize,
+    pub(crate) max_subscriptions: usize,
+    /// `RESTACT_SUB_MIN_GAP_MS` (default 1000): minimum gap between two firings
+    /// of ONE subscription; firings inside the gap are dropped (logged).
+    pub(crate) sub_min_gap_ms: u64,
+}
+
+impl RegState {
+    /// Production construction: env-configured bounds, registry reloaded from
+    /// the store.
+    pub(crate) fn from_env(store: Arc<dyn Store>) -> Self {
+        let env_u64 = |k: &str, d: u64| {
+            std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+        };
+        let disabled = |k: &str| {
+            std::env::var(k)
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false)
+        };
+        Self::new(
+            store,
+            !disabled("RESTACT_DISABLE_SCHEDULES"),
+            env_u64("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", 10),
+            env_u64("RESTACT_MAX_SCHEDULES", 32) as usize,
+            env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
+            env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
+        )
+    }
+
+    pub(crate) fn new(
+        store: Arc<dyn Store>,
+        schedules_enabled: bool,
+        min_interval_secs: u64,
+        max_schedules: usize,
+        max_subscriptions: usize,
+        sub_min_gap_ms: u64,
+    ) -> Self {
+        let live: HashMap<String, RegistrationRecord> = store
+            .registrations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        Self {
+            store,
+            live: RwLock::new(live),
+            counter: AtomicU64::new(0),
+            sub_last_fired: Mutex::new(HashMap::new()),
+            schedules_enabled,
+            min_interval_secs,
+            max_schedules,
+            max_subscriptions,
+            sub_min_gap_ms,
+        }
+    }
+
+    fn next_id(&self, kind: &str) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        // Monotonic counter for uniqueness + an unguessable suffix so ids can't
+        // be enumerated (the async-operation id rule, M3).
+        format!("{}-{}-{}", if kind == "schedule" { "sch" } else { "sub" }, n, random_op_suffix())
+    }
+}
+
+/// Render a record as its public JSON representation.
+fn record_json(rec: &RegistrationRecord) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "id": rec.id,
+        "kind": rec.kind,
+        "owner": rec.owner,
+        "target": rec.target,
+        "createdAt": rec.created_at_unix,
+    });
+    if let Some(i) = rec.interval_seconds {
+        v["intervalSeconds"] = i.into();
+    }
+    if let Some(t) = &rec.topic {
+        v["topic"] = t.clone().into();
+    }
+    if let Some(e) = &rec.event {
+        v["event"] = e.clone().into();
+    }
+    if rec.last_fired_unix > 0 {
+        v["lastFiredAt"] = rec.last_fired_unix.into();
+    }
+    v
+}
+
+/// Shared registration validation: the target must resolve to a deployed
+/// **action** (firings are side-effecting), and the SYNTHESIZED registrant
+/// principal must pass its execute policy — checked against the attenuated
+/// subject-only authority each firing will actually run with, so registration
+/// accurately predicts firing (a role-gated target is refused here rather than
+/// silently never firing).
+fn validate_target(
+    state: &AppState,
+    target: &str,
+    registrant: &Principal,
+    noun: &str,
+) -> Result<(), Box<Response>> {
+    match state.exec.resolve_kind(target) {
+        None => Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("target '{target}' does not resolve to a deployed verb"),
+            noun,
+        ))),
+        Some(VerbKind::Function) => Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("target '{target}' is a function; a {noun} target must be an action"),
+            noun,
+        ))),
+        Some(VerbKind::Action) => {
+            let allowed = state
+                .exec
+                .verb_policy(target)
+                .map(|p| p.allows(crate::policy::Action::Execute, registrant))
+                .unwrap_or(false);
+            if allowed {
+                Ok(())
+            } else {
+                Err(Box::new(problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!(
+                        "the registrant's attenuated authority (subject only) may not execute \
+                         '{target}'; each firing runs with that authority, so this registration \
+                         would never fire"
+                    ),
+                    noun,
+                )))
+            }
+        }
+    }
+}
+
+fn count_owned(state: &AppState, kind: &str, owner: &str) -> usize {
+    state
+        .regs
+        .live
+        .read_safe()
+        .values()
+        .filter(|r| r.kind == kind && r.owner == owner)
+        .count()
+}
+
+/// POST /v1/schedules | /v1/subscriptions — register (ADR-0045). M3: a mutation,
+/// so anonymous is refused once any auth is configured.
+async fn create_registration(
+    state: Arc<AppState>,
+    kind: &'static str,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+    let principal = match crate::authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &Method::POST) {
+        return resp;
+    }
+    if kind == "schedule" && !state.regs.schedules_enabled {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            "server schedules are disabled (RESTACT_DISABLE_SCHEDULES)".into(),
+            noun,
+        );
+    }
+    if kind == "subscription" && !state.events_enabled {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            "eventing is disabled (RESTACT_DISABLE_EVENTS), so subscriptions cannot fire".into(),
+            noun,
+        );
+    }
+    let v: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), noun)
+        }
+    };
+    let target = match v.get("target").and_then(|t| t.as_str()) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "'target' (a verb route) is required".into(),
+                noun,
+            )
+        }
+    };
+    let owner = principal.label().to_string();
+    let registrant = registrant_principal(&owner);
+    if let Err(resp) = validate_target(&state, &target, &registrant, noun) {
+        return *resp;
+    }
+
+    let (interval_seconds, topic, event) = if kind == "schedule" {
+        let secs = match v.get("intervalSeconds").and_then(|s| s.as_u64()) {
+            Some(s) => s,
+            None => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "'intervalSeconds' (a positive integer) is required".into(),
+                    noun,
+                )
+            }
+        };
+        if secs < state.regs.min_interval_secs {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!(
+                    "intervalSeconds={secs} is below the server floor {}",
+                    state.regs.min_interval_secs
+                ),
+                noun,
+            );
+        }
+        (Some(secs), None, None)
+    } else {
+        let topic = match v.get("topic").and_then(|t| t.as_str()) {
+            Some(t) if is_addressable_object_path(t) => t.to_string(),
+            Some(t) => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!("'{t}' is not an addressable topic (object path)"),
+                    noun,
+                )
+            }
+            None => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "'topic' (an object path) is required".into(),
+                    noun,
+                )
+            }
+        };
+        let event = v.get("event").and_then(|e| e.as_str()).map(String::from);
+        (None, Some(topic), event)
+    };
+
+    // Per-tenant cap (the denial-of-wallet bound on standing registrations).
+    let cap = if kind == "schedule" { state.regs.max_schedules } else { state.regs.max_subscriptions };
+    if count_owned(&state, kind, &owner) >= cap {
+        return problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota-exceeded",
+            format!("'{owner}' already holds {cap} {noun}; delete one first"),
+            noun,
+        );
+    }
+
+    let rec = RegistrationRecord {
+        id: state.regs.next_id(kind),
+        kind: kind.to_string(),
+        owner,
+        target,
+        interval_seconds,
+        topic,
+        event,
+        created_at_unix: now_unix(),
+        // A schedule's first firing is one interval AFTER registration (not
+        // immediately), so registering is never itself an invocation.
+        last_fired_unix: now_unix(),
+    };
+    if let Err(e) = state.regs.store.put_registration(&rec) {
+        return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("persist failed: {e}"), noun);
+    }
+    state.regs.live.write_safe().insert(rec.id.clone(), rec.clone());
+    crate::access_log("POST", &format!("/v1/{noun}"), &rec.owner, StatusCode::CREATED);
+    (
+        StatusCode::CREATED,
+        [(header::LOCATION, format!("/v1/{noun}/{}", rec.id))],
+        axum::Json(record_json(&rec)),
+    )
+        .into_response()
+}
+
+/// GET /v1/schedules | /v1/subscriptions — the CALLER's own registrations
+/// (owner-scoped, like async operations; no cross-tenant enumeration).
+async fn list_registrations(state: Arc<AppState>, kind: &'static str, headers: HeaderMap) -> Response {
+    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+    let principal = match crate::authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let owner = principal.label();
+    let mut items: Vec<serde_json::Value> = state
+        .regs
+        .live
+        .read_safe()
+        .values()
+        .filter(|r| r.kind == kind && r.owner == owner)
+        .map(record_json)
+        .collect();
+    items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    axum::Json(serde_json::json!({ noun: items })).into_response()
+}
+
+/// GET/DELETE /v1/{schedules|subscriptions}/{id} — owner-scoped; anyone else
+/// (and a missing id) gets 404 (absent-indistinguishable, no enumeration oracle).
+async fn registration_item(
+    state: Arc<AppState>,
+    kind: &'static str,
+    method: Method,
+    headers: HeaderMap,
+    id: String,
+) -> Response {
+    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+    let principal = match crate::authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
+        return resp;
+    }
+    let owned = state
+        .regs
+        .live
+        .read_safe()
+        .get(&id)
+        .filter(|r| r.kind == kind && r.owner == principal.label())
+        .cloned();
+    let Some(rec) = owned else {
+        return problem(StatusCode::NOT_FOUND, "not-found", format!("no such {kind}"), noun);
+    };
+    match method {
+        Method::GET => axum::Json(record_json(&rec)).into_response(),
+        Method::DELETE => {
+            if let Err(e) = state.regs.store.delete_registration(&rec.id) {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("persist failed: {e}"),
+                    noun,
+                );
+            }
+            state.regs.live.write_safe().remove(&rec.id);
+            state.regs.sub_last_fired.lock_safe().remove(&rec.id);
+            crate::access_log("DELETE", &format!("/v1/{noun}/{id}"), principal.label(), StatusCode::NO_CONTENT);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+// ---- axum route adapters ---------------------------------------------------
+
+pub(crate) async fn create_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    create_registration(state, "schedule", headers, body).await
+}
+pub(crate) async fn list_schedules(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    list_registrations(state, "schedule", headers).await
+}
+pub(crate) async fn schedule_item(
+    method: Method,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    registration_item(state, "schedule", method, headers, id).await
+}
+pub(crate) async fn create_subscription(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    create_registration(state, "subscription", headers, body).await
+}
+pub(crate) async fn list_subscriptions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    list_registrations(state, "subscription", headers).await
+}
+pub(crate) async fn subscription_item(
+    method: Method,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    registration_item(state, "subscription", method, headers, id).await
+}
+
+// ---- firing ------------------------------------------------------------------
+
+/// Fire one registration: synthesize the registrant, gate on their quota, and
+/// invoke the target through the `Executor` seam — so limits, the execute
+/// policy re-check, quota DEBIT (inside `invoke`), and process isolation apply
+/// exactly as for an HTTP request. Errors are logged + swallowed (the hook
+/// precedent): a failing target never breaks the loops.
+async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
+    let registrant = registrant_principal(&rec.owner);
+    if state.exec.quota_exceeded(&rec.owner) {
+        eprintln!("[{} {}] not fired: registrant '{}' over quota", rec.kind, rec.id, rec.owner);
+        return;
+    }
+    let exec = state.exec.clone();
+    let route = rec.target.clone();
+    let res =
+        run_wasm_blocking(&state.wasm_limiter, move || {
+            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+        })
+        .await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("[{} {} -> {}] firing failed: {e}", rec.kind, rec.id, rec.target),
+        Err(e) => eprintln!("[{} {}] firing task failed: {e}", rec.kind, rec.id),
+    }
+}
+
+/// One schedule sweep: fire every schedule whose interval has elapsed since its
+/// last firing. `last_fired` advances to `now` BEFORE the (possibly slow)
+/// invocation and is persisted, so a slow target can't double-fire and a
+/// restart resumes the cadence with at most ONE catch-up firing (never a burst
+/// of missed intervals). Returns how many fired (test seam — the loop is a thin
+/// wrapper, so tests drive sweeps deterministically without sleeping).
+pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize {
+    let due: Vec<RegistrationRecord> = {
+        let live = state.regs.live.read_safe();
+        live.values()
+            .filter(|r| {
+                r.kind == "schedule"
+                    && r.interval_seconds
+                        .map(|i| r.last_fired_unix.saturating_add(i) <= now)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    };
+    let mut fired = 0;
+    for mut rec in due {
+        rec.last_fired_unix = now;
+        state.regs.live.write_safe().insert(rec.id.clone(), rec.clone());
+        if let Err(e) = state.regs.store.put_registration(&rec) {
+            eprintln!("[schedule {}] last-fired persist failed: {e}", rec.id);
+        }
+        let payload = serde_json::json!({
+            "event": "schedule",
+            "schedule": rec.id,
+            "target": rec.target,
+            "firedAt": now,
+        });
+        fire(state, &rec, payload.to_string().into_bytes()).await;
+        fired += 1;
+    }
+    fired
+}
+
+/// Deliver one published event to its matching subscriptions: exact topic match
+/// (+ the optional event-name filter), bounded per subscription by the min-gap
+/// rate limit — the publish→fire→publish loop bound (a self-triggering
+/// subscription fires at most once per gap, billed to its registrant; the
+/// registrant quota is the cumulative bound, per ADR-0014). Returns how many
+/// fired (test seam).
+pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Event) -> usize {
+    let matches: Vec<RegistrationRecord> = {
+        let live = state.regs.live.read_safe();
+        live.values()
+            .filter(|r| {
+                r.kind == "subscription"
+                    && r.topic.as_deref() == Some(ev.topic.as_str())
+                    && r.event.as_deref().map(|f| f == ev.name).unwrap_or(true)
+            })
+            .cloned()
+            .collect()
+    };
+    let mut fired = 0;
+    let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
+    for rec in matches {
+        {
+            let mut lf = state.regs.sub_last_fired.lock_safe();
+            let now = std::time::Instant::now();
+            if let Some(prev) = lf.get(&rec.id) {
+                if now.duration_since(*prev) < gap {
+                    eprintln!(
+                        "[subscription {}] dropped a firing inside the {}ms min gap",
+                        rec.id, state.regs.sub_min_gap_ms
+                    );
+                    continue;
+                }
+            }
+            lf.insert(rec.id.clone(), now);
+        }
+        let payload = serde_json::json!({
+            "event": ev.name,
+            "topic": ev.topic,
+            "data": ev.data,
+            "seq": ev.seq,
+            "subscription": rec.id,
+        });
+        fire(state, &rec, payload.to_string().into_bytes()).await;
+        fired += 1;
+    }
+    fired
+}
+
+/// The schedule timer: a ~1s sweep loop. Spawned once at startup when schedules
+/// are enabled; firings are serialized within the loop (one slow target delays
+/// later schedules within a sweep — acceptable at reference scale, and the
+/// per-verb wall ceiling bounds each firing).
+pub(crate) fn spawn_schedule_loop(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            fire_due_schedules(&state, now_unix()).await;
+        }
+    });
+}
+
+/// The subscription-delivery loop: tails the event bus's global tap. A lagged
+/// receiver (a publish burst beyond the tap's buffer) logs how many events were
+/// skipped and resumes — delivery is best-effort live fan-out, like SSE.
+pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
+    let mut rx = state.event_bus.tap_subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    deliver_event(&state, &ev).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("subscription delivery lagged; {n} events skipped");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}

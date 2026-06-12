@@ -94,6 +94,10 @@ impl WasmtimeExecutor {
             events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(false),
+            // Atomic-invocation consistency (ADR-0046): opt-in via
+            // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
+            // is not stripped at spawn), so both backends commit identically.
+            atomic_invocation: consistency_from_env() == "atomic-invocation",
         };
         let exec = Self { ctx, store };
         exec.load_from_store();
@@ -206,6 +210,7 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 data_properties,
+                runs_as_owner: rec.runs_as_owner,
             },
         );
         Ok(())

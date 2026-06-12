@@ -73,6 +73,12 @@
         "object-policy-read",
         "property-inheritance",
         "caller-identity",
+        "caller-groups",
+        "prop-matchers",
+        "compose-patterns",
+        "runs-as-owner",
+        "schedules",
+        "verb-subscriptions",
         "query-input",
         "source-languages"
       ]
@@ -88,9 +94,9 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "subjectMatcher": {
-      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, or `claim:<k>=<v>`. Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032).",
+      "description": "A canonical authorization subject matcher (ADR-0007): `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`, or `prop:<name>` (per-instance, ADR-0042: the subject named by THIS object's `<name>` property value; valid only in per-property ACLs and object `$policy`, rejected in verb policy). Used by per-property ACLs (ADR-0020), object `$policy` (ADR-0031), and verb policy (ADR-0032).",
       "type": "string",
-      "pattern": "^(public|owner|(sub|role|group|scope):.+|claim:[^=]+=.*)$"
+      "pattern": "^(public|owner|(sub|role|group|scope):.+|prop:[a-zA-Z][a-zA-Z0-9_-]*|claim:[^=]+=.*)$"
     },
     "propertyAcl": {
       "description": "Per-property access list: any matching subject is admitted (ADR-0020). Omitted lists default to read=[public], write=[owner].",
@@ -194,7 +200,7 @@
       "required": ["verb", "kind"],
       "properties": {
         "verb": {
-          "description": "The callee's route id, resolved per draft §Verb Resolution (e.g. `docs:wordCount`, `pet/dog/tail:get`, `:bulkImport`).",
+          "description": "The callee's route id, resolved per draft §Verb Resolution (e.g. `docs:wordCount`, `pet/dog/tail:get`, `:bulkImport`), or a `*:<verbName>` pattern (ADR-0043, feature `compose-patterns`): a dynamic edge to ANY object's verb of that name, declarable only by an action.",
           "type": "string",
           "minLength": 1
         },
@@ -279,6 +285,11 @@
         "produces": {
           "description": "Output media type the verb's invocation response carries (e.g. `text/html`). Absent → the host default (`application/octet-stream`). ADR-0023.",
           "type": "string"
+        },
+        "runsAs": {
+          "description": "Execution authority (ADR-0044, feature `runs-as-owner`): `owner` = the verb executes with its OWNER's authority (setuid-style deploy opt-in; the execute policy still gates the real caller, and cost stays the caller's). Absent or `caller` = runs-as-caller (the default).",
+          "type": "string",
+          "enum": ["caller", "owner"]
         },
         "description": { "type": "string" }
       },

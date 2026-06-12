@@ -32,7 +32,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0024](0024-js-scripting-embed-interpret.md) | JavaScript scripting tier: embed-and-interpret (shared QuickJS runner); retire AssemblyScript + the core-module byte ABI | accepted |
 | [0025](0025-python-scripting-tier-monty.md) | Python scripting tier: a second embed-and-interpret runner (monty) | accepted |
 | [0026](0026-frontend-agnostic-identity-seam.md) | Frontend-agnostic identity seam (trusted forwarded identity) | accepted |
-| [0027](0027-caller-identity-capability.md) | Caller-identity capability (the ambient `identity` interface: `subject`/`roles`/`scopes`/`claim`) | accepted |
+| [0027](0027-caller-identity-capability.md) | Caller-identity capability (the ambient `identity` interface: `subject`/`roles`/`scopes`/`claim`; addendum adds `groups`, feature `caller-groups`) | accepted |
 | [0028](0028-object-collection-listing.md) | Object collection listing (`GET /v1`, feature `object-listing`; `objects.json` index) | accepted |
 | [0029](0029-resolution-most-specific-match.md) | Verb resolution within a level: most-specific match (literal beats wildcard) | accepted |
 | [0030](0030-object-binding-modes.md) | Server-configurable object-binding modes (`implicit`/`auto-create`/`strict`); `DELETE /v1/<obj>` + cascade | accepted |
@@ -47,6 +47,11 @@ Short records of significant, hard-to-reverse decisions, in
 | [0039](0039-lifecycle-hooks-and-events.md) | Lifecycle hooks (general `onCreate`/`onChange`/`onDelete`, registrant authority, depth-capped, auto-publish) + the gated `event.publish` capability + SSE (features `lifecycle-hooks`/`event-subscriptions`; renumbered from 0030; supersedes 0035's authority model; domain hooks like enter/leave/look stay in the demo) | accepted |
 | [0040](0040-property-value-inheritance.md) | Property-value inheritance via a declared `default` — folded into ADR-0031's `inherit` superset (renumbered from 0031) | superseded |
 | [0041](0041-cors-for-browser-clients.md) | Env-gated CORS (`RESTACT_CORS_ALLOW_ORIGIN`) for browser clients on another origin — off by default, no credentials | accepted |
+| [0042](0042-per-instance-prop-matcher.md) | Per-instance `prop:<name>` subject matcher in property ACLs + object `$policy` ("the subject this object's `<name>` value names") — feature `prop-matchers` | accepted |
+| [0043](0043-compose-call-patterns.md) | `*:<verbName>` compose-call patterns — dynamic dispatch targets in the declared call graph (actions only, deny-by-default preserved) — feature `compose-patterns` | accepted |
+| [0044](0044-runs-as-owner.md) | Runs-as-owner verbs (`?runs_as=owner`): setuid-style callee opt-in to execute with the owner's (subject-only) authority; execute policy + billing stay the real caller's — feature `runs-as-owner` | accepted |
+| [0045](0045-schedules-and-subscriptions.md) | Schedules + topic subscriptions as registered resources (`/v1/schedules`, `/v1/subscriptions` — the ADR-0014 remainder): interval/topic → target action, fired through the Executor seam under registrant authority — features `schedules`, `verb-subscriptions` | accepted |
+| [0046](0046-atomic-invocation-consistency.md) | The `atomic-invocation` consistency level, opt-in via `RESTACT_CONSISTENCY`: one invocation's WHOLE write set (bound + foreign `set-at`, now buffered) commits together under sorted per-key locks — discard-on-trap/refusal is all-or-nothing | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

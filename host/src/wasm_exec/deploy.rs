@@ -82,6 +82,38 @@ fn validate_function_call_edges(
     Ok(())
 }
 
+/// Validate any `*:<verbName>` compose patterns in the declared call list
+/// (ADR-0043). A token starting with `*` must be exactly the supported
+/// whole-path wildcard form, and a `function` may not declare one at all —
+/// a dynamic edge can't be statically checked by `validate_function_call_edges`,
+/// so the purity contradiction (C2) is rejected up front rather than left to
+/// the runtime function→action refusal alone.
+fn validate_call_patterns(
+    kind: VerbKind,
+    allowed_calls: &HashSet<String>,
+) -> std::result::Result<(), DeployError> {
+    for callee in allowed_calls {
+        // Any token CONTAINING a `*` is held to the pattern grammar — a partial
+        // glob like `rooms/*:accept` would otherwise be stored as a dead literal
+        // edge that never matches, advertised confusingly in the call graph.
+        if !callee.contains('*') {
+            continue;
+        }
+        if !is_valid_call_pattern(callee) {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "invalid compose pattern '{callee}' (the only pattern form is '*:<verbName>')"
+            )));
+        }
+        if kind == VerbKind::Function {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "a function may not declare the dynamic call pattern '{callee}' \
+                 (a wildcard edge cannot be statically checked function-only)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -102,10 +134,12 @@ impl WasmtimeExecutor {
             grant_data,
             grant_event,
             produces,
+            runs_as_owner,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
+        validate_call_patterns(kind, &allowed_calls)?;
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -155,6 +189,7 @@ impl WasmtimeExecutor {
             data_properties: prior_props.clone(),
             imports: imports.clone(),
             source_sha256: None,
+            runs_as_owner,
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -186,6 +221,7 @@ impl WasmtimeExecutor {
                 source_sha256: None,
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                runs_as_owner,
             },
         );
         Ok(DeployInfo { sha256, imports })
@@ -246,10 +282,12 @@ impl WasmtimeExecutor {
             grant_data,
             grant_event,
             produces,
+            runs_as_owner,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
+        validate_call_patterns(kind, &allowed_calls)?;
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)
@@ -325,6 +363,7 @@ impl WasmtimeExecutor {
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
+            runs_as_owner,
         };
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
@@ -346,6 +385,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.clone(),
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
+                runs_as_owner,
             },
         );
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash

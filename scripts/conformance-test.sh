@@ -35,8 +35,21 @@ mint() {
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-ALICE=""; BOB=""
-if command -v openssl >/dev/null 2>&1; then ALICE="$(mint alice)"; BOB="$(mint bob)"; fi
+# Like mint, with an extra-claims JSON fragment (e.g. a `groups` claim for the
+# identity.groups() / caller-groups check).
+mint_with() {
+  local sub="$1" extra="$2" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp,$extra}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+ALICE=""; BOB=""; GINA=""
+if command -v openssl >/dev/null 2>&1; then
+  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  GINA="$(mint_with gina '"groups":["builders"]')"
+fi
 # M3: a host with auth configured refuses ANONYMOUS mutations (so an unauthenticated
 # attacker can't seize anonymously-owned resources). So enable host auth ONLY when we
 # have tokens, and authenticate the default conformance client (the one that deploys
@@ -90,6 +103,7 @@ run_against() {
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
+    RESTACT_TOKEN_GROUPS="$GINA" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1

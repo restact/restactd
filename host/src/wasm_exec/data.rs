@@ -92,7 +92,7 @@ impl WasmtimeExecutor {
         // Gate on the EFFECTIVE write policy (manage authority) regardless of the
         // view requested — "if you can change it, you can read it" (ADR-0031).
         let pol = crate::store::object_policy_from_attrs(&attrs);
-        if !pol.allows_write(principal, owner) {
+        if !pol.allows_write_ctx(principal, owner, Some(&attrs)) {
             return None;
         }
         let record = if raw {
@@ -153,7 +153,8 @@ impl WasmtimeExecutor {
             return Err(InvokeError::NotFound);
         }
         let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-        if !crate::store::object_policy_from_attrs(&attrs).allows_delete(principal, owner) {
+        if !crate::store::object_policy_from_attrs(&attrs).allows_delete_ctx(principal, owner, Some(&attrs))
+        {
             return Err(InvokeError::Forbidden(format!(
                 "'{}' may not delete object '{object_path}'",
                 principal.label()
@@ -255,7 +256,8 @@ impl ExecCtx {
         // omitted from `GET /v1` listing), matching the absent-indistinguishable
         // convention — no existence oracle.
         let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-        if !crate::store::object_policy_from_attrs(&attrs).allows_read(principal, owner) {
+        if !crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(principal, owner, Some(&attrs))
+        {
             return None;
         }
         // Per-property read filter. We resolve each name's declaration individually
@@ -270,7 +272,8 @@ impl ExecCtx {
             }
             let permitted = match self.registry.resolve_property(object_path, name) {
                 Some((p, owner, _def)) => {
-                    p.scope != PropScope::Shared && p.acl.allows_read(principal, &owner)
+                    p.scope != PropScope::Shared
+                        && p.acl.allows_read_ctx(principal, &owner, Some(&attrs))
                 }
                 None => true, // undeclared → instance-scoped, public read
             };
@@ -285,7 +288,7 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if !p.acl.allows_read(principal, &decl_owner) {
+            if !p.acl.allows_read_ctx(principal, &decl_owner, Some(&attrs)) {
                 continue;
             }
             if let Some(v) = inherited_value(self.store.as_ref(), object_path, &p.name, &p.default) {
@@ -345,13 +348,9 @@ impl ExecCtx {
             Ok(m) => m,
             Err(e) => return Err(InvokeError::Trap(format!("object reload failed: {e}"))),
         };
-        // Object-level ownership (review M-sec2): the first writer owns the object
-        // (`$owner`). An *undeclared* property is governed by the object-level
-        // write policy (`$policy.write`, ADR-0031). A *declared* property follows
-        // its own write ACL (authoritative, ADR-0023), independent of the object
-        // policy, so role/scope delegation works regardless of object ownership.
+        // The write-authorization core lives in `check_object_write` (shared with
+        // the atomic-invocation buffered/commit paths, ADR-0046).
         let caller = principal.label();
-        let object_owner = fresh.get("$owner").cloned();
         // Was-created (ADR-0035): true iff the object had NO stored data before this
         // write — the same notion of existence the object listing (`GET /v1`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
@@ -361,90 +360,12 @@ impl ExecCtx {
         // classification can't race a concurrent first PUT (a pre-read outside the
         // lock could mis-fire `onCreate` twice).
         let was_created = fresh.is_empty();
-        let object_policy = crate::store::object_policy_from_attrs(&fresh);
-        // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
-        // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
-        // reassign it (an unowned object's first writer may assign it). A mere
-        // write-manager (admitted by `$policy.write`) cannot seize ownership; this
-        // is the more restrictive default. Verbs can't reach this — `set-at`
-        // rejects all reserved names. The new owner must be a non-empty subject.
-        if incoming.contains_key("$owner") {
-            // The current EFFECTIVE owner: the stored `$owner`, else `"anonymous"`
-            // (the default the `owner` matcher resolves to for an unowned object).
-            // So only the owner may transfer; on an unowned object the anonymous
-            // principal — its de-facto owner under the open default — may assign it.
-            // The new-owner value is validated as a non-empty subject upstream
-            // (`data_plane_op`); `set-at` can't reach here with a `$owner` key.
-            let current_owner = object_owner.as_deref().unwrap_or("anonymous");
-            if current_owner != caller {
-                return Err(InvokeError::Forbidden(format!(
-                    "'{caller}' may not transfer ownership of '{object_path}' (owner only)"
-                )));
-            }
-        }
-        for (name, _) in incoming.iter() {
-            match self.registry.resolve_property(object_path, name) {
-                Some((p, owner, _def)) => {
-                    // `shared` state is single-valued on the definition object and
-                    // not part of a concrete object's representation; it must be
-                    // written through a verb's `object::set` (review H-sec1).
-                    if p.scope == PropScope::Shared {
-                        return Err(InvokeError::Forbidden(format!(
-                            "property '{name}' is shared-scoped; write it through a verb"
-                        )));
-                    }
-                    if !p.acl.allows_write(principal, &owner) {
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{caller}' may not write property '{name}'"
-                        )));
-                    }
-                    if p.final_ && fresh.contains_key(name) {
-                        return Err(InvokeError::PropertyFinal(format!(
-                            "property '{name}' is final (write-once) and already set"
-                        )));
-                    }
-                }
-                None => {
-                    if name == "$owner" {
-                        // Ownership transfer — gated above (current-owner-only), NOT
-                        // by `$policy.write`, so a write-manager can't seize it.
-                    } else {
-                        // `$policy` and `$owner` are the only reserved fields a
-                        // client may write (ADR-0031/ADR-0034); every other `$`-name
-                        // is a host-managed system field. `$policy` is gated by the
-                        // object's write policy below.
-                        if is_reserved_property(name) && name != "$policy" {
-                            return Err(InvokeError::Forbidden(format!(
-                                "'{name}' is a reserved system field"
-                            )));
-                        }
-                        if let Some(o) = &object_owner {
-                            if !object_policy.allows_write(principal, o) {
-                                return Err(InvokeError::Forbidden(format!(
-                                    "'{caller}' may not write property '{name}'"
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        check_object_write(&self.registry, object_path, principal, &fresh, &incoming)?;
         for (name, value) in incoming {
             fresh.insert(name, value);
         }
         fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string());
-        if fresh.len() > MAX_OBJECT_KEYS {
-            return Err(InvokeError::TooLarge(format!(
-                "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
-                fresh.len()
-            )));
-        }
-        let bytes: usize = fresh.iter().map(|(k, v)| k.len() + v.len()).sum();
-        if bytes > MAX_OBJECT_BYTES {
-            return Err(InvokeError::TooLarge(format!(
-                "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
-            )));
-        }
+        check_object_size(&fresh)?;
         // Persist, then release the per-object lock BEFORE firing hooks: a hook may
         // write this same object via `object.set`/`set-at`, whose persist re-acquires
         // `lock_for` (a non-reentrant std mutex) — holding it across the synchronous
@@ -535,9 +456,32 @@ impl ExecCtx {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return None;
         }
+        // The target's attrs are loaded BEFORE the ACL gate: a `prop:` matcher in
+        // the property's ACL resolves against THIS concrete object's instance
+        // attrs (ADR-0042) — also for a shared-scoped property, whose VALUE lives
+        // elsewhere (that branch now costs one extra attrs read; a read error
+        // fails closed to None either way).
+        let attrs = self.store.get_attrs(path).ok()?;
+        self.object_get_at_in(path, name, principal, &attrs)
+    }
+
+    /// `object_get_at` over a SUPPLIED attrs view: the store-loaded map (above)
+    /// or, in atomic-invocation mode, the invocation's buffered snapshot of a
+    /// foreign path it has written (read-your-writes, ADR-0046). The gates are
+    /// identical; only where the values come from differs.
+    pub(crate) fn object_get_at_in(
+        &self,
+        path: &str,
+        name: &str,
+        principal: &Principal,
+        attrs: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if !is_addressable_object_path(path) || is_reserved_property(name) {
+            return None;
+        }
         match self.registry.resolve_property(path, name) {
             Some((p, owner, def_path)) => {
-                if !p.acl.allows_read(principal, &owner) {
+                if !p.acl.allows_read_ctx(principal, &owner, Some(attrs)) {
                     return None;
                 }
                 if p.scope == PropScope::Shared {
@@ -555,8 +499,7 @@ impl ExecCtx {
                 // value, else — for an `inherit` property on an object that EXISTS —
                 // the nearest ancestor's value / default. `!attrs.is_empty()` is the
                 // existence gate (see doc above).
-                let attrs = self.store.get_attrs(path).ok()?;
-                if !object_read_allowed(&attrs, principal) {
+                if !object_read_allowed(attrs, principal) {
                     return None;
                 }
                 match attrs.get(name) {
@@ -572,8 +515,7 @@ impl ExecCtx {
             // phantom path stores nothing, so this is `None` — no inheritance for an
             // undeclared property, hence no existence oracle here either.
             None => {
-                let attrs = self.store.get_attrs(path).ok()?;
-                if !object_read_allowed(&attrs, principal) {
+                if !object_read_allowed(attrs, principal) {
                     return None;
                 }
                 attrs.get(name).cloned()
@@ -610,8 +552,9 @@ impl ExecCtx {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
                     // verb's own `@shared` key (the invoking verb's buffer never holds
                     // it). The bound object's `$policy` does not gate component-private
-                    // shared state of a foreign verb.
-                    if !p.acl.allows_read(principal, &decl_owner) {
+                    // shared state of a foreign verb. A `prop:` matcher resolves
+                    // against the BOUND object's instance attrs (ADR-0042).
+                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(instance_attrs)) {
                         return None;
                     }
                     return self
@@ -674,7 +617,7 @@ impl ExecCtx {
                 // exactly as `write_object_props` gates undeclared writes.
                 if let Some(owner) = instance_attrs.get("$owner") {
                     if !crate::store::object_policy_from_attrs(instance_attrs)
-                        .allows_write(principal, owner)
+                        .allows_write_ctx(principal, owner, Some(instance_attrs))
                     {
                         return Err(Deny::Forbidden(format!(
                             "'{}' may not write property '{name}'",
@@ -715,6 +658,112 @@ impl ExecCtx {
     }
 }
 
+/// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
+/// factored out for ADR-0046): every per-name gate, evaluated against an
+/// arbitrary CURRENT view of the object's attrs — a fresh reload under the
+/// per-key lock (the data plane / `set-at` commit), or a buffered snapshot (the
+/// atomic-invocation foreign-write check). Pure: no I/O, no locks, no mutation;
+/// the caller owns merge, `$owner` stamping, size caps, and persistence.
+///
+/// Gates, in order: the `$owner` ownership-transfer rule (current-owner-only);
+/// then per name — a DECLARED property's shared-scope refusal + write ACL
+/// (registry-wide, against the declaring owner, with `current` as the `prop:`
+/// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
+/// (`$policy` excepted) + the object-level `$policy.write` (only once owned —
+/// first-writer-owns).
+pub(crate) fn check_object_write(
+    registry: &Registry,
+    object_path: &str,
+    principal: &Principal,
+    current: &BTreeMap<String, String>,
+    incoming: &BTreeMap<String, String>,
+) -> std::result::Result<(), InvokeError> {
+    let caller = principal.label();
+    let object_owner = current.get("$owner").cloned();
+    let object_policy = crate::store::object_policy_from_attrs(current);
+    // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
+    // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
+    // reassign it (an unowned object's first writer may assign it). A mere
+    // write-manager (admitted by `$policy.write`) cannot seize ownership; this
+    // is the more restrictive default. Verbs can't reach this — `set`/`set-at`
+    // reject all reserved names. The new owner must be a non-empty subject
+    // (validated upstream, `data_plane_op`).
+    if incoming.contains_key("$owner") {
+        let current_owner = object_owner.as_deref().unwrap_or("anonymous");
+        if current_owner != caller {
+            return Err(InvokeError::Forbidden(format!(
+                "'{caller}' may not transfer ownership of '{object_path}' (owner only)"
+            )));
+        }
+    }
+    for (name, _) in incoming.iter() {
+        match registry.resolve_property(object_path, name) {
+            Some((p, owner, _def)) => {
+                // `shared` state is single-valued on the definition object and
+                // not part of a concrete object's representation; it must be
+                // written through a verb's `object::set` (review H-sec1).
+                if p.scope == PropScope::Shared {
+                    return Err(InvokeError::Forbidden(format!(
+                        "property '{name}' is shared-scoped; write it through a verb"
+                    )));
+                }
+                if !p.acl.allows_write_ctx(principal, &owner, Some(current)) {
+                    return Err(InvokeError::Forbidden(format!(
+                        "'{caller}' may not write property '{name}'"
+                    )));
+                }
+                if p.final_ && current.contains_key(name) {
+                    return Err(InvokeError::PropertyFinal(format!(
+                        "property '{name}' is final (write-once) and already set"
+                    )));
+                }
+            }
+            None => {
+                if name == "$owner" {
+                    // Ownership transfer — gated above (current-owner-only), NOT
+                    // by `$policy.write`, so a write-manager can't seize it.
+                } else {
+                    // `$policy` and `$owner` are the only reserved fields a
+                    // client may write (ADR-0031/ADR-0034); every other `$`-name
+                    // is a host-managed system field. `$policy` is gated by the
+                    // object's write policy below.
+                    if is_reserved_property(name) && name != "$policy" {
+                        return Err(InvokeError::Forbidden(format!(
+                            "'{name}' is a reserved system field"
+                        )));
+                    }
+                    if let Some(o) = &object_owner {
+                        if !object_policy.allows_write_ctx(principal, o, Some(current)) {
+                            return Err(InvokeError::Forbidden(format!(
+                                "'{caller}' may not write property '{name}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The per-object size caps, applied to the candidate post-merge map (shared by
+/// `write_object_props` and the atomic-invocation buffered/commit paths).
+pub(crate) fn check_object_size(merged: &BTreeMap<String, String>) -> std::result::Result<(), InvokeError> {
+    if merged.len() > MAX_OBJECT_KEYS {
+        return Err(InvokeError::TooLarge(format!(
+            "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
+            merged.len()
+        )));
+    }
+    let bytes: usize = merged.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if bytes > MAX_OBJECT_BYTES {
+        return Err(InvokeError::TooLarge(format!(
+            "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 /// The whole-object read gate (`$policy.read`, ADR-0031), shared by the data plane
 /// (`read_object`), the `object` capability's bound `get` (`buffered_prop_read`),
 /// and `object.get-at` (`object_get_at`) so all three apply the SAME object-level
@@ -727,7 +776,7 @@ pub(crate) fn object_read_allowed(
     principal: &Principal,
 ) -> bool {
     let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-    crate::store::object_policy_from_attrs(attrs).allows_read(principal, owner)
+    crate::store::object_policy_from_attrs(attrs).allows_read_ctx(principal, owner, Some(attrs))
 }
 
 /// The strict ancestor object paths of `object_path`, nearest first, excluding the
@@ -813,6 +862,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             data_properties: vec![prop],
+            runs_as_owner: false,
         }
     }
 
@@ -1053,6 +1103,47 @@ mod tests {
             exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "title"),
             Ok(false)
         ));
+    }
+
+    /// ADR-0042 (`prop:` per-instance matcher) on the CAPABILITY path: a property
+    /// declared `read:[prop:for]` is readable through the buffered `get` only by
+    /// the subject the instance's `for` value names — same decision as the data
+    /// plane, so a verb can't be used to bypass the addressee gate.
+    #[test]
+    fn buffered_read_honors_prop_matcher() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert(
+            "mail/1",
+            "probe",
+            verb_owned_by(
+                "alice",
+                acl_pdef("body", PropScope::Instance, Subject::parse("prop:for"), Subject::Public),
+            ),
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$owner".to_string(), "alice".to_string());
+        attrs.insert("for".to_string(), "bob".to_string());
+        attrs.insert("body".to_string(), "meet at dawn".to_string());
+        exec.ctx.store.put_attrs("mail/1", &attrs).expect("seed");
+        let instance = exec.ctx.store.get_attrs("mail/1").expect("attrs");
+        let shared = BTreeMap::new();
+        assert_eq!(
+            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body").as_deref(),
+            Some("meet at dawn"),
+            "the addressee the instance names reads it through the capability"
+        );
+        assert_eq!(
+            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &alice(), "body"),
+            None,
+            "even the declaring owner is not admitted by prop:for alone (no owner matcher in the list)"
+        );
+        assert_eq!(
+            exec.ctx
+                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &Principal::anonymous(), "body"),
+            None,
+            "anonymous never matches prop: (fail closed)"
+        );
     }
 
     /// The owner's own object is fully usable through the capability (no regression):

@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Schedules + topic subscriptions as registered resources (ADR-0045 — the
+# ADR-0014 remainder): a schedule binds an interval to a target action, a
+# subscription binds an event topic to one; each firing runs through the normal
+# invoke path under REGISTRANT authority and is billed to the registrant.
+#
+# Starts its own host over a durable store (floor lowered to 1s for the test)
+# and asserts:
+#   (1) discovery advertises `schedules` + `verb-subscriptions`;
+#   (2) registration validation (function target / unresolvable / below-floor);
+#   (3) a 1s schedule FIRES (the target's object data advances) and lastFiredAt
+#       is persisted;
+#   (4) a restart over the same data dir RESUMES the schedule with at most one
+#       catch-up firing (never a burst of missed intervals);
+#   (5) a subscription fires on a host auto-published data-plane event;
+#   (6) DELETE stops firing;
+#   (7) RESTACT_DISABLE_SCHEDULES omits the token + refuses registration (501);
+#   (8) with HS256 auth: anonymous registration -> 401 (M3) and the collections
+#       are owner-scoped; and
+#   (9) the firing matrix again under process isolation (ADR-0019) for
+#       executor-backend parity.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(ls -d "$HOME"/.rustup/toolchains/stable-*/bin 2>/dev/null | head -1)"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+B=localhost:8080
+JA='Content-Type: application/json'
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-schedule.log"
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+# start_host [extra KEY=VAL env...] — fresh data dir.
+start_host() {
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-schedule.XXXXXX")"
+  start_host_same "$@"
+}
+# start_host_same [env...] — restart over the CURRENT data dir (persistence).
+start_host_same() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" \
+      ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+# The target action: counts firings in its bound object (`npc`).
+TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+PEEK='function invoke(i){ return "f"; }'
+deploy_targets() {
+  local p="$1"
+  code "[$p] deploy npc:tick (action)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$TICK" "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript"
+  code "[$p] deploy npc:peek (function)" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$PEEK" "$B/v1/modules?verb=npc:peek&kind=function&lang=text/javascript"
+}
+
+# The current firing count on `npc` (0 when the object doesn't exist yet).
+count() { curl -gs "$B/v1/npc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p'; }
+count_or_zero() { local c; c="$(count)"; echo "${c:-0}"; }
+
+say "Build host"
+cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+
+# ---------------------------------------------------------------------------
+say "Schedules: registration validation + live firing (in-process backend)"
+start_host || exit 1
+deploy_targets "inproc"
+body "discovery advertises schedules"          '"schedules"'          "$B/.well-known/restact"
+body "discovery advertises verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
+
+code "register: unresolvable target -> 400" 400 -X POST -H "$JA" \
+  -d '{"target":"no:such","intervalSeconds":1}' "$B/v1/schedules"
+code "register: function target -> 400" 400 -X POST -H "$JA" \
+  -d '{"target":"npc:peek","intervalSeconds":1}' "$B/v1/schedules"
+code "register: below the interval floor -> 400" 400 -X POST -H "$JA" \
+  -d '{"target":"npc:tick","intervalSeconds":0}' "$B/v1/schedules"
+
+REG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
+SID="$(printf '%s' "$REG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+case "$REG" in *'"intervalSeconds":1'*) ok "schedule registered ($SID)";; *) bad "registration failed: $REG";; esac
+body "schedule listed in the collection" "$SID" "$B/v1/schedules"
+
+sleep 2.6
+C1="$(count_or_zero)"
+if [ "$C1" -ge 2 ]; then ok "the 1s schedule fired (count=$C1 after ~2.5s)"; else bad "schedule did not fire (count=$C1)"; fi
+body "lastFiredAt persisted on the record" '"lastFiredAt"' "$B/v1/schedules/$SID"
+
+# ---------------------------------------------------------------------------
+say "Restart over the same data dir: resume, never burst"
+stop_host
+sleep 4   # downtime worth ~4 missed 1s intervals
+start_host_same || exit 1
+body "registration survived the restart" "$SID" "$B/v1/schedules"
+sleep 1.6
+C2="$(count_or_zero)"
+GAIN=$(( C2 - C1 ))
+# ~4s of downtime + ~1.6s live: a burst would replay the missed intervals (gain
+# >= 5); the catch-up rule allows at most one immediate firing + the live ones.
+if [ "$GAIN" -ge 1 ] && [ "$GAIN" -le 3 ]; then
+  ok "schedule resumed without a burst (gain=$GAIN after 4s downtime)"
+else
+  bad "expected a burst-free resume gain of 1..3, got $GAIN (C1=$C1, C2=$C2)"
+fi
+
+# ---------------------------------------------------------------------------
+say "Subscriptions: a host auto-published data-plane event fires the target"
+code "delete the schedule -> 204" 204 -X DELETE "$B/v1/schedules/$SID"
+sleep 2.2
+C3="$(count_or_zero)"; sleep 1.3; C4="$(count_or_zero)"
+[ "$C3" = "$C4" ] && ok "deleted schedule is inert (count stable at $C3)" || bad "deleted schedule still fired ($C3 -> $C4)"
+
+SUBREG="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/7","target":"npc:tick"}' "$B/v1/subscriptions")"
+SUBID="$(printf '%s' "$SUBREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$SUBID" ] && ok "subscription registered ($SUBID)" || bad "subscription registration failed: $SUBREG"
+code "PUT widget/7 (auto-publishes onCreate)" 204 -X PUT -H "$JA" -d '{"color":"teal"}' "$B/v1/widget/7"
+sleep 1.0
+C5="$(count_or_zero)"
+[ "$C5" -gt "$C4" ] && ok "subscription fired on the published event ($C4 -> $C5)" || bad "subscription did not fire ($C4 -> $C5)"
+code "delete the subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SUBID"
+
+# ---------------------------------------------------------------------------
+say "Kill switch: RESTACT_DISABLE_SCHEDULES"
+start_host RESTACT_DISABLE_SCHEDULES=1 || exit 1
+deploy_targets "killswitch"
+nbody "discovery omits the schedules token" '"schedules"' "$B/.well-known/restact"
+code "registration refused -> 501" 501 -X POST -H "$JA" \
+  -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
+
+# ---------------------------------------------------------------------------
+say "Auth (M3 + owner scoping)"
+if command -v openssl >/dev/null 2>&1; then
+  SECRET="schedule-test-secret"
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  mint() {
+    local sub="$1" exp h p sig
+    exp=$(( $(date +%s) + 3600 ))
+    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+    p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+    sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+    printf '%s.%s.%s' "$h" "$p" "$sig"
+  }
+  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  code "deploy npc:tick (alice)" 201 -X POST -H 'Content-Type: text/javascript' \
+    -H "Authorization: Bearer $ALICE" --data-binary "$TICK" \
+    "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript"
+  code "anonymous registration under auth -> 401" 401 -X POST -H "$JA" \
+    -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
+  AREG="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" \
+    -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
+  ASID="$(printf '%s' "$AREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  [ -n "$ASID" ] && ok "alice registered ($ASID)" || bad "alice registration failed: $AREG"
+  nbody "bob's listing omits alice's schedule" "$ASID" -H "Authorization: Bearer $BOB" "$B/v1/schedules"
+  code  "bob GET by id -> 404 (owner-scoped)" 404 -H "Authorization: Bearer $BOB" "$B/v1/schedules/$ASID"
+  code  "bob DELETE -> 404 (owner-scoped)" 404 -X DELETE -H "Authorization: Bearer $BOB" "$B/v1/schedules/$ASID"
+else
+  echo "  (skip) auth section — openssl unavailable"
+fi
+
+# ---------------------------------------------------------------------------
+say "Process isolation (ADR-0019): the firing path runs in a worker"
+start_host RESTACT_ISOLATION=process || exit 1
+deploy_targets "isolation"
+IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
+ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
+# Each isolation firing spawns a worker subprocess (~1s+ cold under load), and
+# the sweep serializes firings — poll up to ~12s for two firings rather than
+# assuming the 1s cadence holds wall-clock (flake-proofing).
+CI=0
+for _ in $(seq 1 24); do CI="$(count_or_zero)"; [ "$CI" -ge 2 ] && break; sleep 0.5; done
+[ "$CI" -ge 2 ] && ok "schedule fires through the worker backend (count=$CI)" || bad "no firing under isolation (count=$CI)"
+SUBI="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/9","target":"npc:tick"}' "$B/v1/subscriptions")"
+SIDI="$(printf '%s' "$SUBI" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+# Stop the schedule first so the count delta below is attributable to the
+# SUBSCRIPTION firing alone (and poll for the async worker-backed delivery).
+[ -n "$ISID" ] && code "delete isolation schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ISID"
+CI="$(count_or_zero)"
+code "PUT widget/9 (auto-publish under isolation)" 204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/widget/9"
+CJ="$CI"
+for _ in $(seq 1 24); do CJ="$(count_or_zero)"; [ "$CJ" -gt "$CI" ] && break; sleep 0.5; done
+[ "$CJ" -gt "$CI" ] && ok "subscription fires under isolation ($CI -> $CJ)" || bad "subscription did not fire under isolation ($CI -> $CJ)"
+[ -n "$SIDI" ] && code "delete isolation subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDI"
+
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1

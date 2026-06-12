@@ -129,6 +129,13 @@ struct ExecCtx {
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
     /// gated guest `event.publish` capability is unaffected. Default on.
     events_enabled: bool,
+    /// `RESTACT_CONSISTENCY=atomic-invocation` (ADR-0013/ADR-0046): when true, a
+    /// verb invocation's ENTIRE write set — bound instance + bound shared + every
+    /// foreign `set-at` target (buffered instead of committing mid-invocation) —
+    /// commits together at frame success under all touched per-key locks, and any
+    /// commit-time refusal discards the whole set. False (the default) keeps the
+    /// `conditional` level's per-key last-writer-wins paths byte-identical.
+    atomic_invocation: bool,
 }
 
 impl ExecCtx {
@@ -258,16 +265,10 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         eprintln!("[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached");
         return;
     }
-    // Registrant authority: synthesize the owner's principal. The MOO/MOO-profile
-    // policy captures only the owning subject at deploy time, so the registrant
-    // gets that subject with no roles/scopes — a conservative attenuation (it can
-    // satisfy `owner`/`sub:` matchers on its own object, not role-gated authority).
+    // Registrant authority: synthesize the owner's principal (the shared
+    // owner-authority rule — see `registrant_principal`).
     let owner = dv.policy.owner.clone();
-    let registrant = if owner == "anonymous" {
-        Principal::anonymous()
-    } else {
-        Principal { subject: Some(owner.clone()), ..Default::default() }
-    };
+    let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
     if ctx.quotas.is_exceeded(&owner) {
         eprintln!("[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota");
@@ -299,6 +300,20 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     ctx.quotas.debit(&owner, consumed);
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
+    }
+}
+
+/// Synthesize the attenuated principal an owner-authority execution runs as —
+/// lifecycle hooks (ADR-0039), `runs-as: owner` verbs (ADR-0044), and registered
+/// schedules/subscriptions (ADR-0014): the owning SUBJECT with no roles/scopes/
+/// groups/claims, a conservative attenuation that satisfies `owner`/`sub:`
+/// matchers on the owner's own resources but never role/group-gated authority.
+/// An `"anonymous"` owner synthesizes the anonymous principal.
+pub(crate) fn registrant_principal(owner: &str) -> Principal {
+    if owner == "anonymous" {
+        Principal::anonymous()
+    } else {
+        Principal { subject: Some(owner.to_string()), ..Default::default() }
     }
 }
 
@@ -394,7 +409,27 @@ struct ObjData {
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
+    /// FOREIGN-path write buffers (ADR-0046, atomic-invocation mode only): a
+    /// `set-at` to a non-bound path lands here — snapshot loaded on first touch,
+    /// overlaid with this invocation's writes (`get-at` reads through it) — and
+    /// commits with the rest of the write set at frame success. Empty (and the
+    /// foreign `set-at` commits synchronously) under the default `conditional`
+    /// level, keeping that path byte-identical.
+    foreign: BTreeMap<String, ForeignBuf>,
 }
+
+/// One foreign object's buffered state (ADR-0046).
+struct ForeignBuf {
+    /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
+    attrs: BTreeMap<String, String>,
+    /// Names this invocation wrote (the only keys merged at commit).
+    wrote: HashSet<String>,
+}
+
+/// Max DISTINCT foreign paths one invocation may buffer writes to under
+/// atomic-invocation (ADR-0046) — bounds the commit's lock set and the memory
+/// the buffers pin. Generous for legitimate verbs.
+const MAX_FOREIGN_PATHS: usize = 32;
 
 /// Persist an object-data verb's buffered writes (called only on a successful
 /// invocation). Each storage key is locked *briefly* — reload, apply just the
@@ -403,6 +438,11 @@ struct ObjData {
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
+    // Atomic-invocation (ADR-0046): the whole write set commits together.
+    if ctx.atomic_invocation {
+        persist_atomic(ctx, d, principal);
+        return;
+    }
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
     // write-back erase every other key on the object (review M-int1). Bail and
@@ -468,7 +508,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         if prop.is_none() {
                             if let Some(owner) = fresh.get("$owner") {
                                 if !crate::store::object_policy_from_attrs(&fresh)
-                                    .allows_write(principal, owner)
+                                    .allows_write_ctx(principal, owner, Some(&fresh))
                                 {
                                     eprintln!(
                                         "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
@@ -505,6 +545,135 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     // publish + fire guest hooks. Done after the lock is released (see above).
     if let Some(created) = instance_change {
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
+    }
+}
+
+/// The atomic-invocation commit (ADR-0046): ALL of one invocation's buffered
+/// writes — bound instance, bound shared, and every foreign `set-at` target —
+/// commit together. Deadlock-free: every touched storage key's lock is acquired
+/// in SORTED order (the snapshot loader's pattern), then each key is reloaded
+/// fresh and the FULL write-authorization core re-runs against it (subsuming the
+/// conditional path's narrower MOD-A3 final/`$policy` re-checks); **any
+/// commit-time refusal — or any reload failure — discards the ENTIRE set**
+/// (all-or-nothing, logged; vs the conditional path's per-key drop). Then every
+/// per-key write is applied. A mid-apply I/O failure is logged: ADR-0013's
+/// levels are *observable* guarantees — durability/crash atomicity stay
+/// implementation-defined (no journal; recorded in ADR-0046). Lifecycle
+/// reactions fire per changed OBJECT after all locks are released.
+fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
+    struct Pending<'a> {
+        key: String,
+        written: &'a HashSet<String>,
+        src: &'a BTreeMap<String, String>,
+        /// `Some(path)` for an OBJECT write (re-validate + lifecycle hooks);
+        /// `None` for the component-private `@shared` state (checked at buffer
+        /// time; the object gates don't apply).
+        object_path: Option<&'a str>,
+        /// Foreign `set-at` keeps the data-plane PUT semantics and stamps
+        /// `$owner` (first-writer-owns); the bound buffered `set` historically
+        /// does not stamp — preserved per path.
+        stamp_owner: bool,
+    }
+    let shared_key = format!("@shared/{}", d.def_path);
+    let mut pending: Vec<Pending> = Vec::new();
+    if !d.wrote_instance.is_empty() {
+        pending.push(Pending {
+            key: d.object_path.clone(),
+            written: &d.wrote_instance,
+            src: &d.instance_attrs,
+            object_path: Some(&d.object_path),
+            stamp_owner: false,
+        });
+    }
+    if !d.wrote_shared.is_empty() {
+        pending.push(Pending {
+            key: shared_key.clone(),
+            written: &d.wrote_shared,
+            src: &d.shared_attrs,
+            object_path: None,
+            stamp_owner: false,
+        });
+    }
+    for (path, buf) in &d.foreign {
+        if !buf.wrote.is_empty() {
+            pending.push(Pending {
+                key: path.clone(),
+                written: &buf.wrote,
+                src: &buf.attrs,
+                object_path: Some(path),
+                stamp_owner: true,
+            });
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    pending.sort_by(|a, b| a.key.cmp(&b.key));
+    let locks: Vec<_> = pending.iter().map(|p| ctx.lock_for(&p.key)).collect();
+    let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
+    // Phase A — reload + re-validate every key; build the merged candidates.
+    let mut staged: Vec<(BTreeMap<String, String>, bool)> = Vec::with_capacity(pending.len());
+    for p in &pending {
+        let fresh = match ctx.store.get_attrs(&p.key) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
+                    p.key
+                );
+                return;
+            }
+        };
+        let created = fresh.is_empty();
+        let mut merged = fresh;
+        let incoming: BTreeMap<String, String> = p
+            .written
+            .iter()
+            .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
+            .collect();
+        if let Some(op) = p.object_path {
+            if let Err(e) =
+                data::check_object_write(&ctx.registry, op, principal, &merged, &incoming)
+            {
+                eprintln!(
+                    "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+                    p.key
+                );
+                return;
+            }
+            for (n, v) in incoming {
+                merged.insert(n, v);
+            }
+            if p.stamp_owner {
+                merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
+            }
+            if let Err(e) = data::check_object_size(&merged) {
+                eprintln!(
+                    "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
+                    p.key
+                );
+                return;
+            }
+        } else {
+            for (n, v) in incoming {
+                merged.insert(n, v);
+            }
+        }
+        staged.push((merged, created));
+    }
+    // Phase B — apply all per-key writes (each individually atomic on FsStore).
+    for (p, (merged, _)) in pending.iter().zip(&staged) {
+        if let Err(e) = ctx.store.put_attrs(&p.key, merged) {
+            eprintln!("warning: atomic-invocation persist failed for '{}': {e}", p.key);
+        }
+    }
+    drop(guards);
+    // Phase C — lifecycle reactions per changed object, locks released (a hook
+    // may write via `object.set`/`set-at` and re-enter `lock_for`).
+    for (p, (_, created)) in pending.iter().zip(&staged) {
+        if let Some(op) = p.object_path {
+            on_object_write(ctx, op, *created, principal.subject.as_deref());
+        }
     }
 }
 
@@ -582,6 +751,9 @@ impl rest_act::plugin::identity::Host for HostState {
     fn scopes(&mut self) -> Vec<String> {
         self.principal.scopes.clone()
     }
+    fn groups(&mut self) -> Vec<String> {
+        self.principal.groups.clone()
+    }
     fn claim(&mut self, name: String) -> Option<String> {
         self.principal.claims.get(&name).cloned()
     }
@@ -606,8 +778,9 @@ impl HostState {
                 format!("verb '{}' is not granted the compose capability", self.verb),
             ));
         }
-        // Declared call graph (deny-by-default).
-        if !self.allowed_calls.contains(&verb) {
+        // Declared call graph (deny-by-default): an exact route, or a declared
+        // `*:<verbName>` pattern admitting any object path (ADR-0043).
+        if !call_allowed(&self.allowed_calls, &verb) {
             return Err(ie(
                 "not-declared",
                 format!("verb '{}' is not declared to call '{verb}'", self.verb),
@@ -634,6 +807,76 @@ impl HostState {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
+    }
+}
+
+impl HostState {
+    /// Buffer a FOREIGN `set-at` under atomic-invocation (ADR-0046): load the
+    /// target's snapshot on first touch (brief lock, like the bound snapshot),
+    /// run the SAME write-authorization core the synchronous path applies
+    /// (`check_object_write`, against the buffered view so this invocation's own
+    /// prior writes are visible to the decision), enforce the size caps, and
+    /// record the write. Commit-time re-validation under the real locks happens
+    /// in `persist_object_data`.
+    fn buffer_foreign_set(
+        &mut self,
+        path: String,
+        name: String,
+        value: String,
+    ) -> std::result::Result<(), InvocationError> {
+        // The same early gates as `object_set_at`.
+        if !is_addressable_object_path(&path) {
+            return Err(ie(
+                "forbidden",
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        if is_reserved_property(&name) {
+            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        }
+        let ctx = self.ctx.clone();
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if !d.foreign.contains_key(&path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            // Snapshot under a brief lock; a load error fails the write (fail
+            // closed — never start from an empty view that could erase keys).
+            let attrs = {
+                let lock = ctx.lock_for(&path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(&path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                }
+            };
+            d.foreign.insert(path.clone(), ForeignBuf { attrs, wrote: HashSet::new() });
+        }
+        let buf = match d.foreign.get_mut(&path) {
+            Some(b) => b,
+            None => return Err(ie("internal", "foreign write buffer missing".into())),
+        };
+        let mut incoming = BTreeMap::new();
+        incoming.insert(name.clone(), value.clone());
+        if let Err(e) = data::check_object_write(&ctx.registry, &path, &self.principal, &buf.attrs, &incoming)
+        {
+            return Err(invoke_error_to_ie(e));
+        }
+        // Size caps against the candidate post-merge view.
+        let mut candidate = buf.attrs.clone();
+        candidate.insert(name.clone(), value.clone());
+        if let Err(e) = data::check_object_size(&candidate) {
+            return Err(invoke_error_to_ie(e));
+        }
+        buf.attrs.insert(name.clone(), value);
+        buf.wrote.insert(name);
+        Ok(())
     }
 }
 
@@ -723,6 +966,14 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return None;
         }
+        // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
+        // buffered writes to reads through the buffer (read-your-writes), with
+        // the same gates over the buffered view.
+        if self.ctx.atomic_invocation {
+            if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
+                return self.ctx.object_get_at_in(&path, &name, &self.principal, &buf.attrs);
+            }
+        }
         self.ctx.object_get_at(&path, &name, &self.principal)
     }
 
@@ -756,9 +1007,18 @@ impl rest_act::plugin::object::Host for HostState {
         if is_bound {
             return self.set(name, value);
         }
-        // The foreign write runs as the caller and is gated exactly as a data-plane
-        // PUT by that caller (cross-object write-policy intersection; ADR-0033) — a
-        // verb is never a confused deputy.
+        // Atomic-invocation mode (ADR-0046): buffer the foreign write — the whole
+        // write set (bound + foreign) commits together at frame success, and a
+        // trap discards everything. The write-check runs NOW against the buffered
+        // snapshot (same `check_object_write` core as the synchronous path) so a
+        // refusal still surfaces to the guest immediately.
+        if self.ctx.atomic_invocation {
+            return self.buffer_foreign_set(path, name, value);
+        }
+        // Default (`conditional`) level: the foreign write runs as the caller and
+        // commits synchronously, gated exactly as a data-plane PUT by that caller
+        // (cross-object write-policy intersection; ADR-0033) — a verb is never a
+        // confused deputy.
         self.ctx.object_set_at(&path, &name, value, &self.principal).map_err(invoke_error_to_ie)
     }
 
@@ -1056,6 +1316,23 @@ fn invoke_core(
         });
     }
 
+    // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
+    // with its OWNER's authority — setuid-style; the owner opted in at deploy.
+    // The execute check ABOVE ran against the REAL caller (policy still gates
+    // who can trigger it), and billing is untouched (the fuel pool and the
+    // tenant quota stay the real caller's — authority switches, cost does not).
+    // The switched principal threads down the whole subtree (the owner's verb
+    // acts as the owner end-to-end), drives the identity capability, the object
+    // ACLs, and descendants' execute checks. Same conservative synthesis as
+    // lifecycle hooks: subject only, no roles/scopes/groups/claims.
+    let owner_authority;
+    let principal: &Principal = if dv.runs_as_owner {
+        owner_authority = registrant_principal(&dv.policy.owner);
+        &owner_authority
+    } else {
+        principal
+    };
+
     // Script-backed verb (ADR-0024): the executable is the shared interpreter
     // component, so frame its stored source ahead of the request input — the
     // frozen `invoke(payload)` then carries both. Done before the call-stack push
@@ -1167,6 +1444,7 @@ fn invoke_core(
                     shared_attrs,
                     wrote_instance: HashSet::new(),
                     wrote_shared: HashSet::new(),
+                    foreign: BTreeMap::new(),
                 })
             } else {
                 None
@@ -1232,6 +1510,15 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_hooks_enabled(&mut self, enabled: bool) {
         self.ctx.hooks_enabled = enabled;
+    }
+
+    /// Override the consistency level (ADR-0046). Production derives it from
+    /// `RESTACT_CONSISTENCY` in `new()`; this test-only seam flips the commit
+    /// strategy without touching process-global env (which would race parallel
+    /// tests).
+    #[cfg(test)]
+    pub fn set_atomic_invocation(&mut self, on: bool) {
+        self.ctx.atomic_invocation = on;
     }
 }
 

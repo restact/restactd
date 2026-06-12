@@ -62,6 +62,7 @@ impl WasmtimeExecutor {
                 grant_data: dv.granted_data,
                 grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
+                runs_as_owner: dv.runs_as_owner,
             },
         ))
     }
@@ -90,6 +91,7 @@ impl WasmtimeExecutor {
                 grant_data: dv.granted_data,
                 grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
+                runs_as_owner: dv.runs_as_owner,
             },
         ))
     }
@@ -126,6 +128,7 @@ impl WasmtimeExecutor {
                         grant_data: dv.granted_data,
                         grant_event: dv.granted_event,
                         produces: dv.produces.clone(),
+                        runs_as_owner: dv.runs_as_owner,
                     },
                 )
                 .map(|_| ()),
@@ -149,6 +152,7 @@ impl WasmtimeExecutor {
                     grant_data: dv.granted_data,
                     grant_event: dv.granted_event,
                     produces: dv.produces.clone(),
+                    runs_as_owner: dv.runs_as_owner,
                 },
             )
             .map(|_| ()),

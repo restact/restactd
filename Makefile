@@ -149,12 +149,20 @@ accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb
 lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
 	./scripts/lifecycle-test.sh
 
+.PHONY: schedule-test
+schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
+	./scripts/schedule-test.sh
+
+.PHONY: atomic-test
+atomic-test: ## Atomic-invocation consistency (RESTACT_CONSISTENCY): whole-write-set commit/discard, both backends (ADR-0046)
+	./scripts/atomic-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle/persistence/quota/isolation black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle/schedule/atomic/persistence/quota/isolation black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -162,6 +170,8 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
 	./scripts/lifecycle-test.sh
+	./scripts/schedule-test.sh
+	./scripts/atomic-test.sh
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh

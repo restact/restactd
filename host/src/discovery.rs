@@ -45,6 +45,20 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "object-policy-read",
         "property-inheritance",
         "caller-identity",
+        // `identity.groups()` — added to the identity interface post-freeze
+        // (ADR-0027 addendum). A separate token because a component importing
+        // `groups` cannot link on an older host that only has the original five.
+        "caller-groups",
+        // Per-instance `prop:<name>` subject matcher in property ACLs and object
+        // `$policy` (ADR-0042) — admits the subject named by the instance's own
+        // property value (e.g. a letter readable only by its `for` addressee).
+        "prop-matchers",
+        // `*:<verbName>` compose patterns in the declared call graph (ADR-0043):
+        // an action may declare a dynamic edge to any object's verb of that name.
+        "compose-patterns",
+        // `?runs_as=owner` deploy opt-in (ADR-0044): the verb executes with its
+        // owner's authority (execute policy still gates the real caller).
+        "runs-as-owner",
         "query-input",
     ];
     if !langs.is_empty() {
@@ -74,15 +88,29 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
     if !disabled("RESTACT_DISABLE_EVENTS") {
         features.push("event-subscriptions");
+        // Verb subscriptions (ADR-0045): a registered resource binding a topic to
+        // a target action, fired under registrant authority. Distinct from the
+        // SSE `event-subscriptions` token above; killed by the same switch (no
+        // publishes → nothing to deliver).
+        features.push("verb-subscriptions");
+    }
+    // Server schedules (ADR-0045): a registered resource binding an interval to a
+    // target action. Its own kill switch.
+    if state.regs.schedules_enabled {
+        features.push("schedules");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     Json(serde_json::json!({
         "service": {
+            // The advertised consistency level (ADR-0013): `conditional` (single-
+            // resource immediate consistency + ETag/If-Match) by default, or
+            // `atomic-invocation` (ADR-0046: one invocation's whole write set
+            // commits on return / discards on trap) when RESTACT_CONSISTENCY
+            // selects it — the SAME source the engine's commit strategy reads,
+            // so the advert can't drift from the behavior.
             "version": EXT_VERSION,
-            // Single-resource (verb-property) ops are immediately consistent and
-            // support ETag / If-Match optimistic concurrency (Milestone F-1/F-2).
-            "consistency": "conditional",
+            "consistency": crate::wasm_exec::consistency_from_env(),
             // How deploying a verb relates to the object it binds to (ADR-0030):
             // implicit (independent planes), auto-create, or strict.
             "objectBinding": state.object_binding.as_str(),
@@ -207,6 +235,11 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
+    // Runs-as-owner (ADR-0044): advertised so a caller knows the verb acts with
+    // its owner's authority, not theirs. Absent = the runs-as-caller default.
+    if vi.runs_as_owner {
+        desc["runsAs"] = serde_json::Value::String("owner".into());
+    }
     // A verb whose name is a reserved data-method is a representation accessor
     // (ADR-0012/ADR-0031); tag its `role` so the descriptor satisfies the schema's
     // accessor branch (the application branch forbids reserved names). Application

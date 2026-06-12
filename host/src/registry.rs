@@ -55,6 +55,11 @@ pub struct DeployedVerb {
     pub produces: Option<String>,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
     pub data_properties: Vec<PropertyDef>,
+    /// Runs-as-owner (ADR-0044): the verb executes with its OWNER's authority
+    /// (setuid-style; the owner opted in at deploy with `?runs_as=owner`). The
+    /// execute policy is still checked against the real caller, and billing
+    /// stays the caller's. Default false = today's runs-as-caller.
+    pub runs_as_owner: bool,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition
@@ -97,6 +102,8 @@ pub struct VerbInfo {
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
     pub data_properties: Vec<PropertyDef>,
+    /// Runs-as-owner (ADR-0044), surfaced in discovery as `runsAs: "owner"`.
+    pub runs_as_owner: bool,
 }
 
 struct Entry {
@@ -330,6 +337,7 @@ impl Registry {
                     granted_event: e.dv.granted_event,
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
+                    runs_as_owner: e.dv.runs_as_owner,
                 });
             }
         }
@@ -359,6 +367,7 @@ impl Registry {
                     granted_event: e.dv.granted_event,
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
+                    runs_as_owner: e.dv.runs_as_owner,
                 }
             })
             .collect();
@@ -487,6 +496,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             data_properties: vec![],
+            runs_as_owner: false,
         }
     }
 

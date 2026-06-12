@@ -39,6 +39,10 @@ pub(crate) struct UploadParams {
     /// wasm is uploaded either way; this records provenance (e.g.
     /// `text/javascript` for a JS source verb). Default `application/wasm`.
     lang: Option<String>,
+    /// Execution authority (ADR-0044): `caller` (default — runs-as-caller) or
+    /// `owner` (setuid-style: the verb executes with its OWNER's authority; the
+    /// uploader opts their own authority in). Anything else → 400.
+    runs_as: Option<String>,
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -250,6 +254,20 @@ pub(crate) async fn upload_module(
         }
     }
     let source_media_type = p.lang.as_deref().unwrap_or("application/wasm");
+    // Runs-as-owner (ADR-0044): an explicit setuid-style opt-in by the uploader
+    // (who IS the owner at deploy). Only the two canonical tokens are accepted.
+    let runs_as_owner = match p.runs_as.as_deref() {
+        None | Some("caller") => false,
+        Some("owner") => true,
+        Some(other) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("runs_as must be 'caller' or 'owner' (got '{other}')"),
+                &p.verb,
+            )
+        }
+    };
 
     let opts = DeployOptions {
         kind,
@@ -261,6 +279,7 @@ pub(crate) async fn upload_module(
         grant_data,
         grant_event,
         produces: p.produces.clone(),
+        runs_as_owner,
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -789,11 +808,19 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
-            Subject::try_parse(t).ok_or_else(|| {
-                format!(
+            match Subject::try_parse(t) {
+                // A per-instance `prop:` matcher needs a concrete object's
+                // attribute map to resolve; verb policy has none (a verb may be
+                // unbound or pattern-bound), so it is rejected here rather than
+                // stored as an always-deny (ADR-0042).
+                Some(Subject::Prop(_)) => Err(format!(
+                    "'{t}' is not valid for '{key}': prop: matchers apply only to property ACLs and object $policy"
+                )),
+                Some(s) => Ok(s),
+                None => Err(format!(
                     "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v)"
-                )
-            })
+                )),
+            }
         })
         .collect()
 }

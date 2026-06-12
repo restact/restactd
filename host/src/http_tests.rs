@@ -110,6 +110,17 @@ fn mk_state_bound(
         accessor_dispatch: true,
         lifecycle_hooks: true,
         events_enabled: true,
+        // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
+        // registration records; tests drive sweeps/delivery via the test seams
+        // (`fire_due_schedules`/`deliver_event`) — no loops are spawned here.
+        regs: Arc::new(crate::registrations::RegState::new(
+            Arc::new(crate::store::MemStore::new()),
+            true,
+            10,
+            32,
+            32,
+            1000,
+        )),
     })
 }
 
@@ -278,6 +289,14 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         accessor_dispatch: true,
         lifecycle_hooks: false,
         events_enabled: true,
+        regs: Arc::new(crate::registrations::RegState::new(
+            Arc::new(crate::store::MemStore::new()),
+            true,
+            10,
+            32,
+            32,
+            1000,
+        )),
     })
 }
 
@@ -1150,6 +1169,79 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
 }
 
 #[tokio::test]
+async fn prop_matcher_per_instance_acl() {
+    // ADR-0042: `prop:<name>` admits the subject named by THIS instance's value
+    // for `<name>` — the "truly private mail" case: each letter's `body` is
+    // host-hidden from everyone but its own addressee (+ the owner), with one
+    // declaration on the collection.
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // Alice declares on mail/{id}: `for` (public addressee label) and `body`
+    // readable only by [prop:for, owner]. Publicly writable so anyone can send.
+    deploy_demo_as(&st, "verb=mail/{id}:probe&kind=action", &alice, &obj).await;
+    let s = put_json_as(
+        &st,
+        "/v1/mail/{id}:probe/props",
+        &alice,
+        br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // Two letters: mail/1 for bob, mail/2 for carol.
+    assert_eq!(put_json_as(&st, "/v1/mail/1", &alice, br#"{"for":"bob","body":"meet at dawn"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/mail/2", &alice, br#"{"for":"carol","body":"the cake is ready"}"#).await, StatusCode::NO_CONTENT);
+
+    // Each addressee reads exactly their own letter's body; the matcher resolves
+    // PER INSTANCE (the same declaration admits different subjects per object).
+    let (s, b) = get_as(&st, "/v1/mail/1", &bob).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("meet at dawn"), "addressee reads their letter: {b}");
+    let (_, b) = get_as(&st, "/v1/mail/2", &bob).await;
+    assert!(!b.contains("cake"), "bob must not read carol's letter: {b}");
+    let (_, b) = get_as(&st, "/v1/mail/2", &carol).await;
+    assert!(b.contains("the cake is ready"), "carol reads hers: {b}");
+    // The owner matcher still composes (OR-list).
+    let (_, b) = get_as(&st, "/v1/mail/1", &alice).await;
+    assert!(b.contains("meet at dawn"), "owner reads via the owner matcher: {b}");
+    // Anonymous: the `for` label is public, the body is not.
+    let (_, b) = get(&st, "/v1/mail/1").await;
+    assert!(b.contains("bob") && !b.contains("meet at dawn"), "anon sees label only: {b}");
+
+    // The documented LISTING residual closes: a `read_mask` projection can no
+    // longer surface a value the bare GET would withhold (it goes through the
+    // same ACL-filtered read).
+    let (s, lb) = get_as(&st, "/v1?read_mask=body", &carol).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!lb.contains("meet at dawn"), "listing must not leak bob's body to carol: {lb}");
+    assert!(lb.contains("the cake is ready"), "carol's own letter projects: {lb}");
+
+    // `prop:` in a VERB policy is rejected (400): no instance exists to resolve it.
+    let s = put_json_as(&st, "/v1/mail/{id}:probe/policy", &alice, br#"{"execute":["prop:for"]}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "prop: must be invalid in verb policy");
+
+    // `prop:` in object `$policy`: the WHOLE object readable only by addressee/owner.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/mail/3",
+            &alice,
+            br#"{"for":"bob","body":"s","$policy":{"read":["prop:for","owner"]}}"#,
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, _) = get_as(&st, "/v1/mail/3", &bob).await;
+    assert_eq!(s, StatusCode::OK, "addressee passes the $policy.read gate");
+    let (s, _) = get_as(&st, "/v1/mail/3", &carol).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "non-addressee: absent-indistinguishable 404");
+}
+
+#[tokio::test]
 async fn object_policy_read_back_gated_by_manage_authority() {
     // `$policy` is write-only in the representation; the `?meta=policy` channel
     // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
@@ -1609,6 +1701,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_data: false,
         grant_event: false,
         produces: None,
+        runs_as_owner: false,
     };
     let n = 10_000_000u64;
 
@@ -2535,6 +2628,21 @@ fn js_auth_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// Like `js_auth_state`, with the executor in ATOMIC-INVOCATION mode (ADR-0046)
+/// via the test seam — no process-env mutation (which would race parallel tests).
+fn js_atomic_state() -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_atomic_invocation(true);
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
 #[tokio::test]
 async fn js_tier_discovery_and_invocation() {
     let st = match js_state() {
@@ -2885,10 +2993,8 @@ async fn caller_identity_wasm_tier() {
     // scopes / claim from the caller principal — no grant required.
     let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
     let st = auth_state();
-    // A token carrying subject, roles, scopes, and a scalar claim.
-    let alice = mint(
-        r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","dept":"eng"}"#,
-    );
+    // A token carrying subject, roles, scopes, groups, and a scalar claim.
+    let alice = mint(ID_CLAIMS);
 
     // Deploy (default public execute) so both anonymous and alice may invoke.
     let req = Request::builder()
@@ -2911,6 +3017,8 @@ async fn caller_identity_wasm_tier() {
     assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"scopes").await;
     assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/who:me", &alice, b"groups").await;
+    assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim dept").await;
     assert_eq!(b, "eng");
     let (_, b) = post_as(&st, "/v1/who:me", &alice, b"claim absent").await;
@@ -3128,6 +3236,14 @@ fn oidc_state() -> Arc<AppState> {
         accessor_dispatch: true,
         lifecycle_hooks: true,
         events_enabled: true,
+        regs: Arc::new(crate::registrations::RegState::new(
+            Arc::new(crate::store::MemStore::new()),
+            true,
+            10,
+            32,
+            32,
+            1000,
+        )),
     })
 }
 
@@ -3282,8 +3398,7 @@ async fn options_on_verbs_and_unknown() {
 // Caller identity in the scripting tiers (ADR-0027)
 // =========================================================================
 
-const ID_CLAIMS: &str =
-    r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","dept":"eng"}"#;
+const ID_CLAIMS: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write","groups":["builders","mods"],"dept":"eng"}"#;
 
 #[tokio::test]
 async fn js_caller_identity() {
@@ -3299,6 +3414,7 @@ async fn js_caller_identity() {
         if(i=='anon') return String(caller.isAnonymous());\
         if(i=='roles') return caller.roles().join(',');\
         if(i=='scopes') return caller.scopes().join(',');\
+        if(i=='groups') return caller.groups().join(',');\
         if(i=='dept') return caller.claim('dept')||'<none>';\
         return 'x'; }";
     let (s, b) = upload_src_as(
@@ -3320,6 +3436,8 @@ async fn js_caller_identity() {
     assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"scopes").await;
     assert!(b.contains("read") && b.contains("write"), "scopes: {b}");
+    let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"groups").await;
+    assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/jid:who", &alice, b"dept").await;
     assert_eq!(b, "eng");
 
@@ -3338,6 +3456,337 @@ async fn js_caller_identity() {
 }
 
 #[tokio::test]
+async fn wildcard_compose_and_runs_as_owner() {
+    // ADR-0043 + ADR-0044, the MOO demo's `:accept` veto shape end-to-end: a
+    // dispatcher action declares the dynamic edge `*:accept` and composes into a
+    // destination's `:accept`, which is deployed `runs_as=owner` so it can
+    // enforce its veto with the OWNER's authority (write an owner-gated prop)
+    // no matter who invoked the dispatcher.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Alice's box:accept — runs-as-owner: records the candidate in an
+    // owner-writable prop and reports the identity the frame acts as.
+    let accept = r#"function invoke(i){ obj.set("lastAccepted", String(i)); return caller.subject()||"anon"; }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=box:accept&kind=action&runs_as=owner&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        accept,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let s = put_json_as(
+        &st,
+        "/v1/box:accept/props",
+        &alice,
+        br#"[{"name":"lastAccepted","acl":{"read":["public"],"write":["owner"]}}]"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // Seed the object so $owner = alice.
+    assert_eq!(put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await, StatusCode::NO_CONTENT);
+
+    // The descriptor advertises the authority switch.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "box:accept").unwrap();
+    assert_eq!(entry["verb"]["runsAs"], "owner", "descriptor: {entry}");
+
+    // Bob invokes it DIRECTLY: inside, the frame acts as alice — the identity
+    // capability reports the owner and the owner-gated write lands.
+    let (s, b) = post_as(&st, "/v1/box:accept", &bob, b"sword").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, "alice", "the frame runs as the owner, not the invoker");
+    let (_, repr) = get_as(&st, "/v1/box", &bob).await;
+    assert!(repr.contains("sword"), "owner-gated write landed: {repr}");
+    // Bob's own authority still can't write that prop through the data plane.
+    let s = put_json_as(&st, "/v1/box", &bob, br#"{"lastAccepted":"hax"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "the ACL still gates the real caller's writes");
+
+    // Control: the same verb WITHOUT the flag runs as the caller — bob's
+    // authority fails the owner-gated write and the invocation aborts.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=box:acceptAsCaller&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        accept,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/box:acceptAsCaller", &bob, b"axe").await;
+    assert_ne!(s, StatusCode::OK, "runs-as-caller must be refused the owner-gated write: {b}");
+
+    // Wildcard dispatcher (ADR-0043): `go` declares `*:accept` and composes a
+    // CALLER-CHOSEN destination's :accept.
+    let go = r#"function invoke(i){ return compose(String(i)+":accept", "viaGo"); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hall:go&kind=action&calls=*:accept&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        go,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/hall:go", &bob, b"box").await;
+    assert_eq!(s, StatusCode::OK, "dynamic dispatch through the pattern: {b}");
+    assert_eq!(b, "alice", "the composed runs-as-owner callee acts as its owner");
+
+    // Deny-by-default holds: an edge OUTSIDE the pattern is refused.
+    let other = r#"function invoke(i){ return compose("box:acceptAsCaller", "x"); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hall:goOther&kind=action&calls=*:accept&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        other,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/hall:goOther", &bob, b"x").await;
+    assert_ne!(s, StatusCode::OK, "an undeclared edge stays refused: {b}");
+    assert!(b.contains("not-declared"), "deny-by-default: {b}");
+
+    // C2: a FUNCTION may not declare a dynamic edge (statically uncheckable).
+    let f = r#"function invoke(i){ return "f"; }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=fx:probe&kind=function&calls=*:accept&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        f,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "function + wildcard must be rejected: {b}");
+    // Malformed pattern → 400 too.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=fx:probe2&kind=action&calls=rooms/*:accept&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        f,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "partial-path glob must be rejected: {b}");
+    // An invalid runs_as token → 400.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=fx:probe3&kind=action&runs_as=root&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        f,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "runs_as=root must be rejected: {b}");
+}
+
+#[tokio::test]
+async fn schedules_and_subscriptions_register_and_fire() {
+    // ADR-0045 (the ADR-0014 remainder): schedules + topic subscriptions as
+    // owner-scoped registered resources, fired through the Executor seam under
+    // REGISTRANT authority. The loops are thin wrappers over
+    // `fire_due_schedules`/`deliver_event`, driven here deterministically.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // The target action: counts its firings in its bound object's data.
+    let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=npc:tick&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        tick,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // An owner-only target someone ELSE tries to register against (403), and a
+    // function target (400).
+    let f = r#"function invoke(i){ return "f"; }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=npc:ownerOnly&kind=action&exec=owner&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        f,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=npc:peek&kind=function&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        f,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // Validation: anonymous (auth configured) -> 401; unresolvable / function /
+    // below-floor -> 400; a target the registrant's subject-only authority can't
+    // execute -> 403 (fail fast -- it would never fire).
+    let (s, _) = post(&st, "/v1/schedules", br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous registration under auth");
+    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"no:such","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:peek","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a function target is refused");
+    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":1}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "below the interval floor");
+    let (s, b) =
+        post_as(&st, "/v1/schedules", &bob, br#"{"target":"npc:ownerOnly","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob can't register alice's owner-only verb: {b}");
+
+    // Register a valid schedule as alice.
+    let (s, b) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let rec: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let sched_id = rec["id"].as_str().unwrap().to_string();
+    assert_eq!(rec["owner"], "alice");
+    assert_eq!(rec["intervalSeconds"], 10);
+
+    // Owner-scoping: alice lists/reads it; bob sees nothing (404, no oracle).
+    let (s, lb) = get_as(&st, "/v1/schedules", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(lb.contains(&sched_id), "{lb}");
+    let (_, lb) = get_as(&st, "/v1/schedules", &bob).await;
+    assert!(!lb.contains(&sched_id), "bob must not see alice's schedule: {lb}");
+    let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &alice).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Firing: not due yet at +5s; due at +10s; the same instant doesn't
+    // double-fire; due again at +20s.
+    let t0 = crate::store::now_unix();
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 5).await, 0);
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 0, "no double-fire");
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 20).await, 1);
+    // The target ran under ALICE's (registrant) authority and wrote its object.
+    let (s, repr) = get_as(&st, "/v1/npc", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{repr}");
+    assert!(repr.contains(r#""count":"2""#), "two firings landed: {repr}");
+
+    // Subscriptions: topic-bound, optional event filter, min-gap rate limit.
+    let (s, b) = post_as(
+        &st,
+        "/v1/subscriptions",
+        &alice,
+        br#"{"topic":"rooms/bar","target":"npc:tick","event":"say"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let ev_say = crate::events::Event {
+        seq: 1,
+        topic: "rooms/bar".into(),
+        name: "say".into(),
+        data: "hi".into(),
+    };
+    let ev_enter = crate::events::Event { name: "enter".into(), seq: 2, ..ev_say.clone() };
+    let ev_other_topic = crate::events::Event { topic: "rooms/cafe".into(), seq: 3, ..ev_say.clone() };
+    // The event filter and the topic must both match.
+    assert_eq!(crate::registrations::deliver_event(&st, &ev_enter).await, 0, "filtered by event name");
+    assert_eq!(crate::registrations::deliver_event(&st, &ev_other_topic).await, 0, "different topic");
+    assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 1, "matching event fires");
+    // The min-gap rate limit drops an immediate re-fire (the loop bound).
+    assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 0, "inside the min gap");
+    let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
+    assert!(repr.contains(r#""count":"3""#), "the subscription firing landed: {repr}");
+
+    // DELETE is owner-scoped; a deleted schedule stops firing.
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/schedules/{sched_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "bob can't delete alice's schedule");
+    let (s, _, _) = send(
+        &st,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/schedules/{sched_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 100).await, 0, "deleted -> inert");
+}
+
+#[tokio::test]
+async fn atomic_invocation_commits_all_or_nothing() {
+    // ADR-0046 (`RESTACT_CONSISTENCY=atomic-invocation`): ALL the data a single
+    // invocation mutates — the bound object's buffered writes AND foreign
+    // `set-at` targets (buffered in this mode) — commits on normal return and is
+    // DISCARDED in full on a trap. Foreign reads see this invocation's own
+    // writes pre-commit (read-your-writes).
+    let st = match js_atomic_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // A two-party "trade": a bound write + a foreign write, atomically.
+    let src = r#"function invoke(i){
+        obj.set("gold", "10");
+        obj.setAt("vault/1", "holder", "alice");
+        if (String(i) === "boom") throw new Error("abort the trade");
+        return obj.getAt("vault/1", "holder") || "none";
+    }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=bank:trade&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // Trap: NOTHING lands — neither the bound write nor the foreign one. Both
+    // objects were never created (404), not half-written.
+    let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"boom").await;
+    assert_ne!(s, StatusCode::OK, "the trap must surface: {b}");
+    let (s, _) = get_as(&st, "/v1/bank", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "bound write discarded with the trap");
+    let (s, _) = get_as(&st, "/v1/vault/1", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "foreign set-at discarded with the trap");
+
+    // Success: the whole set lands, and the in-flight read already saw the
+    // buffered foreign write (read-your-writes).
+    let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"ok").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, "alice", "get-at reads this invocation's own buffered foreign write");
+    let (s, repr) = get_as(&st, "/v1/bank", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(repr.contains(r#""gold":"10""#), "bound write committed: {repr}");
+    let (s, repr) = get_as(&st, "/v1/vault/1", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(repr.contains(r#""holder":"alice""#), "foreign write committed: {repr}");
+    // The foreign commit kept the data-plane PUT semantics: first-writer-owns.
+    let (_, repr) = get_as(&st, "/v1/vault/1?meta=policy", &alice).await;
+    assert!(repr.contains(r#""owner":"alice""#), "foreign commit stamped $owner: {repr}");
+}
+
+#[tokio::test]
 async fn py_caller_identity() {
     // The Python tier exposes the same caller identity via the `caller` host
     // dataclass: caller.subject() / .is_anonymous() / .roles() / .claim(name).
@@ -3350,6 +3799,7 @@ async fn py_caller_identity() {
         \x20   if i == 'who': return caller.subject() or 'anon'\n\
         \x20   if i == 'anon': return str(caller.is_anonymous())\n\
         \x20   if i == 'roles': return caller.roles()\n\
+        \x20   if i == 'groups': return caller.groups()\n\
         \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
         \x20   return 'x'\n";
     let (s, b) =
@@ -3364,6 +3814,8 @@ async fn py_caller_identity() {
     assert_eq!(b, "False"); // Python str(False)
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"roles").await;
     assert!(b.contains("editor") && b.contains("admin"), "roles: {b}");
+    let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"groups").await;
+    assert!(b.contains("builders") && b.contains("mods"), "groups: {b}");
     let (_, b) = post_as(&st, "/v1/pid:who", &alice, b"dept").await;
     assert_eq!(b, "eng");
 

@@ -31,6 +31,7 @@ mod oidc;
 mod policy;
 mod process_exec;
 mod quota;
+mod registrations;
 mod registry;
 mod site;
 mod store;
@@ -137,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(MemStore::new())
         }
     };
-    let wexec = WasmtimeExecutor::new(store)?;
+    let wexec = WasmtimeExecutor::new(store.clone())?;
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
@@ -268,6 +269,10 @@ async fn main() -> anyhow::Result<()> {
         accessor_dispatch,
         lifecycle_hooks,
         events_enabled: events_enabled(),
+        // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
+        // store the executor persists to (`registrations.json` beside
+        // `deployments.json`), bounds from env.
+        regs: Arc::new(registrations::RegState::from_env(store.clone())),
     });
 
     // Bootstrap: deploy the demo component under two routes so composition has
@@ -307,6 +312,21 @@ async fn main() -> anyhow::Result<()> {
         "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm".to_string()
     });
     bootstrap_docs(&state, &docs_dir, &render_wasm, &pdf_wasm);
+
+    // Schedules + subscriptions firing loops (ADR-0045). The schedule timer
+    // sweeps ~1s for due schedules (RESTACT_DISABLE_SCHEDULES kills it +
+    // registration); subscription delivery tails the event bus's global tap
+    // (killed with everything else by RESTACT_DISABLE_EVENTS). Each firing runs
+    // through the Executor seam under the registrant's attenuated authority.
+    if state.regs.schedules_enabled {
+        println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)");
+        registrations::spawn_schedule_loop(state.clone());
+    } else {
+        println!("schedules: off (RESTACT_DISABLE_SCHEDULES)");
+    }
+    if state.events_enabled {
+        registrations::spawn_subscription_loop(state.clone());
+    }
 
     let app = build_router(state);
 
@@ -433,6 +453,26 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
+        // Schedules + topic subscriptions as registered resources (ADR-0045):
+        // owner-scoped collections, like the operations above. Static routes, so
+        // they shadow objects literally named `schedules`/`subscriptions` (the
+        // `modules` precedent).
+        .route(
+            "/v1/schedules",
+            post(registrations::create_schedule).get(registrations::list_schedules),
+        )
+        .route(
+            "/v1/schedules/{id}",
+            get(registrations::schedule_item).delete(registrations::schedule_item),
+        )
+        .route(
+            "/v1/subscriptions",
+            post(registrations::create_subscription).get(registrations::list_subscriptions),
+        )
+        .route(
+            "/v1/subscriptions/{id}",
+            get(registrations::subscription_item).delete(registrations::subscription_item),
+        )
         // Curated read-only access to in-repo docs (the rendered Internet-Draft,
         // the OpenAPI extension, ADRs, examples, conformance) so the static
         // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.

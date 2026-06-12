@@ -11,7 +11,7 @@ use super::*;
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
 /// impossible) failure the bytes stay zero, but the monotonic counter prefix still
 /// guarantees uniqueness, so id generation never panics.
-fn random_op_suffix() -> String {
+pub(crate) fn random_op_suffix() -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     let mut b = [0u8; 16];

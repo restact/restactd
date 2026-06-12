@@ -13,7 +13,8 @@ extended by ADR-0033 with `set-at`/`shape`/`shape-at`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
 scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
-`roles`/`scopes`/`claim` — ungated, like `log`, since it grants no authority). Every verb is a wasip2
+`roles`/`scopes`/`groups`/`claim` — ungated, like `log`, since it grants no authority; `groups` is
+the ADR-0027-addendum addition, feature `caller-groups`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
 no per-upload compilation). The threat model is **untrusted, possibly malicious uploads** from day
@@ -45,9 +46,9 @@ one.
   a stub). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
   415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
   (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
-  `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`claim()`) are host dataclasses whose
+  `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
-  global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`claim()`.)
+  global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
 - **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (a Ruby gem) and `xml2rfc` in a
   venv built from Homebrew python (the pyenv python here lacks `blake2`). The rendered
   `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
@@ -73,6 +74,8 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
+./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/v1/schedules, /v1/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
+./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -144,10 +147,22 @@ invocation can't bypass the deadline by spoofing the header, M2),
 wasm actually finishes — independent of the HTTP request, so a burst of slow invocations can't pin the
 blocking pool even if their HTTP futures time out; default 256, 0 → unbounded),
 `RESTACT_DISABLE_EVENTS` (set `1`/`true` to turn eventing OFF — the COMPLETE kill-switch (M5): the
-discovery `event-subscriptions` token is omitted, host auto-publish + the guest `event.publish`
-capability go inert, and the SSE endpoint falls through to the data-plane representation),
+discovery `event-subscriptions` + `verb-subscriptions` tokens are omitted, host auto-publish + the
+guest `event.publish` capability + the subscription-delivery loop go inert (subscription
+registration → 501), and the SSE endpoint falls through to the data-plane representation),
 `RESTACT_DURABLE_EVENTS` (set `1`/`true` to persist the bounded global event log to `RESTACT_DATA_DIR`
 so the SSE replay ring survives a restart; absent → in-memory only, ADR-0039),
+`RESTACT_DISABLE_SCHEDULES` (ADR-0045: kill the schedule timer — registration → 501, the `schedules`
+token omitted; absent → on) / `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` (registration floor for
+`intervalSeconds`, default 10) / `RESTACT_MAX_SCHEDULES` + `RESTACT_MAX_SUBSCRIPTIONS` (per-tenant
+caps on live registrations, default 32 each) / `RESTACT_SUB_MIN_GAP_MS` (min gap between two firings
+of ONE subscription — the publish→fire→publish loop bound, default 1000),
+`RESTACT_CONSISTENCY` (ADR-0013/ADR-0046: the advertised + enforced consistency level — unset/other →
+`conditional` (today's per-key last-writer-wins); `atomic-invocation` → a verb invocation's WHOLE
+write set (bound instance + bound shared + foreign `set-at` targets, which are then buffered instead
+of committing mid-invocation) commits together under sorted per-key locks at frame success and is
+discarded in full on a trap or any commit-time refusal; reaches the isolation worker via env, so both
+backends commit identically; crash atomicity (an FsStore journal) is deferred),
 `RESTACT_MAX_SSE_STREAMS` (M5: cap on concurrent SSE subscriptions, default 256; 0 → unbounded) /
 `RESTACT_SSE_MAX_SECS` (M5: max lifetime of one SSE stream before it ends and the client reconnects
 with `Last-Event-ID`, default 3600),
@@ -200,7 +215,12 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   authority, ADR-0035 + ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
-  `object-listing`, ADR-0028).
+  `object-listing`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
+  as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
+  persistence + env bounds), the `/v1/schedules` + `/v1/subscriptions` handlers, and the firing
+  loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop
+  (`deliver_event`), each firing through `Executor::invoke` under the registrant's
+  `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
@@ -212,7 +232,11 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
-  and the capability). **The capability never exceeds caller authority (C1):** the bound `get`/`set`
+  and the capability; the write-authorization core is the factored `check_object_write`/
+  `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
+  checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
+  `RESTACT_CONSISTENCY=atomic-invocation`, foreign `set-at` writes buffer into `ObjData.foreign`
+  and the whole write set commits together under sorted per-key locks — all-or-nothing). **The capability never exceeds caller authority (C1):** the bound `get`/`set`
   resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
   `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
   `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
@@ -223,9 +247,16 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
   `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
-  so a function's advertised call graph stays function-only. Then the ambient `identity` capability
-  (ADR-0027: `subject`/`is-anonymous`/`roles`/`scopes`/`claim` — a trivial `identity::Host` reading
-  `HostState.principal`, ungated like `host.log`), and data-property enforcement
+  so a function's advertised call graph stays function-only. The declared call list may include
+  **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
+  verb of that name; actions only — a function with a wildcard is a deploy `400`; `call_allowed` in
+  `types.rs`). A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
+  `runsAs`) executes with its OWNER's subject-only authority (setuid-style; the switch is in
+  `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
+  the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the
+  ambient `identity` capability
+  (ADR-0027: `subject`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` — a trivial `identity::Host`
+  reading `HostState.principal`, ungated like `host.log`), and data-property enforcement
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
@@ -247,10 +278,13 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
-  (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032): each verb-policy
-  action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows` grants if any match),
-  with `public`/`owner` the defaults; the stored record accepts a single string or an array
-  (backward-compatible). `auth.rs` = the identity
+  (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
+  per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
+  valid only in property ACLs + object `$policy` (where instance attrs exist, threaded via the
+  `matches_ctx`/`allows_*_ctx` variants), rejected `400` in verb policy; feature `prop-matchers`):
+  each verb-policy action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows`
+  grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
+  string or an array (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
   RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 10 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
@@ -275,7 +309,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0041); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0046); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

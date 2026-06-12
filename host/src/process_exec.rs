@@ -447,6 +447,7 @@ mod tests {
             grant_data: true,
             grant_event: true,
             produces: Some("text/plain".to_string()),
+            runs_as_owner: false,
         }
     }
 

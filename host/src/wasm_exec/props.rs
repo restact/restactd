@@ -54,7 +54,10 @@ pub(crate) fn prop_read(
     }
     match props.get(name) {
         Some(p) => {
-            if !p.acl.allows_read(principal, owner) {
+            // A `prop:` matcher in the ACL resolves against the concrete
+            // object's INSTANCE attrs — even for a shared-scoped property,
+            // whose value lives elsewhere (ADR-0042).
+            if !p.acl.allows_read_ctx(principal, owner, Some(instance)) {
                 return None;
             }
             let map = if p.scope == PropScope::Shared { shared } else { instance };
@@ -81,7 +84,7 @@ pub(crate) fn prop_write_check(
     }
     match props.get(name) {
         Some(p) => {
-            if !p.acl.allows_write(principal, owner) {
+            if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
                 return Err(Deny::Forbidden(format!(
                     "'{}' may not write property '{name}'",
                     principal.label()

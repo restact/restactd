@@ -165,6 +165,10 @@ pub(crate) struct AppState {
     /// complete kill-switch gates the SSE endpoint, host auto-publish, the guest
     /// `event.publish`, and the discovery token on the same flag (M5).
     pub(crate) events_enabled: bool,
+    /// Registered schedules + topic subscriptions (ADR-0045): the live registry
+    /// the firing loops consult, persistence (`registrations.json`), and the
+    /// env-configured bounds.
+    pub(crate) regs: std::sync::Arc<crate::registrations::RegState>,
 }
 
 impl AppState {

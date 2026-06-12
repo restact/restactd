@@ -775,6 +775,52 @@ fn checks(r: &mut Runner, disc: &Resp) {
             other => Err(format!("invalid consistency level '{other}'")),
         }
     });
+    // Atomic-invocation observable contract (ADR-0013 / draft §Consistency):
+    // when a server ADVERTISES `atomic-invocation` (or stronger), a trapping
+    // invocation's multi-key write set must be discarded in full — no torn
+    // partial commit. Keyed on the advertised LEVEL (a service property, not a
+    // feature token); skipped on a `conditional`/`eventual` server. Needs a JS
+    // tier to author the probe inline.
+    {
+        let level = serde_json::from_str::<serde_json::Value>(&disc.body)
+            .ok()
+            .and_then(|v| {
+                v.get("service")
+                    .and_then(|s| s.get("consistency"))
+                    .and_then(|c| c.as_str())
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        let atomic = matches!(level.as_str(), "atomic-invocation" | "transactional");
+        let has_js_atomic = r.features.contains("source-languages");
+        if atomic && has_js_atomic {
+            r.run("CONS/ATOMIC-DISCARD", "§Consistency", Must, |c| {
+                let js = br#"function invoke(i){ obj.set("a","1"); obj.setAt("constore/2","b","2"); if(String(i)==="boom") throw new Error("x"); return "ok"; }"#;
+                let h = [("content-type", "text/javascript")];
+                status(
+                    &c.send("POST", "/v1/modules?verb=constore:tx&kind=action&lang=text/javascript", &h, Some(js))?,
+                    201,
+                )?;
+                // A trap discards BOTH writes: neither object may exist after.
+                let r1 = c.send("POST", "/v1/constore:tx", &[], Some(b"boom"))?;
+                if r1.status == 200 {
+                    return Err("a trapping invocation must not return 200".into());
+                }
+                status(&c.send("GET", "/v1/constore", &[], None)?, 404)?;
+                status(&c.send("GET", "/v1/constore/2", &[], None)?, 404)?;
+                // Success commits both.
+                status(&c.send("POST", "/v1/constore:tx", &[], Some(b"go"))?, 200)?;
+                let g1 = c.send("GET", "/v1/constore", &[], None)?;
+                status(&g1, 200).and_then(|_| contains(&g1.body, "\"a\":\"1\""))?;
+                let g2 = c.send("GET", "/v1/constore/2", &[], None)?;
+                status(&g2, 200).and_then(|_| contains(&g2.body, "\"b\":\"2\""))
+            });
+        } else if atomic {
+            r.skip("CONS/ATOMIC-DISCARD", "§Consistency", "needs a JS source tier to author the probe");
+        } else {
+            r.skip("CONS/ATOMIC-DISCARD", "§Consistency", "server advertises a weaker level");
+        }
+    }
     // Object-binding mode advert. Draft §Object binding (ADR-0030). A server that
     // advertises the `object-binding` feature MUST carry a valid `service.objectBinding`.
     r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), |_c| {
@@ -910,6 +956,81 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+
+    // Schedules + verb subscriptions as registered resources (ADR-0045). The
+    // registration CRUD + validation surface is asserted here; live timer firing
+    // is interval-floor-bound (too slow for conformance) and covered by the
+    // host's own schedule-test.sh — but a SUBSCRIPTION firing has no floor, so
+    // it is observed end-to-end via a data-plane auto-published event.
+    let has_js_for_regs = r.features.contains("source-languages");
+    r.run("REG/SCHEDULE-CRUD", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
+        if !has_js_for_regs {
+            // Authoring a target action inline needs a source tier.
+            return Err("needs a JS source tier to author the target".to_string());
+        }
+        let js = br#"function invoke(i){ return "tick"; }"#;
+        let h = [("content-type", "text/javascript")];
+        status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript", &h, Some(js))?, 201)?;
+        let f = br#"function invoke(i){ return "f"; }"#;
+        status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript", &h, Some(f))?, 201)?;
+        let hj = [("content-type", "application/json")];
+        // Validation: unresolvable + function targets are refused.
+        status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?, 400)?;
+        status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?, 400)?;
+        // Register / read / list / delete.
+        let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
+        status(&reg, 201)?;
+        let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+        let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+        let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
+        status(&item, 200).and_then(|_| contains(&item.body, "conftick:run"))?;
+        let list = c.send("GET", "/v1/schedules", &[], None)?;
+        status(&list, 200).and_then(|_| contains(&list.body, &id))?;
+        status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
+        status(&c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?, 404)
+    });
+    r.run(
+        "REG/SUBSCRIPTION-FIRES",
+        "§Server-initiated invocation",
+        Level::Optional("verb-subscriptions"),
+        |c| {
+            if !has_js_for_regs {
+                return Err("needs a JS source tier to author the target".to_string());
+            }
+            // Target: records the firing observably in its bound object's data.
+            let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(
+                &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript", &h, Some(js))?,
+                201,
+            )?;
+            let hj = [("content-type", "application/json")];
+            let reg = c.send(
+                "POST",
+                "/v1/subscriptions",
+                &hj,
+                Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#),
+            )?;
+            status(&reg, 201)?;
+            // A data-plane write auto-publishes onCreate on its topic → the
+            // subscription fires → the target's write becomes visible. Delivery
+            // is asynchronous; poll briefly.
+            status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
+            let mut fired = false;
+            for _ in 0..50 {
+                let g = c.send("GET", "/v1/confsub", &[], None)?;
+                if g.body.contains("\"fired\":\"yes\"") {
+                    fired = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !fired {
+                return Err("the subscription did not fire within 5s of the published event".into());
+            }
+            Ok(())
+        },
+    );
 
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
@@ -1070,6 +1191,154 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     } else {
         r.skip("AUTHZ/PY-OTHER-403", "§Execution identity", "text/x-python not advertised");
         r.skip("AUTHZ/PY-COMPOSE-CALLER", "§Execution identity", "text/x-python not advertised");
+    }
+
+    // Per-instance `prop:` matcher (ADR-0042, feature `prop-matchers`): a property
+    // declared `read:[prop:for]` is readable only by the subject the INSTANCE's
+    // `for` value names; and `prop:` is rejected (400) in verb policy, where no
+    // instance exists to resolve it.
+    r.run("ACL/PROP-MATCHER", "§Property ACLs", Level::Optional("prop-matchers"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=confmail/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(
+            &c.send(
+                "PUT",
+                "/v1/confmail/%7Bid%7D:op/props",
+                &h_json,
+                Some(br#"[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]"#),
+            )?,
+            204,
+        )?;
+        // A letter addressed to bob: bob reads the body; alice (writer, not the
+        // addressee) does not — the matcher resolves against the instance.
+        status(&c.send("PUT", "/v1/confmail/1", &h_json, Some(br#"{"for":"bob","body":"private note"}"#))?, 204)?;
+        let rb = c.send("GET", "/v1/confmail/1", &[("authorization", bh.as_str())], None)?;
+        status(&rb, 200).and_then(|_| contains(&rb.body, "private note"))?;
+        let ra = c.send("GET", "/v1/confmail/1", &[("authorization", ah.as_str())], None)?;
+        status(&ra, 200)?;
+        if ra.body.contains("private note") {
+            return Err("a non-addressee must not read a prop:for-gated property".to_string());
+        }
+        // Verb policy must reject the per-instance matcher.
+        status(
+            &c.send("PUT", "/v1/confmail/%7Bid%7D:op/policy", &h_json, Some(br#"{"execute":["prop:for"]}"#))?,
+            400,
+        )
+    });
+
+    let has_js = r.features.contains("source-languages");
+
+    // Wildcard compose targets (ADR-0043, feature `compose-patterns`) + runs-as-
+    // owner (ADR-0044, feature `runs-as-owner`): the demo's `:accept` veto shape.
+    // A dispatcher action declares `*:accept` and composes a caller-chosen
+    // destination's `:accept`, deployed runs_as=owner — inside, the frame acts as
+    // the verb's OWNER (alice), not the invoker (bob). Authored inline as JS.
+    if has_js {
+        r.run("COMPOSE/PATTERN-RAO", "§Composition", Level::Optional("compose-patterns"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            // alice's runs-as-owner accept probe: reports the acting identity.
+            let accept = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=dest:accept&kind=action&runs_as=owner&lang=text/javascript",
+                    &ha,
+                    Some(accept),
+                )?,
+                201,
+            )?;
+            // alice's dispatcher with the dynamic edge.
+            let go = br#"function invoke(i){ return compose(String(i)+":accept", "via"); }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=hall:go&kind=action&calls=*:accept&lang=text/javascript",
+                    &ha,
+                    Some(go),
+                )?,
+                201,
+            )?;
+            // bob drives the dispatcher; the composed frame acts as alice.
+            let resp = c.send("POST", "/v1/hall:go", &[("authorization", bh.as_str())], Some(b"dest"))?;
+            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            // A function may not declare a dynamic edge (C2) → 400.
+            let f = br#"function invoke(i){ return "f"; }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=hall:peek&kind=function&calls=*:accept&lang=text/javascript",
+                    &ha,
+                    Some(f),
+                )?,
+                400,
+            )
+        });
+        r.run("AUTHZ/RUNS-AS-OWNER", "§Execution identity", Level::Optional("runs-as-owner"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=rao:who&kind=action&runs_as=owner&lang=text/javascript",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            // Direct invocation by bob: the frame acts as the OWNER (alice).
+            let resp = c.send("POST", "/v1/rao:who", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp, 200).and_then(|_| contains(&resp.body, "alice"))?;
+            // The descriptor advertises the switch.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            status(&d, 200)?;
+            let v: serde_json::Value =
+                serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"] == "rao:who"))
+                .ok_or("rao:who missing from discovery")?;
+            if entry["verb"]["runsAs"] != "owner" {
+                return Err(format!("descriptor must advertise runsAs=owner: {entry}"));
+            }
+            Ok(())
+        });
+    } else {
+        r.skip("COMPOSE/PATTERN-RAO", "§Composition", "needs a JS source tier");
+        r.skip("AUTHZ/RUNS-AS-OWNER", "§Execution identity", "needs a JS source tier");
+    }
+
+    // identity.groups() (ADR-0027 addendum): the ambient identity capability also
+    // exposes the caller's group memberships, advertised as `caller-groups`. The
+    // probe is authored inline as a JS source verb, so it additionally needs a JS
+    // tier and a token carrying a `groups` claim; skips cleanly otherwise.
+    let groups_tok = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty());
+    match groups_tok {
+        Some(g) if has_js => {
+            let gh = format!("Bearer {g}");
+            r.run("IDENT/GROUPS", "§Caller identity", Level::Optional("caller-groups"), |c| {
+                let js: &[u8] = br#"function invoke(i){ return caller.groups().join(","); }"#;
+                let h = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+                status(
+                    &c.send(
+                        "POST",
+                        "/v1/modules?verb=gid:groups&kind=action&lang=text/javascript",
+                        &h,
+                        Some(js),
+                    )?,
+                    201,
+                )?;
+                let resp =
+                    c.send("POST", "/v1/gid:groups", &[("authorization", gh.as_str())], Some(b"x"))?;
+                status(&resp, 200).and_then(|_| contains(&resp.body, "builders"))
+            });
+        }
+        _ => r.skip(
+            "IDENT/GROUPS",
+            "§Caller identity",
+            "needs a JS source tier + RESTACT_TOKEN_GROUPS",
+        ),
     }
 }
 

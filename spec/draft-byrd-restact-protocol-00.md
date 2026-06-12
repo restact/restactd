@@ -702,7 +702,14 @@ server that permits composition MUST enforce all of the following:
 
 1. **Declared call graph.** A verb MUST declare the set of verbs it may call; an attempt to call an
    undeclared verb MUST be refused before execution. The declared graph MUST be inspectable
-   statically (via verb metadata).
+   statically (via verb metadata). A server MAY additionally support the OPTIONAL pattern form
+   `*:<verbName>` in the declared set (advertised as the `compose-patterns` feature): a dynamic
+   edge admitting a call to ANY object's verb of exactly that name — the verb name is fixed, only
+   the object path is dynamic, and deny-by-default is preserved (the pattern is itself an explicit
+   declaration). Because a dynamic edge cannot be statically checked against rule 5's
+   function-purity constraint, a server supporting patterns MUST reject (`400
+   invalid-call-graph`) a *function* that declares one; the runtime function→action refusal
+   remains the backstop.
 2. **Attenuation.** A called verb MUST execute with authority no greater than the caller's
    (consistent with {{exec-identity}}); composition MUST NOT escalate authority.
 3. **Shared budget.** All invocations in a single request tree MUST draw from one shared resource
@@ -857,10 +864,19 @@ Subject matchers bind directly to the authenticated token:
 | `group:<g>` | a group claim | a member of the `groups` claim (a JSON array of strings) |
 | `scope:<s>` | a token bearing OAuth scope `<s>` | a member of the space-delimited `scope` claim ({{RFC6749}}) |
 | `claim:<k>=<v>` | a token whose claim `<k>` equals `<v>` | the scalar claim named `<k>` |
+| `prop:<name>` | the subject named by THIS object instance's `<name>` property value (OPTIONAL, feature `prop-matchers`) | the principal's `sub` equals the concrete object's stored value for `<name>` |
 
 The bound claim names are fixed so two implementations evaluate a policy identically; a server MAY
 map a differently-named identity-provider claim onto these at the authentication boundary, but the
 matcher vocabulary above is normative.
+
+**Per-instance matchers.** `prop:<name>` is OPTIONAL (advertised as the `prop-matchers` feature)
+and resolves against the concrete object the access targets, so one declaration on a collection
+gates each instance by that instance's own value (e.g. a letter's `body` readable only by the
+subject its `for` property names). It is meaningful only where an instance exists: a server
+supporting it MUST evaluate it in per-property ACLs and object-level policy, MUST treat a missing
+property, an anonymous principal, or an absent instance context as a non-match (fail closed), and
+MUST reject it in verb policy with `400`. The comparison is an exact, single-value subject match.
 
 **The anonymous principal.** A request without an authenticated identity carries the **anonymous**
 principal, which has no `sub` and is a single shared identity — every unauthenticated caller is the
@@ -921,9 +937,19 @@ registered by the owner, so it runs with the *owner's* attenuated authority (nev
 observes only what the policy exposes about the visitor through the event payload, and is charged to
 the owner.
 
-Running a client-initiated invocation with a *different* principal's authority ("set-uid") is out
-of scope for this version owing to its confused-deputy hazards; a future version MAY define it as an
-explicitly gated mechanism.
+**Runs-as-owner (OPTIONAL, feature `runs-as-owner`).** A server MAY support a deploy-time,
+callee-side opt-in (`runs_as=owner`) under which a verb executes with its **owner's** attenuated
+authority instead of the caller's — the explicitly gated "set-uid" mechanism. Constraints: the
+opt-in MUST be made by the owner at deploy (it is the owner's authority being lent to the code);
+the verb's execute policy MUST still be evaluated against the **real caller** (the flag never
+widens who may trigger the verb); the synthesized owner principal MUST be attenuated exactly as a
+server-initiated registrant's (the owning subject only — no roles, groups, scopes, or claims);
+compute cost MUST remain attributed to the real caller (attributing it to the owner would let any
+caller drain the owner's quota); and the descriptor MUST advertise the switch (`runsAs: "owner"`)
+so callers know the verb does not act as them. The confused-deputy burden falls on the opted-in
+verb: its input is caller-controlled and MUST be treated as untrusted, and a server MUST NOT
+surface the real caller's identity to the verb through a forgeable channel (such as the input
+payload).
 
 # Consistency {#consistency-txn}
 

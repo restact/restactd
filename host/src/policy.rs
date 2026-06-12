@@ -130,14 +130,21 @@ pub enum Subject {
     Scope(String),
     /// An arbitrary token claim equals a value (`claim:<k>=<v>`).
     Claim(String, String),
+    /// The subject named by THIS instance's property value (`prop:<name>`,
+    /// ADR-0042): admits a principal whose subject equals the concrete object's
+    /// stored value for `<name>`. Per-instance, so it is meaningful only where
+    /// an instance attribute map exists (per-property ACLs and object `$policy`)
+    /// — without one it admits no one (fail closed), and the verb-policy
+    /// management path rejects it outright.
+    Prop(String),
     /// A malformed/unknown matcher — admits no one (fail closed).
     Never,
 }
 
 impl Subject {
     /// Parse one matcher token: `public | owner | sub:<id> | role:<r> |
-    /// group:<g> | scope:<s> | claim:<k>=<v>`. Anything else fails closed
-    /// (`Never`).
+    /// group:<g> | scope:<s> | claim:<k>=<v> | prop:<name>`. Anything else
+    /// fails closed (`Never`).
     pub fn parse(s: &str) -> Subject {
         let s = s.trim();
         match s {
@@ -156,6 +163,14 @@ impl Subject {
                     match v.split_once('=') {
                         Some((k, val)) => Subject::Claim(k.to_string(), val.to_string()),
                         None => Subject::Never,
+                    }
+                } else if let Some(v) = s.strip_prefix("prop:") {
+                    // The name must be a plain declared-property name (so the
+                    // `$`/`@` reserved namespaces are unrepresentable, ADR-0042).
+                    if is_valid_prop_matcher_name(v) {
+                        Subject::Prop(v.to_string())
+                    } else {
+                        Subject::Never
                     }
                 } else {
                     Subject::Never
@@ -185,12 +200,30 @@ impl Subject {
             Subject::Group(g) => format!("group:{g}"),
             Subject::Scope(s) => format!("scope:{s}"),
             Subject::Claim(k, v) => format!("claim:{k}={v}"),
+            Subject::Prop(n) => format!("prop:{n}"),
             Subject::Never => "never".to_string(),
         }
     }
 
     /// Does this matcher admit `p`? `owner` is the resource owner's subject.
+    /// Context-free form: a per-instance `prop:` matcher admits no one here
+    /// (fail closed) — use [`Subject::matches_ctx`] where an instance attribute
+    /// map is in hand.
     pub fn matches(&self, p: &Principal, owner: &str) -> bool {
+        self.matches_ctx(p, owner, None)
+    }
+
+    /// Does this matcher admit `p`, given the concrete object's instance
+    /// attribute map (ADR-0042)? `prop:<name>` admits a principal whose subject
+    /// equals the instance's stored value for `<name>` — exact match, single
+    /// value. Missing attribute, anonymous principal, or no instance context
+    /// (`attrs: None`) → no match (fail closed).
+    pub fn matches_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
         match self {
             Subject::Public => true,
             Subject::Owner => match &p.subject {
@@ -202,9 +235,25 @@ impl Subject {
             Subject::Group(g) => p.groups.iter().any(|x| x == g),
             Subject::Scope(s) => p.scopes.iter().any(|x| x == s),
             Subject::Claim(k, v) => p.claims.get(k).map(|x| x == v).unwrap_or(false),
+            Subject::Prop(n) => match (&p.subject, attrs.and_then(|a| a.get(n))) {
+                (Some(s), Some(v)) => s == v,
+                _ => false,
+            },
             Subject::Never => false,
         }
     }
+}
+
+/// A `prop:` matcher argument must be a plain property name (the dataProperty
+/// grammar): a letter, then letters/digits/`_`/`-`. Keeps the reserved `$`/`@`
+/// system namespaces unrepresentable (ADR-0042).
+fn is_valid_prop_matcher_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Parse a persisted token list into matchers (lenient: an unknown/malformed
@@ -262,11 +311,23 @@ impl PropAcl {
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
     }
-    pub fn allows_read(&self, p: &Principal, owner: &str) -> bool {
-        self.read.iter().any(|s| s.matches(p, owner))
+    /// The concrete object's instance attrs let a `prop:` matcher resolve
+    /// (ADR-0042); pass `None` where no instance exists (`prop:` then denies).
+    pub fn allows_read_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    pub fn allows_write(&self, p: &Principal, owner: &str) -> bool {
-        self.write.iter().any(|s| s.matches(p, owner))
+    pub fn allows_write_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
 }
 
@@ -319,14 +380,33 @@ impl Default for ObjectPolicy {
 }
 
 impl ObjectPolicy {
-    pub fn allows_read(&self, p: &Principal, owner: &str) -> bool {
-        self.read.iter().any(|s| s.matches(p, owner))
+    /// The gates take the object's own attrs (ADR-0042) so a `$policy` dimension
+    /// may use a per-instance `prop:` matcher; pass `None` where no instance
+    /// exists (`prop:` then denies). The attrs MUST be the same map
+    /// `$policy`/`$owner` were read from.
+    pub fn allows_read_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    pub fn allows_write(&self, p: &Principal, owner: &str) -> bool {
-        self.write.iter().any(|s| s.matches(p, owner))
+    pub fn allows_write_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    pub fn allows_delete(&self, p: &Principal, owner: &str) -> bool {
-        self.delete.iter().any(|s| s.matches(p, owner))
+    pub fn allows_delete_ctx(
+        &self,
+        p: &Principal,
+        owner: &str,
+        attrs: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> bool {
+        self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
 }
 
@@ -468,21 +548,80 @@ mod tests {
         assert!(!Subject::Owner.matches(&anon(), "alice"));
     }
 
+    // ---- prop: per-instance matcher (ADR-0042) -----------------------------
+
+    #[test]
+    fn prop_matcher_parses_and_round_trips() {
+        assert_eq!(Subject::parse("prop:for"), Subject::Prop("for".to_string()));
+        assert_eq!(Subject::parse("prop:for").as_token(), "prop:for");
+        assert_eq!(Subject::parse("prop:owner-name_2"), Subject::Prop("owner-name_2".to_string()));
+        assert!(Subject::try_parse("prop:for").is_some());
+        // Reserved/system names and malformed arguments are unrepresentable.
+        assert_eq!(Subject::parse("prop:$owner"), Subject::Never);
+        assert_eq!(Subject::parse("prop:"), Subject::Never);
+        assert_eq!(Subject::parse("prop:1abc"), Subject::Never);
+        assert_eq!(Subject::parse("prop:a b"), Subject::Never);
+        assert_eq!(Subject::try_parse("prop:$owner"), None);
+    }
+
+    #[test]
+    fn prop_matcher_matches_only_with_instance_context() {
+        use std::collections::BTreeMap;
+        let m = Subject::parse("prop:for");
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("for".to_string(), "bob".to_string());
+        // The named subject matches; others (and anonymous) do not.
+        assert!(m.matches_ctx(&bob, "alice", Some(&attrs)));
+        assert!(!m.matches_ctx(&principal(Some("carol"), &[], &[], &[]), "alice", Some(&attrs)));
+        assert!(!m.matches_ctx(&anon(), "alice", Some(&attrs)));
+        // Missing attribute → no match (fail closed).
+        assert!(!m.matches_ctx(&bob, "alice", Some(&BTreeMap::new())));
+        // No instance context (the context-free `matches`) → no match.
+        assert!(!m.matches(&bob, "alice"));
+        // Exact, single-value match only: a list-ish value is not split.
+        let mut multi = BTreeMap::new();
+        multi.insert("for".to_string(), "bob,carol".to_string());
+        assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
+    }
+
+    #[test]
+    fn prop_matcher_in_prop_acl_and_object_policy() {
+        use std::collections::BTreeMap;
+        let mut attrs = BTreeMap::new();
+        attrs.insert("for".to_string(), "bob".to_string());
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        let carol = principal(Some("carol"), &[], &[], &[]);
+        let acl = PropAcl { read: vec![Subject::parse("prop:for")], write: vec![Subject::Owner] };
+        assert!(acl.allows_read_ctx(&bob, "alice", Some(&attrs)));
+        assert!(!acl.allows_read_ctx(&carol, "alice", Some(&attrs)));
+        // The context-free legacy gate stays fail-closed for prop: matchers.
+        assert!(!acl.allows_read_ctx(&bob, "alice", None));
+        let pol = ObjectPolicy {
+            read: vec![Subject::parse("prop:for"), Subject::Owner],
+            write: vec![Subject::Owner],
+            delete: vec![Subject::Owner],
+        };
+        assert!(pol.allows_read_ctx(&bob, "alice", Some(&attrs)));
+        assert!(!pol.allows_read_ctx(&carol, "alice", Some(&attrs)));
+        assert!(pol.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", Some(&attrs)));
+    }
+
     // ---- PropAcl ----------------------------------------------------------
 
     #[test]
     fn prop_acl_default_is_world_read_owner_write() {
         let acl = PropAcl::default_acl();
-        assert!(acl.allows_read(&anon(), "alice"));
-        assert!(acl.allows_write(&principal(Some("alice"), &[], &[], &[]), "alice"));
-        assert!(!acl.allows_write(&principal(Some("bob"), &[], &[], &[]), "alice"));
+        assert!(acl.allows_read_ctx(&anon(), "alice", None));
+        assert!(acl.allows_write_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
+        assert!(!acl.allows_write_ctx(&principal(Some("bob"), &[], &[], &[]), "alice", None));
     }
 
     #[test]
     fn prop_acl_empty_list_denies() {
         let acl = PropAcl { read: vec![], write: vec![] };
-        assert!(!acl.allows_read(&principal(Some("alice"), &[], &[], &[]), "alice"));
-        assert!(!acl.allows_write(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!acl.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
+        assert!(!acl.allows_write_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
     }
 
     // ---- ObjectBinding (ADR-0030) ----------------------------------------
@@ -520,13 +659,13 @@ mod tests {
         let alice = principal(Some("alice"), &[], &[], &[]);
         let bob = principal(Some("bob"), &[], &[], &[]);
         // read: anyone (incl. anonymous)
-        assert!(pol.allows_read(&anon(), "alice"));
-        assert!(pol.allows_read(&bob, "alice"));
+        assert!(pol.allows_read_ctx(&anon(), "alice", None));
+        assert!(pol.allows_read_ctx(&bob, "alice", None));
         // write/delete: only the owner
-        assert!(pol.allows_write(&alice, "alice"));
-        assert!(!pol.allows_write(&bob, "alice"));
-        assert!(pol.allows_delete(&alice, "alice"));
-        assert!(!pol.allows_delete(&anon(), "alice"));
+        assert!(pol.allows_write_ctx(&alice, "alice", None));
+        assert!(!pol.allows_write_ctx(&bob, "alice", None));
+        assert!(pol.allows_delete_ctx(&alice, "alice", None));
+        assert!(!pol.allows_delete_ctx(&anon(), "alice", None));
     }
 
     #[test]
@@ -538,13 +677,13 @@ mod tests {
         };
         let alice = principal(Some("alice"), &[], &[], &[]);
         // read:owner — owner sees it, others (incl. anon) do not
-        assert!(pol.allows_read(&alice, "alice"));
-        assert!(!pol.allows_read(&anon(), "alice"));
+        assert!(pol.allows_read_ctx(&alice, "alice", None));
+        assert!(!pol.allows_read_ctx(&anon(), "alice", None));
         // write:role:editor — admits any caller carrying the role
-        assert!(pol.allows_write(&principal(Some("bob"), &["editor"], &[], &[]), "alice"));
-        assert!(!pol.allows_write(&principal(Some("bob"), &["viewer"], &[], &[]), "alice"));
+        assert!(pol.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
+        assert!(!pol.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
         // delete:public — anyone may delete
-        assert!(pol.allows_delete(&anon(), "alice"));
+        assert!(pol.allows_delete_ctx(&anon(), "alice", None));
     }
 
     #[test]
@@ -553,7 +692,7 @@ mod tests {
             read: vec![Subject::Public],
             write: vec![Subject::parse("role:editor")],
         };
-        assert!(acl.allows_write(&principal(Some("bob"), &["editor"], &[], &[]), "alice"));
-        assert!(!acl.allows_write(&principal(Some("bob"), &["viewer"], &[], &[]), "alice"));
+        assert!(acl.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
+        assert!(!acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
     }
 }

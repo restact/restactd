@@ -28,7 +28,8 @@
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
-//!     / `caller.scopes()` / `caller.claim(name)` → the `identity` interface.
+//!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` → the
+//!     `identity` interface.
 //!     Read-only and ungated (no grant), like `log`.
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
@@ -239,12 +240,13 @@ fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> Ext
         "shape_at" if method_call => {
             ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a.first()))))
         }
-        // caller.subject() / .is_anonymous() / .roles() / .scopes() / .claim(name)
-        // → the ambient caller-identity interface (ADR-0027).
+        // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
+        // / .claim(name) → the ambient caller-identity interface (ADR-0027).
         "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
         "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::Bool(identity::is_anonymous())),
         "roles" if method_call => ExtFunctionResult::Return(string_list(identity::roles())),
         "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
+        "groups" if method_call => ExtFunctionResult::Return(string_list(identity::groups())),
         "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a.first())))),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,

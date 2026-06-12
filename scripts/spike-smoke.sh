@@ -622,6 +622,17 @@ check_json "who:me world is plugin-identity (scoped)" \
   "any(v['route']=='who:me' and v['verb']['capabilities']['world']=='plugin-identity' for v in d['verbs'])" \
   "$B/.well-known/restact"
 check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-known/restact"
+# identity.groups() (ADR-0027 addendum): advertised as its own token so a client
+# can probe before depending on it; anonymous has no groups -> empty list.
+check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
+check_code "anonymous groups -> 200 (empty)" 200 -X POST --data-binary 'groups' "$B/v1/who:me"
+# Per-instance `prop:` matcher (ADR-0042) — advertised; the authenticated
+# addressee scenario is covered by the in-crate + conformance suites.
+check_body "discovery advertises prop-matchers" "prop-matchers" "$B/.well-known/restact"
+# Wildcard compose targets (ADR-0043) + runs-as-owner (ADR-0044) — advertised;
+# the JS end-to-end veto shape is covered by the in-crate + conformance suites.
+check_body "discovery advertises compose-patterns" "compose-patterns" "$B/.well-known/restact"
+check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/restact"
 
 say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
 if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then

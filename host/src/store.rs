@@ -96,6 +96,11 @@ pub struct DeploymentRecord {
     // declared → all attributes default to instance-scoped, mutable, public.
     #[serde(default)]
     pub data_properties: Vec<PropertyDefRecord>,
+    // Runs-as-owner (ADR-0044): the verb executes with its owner's authority,
+    // opted in at deploy (`?runs_as=owner`). Absent in older manifests → false
+    // (today's runs-as-caller), so pre-existing records are unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs_as_owner: bool,
 }
 
 /// Persisted form of a declared data property (policy::PropertyDef). ACL subjects
@@ -315,6 +320,47 @@ pub trait Store: Send + Sync {
     /// needs a stable order must sort — the executor's `object_paths` does, and is
     /// the single ordering guarantee, so do not drop that sort.
     fn list_objects(&self) -> io::Result<Vec<String>>;
+
+    /// Record (or replace) a schedule/subscription registration (ADR-0045),
+    /// keyed by id. Backed by `registrations.json` on the durable store.
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// All registration records, sorted by id (to rebuild the in-memory
+    /// registries on startup).
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
+    /// Remove a registration record by id (no-op if absent).
+    fn delete_registration(&self, id: &str) -> io::Result<()>;
+}
+
+/// A persisted server-initiated-invocation registration (ADR-0014/ADR-0045):
+/// a **schedule** (fire `target` every `interval_seconds`) or a **subscription**
+/// (fire `target` when an event is published on `topic`). Both run under the
+/// registrant's attenuated authority and are billed to the registrant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistrationRecord {
+    pub id: String,
+    /// `"schedule"` | `"subscription"`.
+    pub kind: String,
+    /// The registrant (owner): the authority each firing runs as, and the
+    /// tenant each firing is billed to. Captured at registration.
+    pub owner: String,
+    /// The verb route each firing invokes (must be an action).
+    pub target: String,
+    /// Schedule recurrence (seconds). `None` for a subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+    /// Subscribed topic (an object path). `None` for a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Optional event-name filter for a subscription (e.g. `onChange`); absent →
+    /// every event on the topic fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub created_at_unix: u64,
+    /// Last firing (unix seconds) — persisted per firing so a restart never
+    /// bursts missed intervals (at most one catch-up firing).
+    #[serde(default)]
+    pub last_fired_unix: u64,
 }
 
 /// In-memory, ephemeral store (default). Nothing survives a restart.
@@ -323,6 +369,7 @@ pub struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    registrations: Mutex<HashMap<String, RegistrationRecord>>,
 }
 
 impl MemStore {
@@ -354,6 +401,20 @@ impl Store for MemStore {
         self.deployments.lock_safe().remove(route);
         Ok(())
     }
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
+        self.registrations.lock_safe().insert(rec.id.clone(), rec.clone());
+        Ok(())
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        let mut v: Vec<RegistrationRecord> =
+            self.registrations.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.registrations.lock_safe().remove(id);
+        Ok(())
+    }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
     }
@@ -381,6 +442,10 @@ pub struct FsStore {
     blobs_dir: PathBuf,
     manifest_path: PathBuf,
     manifest: Mutex<HashMap<String, DeploymentRecord>>,
+    /// Schedule/subscription registrations (`registrations.json`, ADR-0045) —
+    /// same whole-file pattern as the deployments manifest.
+    regs_path: PathBuf,
+    regs: Mutex<HashMap<String, RegistrationRecord>>,
     /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
     /// is atomic (temp + rename) and each object maps to its own file, so a torn
     /// read/write is impossible; the read-modify-write *cycle* is serialized by
@@ -444,11 +509,21 @@ impl FsStore {
         } else {
             HashMap::new()
         };
+        let regs_path = root.join("registrations.json");
+        let regs = if regs_path.exists() {
+            let data = fs::read(&regs_path)?;
+            let recs: Vec<RegistrationRecord> = serde_json::from_slice(&data).unwrap_or_default();
+            recs.into_iter().map(|r| (r.id.clone(), r)).collect()
+        } else {
+            HashMap::new()
+        };
         let objects = read_object_index(&objects_path);
         Ok(Self {
             blobs_dir,
             manifest_path,
             manifest: Mutex::new(manifest),
+            regs_path,
+            regs: Mutex::new(regs),
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
@@ -461,6 +536,13 @@ impl FsStore {
 
     fn state_path(&self, object_path: &str) -> PathBuf {
         self.state_dir.join(format!("{}.json", sha256_hex(object_path.as_bytes())))
+    }
+
+    fn write_regs(&self, map: &HashMap<String, RegistrationRecord>) -> io::Result<()> {
+        let mut recs: Vec<&RegistrationRecord> = map.values().collect();
+        recs.sort_by(|a, b| a.id.cmp(&b.id));
+        let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
+        write_atomic(&self.regs_path, &data)
     }
 
     fn write_manifest(&self, map: &HashMap<String, DeploymentRecord>) -> io::Result<()> {
@@ -518,6 +600,23 @@ impl Store for FsStore {
         let mut map = self.manifest.lock_safe();
         if map.remove(route).is_some() {
             self.write_manifest(&map)?;
+        }
+        Ok(())
+    }
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
+        let mut map = self.regs.lock_safe();
+        map.insert(rec.id.clone(), rec.clone());
+        self.write_regs(&map)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        let mut map = self.regs.lock_safe();
+        if map.remove(id).is_some() {
+            self.write_regs(&map)?;
         }
         Ok(())
     }
@@ -825,6 +924,7 @@ mod tests {
             produces: Some("text/html".to_string()),
             source_sha256: None,
             data_properties: vec![],
+            runs_as_owner: false,
         }
     }
 

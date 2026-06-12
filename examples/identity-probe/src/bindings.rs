@@ -314,6 +314,66 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// The caller's group memberships (the `groups` claim or the trusted
+            /// forwarded-groups header; ADR-0032 `group:` matcher), or empty. Added
+            /// additively post-freeze (ADR-0033 precedent); advertised as the
+            /// `caller-groups` feature so clients can probe before depending on it.
+            pub fn groups() -> _rt::Vec<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/identity@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "groups"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let base7 = l2;
+                    let len7 = l3;
+                    let mut result7 = _rt::Vec::with_capacity(len7);
+                    for i in 0..len7 {
+                        let base = base7
+                            .add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                        let e7 = {
+                            let l4 = *base.add(0).cast::<*mut u8>();
+                            let l5 = *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>();
+                            let len6 = l5;
+                            let bytes6 = _rt::Vec::from_raw_parts(l4.cast(), len6, len6);
+                            _rt::string_lift(bytes6)
+                        };
+                        result7.push(e7);
+                    }
+                    _rt::cabi_dealloc(
+                        base7,
+                        len7 * (2 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result8 = result7;
+                    result8
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Look up a single scalar token claim by name (string/number/bool,
             /// stringified to match the `claim:<k>=<v>` matcher), or none if absent.
             /// Array/object claims are not exposed here.
@@ -561,22 +621,22 @@ pub(crate) use __export_plugin_identity_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 643] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xfd\x03\x01A\x02\x01\
-A\x0e\x01B\x0b\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0ci\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 654] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x88\x04\x01A\x02\x01\
+A\x0e\x01B\x0c\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0ci\
 s-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\
-\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-act:plugin/ident\
-ity@0.1.0\x05\0\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\
-\0\x09log-level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\
-\0\x02\x01p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\
-\x01\x02\x03\0\x01\x07payload\x03\0\x07payload\x03\0\x02\x02\x03\0\x01\x10invoca\
-tion-error\x03\0\x10invocation-error\x03\0\x04\x02\x03\0\x01\x09log-level\x01B\x04\
-\x02\x03\x02\x01\x06\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07message\
-s\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\
-\x03\x01\x05\x01@\x01\x05input\x03\0\x08\x04\0\x06invoke\x01\x09\x04\0%rest-act:\
-plugin/plugin-identity@0.1.0\x04\0\x0b\x15\x01\0\x0fplugin-identity\x03\0\0\0G\x09\
-producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rus\
-t\x060.41.0";
+\x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1e\
+rest-act:plugin/identity@0.1.0\x05\0\x01B\x06\x01m\x05\x05trace\x05debug\x04info\
+\x04warn\x05error\x04\0\x09log-level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\
+\x10invocation-error\x03\0\x02\x01p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-ac\
+t:plugin/types@0.1.0\x05\x01\x02\x03\0\x01\x07payload\x03\0\x07payload\x03\0\x02\
+\x02\x03\0\x01\x10invocation-error\x03\0\x10invocation-error\x03\0\x04\x02\x03\0\
+\x01\x09log-level\x01B\x04\x02\x03\x02\x01\x06\x04\0\x09log-level\x03\0\0\x01@\x02\
+\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/ho\
+st@0.1.0\x05\x07\x01j\x01\x03\x01\x05\x01@\x01\x05input\x03\0\x08\x04\0\x06invok\
+e\x01\x09\x04\0%rest-act:plugin/plugin-identity@0.1.0\x04\0\x0b\x15\x01\0\x0fplu\
+gin-identity\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x07\
+0.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

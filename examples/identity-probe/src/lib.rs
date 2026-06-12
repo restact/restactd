@@ -6,6 +6,7 @@
 //!   anon          -> identity::is-anonymous()  -> "true" | "false"
 //!   roles         -> identity::roles()         -> comma-joined | ""
 //!   scopes        -> identity::scopes()        -> comma-joined | ""
+//!   groups        -> identity::groups()        -> comma-joined | ""
 //!   claim <name>  -> identity::claim(name)     -> value | "<none>"
 //!
 //! Targets the `plugin-identity` world: identity is the ONLY host capability it
@@ -34,9 +35,13 @@ impl Guest for Component {
             "anon" => identity::is_anonymous().to_string(),
             "roles" => identity::roles().join(","),
             "scopes" => identity::scopes().join(","),
+            "groups" => identity::groups().join(","),
             "claim" => identity::claim(rest).unwrap_or_else(|| "<none>".into()),
             _ => {
-                return Err(err("invalid-input", "commands: whoami|anon|roles|scopes|claim <name>"))
+                return Err(err(
+                    "invalid-input",
+                    "commands: whoami|anon|roles|scopes|groups|claim <name>",
+                ))
             }
         };
         Ok(out.into_bytes())

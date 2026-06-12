@@ -20,8 +20,9 @@
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
-//! `caller.scopes()`/`caller.claim(name)` (ADR-0027) — each bridging to the
-//! matching WIT import. Per-verb authority (grants, ACLs, call graph) is still
+//! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
+//! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
+//! graph) is still
 //! enforced by the host exactly as for a hand-written wasm verb; `caller` is
 //! ambient (read-only, no grant), like `log`.
 #[allow(warnings)]
@@ -217,6 +218,12 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "scopes",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
             identity::scopes().into_js(&ctx)
+        })?,
+    )?;
+    caller.set(
+        "groups",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            identity::groups().into_js(&ctx)
         })?,
     )?;
     caller.set("claim", Function::new(ctx.clone(), |name: String| identity::claim(&name))?)?;

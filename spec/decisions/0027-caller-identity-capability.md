@@ -98,3 +98,33 @@ changes their content hashes (the untrusted-script TCB); any `RESTACT_JS_RUNNER_
 - Coverage: `identity-probe` + `caller_identity_wasm_tier` / `js_caller_identity` /
   `py_caller_identity` (in-crate HTTP tests), plus `auth-test.sh` (real-binary bearer +
   forwarded-header round-trip) and `spike-smoke.sh` (anonymous path + discovery feature).
+
+## Addendum (2026-06-11) — `groups()`
+
+[ADR-0032](0032-canonical-verb-policy-matchers.md) added `Principal.groups` (a `groups` JWT claim
+on the HS256/OIDC paths + `RESTACT_TRUSTED_GROUPS_HEADER` on the forwarded-header path) for the
+`group:` *policy* matcher, but did not extend this WIT interface — a verb could read its caller's
+roles and scopes but not groups. Requested by the MOO demo (an `:accept` veto admitting
+`group:builders` had to be expressed in the data plane instead).
+
+The interface gains one function, mirroring `roles`:
+
+```wit
+groups: func() -> list<string>;
+```
+
+- **Additive, post-freeze** — exactly the ADR-0033 precedent: interfaces outside the byte-frozen
+  `world.wit` may gain functions; already-compiled components (importing the original five-function
+  subset) keep linking unchanged.
+- **Same ambient posture.** Groups are part of the already-fixed caller; Sub-decision 1's reasoning
+  applies unchanged.
+- **Its own feature token, `caller-groups`.** A component importing `groups` cannot link on an older
+  host that provides only the original five functions, so clients need a discovery signal distinct
+  from `caller-identity` (which keeps meaning the original surface).
+- **All three tiers**, as in Sub-decision 2: wasm `identity::groups()`, JS `caller.groups()`, Python
+  `caller.groups()`. Both runners are rebuilt (TCB content change — refresh any
+  `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` pins); process isolation again works for free
+  (`WireRequest` already carries groups).
+- Coverage: `groups` commands in `identity-probe` + the three tier tests, `auth-test.sh` (JWT
+  `groups` claim round-trip), `spike-smoke.sh` (token + anonymous-empty), and the conformance
+  `IDENT/GROUPS` check gated on `caller-groups`.
