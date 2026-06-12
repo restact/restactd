@@ -1520,6 +1520,24 @@ impl WasmtimeExecutor {
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
     }
+
+    /// See [`crate::executors::Executor::reset`] — the operator clean-reset
+    /// (ADR-0047). Order: registry first, so new invocations 404 immediately
+    /// while the rest of the wipe proceeds; then the execution caches, the
+    /// store, and the event rings. Two caches deliberately SURVIVE: `pre_cache`
+    /// (keyed by content hash of immutable bytes — it can never serve wrong
+    /// code, and keeping it leaves the runners warm) and `locks` (an in-flight
+    /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
+    /// mint a second mutex for the same key and break write serialization).
+    pub fn reset(&self) -> std::result::Result<(), InvokeError> {
+        self.ctx.registry.clear();
+        self.ctx.quotas.reset();
+        self.ctx.script_runners.lock_safe().clear();
+        self.ctx.source_cache.lock_safe().clear();
+        self.store.wipe_all().map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        self.ctx.event_bus.reset();
+        Ok(())
+    }
 }
 
 impl WasmtimeExecutor {

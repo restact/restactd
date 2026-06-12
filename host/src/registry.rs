@@ -124,6 +124,12 @@ impl Registry {
         Self::default()
     }
 
+    /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
+    /// resolves 404 until bootstrap / new deploys repopulate the index.
+    pub fn clear(&self) {
+        self.inner.write_safe().clear();
+    }
+
     /// Find a data-property `name` in `names` that is already declared by a
     /// DIFFERENT verb on the same object (same definition pattern as `route`'s
     /// object path). Returns `(property_name, conflicting_verb)` if any. Used to

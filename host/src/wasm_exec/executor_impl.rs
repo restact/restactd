@@ -105,6 +105,9 @@ impl Executor for WasmtimeExecutor {
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)
     }
+    fn reset(&self) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::reset(self)
+    }
     fn object_get(
         &self,
         object_path: &str,

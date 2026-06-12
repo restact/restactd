@@ -80,7 +80,8 @@
         "schedules",
         "verb-subscriptions",
         "query-input",
-        "source-languages"
+        "source-languages",
+        "admin-reset"
       ]
     },
     "world": {

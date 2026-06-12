@@ -1,0 +1,73 @@
+# ADR-0047 — Operator clean-reset (`POST /admin/reset`, feature `admin-reset`)
+
+- Status: accepted
+- Date: 2026-06-12
+
+## Context
+
+A long-lived demo or reference host accumulates tenant state across sessions: uploaded verbs and
+their blobs, object data, schedules/subscriptions, event replay rings, quota tallies. The only way
+to discard it all was to stop the process and delete the data dir — disruptive for a host that is
+also serving other users, and sometimes impossible for an operator (or an agent acting for one)
+without kill authority over the process. The MOO demo hit exactly this: stray play-session objects
+could only be groomed away one `DELETE` at a time, and the un-deletable residue (event rings, the
+idempotency cache, quota tallies) had no wipe path at all.
+
+This is a generic operator need, not a demo-specific one: any host used for development, demos,
+CI fixtures, or playground deployments wants "make it like a fresh start" without losing the
+process (its auth config, its warm caches, its uptime).
+
+## Decision
+
+Add an **opt-in** operator endpoint, **`POST /admin/reset`** (top-level, beside `/healthz` — host
+operator surface, not a `/v1` protocol resource), whose contract is **equivalence to "stop the
+process, delete the durable state, start the process"** — without restarting:
+
+- **Wiped**: the store in full (`Store::wipe_all`: blobs, deployments, object state + index,
+  registrations), the in-memory verb registry, the live registration maps, every per-topic event
+  ring **and** the durable event log (both the in-memory ring and the persisted key — `append`
+  re-persists the whole ring per publish, so wiping only one side would resurrect old events),
+  the idempotency cache, the async-operations table, per-tenant quota tallies, and the script
+  runtime/source caches. Then the **same idempotent startup bootstrap re-runs** (factored into
+  `bootstrap_all`, called by `main` and the reset handler alike — reseed drift between startup
+  and reset is impossible by construction).
+- **Deliberately survives**: the event `seq` counter (replay filters on `seq > after`; resetting
+  it would make every client holding an old `Last-Event-ID` silently skip all post-reset events —
+  the same reason `EventBus::with_store` resumes it past the persisted max), the async-op counter
+  (id uniqueness), the content-addressed `InstancePre`/wasmtime compile caches (keyed by hash of
+  immutable bytes — they can never serve wrong code, and they keep the runners warm), and the
+  per-key lock map (an in-flight frame holds an `Arc<Mutex>` cloned from it; clearing would mint
+  a second mutex for the same key and break write serialization). Auth config, feature flags, and
+  limiters are untouched.
+- **Gating**: OFF by default — without `RESTACT_ADMIN_RESET` the route (OPTIONS included) answers
+  404, indistinguishable from no route. The env var's value is a comma-separated OR-list of the
+  one canonical subject-matcher vocabulary (`role:…`, `sub:…`, `group:…`, `scope:…`,
+  `claim:k=v`, `public`); `owner`/`prop:` have no resource context here and any unparseable
+  token leaves the feature OFF (fail-closed, never half-configured). `public` serves the
+  intentionally-open localhost posture; the M3 rule still applies — once ANY auth is configured,
+  an anonymous POST is 401 before the matcher is consulted; a non-matching principal is 403.
+- **Discovery**: advertised as the feature token **`admin-reset`** only when configured.
+- **In-flight work**: the registry clears first (new invocations 404 immediately); a best-effort
+  quiesce then holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget (bounded, ~10 s) so
+  running wasm drains before the wipe. Live SSE streams end when their topic senders drop;
+  `EventSource` clients auto-reconnect with `Last-Event-ID` and replay only post-reset events.
+
+## Consequences
+
+- An operator (e.g. the REST/ACT MOO demo) resets a played-out world with one authenticated POST
+  and re-runs its seed — no process kill, no lost auth/warm-up.
+- The reset is **best-effort, not crash-consistent**: a data-plane write racing the wipe (already
+  past the registry check and its own lock) can land after the wipe and leave residue — the
+  FsStore index read-merge-write will faithfully re-index it. Closing this would need a global
+  write lock the reference host deliberately does not have; the residue self-heals on the next
+  reset and is acceptable for an operator/demo tool. A 500 from a failed wipe step may likewise
+  leave partial state; the operator retries or restarts.
+- Blobs are wiped for full fresh-data-dir equivalence; bootstrap re-puts the demo/runner blobs
+  from their on-disk artifacts, re-checking the `RESTACT_*_RUNNER_SHA` TCB pins — the same
+  integrity guarantee as a restart. A deployment whose artifacts are absent simply comes back
+  without those tiers, exactly as a restart would.
+- Coverage: in-crate unit + HTTP tests (gating matrix, wipe semantics on MemStore and FsStore,
+  seq preservation, durable-log clearing, registration clearing, idempotency forgetting),
+  `scripts/reset-test.sh` black-box on both executor backends (wired into `make suites` + CI),
+  and conformance `OPT/ADMIN-RESET-01` (skips when not advertised; runs late because a `public`
+  host really resets).

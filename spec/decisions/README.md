@@ -52,6 +52,7 @@ Short records of significant, hard-to-reverse decisions, in
 | [0044](0044-runs-as-owner.md) | Runs-as-owner verbs (`?runs_as=owner`): setuid-style callee opt-in to execute with the owner's (subject-only) authority; execute policy + billing stay the real caller's — feature `runs-as-owner` | accepted |
 | [0045](0045-schedules-and-subscriptions.md) | Schedules + topic subscriptions as registered resources (`/v1/schedules`, `/v1/subscriptions` — the ADR-0014 remainder): interval/topic → target action, fired through the Executor seam under registrant authority — features `schedules`, `verb-subscriptions` | accepted |
 | [0046](0046-atomic-invocation-consistency.md) | The `atomic-invocation` consistency level, opt-in via `RESTACT_CONSISTENCY`: one invocation's WHOLE write set (bound + foreign `set-at`, now buffered) commits together under sorted per-key locks — discard-on-trap/refusal is all-or-nothing | accepted |
+| [0047](0047-admin-clean-reset.md) | Operator clean-reset (`POST /admin/reset`): opt-in via `RESTACT_ADMIN_RESET=<matcher-list>`, wipes all tenant state + re-runs the idempotent bootstrap ≡ restart over a fresh data dir; event `seq` survives for SSE cursor continuity — feature `admin-reset` | accepted |
 
 0001–0004 were decided at planning time (2026-05-28). 0005–0011 capture the expanded
 "user-built environments" design (LambdaMOO/Second-Life-grade), decided 2026-05-29; they are

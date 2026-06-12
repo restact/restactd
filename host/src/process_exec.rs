@@ -323,6 +323,12 @@ impl Executor for ProcessExecutor {
     fn remove(&self, route: &str) -> bool {
         self.inner.remove(route)
     }
+    fn reset(&self) -> Result<(), InvokeError> {
+        // Parent-side state only: workers are spawned per invocation and open a
+        // fresh `FsStore` over the (now wiped + re-bootstrapped) data dir, so
+        // they observe the reset with no extra coordination.
+        self.inner.reset()
+    }
     // The object data plane is parent-side state (the registry + store live in
     // the parent), so it delegates to `inner` rather than a worker.
     fn object_get(

@@ -157,6 +157,10 @@ schedule-test: ## Schedules + topic subscriptions as registered resources, both 
 atomic-test: ## Atomic-invocation consistency (RESTACT_CONSISTENCY): whole-write-set commit/discard, both backends (ADR-0046)
 	./scripts/atomic-test.sh
 
+.PHONY: reset-test
+reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
+	./scripts/reset-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
@@ -172,6 +176,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/lifecycle-test.sh
 	./scripts/schedule-test.sh
 	./scripts/atomic-test.sh
+	./scripts/reset-test.sh
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh

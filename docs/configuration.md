@@ -122,6 +122,12 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
 | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log data-plane + `GET /v1` access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). |
 
+### Admin
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_ADMIN_RESET` | *(unset — endpoint OFF)* | Enables the operator clean-reset, `POST /admin/reset` ([ADR-0047](../spec/decisions/0047-admin-clean-reset.md)): a comma-separated OR-list of the canonical subject matchers (`role:admin`, `sub:ops-1`, `group:…`, `scope:…`, `claim:k=v`, `public`) admitted to trigger it. Unset → the route answers `404` and discovery omits `admin-reset`. `owner`/`prop:`/unparseable tokens disable the feature (fail-closed). `public` suits the intentionally-open localhost host; with ANY auth configured, anonymous is still denied (M3). A reset wipes ALL tenant state and re-runs the startup bootstrap — equivalent to a restart over a fresh data dir. |
+
 ### Bootstrap / examples
 
 | Variable | Default | Effect |
@@ -176,6 +182,10 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   attenuation.
 - **Process isolation.** `RESTACT_ISOLATION=process` runs each request in a worker subprocess for
   cross-tenant memory isolation.
+- **Admin surface is deny-by-default.** The operator clean-reset (`POST /admin/reset`, ADR-0047)
+  does not exist until `RESTACT_ADMIN_RESET` names who may trigger it; configuring `public` on an
+  exposed host hands every visitor a wipe-the-world button — gate it on a role/subject in any
+  multi-tenant deployment.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under
