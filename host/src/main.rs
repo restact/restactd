@@ -330,6 +330,9 @@ async fn main() -> anyhow::Result<()> {
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Interval checkpoints (ADR-0048): inert unless
+    // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
+    checkpoint::spawn_checkpoint_loop(state.clone());
 
     let app = build_router(state);
 

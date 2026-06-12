@@ -57,6 +57,34 @@ pub(crate) struct SnapshotInfo {
     pub(crate) duration_ms: u128,
 }
 
+/// Interval checkpoints (`RESTACT_CHECKPOINT_INTERVAL_SECS`, the `$dump_interval`
+/// analogue): a fixed-period loop over `run_checkpoint`. 0/unset → no loop.
+/// Floored at 30s (the "less than 60 → 3600" LambdaMOO rule, scaled down — a
+/// sub-second interval would be an accidental I/O storm). Runs even when the
+/// HTTP endpoint is unconfigured: the interval is operator config, not a
+/// caller-reachable mutation.
+pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
+    let secs: u64 = std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if secs == 0 {
+        return;
+    }
+    let secs = secs.max(30);
+    println!("interval checkpoints: every {secs}s (ADR-0048)");
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // the first tick fires immediately — skip it
+        loop {
+            tick.tick().await;
+            // Failures are already announced on @host/checkpoint; keep looping.
+            let _ = run_checkpoint(&state, "interval").await;
+        }
+    });
+}
+
 /// Run one checkpoint: announce `checkpoint-started`, copy the store off the
 /// reactor, stamp the snapshot with `CHECKPOINT.json`, prune old snapshots,
 /// announce `checkpoint-finished{ok}` — failures are announced too (the world

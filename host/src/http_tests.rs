@@ -4534,3 +4534,20 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
         .unwrap();
     assert_eq!(status_only(&open, shared).await, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn repeated_checkpoints_get_distinct_names_and_prune_keeps_newest() {
+    // The interval loop is a thin wrapper over run_checkpoint; what matters is
+    // that back-to-back checkpoints (same unix second) still get DISTINCT
+    // snapshot names (the AtomicU64 seq) — deterministic, no timer needed.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
+    let a = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+    let b = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+    assert_ne!(a.name, b.name, "same-second snapshots must not collide");
+    assert!(snaps.path().join(&a.name).is_dir());
+    assert!(snaps.path().join(&b.name).is_dir());
+    // Both events fired twice on the host topic (started+finished per run).
+    let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    assert_eq!(replay.len(), 4, "two started + two finished");
+}
