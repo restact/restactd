@@ -289,6 +289,29 @@ pub(crate) fn operation_json(id: &str, op: &Operation) -> serde_json::Value {
     v
 }
 
+/// List the caller's asynchronous operations (ADR-0049): owner-scoped (the
+/// `/operations/{id}` rule — other tenants' work is invisible, not 403),
+/// oldest-first (`BoundedMap` insertion order). No pagination: the table is
+/// bounded by `MAX_OPERATIONS` and owner-filtered, so a page token would
+/// paginate at most a few hundred rows (the ADR records why AIP-158 is
+/// deliberately omitted).
+pub(crate) async fn list_operations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let ops = state.operations.lock_safe();
+    let mine: Vec<serde_json::Value> = ops
+        .entries()
+        .filter(|(_, op)| op.owner == principal.label())
+        .map(|(id, op)| operation_json(id, op))
+        .collect();
+    json_response(StatusCode::OK, serde_json::json!({ "operations": mine }))
+}
+
 /// Poll an asynchronous operation (AIP-151). Owner-scoped: a caller that is not
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.

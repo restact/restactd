@@ -60,6 +60,10 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         // owner's authority (execute policy still gates the real caller).
         "runs-as-owner",
         "query-input",
+        // `GET /operations` — the owner-scoped async-operation listing beside
+        // the `/operations/{id}` item route (ADR-0049). Unconditional: the
+        // operations table always exists.
+        "operations-listing",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

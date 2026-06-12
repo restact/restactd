@@ -4551,3 +4551,68 @@ async fn repeated_checkpoints_get_distinct_names_and_prune_keeps_newest() {
     let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
     assert_eq!(replay.len(), 4, "two started + two finished");
 }
+
+// ---- operations listing (GET /operations, ADR-0049) -----------------------
+
+#[tokio::test]
+async fn operations_listing_is_owner_scoped_and_oldest_first() {
+    // ADR-0049: GET /operations lists the caller's OWN async operations,
+    // oldest-first (insertion order), shaped {"operations":[…operation_json…]}.
+    // Another tenant's operations never appear (the /operations/{id} rule).
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("operations-listing"), "always-on token advertised: {disc}");
+
+    let start_async = |token: String| {
+        let st = st.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/demo:run")
+                .header("prefer", "respond-async")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(&b"echo hi"[..]))
+                .unwrap();
+            let (s, _, b) = send(&st, req).await;
+            assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
+            let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
+            v["callId"].as_str().unwrap().to_string()
+        }
+    };
+    let a1 = start_async(alice.clone()).await;
+    let a2 = start_async(alice.clone()).await;
+    let b1 = start_async(bob.clone()).await;
+
+    let (s, body) = get_as(&st, "/operations", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ops = v["operations"].as_array().expect("operations array");
+    let names: Vec<&str> = ops.iter().filter_map(|o| o["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec![format!("operations/{a1}"), format!("operations/{a2}")],
+        "alice sees exactly her two ops, oldest first"
+    );
+    assert!(!body.contains(&b1), "bob's operation must not leak into alice's listing");
+    let (_, bob_body) = get_as(&st, "/operations", &bob).await;
+    assert!(bob_body.contains(&b1), "bob sees his own: {bob_body}");
+    assert!(!bob_body.contains(&a1), "…and none of alice's: {bob_body}");
+
+    // Auth behavior mirrors /operations/{id}: a garbage bearer token is 401;
+    // anonymous (no token) is a valid principal that simply owns nothing.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/operations")
+        .header(header::AUTHORIZATION, "Bearer not-a-jwt")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::UNAUTHORIZED);
+    let (s, anon_body) = get(&st, "/operations").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(anon_body.replace(' ', ""), r#"{"operations":[]}"#, "{anon_body}");
+}

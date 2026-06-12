@@ -458,6 +458,8 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
                 .options(handle_v1),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
+        // Owner-scoped listing beside the item route (ADR-0049).
+        .route("/operations", get(invoke::list_operations))
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
         // handler 404s when unconfigured (deny-by-default — indistinguishable

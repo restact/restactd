@@ -91,6 +91,11 @@ impl<V> BoundedMap<V> {
             self.order.retain(|x| x != k);
         }
     }
+    /// Insertion-ordered iteration (oldest first) — the operations listing
+    /// (ADR-0049). Skips keys already evicted from the map.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &V)> {
+        self.order.iter().filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+    }
 }
 
 /// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` under
