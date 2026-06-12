@@ -17,6 +17,7 @@
 //! `Executor` seam ([`wasm_exec`] is the in-process implementation).
 
 mod admin;
+mod checkpoint;
 mod app_state;
 mod auth;
 mod bootstrap;
@@ -244,29 +245,32 @@ async fn main() -> anyhow::Result<()> {
     // matcher vocabulary; `owner`/`prop:` have no meaning here (there is no
     // resource context) and any unparseable token leaves the feature OFF —
     // fail-closed, never half-configured.
-    let reset_policy = env_opt("RESTACT_ADMIN_RESET").and_then(|raw| {
-        let tokens: Vec<String> =
-            raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let subs = policy::parse_subjects(&tokens);
-        let unsupported = subs.iter().any(|s| {
-            matches!(s, policy::Subject::Never | policy::Subject::Owner | policy::Subject::Prop(_))
-        });
-        if subs.is_empty() || unsupported {
-            eprintln!(
-                "warning: RESTACT_ADMIN_RESET='{raw}' contains an empty/unsupported matcher \
-                 (owner/prop:/unknown); admin reset stays OFF"
-            );
-            None
-        } else {
-            Some(subs)
-        }
-    });
+    let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
         Some(subs) => println!(
             "admin reset: on for [{}] (POST /admin/reset, ADR-0047)",
             policy::render_subjects(subs).join(", ")
         ),
         None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+    }
+    // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
+    // (same matcher vocabulary, fail-closed); snapshots default to
+    // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
+    // diagnostics only, nothing durable to snapshot).
+    let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
+    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        match &data_dir {
+            Some(dir) => std::path::Path::new(dir).join("snapshots"),
+            None => std::env::temp_dir().join("restact-snapshots"),
+        }
+    });
+    match &checkpoint_policy {
+        Some(subs) => println!(
+            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
+            policy::render_subjects(subs).join(", "),
+            checkpoint_dir.display()
+        ),
+        None => println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)"),
     }
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
@@ -287,6 +291,9 @@ async fn main() -> anyhow::Result<()> {
         })),
         wasm_permits,
         reset_policy,
+        checkpoint_policy,
+        checkpoint_dir,
+        checkpoint_seq: AtomicU64::new(0),
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(
             match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
@@ -453,6 +460,12 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // handler 404s when unconfigured (deny-by-default — indistinguishable
         // from no route, OPTIONS included).
         .route("/admin/reset", post(admin::admin_reset).options(admin::options_admin_reset))
+        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
+        // the handler 404s (OPTIONS included) when unconfigured.
+        .route(
+            "/admin/checkpoint",
+            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+        )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
         // they shadow objects literally named `schedules`/`subscriptions` (the
@@ -992,7 +1005,20 @@ fn sse_subscribe(
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    if state.exec.object_get(topic, principal).is_none() {
+    if crate::wasm_exec::is_host_topic(topic) {
+        // The host-reserved `@host/…` namespace (ADR-0048): no backing object,
+        // so the read-ACL gate cannot apply — consume-only lifecycle
+        // announcements, admitted for any AUTHENTICATED principal. Anonymous
+        // may listen only on an intentionally open (no-auth) deployment.
+        if state.auth_configured() && principal.is_anonymous() {
+            return problem(
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                format!("authentication required to subscribe to '{topic}'"),
+                topic,
+            );
+        }
+    } else if state.exec.object_get(topic, principal).is_none() {
         return problem(
             StatusCode::NOT_FOUND,
             "not-found",

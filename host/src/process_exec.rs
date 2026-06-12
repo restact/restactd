@@ -329,6 +329,11 @@ impl Executor for ProcessExecutor {
         // they observe the reset with no extra coordination.
         self.inner.reset()
     }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        // The durable store lives in the parent (workers open their own handle
+        // per invocation), so the parent-side copy IS the checkpoint.
+        self.inner.checkpoint(dest)
+    }
     // The object data plane is parent-side state (the registry + store live in
     // the parent), so it delegates to `inner` rather than a worker.
     fn object_get(

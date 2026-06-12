@@ -125,6 +125,9 @@ fn mk_state_bound(
         // `with_reset_policy` before building any request.
         reset_policy: None,
         wasm_permits: 256,
+        checkpoint_policy: None,
+        checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
+        checkpoint_seq: AtomicU64::new(0),
     })
 }
 
@@ -134,6 +137,20 @@ fn with_reset_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
     let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.reset_policy = Some(crate::policy::parse_subjects(&toks));
+    Arc::new(st)
+}
+
+/// The same state with the admin-checkpoint policy + a fresh snapshot dir
+/// configured (ADR-0048 tests). Call BEFORE the state is shared.
+fn with_checkpoint_policy(
+    state: Arc<AppState>,
+    tokens: &[&str],
+    dir: &std::path::Path,
+) -> Arc<AppState> {
+    let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.checkpoint_policy = Some(crate::policy::parse_subjects(&toks));
+    st.checkpoint_dir = dir.to_path_buf();
     Arc::new(st)
 }
 
@@ -312,6 +329,9 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         )),
         reset_policy: None,
         wasm_permits: 256,
+        checkpoint_policy: None,
+        checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
+        checkpoint_seq: AtomicU64::new(0),
     })
 }
 
@@ -3261,6 +3281,9 @@ fn oidc_state() -> Arc<AppState> {
         )),
         reset_policy: None,
         wasm_permits: 256,
+        checkpoint_policy: None,
+        checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
+        checkpoint_seq: AtomicU64::new(0),
     })
 }
 
@@ -4334,4 +4357,180 @@ async fn admin_reset_forgets_idempotency_replays() {
         st.idempotency.lock_safe().get("anon\0demo:run\0key1").is_none(),
         "idempotency cache must start empty after reset"
     );
+}
+
+// ---- durable checkpoints (POST /admin/checkpoint + @host/checkpoint, ADR-0048)
+
+/// Send a request and return ONLY the status — for SSE responses, whose body
+/// is a long-lived stream that must not be drained to completion.
+async fn status_only(state: &Arc<AppState>, req: Request<Body>) -> StatusCode {
+    router(state).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn admin_checkpoint_off_by_default_404s_and_is_undiscovered() {
+    // Deny-by-default: without RESTACT_ADMIN_CHECKPOINT the endpoint (OPTIONS
+    // included) is indistinguishable from no route; discovery omits the token.
+    let st = fresh_state();
+    let (s, _) = post(&st, "/admin/checkpoint", b"").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let req =
+        Request::builder().method("OPTIONS").uri("/admin/checkpoint").body(Body::empty()).unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("admin-checkpoint"), "discovery must omit the token when off: {disc}");
+}
+
+#[tokio::test]
+async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
+    // With auth configured: anonymous → 401 (M3), a non-matching token → 403, a
+    // wizard → 200 carrying the snapshot name. The snapshot directory holds the
+    // store copy (FsStore layout: state/ + format.json) plus CHECKPOINT.json.
+    let data = tempfile::tempdir().unwrap();
+    let snaps = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let st = with_checkpoint_policy(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        &["role:wizard"],
+        snaps.path(),
+    );
+    // Discovery advertises the configured endpoint.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("admin-checkpoint"), "{disc}");
+    // Something durable to snapshot.
+    let wiz = mint(r#"{"sub":"wiz","exp":9999999999,"roles":["wizard"]}"#);
+    assert!(put_json_as(&st, "/v1/ck/probe", &wiz, br#"{"v":"before"}"#).await.is_success());
+
+    let (s, _) = post(&st, "/admin/checkpoint", b"").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not checkpoint once auth is configured");
+    let player = mint(r#"{"sub":"pl","exp":9999999999,"roles":["player"]}"#);
+    let (s, _) = post_as(&st, "/admin/checkpoint", &player, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
+    let (s, body) = post_as(&st, "/admin/checkpoint", &wiz, b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["checkpoint"], true, "{body}");
+    assert!(v["durationMs"].is_u64(), "{body}");
+    let snap = v["snapshot"].as_str().expect("snapshot name in response");
+    assert!(snap.starts_with("checkpoint-"), "{snap}");
+
+    // The snapshot is a valid FsStore root carrying the pre-checkpoint write.
+    let dir = snaps.path().join(snap);
+    assert!(dir.join("state").is_dir(), "state/ copied");
+    assert!(dir.join("format.json").is_file(), "store stamp copied");
+    assert!(dir.join("CHECKPOINT.json").is_file(), "checkpoint metadata stamped");
+    use crate::store::Store as _;
+    let restored = crate::store::FsStore::open(&dir).unwrap();
+    assert_eq!(
+        restored.get_attrs("ck/probe").unwrap().get("v").map(String::as_str),
+        Some("before"),
+        "snapshot holds the pre-checkpoint value"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_publishes_started_and_finished_on_host_topic() {
+    // ADR-0048: the world OBSERVES durability — checkpoint-started then
+    // checkpoint-finished{ok:true} on the unspoofable @host/checkpoint topic.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
+    let (replay_before, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    assert!(replay_before.is_empty());
+    let (s, body) = post(&st, "/admin/checkpoint", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["checkpoint-started", "checkpoint-finished"], "{names:?}");
+    let fin: serde_json::Value = serde_json::from_str(&replay[1].data).unwrap();
+    assert_eq!(fin["ok"], true, "{fin}");
+    assert!(fin["snapshot"].as_str().unwrap_or("").starts_with("checkpoint-"), "{fin}");
+}
+
+#[tokio::test]
+async fn host_topic_subscription_registers_and_fires() {
+    // A verb subscription on @host/checkpoint is accepted (the consume-only
+    // carve-out) and fires its target on checkpoint-finished — the
+    // $checkpoint_finished hook. An addressable-path topic rule alone would
+    // have refused the registration.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=npc:onCheckpoint&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        tick,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(
+        &st,
+        "/v1/subscriptions",
+        &alice,
+        br#"{"topic":"@host/checkpoint","target":"npc:onCheckpoint","event":"checkpoint-finished"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "host topic must be subscribable: {b}");
+    // Fire: a checkpoint-finished event on the host topic reaches the target;
+    // a different event name on the topic is filtered.
+    let fin = crate::events::Event {
+        seq: 1,
+        topic: "@host/checkpoint".into(),
+        name: "checkpoint-finished".into(),
+        data: r#"{"ok":true}"#.into(),
+    };
+    let started = crate::events::Event { name: "checkpoint-started".into(), seq: 2, ..fin.clone() };
+    assert_eq!(crate::registrations::deliver_event(&st, &started).await, 0, "event filter");
+    assert_eq!(crate::registrations::deliver_event(&st, &fin).await, 1, "finished fires");
+    let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
+    assert!(repr.contains(r#""count":"1""#), "the subscription firing landed: {repr}");
+}
+
+#[tokio::test]
+async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() {
+    // SSE on @host/checkpoint: consume-only carve-out. With auth configured an
+    // anonymous subscriber is refused (401); a bearer principal gets the stream.
+    // On an open (no-auth) deployment anonymous may listen.
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let anon = Request::builder()
+        .method("GET")
+        .uri("/v1/@host/checkpoint")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status_only(&st, anon).await, StatusCode::UNAUTHORIZED);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let authed = Request::builder()
+        .method("GET")
+        .uri("/v1/@host/checkpoint")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status_only(&st, authed).await, StatusCode::OK);
+    // Open deployment: anonymous is admitted.
+    let open = fresh_state();
+    let anon2 = Request::builder()
+        .method("GET")
+        .uri("/v1/@host/checkpoint")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status_only(&open, anon2).await, StatusCode::OK);
+    // A non-host @-path is still rejected (no readable topic), so the carve-out
+    // does not widen the reserved namespace beyond @host/.
+    let shared = Request::builder()
+        .method("GET")
+        .uri("/v1/@shared/vault")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status_only(&open, shared).await, StatusCode::NOT_FOUND);
 }

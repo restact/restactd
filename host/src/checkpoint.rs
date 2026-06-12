@@ -1,0 +1,202 @@
+//! Durable checkpoints (`POST /admin/checkpoint` + `@host/checkpoint` events,
+//! ADR-0048).
+//!
+//! Semantics: a best-effort point-in-time copy of the durable store into
+//! `<checkpoint-dir>/checkpoint-<ts>-<seq>` — a crash-stop image (each store
+//! file is internally atomic, there is no global lock), exactly LambdaMOO
+//! fork-and-dump's consistency. The world OBSERVES its own durability through
+//! the host-reserved `@host/checkpoint` topic: `checkpoint-started` then
+//! `checkpoint-finished{ok}` — the `$checkpoint_started`/`$checkpoint_finished`
+//! analogue. Guests can never publish on `@host/…` (the addressable-path rule
+//! rejects `@` segments), so the announcements are unspoofable; subscriptions
+//! and SSE carve the namespace in, consume-only.
+//!
+//! Deny-by-default: without `RESTACT_ADMIN_CHECKPOINT` the route (OPTIONS
+//! included) answers 404. Interval checkpoints
+//! (`RESTACT_CHECKPOINT_INTERVAL_SECS`) are operator config and run even when
+//! the HTTP endpoint is off; the `admin-checkpoint` discovery token is
+//! advertised when either is configured.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::Response;
+
+use crate::app_state::AppState;
+use crate::http_util::{json_response, options_response, problem};
+use crate::store::now_unix;
+use crate::{authenticate_request, deny_anonymous_mutation};
+
+const ROUTE: &str = "/admin/checkpoint";
+
+/// The host-reserved lifecycle topic checkpoints announce on (ADR-0048).
+pub(crate) const HOST_CHECKPOINT_TOPIC: &str = "@host/checkpoint";
+
+/// How many `checkpoint-*` snapshots `prune_old` retains (newest first);
+/// `RESTACT_CHECKPOINT_KEEP` overrides (0 → keep everything).
+const DEFAULT_KEEP: usize = 8;
+
+fn not_configured() -> Response {
+    problem(StatusCode::NOT_FOUND, "not-found", "no such endpoint".into(), ROUTE)
+}
+
+/// Is the interval loop configured (`RESTACT_CHECKPOINT_INTERVAL_SECS` > 0)?
+/// Discovery advertises `admin-checkpoint` when the endpoint OR the loop is on:
+/// either way the world can usefully subscribe to `@host/checkpoint`.
+pub(crate) fn checkpoint_interval_configured() -> bool {
+    std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n > 0)
+        .unwrap_or(false)
+}
+
+pub(crate) struct SnapshotInfo {
+    pub(crate) name: String,
+    pub(crate) duration_ms: u128,
+}
+
+/// Run one checkpoint: announce `checkpoint-started`, copy the store off the
+/// reactor, stamp the snapshot with `CHECKPOINT.json`, prune old snapshots,
+/// announce `checkpoint-finished{ok}` — failures are announced too (the world
+/// hears a failed save, the `$checkpoint_finished(success)` contract).
+pub(crate) async fn run_checkpoint(
+    state: &Arc<AppState>,
+    reason: &str,
+) -> Result<SnapshotInfo, String> {
+    let started = now_unix();
+    let t0 = std::time::Instant::now();
+    state.event_bus.publish(
+        HOST_CHECKPOINT_TOPIC,
+        "checkpoint-started",
+        &serde_json::json!({ "at": started, "reason": reason }).to_string(),
+    );
+    let seq = state.checkpoint_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let name = format!("checkpoint-{started}-{seq}");
+    let dest = state.checkpoint_dir.join(&name);
+    let exec = state.exec.clone();
+    let d2 = dest.clone();
+    let res = tokio::task::spawn_blocking(move || exec.checkpoint(&d2))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    let duration_ms = t0.elapsed().as_millis();
+    match res {
+        Ok(()) => {
+            // Best-effort metadata stamp: the snapshot itself is already
+            // complete and layout-compatible; CHECKPOINT.json just records why
+            // and when it was taken.
+            let _ = std::fs::write(
+                dest.join("CHECKPOINT.json"),
+                serde_json::json!({
+                    "format": "restact-checkpoint/1",
+                    "createdAt": started,
+                    "reason": reason,
+                })
+                .to_string(),
+            );
+            prune_old(&state.checkpoint_dir);
+            state.event_bus.publish(
+                HOST_CHECKPOINT_TOPIC,
+                "checkpoint-finished",
+                &serde_json::json!({
+                    "at": now_unix(), "ok": true,
+                    "durationMs": duration_ms, "snapshot": name,
+                })
+                .to_string(),
+            );
+            Ok(SnapshotInfo { name, duration_ms })
+        }
+        Err(e) => {
+            state.event_bus.publish(
+                HOST_CHECKPOINT_TOPIC,
+                "checkpoint-finished",
+                &serde_json::json!({ "at": now_unix(), "ok": false, "error": e }).to_string(),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Delete the oldest `checkpoint-*` directories beyond the retention cap.
+/// Best-effort: a prune failure never fails the checkpoint that triggered it.
+/// Lexicographic sort works because the names embed the unix timestamp first
+/// (same-second snapshots are ordered by the monotonic seq suffix).
+fn prune_old(dir: &std::path::Path) {
+    let keep = std::env::var("RESTACT_CHECKPOINT_KEEP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_KEEP);
+    if keep == 0 {
+        return; // 0 → unbounded retention
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut snaps: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name().to_string_lossy().starts_with("checkpoint-")
+                && e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+        })
+        .map(|e| e.path())
+        .collect();
+    snaps.sort();
+    if snaps.len() > keep {
+        for old in &snaps[..snaps.len() - keep] {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+}
+
+pub(crate) async fn options_admin_checkpoint(State(state): State<Arc<AppState>>) -> Response {
+    if state.checkpoint_policy.is_none() {
+        return not_configured();
+    }
+    options_response(&["POST", "OPTIONS"])
+}
+
+pub(crate) async fn admin_checkpoint(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    // Gate first (404 when off — deny-by-default, nothing to probe), then
+    // authenticate, then the M3 anonymous-mutation rule, then the matcher —
+    // the admin_reset flow exactly (ADR-0047).
+    let Some(policy) = state.checkpoint_policy.clone() else {
+        return not_configured();
+    };
+    let principal = match authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {
+        return deny;
+    }
+    // No resource context: `owner`/`prop:` were rejected at startup, so the
+    // empty owner argument can never admit anyone.
+    if !policy.iter().any(|s| s.matches(&principal, "")) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "caller matches no RESTACT_ADMIN_CHECKPOINT subject".into(),
+            ROUTE,
+        );
+    }
+    match run_checkpoint(&state, "manual").await {
+        Ok(i) => json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "checkpoint": true, "snapshot": i.name,
+                "durationMs": i.duration_ms as u64,
+            }),
+        ),
+        // checkpoint-finished{ok:false} was already published — the world hears
+        // failures too.
+        Err(e) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("checkpoint failed: {e}"),
+            ROUTE,
+        ),
+    }
+}

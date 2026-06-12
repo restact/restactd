@@ -178,6 +178,19 @@ pub(crate) struct AppState {
     /// unbounded). The admin reset's best-effort quiesce acquires this many
     /// permits so running invocations drain before the wipe.
     pub(crate) wasm_permits: usize,
+    /// Durable checkpoints (ADR-0048): `Some(matchers)` when
+    /// `RESTACT_ADMIN_CHECKPOINT` enables `POST /admin/checkpoint` for matching
+    /// principals; `None` (default) → the route answers 404. Interval
+    /// checkpoints (`RESTACT_CHECKPOINT_INTERVAL_SECS`) run regardless — they
+    /// are operator config, not a caller-reachable mutation.
+    pub(crate) checkpoint_policy: Option<Vec<crate::policy::Subject>>,
+    /// Where snapshots land (`RESTACT_CHECKPOINT_DIR`, default
+    /// `<data-dir>/snapshots`). Each checkpoint is a `checkpoint-<ts>-<seq>`
+    /// subdirectory; `wipe_all` never touches it (snapshots survive a reset).
+    pub(crate) checkpoint_dir: std::path::PathBuf,
+    /// Process-monotonic checkpoint sequence — disambiguates same-second
+    /// snapshots in the directory name.
+    pub(crate) checkpoint_seq: AtomicU64,
 }
 
 impl AppState {

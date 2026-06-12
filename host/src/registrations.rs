@@ -29,7 +29,7 @@ use crate::http_util::problem;
 use crate::invoke::{random_op_suffix, run_wasm_blocking};
 use crate::store::{now_unix, RegistrationRecord, Store};
 use crate::sync::{LockExt, RwLockExt};
-use crate::wasm_exec::{is_addressable_object_path, registrant_principal, VerbKind};
+use crate::wasm_exec::{is_addressable_object_path, is_host_topic, registrant_principal, VerbKind};
 
 /// Live registration state: the in-memory registry the firing loops consult,
 /// the persistence handle, and the env-configured bounds. One per host.
@@ -297,7 +297,9 @@ async fn create_registration(
         (Some(secs), None, None)
     } else {
         let topic = match v.get("topic").and_then(|t| t.as_str()) {
-            Some(t) if is_addressable_object_path(t) => t.to_string(),
+            // Host lifecycle topics (`@host/…`, ADR-0048) are subscribable but
+            // never guest-publishable — consume-only by construction.
+            Some(t) if is_addressable_object_path(t) || is_host_topic(t) => t.to_string(),
             Some(t) => {
                 return problem(
                     StatusCode::BAD_REQUEST,

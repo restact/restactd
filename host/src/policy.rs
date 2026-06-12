@@ -272,6 +272,29 @@ pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
     subs.iter().filter(|s| **s != Subject::Never).map(|s| s.as_token()).collect()
 }
 
+/// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
+/// ADR-0048). Admin endpoints have NO resource context, so `owner`/`prop:` are
+/// meaningless there; fail-closed: any empty, unknown, or unsupported token
+/// disables the feature entirely (`None`, with a stderr warning) — an admin
+/// gate is never half-configured.
+pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
+    let raw = std::env::var(env_key).ok().filter(|s| !s.is_empty())?;
+    let tokens: Vec<String> =
+        raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let subs = parse_subjects(&tokens);
+    let unsupported =
+        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)));
+    if subs.is_empty() || unsupported {
+        eprintln!(
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher \
+             (owner/prop:/unknown); the feature stays OFF"
+        );
+        None
+    } else {
+        Some(subs)
+    }
+}
+
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {
