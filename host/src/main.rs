@@ -16,6 +16,7 @@
 //! [`app_state::AppState`]. The execution backend is behind the [`executors`]
 //! `Executor` seam ([`wasm_exec`] is the in-process implementation).
 
+mod admin;
 mod app_state;
 mod auth;
 mod bootstrap;
@@ -69,10 +70,7 @@ use wasm_exec::{
     WasmtimeExecutor,
 };
 
-use bootstrap::{
-    bootstrap_demo, bootstrap_docs, bootstrap_js_examples, bootstrap_js_runner,
-    bootstrap_py_examples, bootstrap_py_runner,
-};
+use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
     octet_response, options_response, problem, problem_value,
@@ -241,6 +239,37 @@ async fn main() -> anyhow::Result<()> {
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(true);
     println!("lifecycle hooks: {} (ADR-0035/0039)", if lifecycle_hooks { "on" } else { "off" });
+    // Operator clean-reset (ADR-0047): OFF unless RESTACT_ADMIN_RESET names the
+    // subject matchers admitted to POST /admin/reset. Reuses the one canonical
+    // matcher vocabulary; `owner`/`prop:` have no meaning here (there is no
+    // resource context) and any unparseable token leaves the feature OFF —
+    // fail-closed, never half-configured.
+    let reset_policy = env_opt("RESTACT_ADMIN_RESET").and_then(|raw| {
+        let tokens: Vec<String> =
+            raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let subs = policy::parse_subjects(&tokens);
+        let unsupported = subs.iter().any(|s| {
+            matches!(s, policy::Subject::Never | policy::Subject::Owner | policy::Subject::Prop(_))
+        });
+        if subs.is_empty() || unsupported {
+            eprintln!(
+                "warning: RESTACT_ADMIN_RESET='{raw}' contains an empty/unsupported matcher \
+                 (owner/prop:/unknown); admin reset stays OFF"
+            );
+            None
+        } else {
+            Some(subs)
+        }
+    });
+    match &reset_policy {
+        Some(subs) => println!(
+            "admin reset: on for [{}] (POST /admin/reset, ADR-0047)",
+            policy::render_subjects(subs).join(", ")
+        ),
+        None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
+    }
+    // 0 = unbounded — the reset quiesce skips permit acquisition.
+    let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
         exec,
         jwt_secret,
@@ -252,12 +281,12 @@ async fn main() -> anyhow::Result<()> {
         event_bus,
         // M2: bound concurrently-running wasm independently of the HTTP request.
         // Default 256 (≤ tokio's default 512-thread blocking pool); 0 → unbounded.
-        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(
-            match env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize {
-                0 => tokio::sync::Semaphore::MAX_PERMITS,
-                n => n,
-            },
-        )),
+        wasm_limiter: Arc::new(tokio::sync::Semaphore::new(match wasm_permits {
+            0 => tokio::sync::Semaphore::MAX_PERMITS,
+            n => n,
+        })),
+        wasm_permits,
+        reset_policy,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(
             match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
@@ -275,43 +304,10 @@ async fn main() -> anyhow::Result<()> {
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
     });
 
-    // Bootstrap: deploy the demo component under two routes so composition has
-    // a caller (`demo:run`, allowed to call `demo:other`) and a leaf
-    // (`demo:other`).
-    let demo_path = std::env::var("RESTACT_DEMO_WASM").unwrap_or_else(|_| {
-        "examples/demo/target/wasm32-wasip1/release/demo.wasm".to_string()
-    });
-    if let Err(e) = bootstrap_demo(&state, &demo_path) {
-        eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
-    }
-    // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
-    // pre-deploy the JS example verbs (the same sources the playground offers).
-    let js_runner = std::env::var("RESTACT_JS_RUNNER_WASM").unwrap_or_else(|_| {
-        "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm".to_string()
-    });
-    bootstrap_js_runner(&state, &js_runner);
-    let site_examples =
-        format!("{}/examples", std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".into()));
-    bootstrap_js_examples(&state, &site_examples);
-
-    // Register the embedded-monty Python runtime (ADR-0025), if built, and
-    // pre-deploy the Python example verbs (the same sources the playground offers).
-    let py_runner = std::env::var("RESTACT_PY_RUNNER_WASM").unwrap_or_else(|_| {
-        "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm".to_string()
-    });
-    bootstrap_py_runner(&state, &py_runner);
-    bootstrap_py_examples(&state, &site_examples);
-
-    // Dogfood the object-data capability: render the project's own docs through
-    // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
-    let docs_dir = std::env::var("RESTACT_DOCS_DIR").unwrap_or_else(|_| "docs".to_string());
-    let render_wasm = std::env::var("RESTACT_RENDER_WASM").unwrap_or_else(|_| {
-        "examples/render-html/target/wasm32-wasip1/release/render_html.wasm".to_string()
-    });
-    let pdf_wasm = std::env::var("RESTACT_RENDER_PDF_WASM").unwrap_or_else(|_| {
-        "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm".to_string()
-    });
-    bootstrap_docs(&state, &docs_dir, &render_wasm, &pdf_wasm);
+    // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
+    // whole sequence lives in `bootstrap_all` so the operator clean-reset
+    // (ADR-0047) re-runs exactly what startup ran.
+    bootstrap_all(&state);
 
     // Schedules + subscriptions firing loops (ADR-0045). The schedule timer
     // sweeps ~1s for due schedules (RESTACT_DISABLE_SCHEDULES kills it +
@@ -453,6 +449,10 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         .route("/operations/{id}", get(get_operation).delete(cancel_operation))
+        // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
+        // handler 404s when unconfigured (deny-by-default — indistinguishable
+        // from no route, OPTIONS included).
+        .route("/admin/reset", post(admin::admin_reset).options(admin::options_admin_reset))
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
         // they shadow objects literally named `schedules`/`subscriptions` (the

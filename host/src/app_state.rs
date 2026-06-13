@@ -169,6 +169,15 @@ pub(crate) struct AppState {
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.
     pub(crate) regs: std::sync::Arc<crate::registrations::RegState>,
+    /// Operator clean-reset (ADR-0047): `Some(matchers)` when `RESTACT_ADMIN_RESET`
+    /// enables `POST /admin/reset` for principals matching ANY of these subjects;
+    /// `None` (the default) → the route answers 404 (deny-by-default) and the
+    /// `admin-reset` discovery token is omitted.
+    pub(crate) reset_policy: Option<Vec<crate::policy::Subject>>,
+    /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
+    /// unbounded). The admin reset's best-effort quiesce acquires this many
+    /// permits so running invocations drain before the wipe.
+    pub(crate) wasm_permits: usize,
 }
 
 impl AppState {

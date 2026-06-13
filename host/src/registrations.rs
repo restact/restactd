@@ -189,6 +189,23 @@ fn validate_target(
     }
 }
 
+impl RegState {
+    /// The operator clean-reset (ADR-0047): delete every registration from THIS
+    /// RegState's store and clear the live registry + the per-subscription
+    /// rate-limit memory. Deletes via its own store handle — tests give RegState
+    /// a store distinct from the executor's; in production both are the same
+    /// store, where this is idempotent with `Store::wipe_all`. The firing loops
+    /// re-read `live` each sweep/delivery, so no loop restart is needed.
+    pub(crate) fn clear(&self) {
+        let ids: Vec<String> = self.live.read_safe().keys().cloned().collect();
+        for id in &ids {
+            let _ = self.store.delete_registration(id);
+        }
+        self.live.write_safe().clear();
+        self.sub_last_fired.lock_safe().clear();
+    }
+}
+
 fn count_owned(state: &AppState, kind: &str, owner: &str) -> usize {
     state
         .regs

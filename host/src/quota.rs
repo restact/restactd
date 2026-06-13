@@ -72,6 +72,12 @@ impl Quotas {
         e.fuel = e.fuel.saturating_add(fuel);
         e.calls = e.calls.saturating_add(1);
     }
+
+    /// Forget all accrued usage (the operator clean-reset, ADR-0047). The
+    /// configured caps stay — only the tallies reset, exactly as on a restart.
+    pub fn reset(&self) {
+        self.usage.lock_safe().clear();
+    }
 }
 
 #[cfg(test)]
@@ -123,5 +129,18 @@ mod tests {
         // other tests that construct executors.
         let q = Quotas::from_env();
         assert!(!q.is_exceeded("anyone"));
+    }
+
+    #[test]
+    fn reset_forgets_tallies_but_keeps_caps() {
+        // ADR-0047: the clean-reset clears accrued usage exactly like a restart;
+        // the configured caps keep enforcing for new work.
+        let q = quotas(Some(100), None);
+        q.debit("alice", 100);
+        assert!(q.is_exceeded("alice"));
+        q.reset();
+        assert!(!q.is_exceeded("alice"), "tally forgotten");
+        q.debit("alice", 100);
+        assert!(q.is_exceeded("alice"), "caps still enforce after reset");
     }
 }

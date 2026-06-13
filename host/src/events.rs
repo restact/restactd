@@ -182,6 +182,24 @@ impl EventBus {
             (replay, t.tx.subscribe())
         })
     }
+
+    /// The operator clean-reset (ADR-0047): drop every topic — replay rings gone,
+    /// and dropping each `broadcast::Sender` ends its live SSE streams (receivers
+    /// see `Closed`; an `EventSource` auto-reconnects with `Last-Event-ID`) — and
+    /// clear the durable log, BOTH the in-memory `recent` ring and the persisted
+    /// store key: `append` re-persists the whole ring on every publish, so wiping
+    /// only the store key would resurrect pre-reset events on the next publish.
+    /// The `seq` counter deliberately SURVIVES: replay filters on `seq > after`,
+    /// so resetting it to 0 would silently skip all post-reset events for every
+    /// client holding an old `Last-Event-ID` (the same reason `with_store`
+    /// resumes it past the persisted max).
+    pub fn reset(&self) {
+        self.topics.lock_safe().clear();
+        if let Some(d) = &self.durable {
+            d.recent.lock_safe().clear();
+            let _ = d.store.delete_attrs(DURABLE_KEY);
+        }
+    }
 }
 
 impl DurableLog {
@@ -294,5 +312,46 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         assert_eq!(ev.name, "say");
         assert_eq!(ev.data, "hello");
+    }
+
+    #[tokio::test]
+    async fn reset_clears_rings_ends_streams_and_preserves_seq() {
+        // ADR-0047: reset drops every topic (replay gone, live receivers see
+        // Closed) but the seq counter SURVIVES — a client reconnecting with its
+        // old Last-Event-ID must not silently skip post-reset events.
+        let bus = EventBus::new();
+        let last = bus.publish("rooms/1", "say", "before").seq;
+        let (_replay, mut rx) = bus.subscribe("rooms/1", 0);
+        bus.reset();
+        assert!(bus.subscribe("rooms/1", 0).0.is_empty(), "ring wiped");
+        assert!(
+            matches!(rx.recv().await, Err(broadcast::error::RecvError::Closed)),
+            "the live stream ends when its topic's sender drops"
+        );
+        let after = bus.publish("rooms/1", "say", "after").seq;
+        assert!(after > last, "seq stays monotonic across reset ({after} > {last})");
+        // The post-reset event replays for a client holding the OLD cursor.
+        let (replay, _rx) = bus.subscribe("rooms/1", last);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].data, "after");
+    }
+
+    #[test]
+    fn reset_clears_the_durable_log_in_memory_and_on_disk() {
+        // ADR-0047 risk: `append` re-persists the whole in-memory ring on every
+        // publish, so a reset that wiped only the store key would RESURRECT
+        // pre-reset events on the next publish. Both must clear.
+        let dir = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn Store> =
+            std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+        let bus = EventBus::with_store(store.clone());
+        bus.publish("room/1", "say", "old");
+        bus.reset();
+        bus.publish("room/1", "say", "new");
+        // A fresh bus over the same store sees ONLY the post-reset event.
+        let bus2 = EventBus::with_store(store);
+        let (replay, _rx) = bus2.subscribe("room/1", 0);
+        assert_eq!(replay.len(), 1, "pre-reset events must not resurrect: {replay:?}");
+        assert_eq!(replay[0].data, "new");
     }
 }

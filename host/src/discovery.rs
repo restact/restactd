@@ -99,6 +99,11 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     if state.regs.schedules_enabled {
         features.push("schedules");
     }
+    // Operator clean-reset (ADR-0047): `POST /admin/reset`, advertised only when
+    // `RESTACT_ADMIN_RESET` configures it (the route 404s otherwise).
+    if state.reset_policy.is_some() {
+        features.push("admin-reset");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     Json(serde_json::json!({

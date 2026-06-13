@@ -158,6 +158,11 @@ jobs:
       # and discards on trap, on BOTH backends; the default stays `conditional`.
       - name: atomic-invocation consistency (ADR-0046)
         run: bash scripts/atomic-test.sh
+      # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
+      # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
+      # verified across a restart. Needs the JS runner.
+      - name: operator clean-reset (ADR-0047)
+        run: bash scripts/reset-test.sh
       # Store back-compat across a host restart: an uploaded verb + its object data
       # survive a durable FsStore restart (the only coverage of the persistence path).
       - name: durable persistence across restart

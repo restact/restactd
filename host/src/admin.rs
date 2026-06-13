@@ -1,0 +1,144 @@
+//! The operator clean-reset endpoint (`POST /admin/reset`, ADR-0047).
+//!
+//! Semantics: equivalence to "stop the process, delete the durable state, start
+//! the process" — without restarting. The handler wipes everything tenants have
+//! accumulated (deployments + blobs, object state, registrations, event rings +
+//! durable log, quota tallies, idempotency cache, operations table, script
+//! runtimes/caches) and then re-runs the SAME idempotent startup bootstrap, so
+//! the host lands exactly on its post-bootstrap baseline. Deliberate survivors
+//! (the event `seq` counter, op counter, content-addressed compile caches,
+//! per-key lock map) are documented on [`EventBus::reset`] and
+//! [`WasmtimeExecutor::reset`] — and in the ADR.
+//!
+//! Deny-by-default: without `RESTACT_ADMIN_RESET` the route (OPTIONS included)
+//! answers 404, indistinguishable from no route. When configured, the value is
+//! an OR-list of the canonical subject matchers (`role:…`, `sub:…`, `public`,
+//! …); the M3 rule still denies an anonymous POST once ANY auth is configured.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::Response;
+
+use crate::app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+use crate::http_util::{json_response, options_response, problem};
+use crate::sync::LockExt;
+use crate::{authenticate_request, deny_anonymous_mutation};
+
+const ROUTE: &str = "/admin/reset";
+
+/// How long the quiesce waits for in-flight wasm to drain before wiping anyway.
+/// Best-effort: reset is a demo/operator tool, not crash-consistent (ADR-0047
+/// records the residual races).
+const QUIESCE_TIMEOUT_SECS: u64 = 10;
+
+fn not_configured() -> Response {
+    problem(
+        StatusCode::NOT_FOUND,
+        "not-found",
+        "no such endpoint".into(),
+        ROUTE,
+    )
+}
+
+pub(crate) async fn options_admin_reset(State(state): State<Arc<AppState>>) -> Response {
+    if state.reset_policy.is_none() {
+        return not_configured();
+    }
+    options_response(&["POST", "OPTIONS"])
+}
+
+pub(crate) async fn admin_reset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    // Gate first (404 when off — deny-by-default, nothing to probe), then
+    // authenticate, then the M3 anonymous-mutation rule, then the matcher.
+    let Some(policy) = state.reset_policy.clone() else {
+        return not_configured();
+    };
+    let principal = match authenticate_request(&state, &headers).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {
+        return deny;
+    }
+    // There is no resource context here: `owner`/`prop:` matchers were rejected
+    // at startup, so the owner argument below can never admit anyone.
+    if !policy.iter().any(|s| s.matches(&principal, "")) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "caller matches no RESTACT_ADMIN_RESET subject".into(),
+            ROUTE,
+        );
+    }
+    // Best-effort quiesce: hold the entire wasm in-flight budget so running
+    // invocations drain before the wipe (new ones 404 the moment the registry
+    // clears). Skipped when the cap is unbounded; a timeout proceeds anyway.
+    let _permits = if state.wasm_permits > 0 {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS),
+            state
+                .wasm_limiter
+                .clone()
+                .acquire_many_owned(state.wasm_permits as u32),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+    } else {
+        None
+    };
+    // The wipe + reseed do synchronous store I/O — run them off the reactor.
+    let st = state.clone();
+    let wiped = tokio::task::spawn_blocking(move || {
+        st.exec.reset()?;
+        // RegState may hold a store handle distinct from the executor's (the
+        // test harness does); clear it through its own handle — idempotent with
+        // the executor's wipe when they share one store.
+        st.regs.clear();
+        Ok::<(), crate::wasm_exec::InvokeError>(())
+    })
+    .await;
+    match wiped {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            // A partial wipe is possible here; the operator retries or restarts.
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                format!("reset failed: {e:?}"),
+                ROUTE,
+            );
+        }
+        Err(join) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                format!("reset task failed: {join}"),
+                ROUTE,
+            )
+        }
+    }
+    // Fresh idempotency cache + operations table (both attacker-influenced
+    // bounded maps; entries vanishing mid-flight is already tolerated by their
+    // consumers). The op COUNTER survives so async op ids stay unique.
+    *state.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
+    *state.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+    // Reseed: the exact startup sequence (idempotent, best-effort).
+    let st = state.clone();
+    if let Err(join) =
+        tokio::task::spawn_blocking(move || crate::bootstrap::bootstrap_all(&st)).await
+    {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host-error",
+            format!("post-reset bootstrap task failed: {join}"),
+            ROUTE,
+        );
+    }
+    json_response(StatusCode::OK, serde_json::json!({ "reset": true }))
+}

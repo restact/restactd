@@ -163,6 +163,10 @@ write set (bound instance + bound shared + foreign `set-at` targets, which are t
 of committing mid-invocation) commits together under sorted per-key locks at frame success and is
 discarded in full on a trap or any commit-time refusal; reaches the isolation worker via env, so both
 backends commit identically; crash atomicity (an FsStore journal) is deferred),
+`RESTACT_ADMIN_RESET` (ADR-0047: enable the operator clean-reset `POST /admin/reset` for the
+comma-separated subject matchers, e.g. `role:admin` or `public`; unset → the route 404s and the
+`admin-reset` discovery token is omitted; a reset wipes ALL tenant state and re-runs the startup
+bootstrap — restart-over-fresh-data-dir equivalence; the event `seq` survives for SSE cursors),
 `RESTACT_MAX_SSE_STREAMS` (M5: cap on concurrent SSE subscriptions, default 256; 0 → unbounded) /
 `RESTACT_SSE_MAX_SECS` (M5: max lifetime of one SSE stream before it ends and the client reconnects
 with `Last-Event-ID`, default 3600),

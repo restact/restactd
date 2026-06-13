@@ -1032,6 +1032,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
         },
     );
 
+    // Operator clean-reset (ADR-0047). Potentially DESTRUCTIVE when the host
+    // admits the anonymous caller (an open demo host with `public` configured),
+    // so it runs after the fixture-dependent feature checks; the authorization
+    // checks below deploy their own fixtures and survive a wipe. A gated host
+    // answers 401/403 — also a pass: the endpoint exists, is advertised
+    // honestly, and refuses correctly.
+    r.run("OPT/ADMIN-RESET-01", "§Discovery", Level::Optional("admin-reset"), |c| {
+        let resp = c.send("POST", "/admin/reset", &[], None)?;
+        if !matches!(resp.status, 200 | 401 | 403) {
+            return Err(format!("expected 200/401/403, got {}", resp.status));
+        }
+        if resp.status == 200 {
+            contains(&resp.body, "\"reset\":true")?;
+        }
+        // The host is alive afterwards and STILL advertises the feature — the
+        // post-bootstrap invariant: a reset never un-configures features.
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        status(&d, 200).and_then(|_| contains(&d.body, "admin-reset"))
+    });
+
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
     // openssl is unavailable to mint them) so the AUTHZ checks SKIP cleanly rather

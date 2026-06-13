@@ -121,7 +121,20 @@ fn mk_state_bound(
             32,
             1000,
         )),
+        // Admin reset (ADR-0047): off by default; reset tests override via
+        // `with_reset_policy` before building any request.
+        reset_policy: None,
+        wasm_permits: 256,
     })
+}
+
+/// The same state with the admin-reset policy configured (ADR-0047 tests). Call
+/// BEFORE any router/request holds a second `Arc` reference.
+fn with_reset_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
+    let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.reset_policy = Some(crate::policy::parse_subjects(&toks));
+    Arc::new(st)
 }
 
 // ---- request/response helpers -------------------------------------------
@@ -297,6 +310,8 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
             32,
             1000,
         )),
+        reset_policy: None,
+        wasm_permits: 256,
     })
 }
 
@@ -3244,6 +3259,8 @@ fn oidc_state() -> Arc<AppState> {
             32,
             1000,
         )),
+        reset_policy: None,
+        wasm_permits: 256,
     })
 }
 
@@ -4212,4 +4229,109 @@ async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(get(&st, "/v1/ghost").await.0, StatusCode::NOT_FOUND, "rejected upload must not mint an object");
     assert!(!get(&st, "/v1").await.1.contains("ghost"), "ghost object must not be listed");
+}
+
+
+// ---- operator clean-reset (POST /admin/reset, ADR-0047) -------------------
+
+#[tokio::test]
+async fn admin_reset_off_by_default_404s_and_is_undiscovered() {
+    // Deny-by-default: without RESTACT_ADMIN_RESET the endpoint (OPTIONS
+    // included) is indistinguishable from no route, and discovery omits the token.
+    let st = fresh_state();
+    let (s, _) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let req = Request::builder().method("OPTIONS").uri("/admin/reset").body(Body::empty()).unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("admin-reset"), "discovery must omit the token when off: {disc}");
+}
+
+#[tokio::test]
+async fn admin_reset_public_wipes_objects_advertises_and_is_idempotent() {
+    let st = with_reset_policy(fresh_state(), &["public"]);
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("admin-reset"), "configured reset must be advertised");
+    // Accumulate tenant state: an object on the data plane.
+    assert!(send(&st, put_json("/v1/things/1", br#"{"name":"stray"}"#)).await.0.is_success());
+    let (s, body) = get(&st, "/v1/things/1").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("stray"));
+    // Reset: open deployment (no auth configured) + `public` matcher → 200.
+    let (s, body) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"reset\":true"), "{body}");
+    // The object is gone — data AND listing.
+    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "object data wiped");
+    assert!(!get(&st, "/v1").await.1.contains("things/1"), "object listing wiped");
+    // Discovery still answers and still advertises (post-bootstrap invariant).
+    let (s, disc) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(disc.contains("admin-reset"));
+    // A second reset over the already-clean host succeeds (idempotent).
+    assert_eq!(post(&st, "/admin/reset", b"").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_reset_auth_matrix_401_403_200() {
+    // With auth configured: anonymous → 401 (M3, before the matcher), a token
+    // matching no configured subject → 403, a matching role → 200.
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let st = with_reset_policy(
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        &["role:admin"],
+    );
+    let (s, _) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not reset once auth is configured");
+    let editor = mint(r#"{"sub":"ed","exp":9999999999,"roles":["editor"]}"#);
+    let (s, _) = post_as(&st, "/admin/reset", &editor, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
+    let admin = mint(r#"{"sub":"adm","exp":9999999999,"roles":["admin"]}"#);
+    let (s, body) = post_as(&st, "/admin/reset", &admin, b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn admin_reset_clears_registrations_through_their_own_store() {
+    // The harness gives RegState a store DISTINCT from the executor's (as the
+    // production process-isolation split could): the reset must clear the
+    // registrations through RegState's own handle, not assume the executor's
+    // wipe covered them.
+    use crate::sync::RwLockExt;
+    let st = with_reset_policy(fresh_state(), &["public"]);
+    let rec = crate::store::RegistrationRecord {
+        id: "sch-1".into(),
+        kind: "schedule".into(),
+        owner: "anonymous".into(),
+        target: "demo:run".into(),
+        interval_seconds: Some(60),
+        topic: None,
+        event: None,
+        created_at_unix: 0,
+        last_fired_unix: 0,
+    };
+    st.regs.store.put_registration(&rec).unwrap();
+    st.regs.live.write_safe().insert(rec.id.clone(), rec);
+    let (s, _) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(st.regs.live.read_safe().is_empty(), "live registry cleared");
+    assert!(st.regs.store.registrations().unwrap().is_empty(), "registration records deleted");
+}
+
+#[tokio::test]
+async fn admin_reset_forgets_idempotency_replays() {
+    // A cached Idempotency-Key result must not replay across a reset — the key
+    // belongs to the pre-reset world.
+    use crate::sync::LockExt;
+    let st = with_reset_policy(fresh_state(), &["public"]);
+    st.idempotency
+        .lock_safe()
+        .insert("anon\0demo:run\0key1".into(), crate::app_state::IdemEntry::Done(b"old".to_vec()));
+    let (s, _) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        st.idempotency.lock_safe().get("anon\0demo:run\0key1").is_none(),
+        "idempotency cache must start empty after reset"
+    );
 }

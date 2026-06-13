@@ -111,6 +111,13 @@ pub trait Executor: Send + Sync {
     /// Remove a verb. Returns true if it existed.
     fn remove(&self, route: &str) -> bool;
 
+    /// The operator clean-reset (ADR-0047): erase ALL tenant-accumulated state —
+    /// deployments + blobs, object data, registrations, quota tallies, script
+    /// runtimes and source caches — returning the backend to a fresh process
+    /// over an empty store. The caller re-runs the (idempotent) startup
+    /// bootstrap afterwards to restore the post-bootstrap baseline.
+    fn reset(&self) -> Result<(), InvokeError>;
+
     /// Read a bare object's instance data (the noun), filtered to what
     /// `principal` may read. `None` → the object has no stored data (ADR-0023).
     fn object_get(

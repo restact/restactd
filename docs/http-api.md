@@ -301,5 +301,26 @@ DELETE /operations/{id}      # cancel
 | Route | Purpose |
 |---|---|
 | `GET /healthz` | Liveness probe (`ok`). |
+| `POST /admin/reset` | Operator clean-reset (ADR-0047, opt-in) — see below. |
 | `GET /` and the site pages | The static website + in-browser playground. |
 | In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types. |
+
+### Operator clean-reset (`POST /admin/reset`)
+
+Returns a running host to its **post-bootstrap state** — equivalent to stopping the process,
+deleting the data dir, and starting again, without restarting (ADR-0047). Wipes all tenant state:
+deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
+durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
+same idempotent startup bootstrap. The SSE event-id counter deliberately survives, so a client
+reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
+end and `EventSource` clients auto-reconnect.
+
+**OFF by default.** Enable with `RESTACT_ADMIN_RESET=<matcher-list>` (the canonical subject
+matchers, e.g. `role:admin`, or `public` for an intentionally-open localhost host — see
+[Configuration](configuration.md)); unconfigured, the route answers `404` like any unknown path
+and the `admin-reset` discovery feature token is omitted. With auth configured, an anonymous
+`POST` is `401` (the M3 rule) and a non-matching principal `403`.
+
+```sh
+POST /admin/reset              # → 200 {"reset":true}
+```

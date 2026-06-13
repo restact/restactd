@@ -327,6 +327,46 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
     }
 }
 
+/// The ENTIRE startup bootstrap, env-configured: demo verbs, the JS/Python
+/// runner registrations + example verbs, and the rendered docs. Factored out of
+/// `main` so the operator clean-reset (`POST /admin/reset`, ADR-0047) re-runs
+/// EXACTLY the sequence a process restart would — reseed drift between startup
+/// and reset is impossible by construction. Every step stays best-effort and
+/// idempotent (content-addressed deploys + write-through records).
+pub(crate) fn bootstrap_all(state: &AppState) {
+    let demo_path = std::env::var("RESTACT_DEMO_WASM")
+        .unwrap_or_else(|_| "examples/demo/target/wasm32-wasip1/release/demo.wasm".to_string());
+    if let Err(e) = bootstrap_demo(state, &demo_path) {
+        eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
+    }
+    // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
+    // pre-deploy the JS example verbs (the same sources the playground offers).
+    let js_runner = std::env::var("RESTACT_JS_RUNNER_WASM").unwrap_or_else(|_| {
+        "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm".to_string()
+    });
+    bootstrap_js_runner(state, &js_runner);
+    let site_examples =
+        format!("{}/examples", std::env::var("RESTACT_SITE_DIR").unwrap_or_else(|_| "site".into()));
+    bootstrap_js_examples(state, &site_examples);
+    // Register the embedded-monty Python runtime (ADR-0025), if built, and
+    // pre-deploy the Python example verbs (the same sources the playground offers).
+    let py_runner = std::env::var("RESTACT_PY_RUNNER_WASM").unwrap_or_else(|_| {
+        "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm".to_string()
+    });
+    bootstrap_py_runner(state, &py_runner);
+    bootstrap_py_examples(state, &site_examples);
+    // Dogfood the object-data capability: render the project's own docs through
+    // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
+    let docs_dir = std::env::var("RESTACT_DOCS_DIR").unwrap_or_else(|_| "docs".to_string());
+    let render_wasm = std::env::var("RESTACT_RENDER_WASM").unwrap_or_else(|_| {
+        "examples/render-html/target/wasm32-wasip1/release/render_html.wasm".to_string()
+    });
+    let pdf_wasm = std::env::var("RESTACT_RENDER_PDF_WASM").unwrap_or_else(|_| {
+        "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm".to_string()
+    });
+    bootstrap_docs(state, &docs_dir, &render_wasm, &pdf_wasm);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -329,6 +329,13 @@ pub trait Store: Send + Sync {
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
     /// Remove a registration record by id (no-op if absent).
     fn delete_registration(&self, id: &str) -> io::Result<()>;
+
+    /// Wipe EVERYTHING this store holds — blobs, deployments, object state +
+    /// index, registrations — returning it to a freshly-opened store over an
+    /// empty root (the operator clean-reset, ADR-0047). The store is a pure
+    /// persistence layer: the caller is responsible for clearing any in-memory
+    /// indexes built over it (registry, caches) and for re-running bootstrap.
+    fn wipe_all(&self) -> io::Result<()>;
 }
 
 /// A persisted server-initiated-invocation registration (ADR-0014/ADR-0045):
@@ -433,6 +440,13 @@ impl Store for MemStore {
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         Ok(self.attrs.lock_safe().keys().cloned().collect())
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.blobs.lock_safe().clear();
+        self.deployments.lock_safe().clear();
+        self.attrs.lock_safe().clear();
+        self.registrations.lock_safe().clear();
+        Ok(())
     }
 }
 
@@ -690,6 +704,33 @@ impl Store for FsStore {
         // Disk is the source of truth (review OPS-1): read the index fresh so a
         // parent sees objects an isolation worker created. Sorted (BTreeSet).
         Ok(read_object_index(&self.objects_path).into_iter().collect())
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        // Hold every cache lock across the disk wipe so a concurrent write can't
+        // interleave a half-wiped view back into a cache (the residual race with a
+        // writer already past its lock is accepted and recorded in ADR-0047).
+        let mut manifest = self.manifest.lock_safe();
+        let mut regs = self.regs.lock_safe();
+        let mut objects = self.objects.lock_safe();
+        manifest.clear();
+        regs.clear();
+        objects.clear();
+        for dir in [&self.blobs_dir, &self.state_dir] {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        for f in [&self.manifest_path, &self.regs_path, &self.objects_path] {
+            match fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1112,5 +1153,77 @@ mod tests {
         );
         assert!(rendered.read.is_empty(), "the corrupt read token must be dropped, not rendered");
         assert_eq!(rendered.write, vec!["owner".to_string()]);
+    }
+
+    fn sample_deployment(route: &str) -> DeploymentRecord {
+        serde_json::from_value(serde_json::json!({
+            "route": route, "kind": "action", "sha256": "deadbeef",
+            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+        }))
+        .unwrap()
+    }
+
+    fn sample_registration(id: &str) -> RegistrationRecord {
+        RegistrationRecord {
+            id: id.into(),
+            kind: "schedule".into(),
+            owner: "anonymous".into(),
+            target: "demo:run".into(),
+            interval_seconds: Some(60),
+            topic: None,
+            event: None,
+            created_at_unix: 0,
+            last_fired_unix: 0,
+        }
+    }
+
+    /// ADR-0047: `wipe_all` returns the store to a freshly-opened state — blobs,
+    /// deployments, object state + index, and registrations all gone.
+    fn assert_wipe_all(store: &dyn Store) {
+        let bytes = b"component bytes";
+        store.put_blob(&sha256_hex(bytes), bytes).unwrap();
+        store.put_deployment(&sample_deployment("things:poke")).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("name".to_string(), "stray".to_string());
+        store.put_attrs("things/1", &attrs).unwrap();
+        store.put_registration(&sample_registration("sch-1")).unwrap();
+
+        store.wipe_all().unwrap();
+
+        assert_eq!(store.get_blob(&sha256_hex(bytes)).unwrap(), None, "blobs wiped");
+        assert!(store.deployments().unwrap().is_empty(), "deployments wiped");
+        assert!(store.get_attrs("things/1").unwrap().is_empty(), "object state wiped");
+        assert!(store.list_objects().unwrap().is_empty(), "object index wiped");
+        assert!(store.registrations().unwrap().is_empty(), "registrations wiped");
+        // Idempotent: a second wipe over the already-empty store succeeds.
+        store.wipe_all().unwrap();
+    }
+
+    #[test]
+    fn mem_store_wipe_all_clears_everything() {
+        assert_wipe_all(&MemStore::new());
+    }
+
+    #[test]
+    fn fs_store_wipe_all_clears_disk_and_a_reopen_sees_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            assert_wipe_all(&s);
+            // Repopulate, wipe again, and verify through a FRESH FsStore: the
+            // wipe must hit the DISK (manifest/index/state files), not just the
+            // in-memory caches.
+            s.put_deployment(&sample_deployment("things:poke")).unwrap();
+            let mut attrs = BTreeMap::new();
+            attrs.insert("k".to_string(), "v".to_string());
+            s.put_attrs("things/2", &attrs).unwrap();
+            s.put_registration(&sample_registration("sub-1")).unwrap();
+            s.wipe_all().unwrap();
+        }
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert!(reopened.deployments().unwrap().is_empty(), "manifest gone on disk");
+        assert!(reopened.list_objects().unwrap().is_empty(), "object index gone on disk");
+        assert!(reopened.get_attrs("things/2").unwrap().is_empty(), "state file gone on disk");
+        assert!(reopened.registrations().unwrap().is_empty(), "registrations gone on disk");
     }
 }
