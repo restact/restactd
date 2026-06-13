@@ -1,34 +1,60 @@
 # REST/ACT
 
-> Invoke sandboxed *functionality* over HTTP — not just operate on data.
+> Invoke sandboxed *functionality* over HTTP, not just operate on data.
 
 **REST/ACT** extends REST so clients can upload and invoke sandboxed WebAssembly **verbs** over
 plain HTTP, reusing the existing methods, status codes, and headers. A verb is to a noun what an
 *action* is to a *resource*.
 
 ```http
-GET  /v1/docs/123:wordCount     # a pure FUNCTION  — safe + cacheable
+GET  /v1/docs/123:wordCount     # a pure FUNCTION  - safe + cacheable
 POST /v1/docs/123:summarize     # a side-effecting ACTION
-GET  /v1/docs/123               # the object's DATA (the noun) — JSON
+GET  /v1/docs/123               # the object's DATA (the noun) - JSON
 ```
 
 The verb is encoded after a `:` separator (Google AIP-136 style); the HTTP method carries the
 safe/idempotent semantics. Every verb is a `wasm32-wasip2` component whose WIT world declares
-exactly which host capabilities it may use — *deny-by-default, no ambient authority*. Verbs are
+exactly which host capabilities it may use - *deny-by-default, no ambient authority*. Verbs are
 sandboxed, time- and memory-limited, metered against per-tenant quotas, compose under a single
-shared budget, and — via the gated `object` capability — **act on the server-side data of the
+shared budget, and, via the gated `object` capability, **act on the server-side data of the
 object they're bound to** (read/write `this`, read up the tree, ACL- and scope-aware). They can also
 **read their runs-as-caller** via the ambient `identity` capability (`subject`/`roles`/`scopes`/`claim`,
-ADR-0027 — ungated, like `log`). The threat
+ADR-0027, ungated, like `log`). The threat
 model is **untrusted, possibly malicious uploads from day one**.
 
 This repository contains the protocol specification **and** a Rust reference implementation.
 
 ## Why
 
-AI now lets non-experts author code. REST/ACT is the substrate for safely accepting and running
-that code: a social network where your code runs when others view your profile; user-defined
-functions uploaded to a database; custom capabilities pushed to a remote MCP service.
+**The bottom line is this: REST/ACT lets any website safely run programs written by strangers,
+human or AI.**
+
+Remember phones before the App Store? They did only what the manufacturer built in. Then Apple let
+anyone write apps for them, and it worked, for one reason: every app starts with zero access and
+has to ask for each thing it wants... your camera, your location, your photos. Websites are still
+pre-2008 phones. REST/ACT is the App Store moment for the web: anyone can add a new ability to a
+service, and just like an app, it starts with nothing and gets only what it's granted.
+
+And this matters now because AI just made everyone an app developer. Millions of people can now ask
+a chatbot to write a genuinely useful program, but until now, there's been no safe way to plug it
+into someone else's service. REST/ACT is that substrate: a social network where your code runs when
+others view your profile; user-defined functions uploaded to a database; custom capabilities pushed
+to a remote MCP service.
+
+So the next time you hear "users can't customize that," remember: REST/ACT is how they could. The
+demo is one command away - see the [quick start](#quick-start).
+
+**So what is REST/ACT, actually?** Nearly every app and website you use talks over something called
+REST, a simple convention where every piece of data gets its own web address. REST/ACT extends it
+with one move: an address can now hold not just data but a small program, called a *verb*, because
+a noun is something a service *has*, and a verb is something it can *do*. Anyone can upload a verb,
+and the service runs it inside WebAssembly, a sealed container invented so web browsers could
+safely run code from total strangers, now doing the same job on the server. Each verb must declare
+up front exactly what it needs, and it gets nothing else... no permission, no power. And every run
+is metered like electricity: a fixed budget of computing time and memory, so even a hostile program
+can't hog the machine - it simply gets cut off. That's what makes REST/ACT different from every
+plugin system before it: those trusted the code and hoped for the best, while REST/ACT assumes
+every upload might be malicious, and is built so that it doesn't matter.
 
 ## Quick start
 
@@ -41,15 +67,15 @@ curl localhost:8080/healthz     # -> ok
 curl -X POST --data-binary 'count w x y z' localhost:8080/v1/demo:run   # -> 4
 ```
 
-A [`Makefile`](Makefile) wraps the common commands — `make help` lists them (`make build-all`,
-`make run`, `make ci`, `make smoke`, …). Or run it in a container, no toolchain needed:
+A [`Makefile`](Makefile) wraps the common commands - `make help` lists them (`make build-all`,
+`make run`, `make ci`, `make smoke`, ...). Or run it in a container, no toolchain needed:
 
 ```sh
 make docker-build && make docker-run    # docker build -t restact:dev . &&
                                         # docker run --rm -p 8080:8080 -v restact-data:/data restact:dev
 ```
 
-> ⚠️ **The default configuration is OPEN — no access control.** It binds `127.0.0.1` only and is
+> ⚠️ **The default configuration is OPEN - no access control.** It binds `127.0.0.1` only and is
 > meant for local use. **Do not expose a host beyond localhost** without reading
 > [docs/configuration.md → Security](docs/configuration.md#security).
 
@@ -75,15 +101,15 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
 | Path | What |
 |---|---|
 | [`spec/`](spec/) | Protocol specification (Internet-Draft), `concepts.md`, ADRs, registries. |
-| [`wit/`](wit/) | The frozen `rest-act:plugin@0.1.0` WIT world — the host/guest contract. |
+| [`wit/`](wit/) | The frozen `rest-act:plugin@0.1.0` WIT world - the host/guest contract. |
 | [`openapi/`](openapi/) | The `x-restact` OpenAPI 3.1 extension for describing verbs + its schema. |
 | [`host/`](host/) | Rust reference server (axum + Wasmtime): management + invocation planes. |
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
-| [`examples/`](examples/) | Sample verbs — `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
+| [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
-| [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data — a full build-and-test loop. |
+| [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
-| [`Makefile`](Makefile) | Consolidated commands (`make help`) — build, run, test, CI gates, Docker. |
+| [`Makefile`](Makefile) | Consolidated commands (`make help`) - build, run, test, CI gates, Docker. |
 | [`Dockerfile`](Dockerfile) | Multi-stage build of a slim, non-root container image of the host. |
 
 ## Status
@@ -100,7 +126,7 @@ backend), a black-box conformance suite that passes on **both** executor backend
 ([ADR-0024](spec/decisions/0024-js-scripting-embed-interpret.md)), and an interactive website. The
 gated **object-data capability**
 ([ADR-0023](spec/decisions/0023-object-data-capability.md)) lets verbs read and write the data of
-the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane — dogfooded by
+the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane, dogfooded by
 rendering this project's own docs through a sandboxed verb (`docs/<name>:renderHTML`; see
 [`/docs.html`](site/docs.html)). The ambient **caller-identity capability**
 ([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
@@ -116,7 +142,7 @@ deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md).
 
 ## Contributing
 
-Tests are the source of truth — extend [`scripts/spike-smoke.sh`](scripts/) (fast, local) and the
+Tests are the source of truth - extend [`scripts/spike-smoke.sh`](scripts/) (fast, local) and the
 [conformance suite](conformance/) when you change observable behavior; both must stay green on both
 executor backends. Record non-obvious design decisions as an [ADR](spec/decisions/). See
 [docs/development.md](docs/development.md) for the full workflow and conventions.
