@@ -829,7 +829,12 @@ impl Store for FsStore {
         let stamp = self.manifest_path.with_file_name("format.json");
         for src in [&self.manifest_path, &self.regs_path, &self.objects_path, &stamp] {
             if src.is_file() {
-                let name = src.file_name().expect("store artifact paths always have a file name");
+                let name = src.file_name().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "store artifact path has no file name",
+                    )
+                })?;
                 fs::copy(src, dest.join(name))?;
             }
         }
