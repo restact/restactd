@@ -336,6 +336,13 @@ pub trait Store: Send + Sync {
     /// persistence layer: the caller is responsible for clearing any in-memory
     /// indexes built over it (registry, caches) and for re-running bootstrap.
     fn wipe_all(&self) -> io::Result<()>;
+
+    /// Copy the durable state to `dest` (created). Best-effort point-in-time:
+    /// each source file is internally atomic (`write_atomic`), but there is no
+    /// global lock — a write racing the copy lands in the snapshot or not, i.e.
+    /// a crash-stop image (exactly LambdaMOO fork-and-dump's consistency;
+    /// ADR-0048 records the race).
+    fn checkpoint(&self, dest: &Path) -> io::Result<()>;
 }
 
 /// A persisted server-initiated-invocation registration (ADR-0014/ADR-0045):
@@ -448,6 +455,28 @@ impl Store for MemStore {
         self.registrations.lock_safe().clear();
         Ok(())
     }
+    fn checkpoint(&self, dest: &Path) -> io::Result<()> {
+        // A single-file JSON dump (testability; restore is an FsStore story —
+        // ADR-0048 records the asymmetry). Blobs are hex-encoded: the dump is a
+        // diagnostic artifact, not a hot path.
+        fs::create_dir_all(dest)?;
+        let blobs: BTreeMap<String, String> = self
+            .blobs
+            .lock_safe()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().map(|b| format!("{b:02x}")).collect()))
+            .collect();
+        let state: BTreeMap<String, BTreeMap<String, String>> =
+            self.attrs.lock_safe().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let dump = serde_json::json!({
+            "format": "restact-memstore-dump/1",
+            "state": state,
+            "deployments": self.deployments()?,
+            "registrations": self.registrations()?,
+            "blobsHex": blobs,
+        });
+        write_atomic(&dest.join("memstore.json"), dump.to_string().as_bytes())
+    }
 }
 
 /// Filesystem store: `blobs/<sha>.wasm` (content-addressed, write-once) plus a
@@ -516,6 +545,47 @@ impl FsStore {
         let objects_path = root.join("objects.json");
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
+        // Self-identifying store (ADR-0048): a `format.json` stamp names the
+        // layout this root holds, so a future host (or a different system) can
+        // tell what it is looking at instead of guessing — the LambdaMOO
+        // un-self-identifying-dump lesson. A foreign or unparseable stamp is
+        // refused outright (fail-closed); a missing stamp on a root that already
+        // holds data is ADOPTED (refusing would brick every pre-stamp
+        // deployment) and stamped going forward.
+        const STORE_FORMAT: &str = "restact-fsstore/1";
+        let stamp = root.join("format.json");
+        if stamp.is_file() {
+            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&stamp)?)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("state store at {} has an unparseable format.json ({e}); refusing to load", root.display()),
+                    )
+                })?;
+            if v.get("format").and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "state store at {} declares format {} — this host reads {STORE_FORMAT}; refusing to load",
+                        root.display(),
+                        v.get("format").map(|f| f.to_string()).unwrap_or_else(|| "<none>".into())
+                    ),
+                ));
+            }
+        } else {
+            if manifest_path.is_file() || objects_path.is_file() {
+                eprintln!(
+                    "restact: adopting pre-stamp state store at {} (writing format.json)",
+                    root.display()
+                );
+            }
+            write_atomic(
+                &stamp,
+                serde_json::json!({ "format": STORE_FORMAT, "createdAt": now_unix() })
+                    .to_string()
+                    .as_bytes(),
+            )?;
+        }
         let manifest = if manifest_path.exists() {
             let data = fs::read(&manifest_path)?;
             let recs: Vec<DeploymentRecord> = serde_json::from_slice(&data).unwrap_or_default();
@@ -728,6 +798,39 @@ impl Store for FsStore {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    fn checkpoint(&self, dest: &Path) -> io::Result<()> {
+        // Enumerate ONLY the known artifacts — never a directory walk of the
+        // root, which may contain the snapshots dir itself (a checkpoint must
+        // not recurse into prior checkpoints). The result is layout-compatible:
+        // a snapshot directory is itself a valid store root.
+        fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
+            fs::create_dir_all(dst)?;
+            for e in fs::read_dir(src)? {
+                let e = e?;
+                let to = dst.join(e.file_name());
+                if e.file_type()?.is_dir() {
+                    copy_dir(&e.path(), &to)?;
+                } else {
+                    fs::copy(e.path(), &to)?;
+                }
+            }
+            Ok(())
+        }
+        fs::create_dir_all(dest)?;
+        for (src, sub) in [(&self.blobs_dir, "blobs"), (&self.state_dir, "state")] {
+            if src.is_dir() {
+                copy_dir(src, &dest.join(sub))?;
+            }
+        }
+        let stamp = self.manifest_path.with_file_name("format.json");
+        for src in [&self.manifest_path, &self.regs_path, &self.objects_path, &stamp] {
+            if src.is_file() {
+                let name = src.file_name().expect("store artifact paths always have a file name");
+                fs::copy(src, dest.join(name))?;
             }
         }
         Ok(())
@@ -1225,5 +1328,102 @@ mod tests {
         assert!(reopened.list_objects().unwrap().is_empty(), "object index gone on disk");
         assert!(reopened.get_attrs("things/2").unwrap().is_empty(), "state file gone on disk");
         assert!(reopened.registrations().unwrap().is_empty(), "registrations gone on disk");
+        // ADR-0048: the format stamp identifies the STORE LAYOUT, not the data —
+        // a reset empties the world but the root remains a restact store.
+        assert!(dir.path().join("format.json").is_file(), "format stamp survives wipe_all");
+    }
+
+    #[test]
+    fn fsstore_stamps_fresh_root_and_reloads() {
+        // ADR-0048: a fresh root gains a self-identifying format.json (the
+        // LambdaMOO un-self-identifying-dump lesson), and the store accepts its
+        // own stamp on reopen.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _s = FsStore::open(dir.path()).unwrap();
+        }
+        let v: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("format.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["format"], "restact-fsstore/1");
+        assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
+        let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
+    }
+
+    #[test]
+    fn fsstore_refuses_foreign_format() {
+        // A root stamped by some OTHER system must be refused, not silently
+        // adopted and overwritten — the whole point of self-identification.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("format.json"), r#"{"format":"something-else/9"}"#).unwrap();
+        assert!(FsStore::open(dir.path()).is_err());
+        // An unparseable stamp is equally foreign (fail-closed).
+        fs::write(dir.path().join("format.json"), "not json").unwrap();
+        assert!(FsStore::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn fsstore_checkpoint_copies_durable_state() {
+        // ADR-0048: a checkpoint of an FsStore is layout-compatible — the
+        // snapshot directory IS a valid store root an FsStore can open.
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("name".to_string(), "a coin".to_string());
+        s.put_attrs("moo/thing/1", &attrs).unwrap();
+        s.put_blob("aa", b"wasm-bytes").ok(); // content-addressed blob rides along
+        s.put_deployment(&sample_deployment("things:poke")).unwrap();
+        s.put_registration(&sample_registration("sub-1")).unwrap();
+        let dest = dir.path().join("snapshots").join("checkpoint-test-1");
+        s.checkpoint(&dest).unwrap();
+        let restored = FsStore::open(&dest).unwrap();
+        assert_eq!(
+            restored.get_attrs("moo/thing/1").unwrap().get("name").map(String::as_str),
+            Some("a coin")
+        );
+        assert_eq!(restored.deployments().unwrap().len(), 1, "manifest copied");
+        assert_eq!(restored.registrations().unwrap().len(), 1, "registrations copied");
+        assert_eq!(restored.list_objects().unwrap(), vec!["moo/thing/1".to_string()]);
+    }
+
+    #[test]
+    fn fsstore_checkpoint_never_recurses_into_snapshots() {
+        // The default snapshot dir lives UNDER the store root; a checkpoint must
+        // copy only the known artifacts, never recurse into prior snapshots.
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        let first = dir.path().join("snapshots").join("checkpoint-1");
+        s.checkpoint(&first).unwrap();
+        let second = dir.path().join("snapshots").join("checkpoint-2");
+        s.checkpoint(&second).unwrap();
+        assert!(!second.join("snapshots").exists(), "no nested snapshots dir");
+    }
+
+    #[test]
+    fn memstore_checkpoint_writes_single_file_dump() {
+        // MemStore's checkpoint is a one-file JSON dump (testability; restore is
+        // an FsStore story — the ADR records the asymmetry).
+        let s = MemStore::new();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        s.put_attrs("things/1", &attrs).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("snap");
+        s.checkpoint(&dest).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dest.join("memstore.json")).unwrap()).unwrap();
+        assert_eq!(v["format"], "restact-memstore-dump/1");
+        assert_eq!(v["state"]["things/1"]["k"], "v");
+    }
+
+    #[test]
+    fn fsstore_adopts_prestamp_store_with_data() {
+        // Pre-stamp stores (every deployment before ADR-0048) are adopted, not
+        // refused — refusing would brick them. The stamp is written on adoption.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("objects.json"), "{}").unwrap(); // pre-stamp data
+        let _s = FsStore::open(dir.path()).unwrap();
+        assert!(dir.path().join("format.json").is_file());
     }
 }

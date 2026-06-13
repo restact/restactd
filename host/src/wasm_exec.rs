@@ -1538,6 +1538,13 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.reset();
         Ok(())
     }
+
+    /// Durable checkpoint (ADR-0048): snapshot the backing store to `dest`.
+    /// Pure store copy — no executor caches are touched (they are all
+    /// rebuildable from the store), so a checkpoint never disturbs running work.
+    pub fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.store.checkpoint(dest)
+    }
 }
 
 impl WasmtimeExecutor {

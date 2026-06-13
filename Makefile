@@ -161,6 +161,10 @@ atomic-test: ## Atomic-invocation consistency (RESTACT_CONSISTENCY): whole-write
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
 
+.PHONY: checkpoint-test
+checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
+	./scripts/checkpoint-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
@@ -177,6 +181,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/schedule-test.sh
 	./scripts/atomic-test.sh
 	./scripts/reset-test.sh
+	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh

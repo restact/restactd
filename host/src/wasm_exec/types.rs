@@ -74,6 +74,15 @@ pub fn is_addressable_object_path(path: &str) -> bool {
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@'))
 }
 
+/// ADR-0048: the host-reserved event namespace. Guests can never publish here
+/// (`is_addressable_object_path` rejects `@` segments, so `event.publish` and
+/// the data plane both refuse these paths); worlds may SUBSCRIBE — verb
+/// subscriptions and the SSE endpoint carve the namespace in, consume-only.
+/// The host itself publishes lifecycle announcements here (`@host/checkpoint`).
+pub fn is_host_topic(topic: &str) -> bool {
+    topic.starts_with("@host/") && topic.len() > "@host/".len()
+}
+
 /// A verb's invocation taxonomy (draft §HTTP Method Semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerbKind {
@@ -490,6 +499,18 @@ mod tests {
         assert!(!is_addressable_object_path("a//b"));
         assert!(!is_addressable_object_path("a/"));
         assert!(!is_addressable_object_path("/a"));
+    }
+
+    #[test]
+    fn host_topic_is_the_reserved_at_host_namespace() {
+        // ADR-0048: `@host/…` is subscribable-but-unspoofable — it must NEVER
+        // also be addressable (that would re-open guest publish).
+        assert!(is_host_topic("@host/checkpoint"));
+        assert!(!is_addressable_object_path("@host/checkpoint"));
+        assert!(!is_host_topic("@host/"));
+        assert!(!is_host_topic("@host"));
+        assert!(!is_host_topic("host/checkpoint"));
+        assert!(!is_host_topic("@shared/vault"));
     }
 
     #[test]

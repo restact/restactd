@@ -127,6 +127,10 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset — endpoint OFF)* | Enables the operator clean-reset, `POST /admin/reset` ([ADR-0047](../spec/decisions/0047-admin-clean-reset.md)): a comma-separated OR-list of the canonical subject matchers (`role:admin`, `sub:ops-1`, `group:…`, `scope:…`, `claim:k=v`, `public`) admitted to trigger it. Unset → the route answers `404` and discovery omits `admin-reset`. `owner`/`prop:`/unparseable tokens disable the feature (fail-closed). `public` suits the intentionally-open localhost host; with ANY auth configured, anonymous is still denied (M3). A reset wipes ALL tenant state and re-runs the startup bootstrap — equivalent to a restart over a fresh data dir. |
+| `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables the durable checkpoint, `POST /admin/checkpoint` ([ADR-0048](../spec/decisions/0048-durable-checkpoints-and-host-events.md)): the same matcher vocabulary and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each checkpoint copies the durable store to a `checkpoint-<ts>-<seq>` snapshot directory and publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). |
+| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoint snapshots land. Snapshots of a filesystem store are themselves valid store roots (restore = point `RESTACT_DATA_DIR` at one). Survives `POST /admin/reset`. |
+| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | Interval checkpoints (the LambdaMOO `$dump_interval` analogue), floored at 30 s. Runs even when `RESTACT_ADMIN_CHECKPOINT` is unset (operator config, not a caller-reachable mutation); configuring it advertises `admin-checkpoint` in discovery. |
+| `RESTACT_CHECKPOINT_KEEP` | `8` | Retention: keep the newest N `checkpoint-*` snapshots, pruning older ones after each run. `0` = keep everything. |
 
 ### Bootstrap / examples
 

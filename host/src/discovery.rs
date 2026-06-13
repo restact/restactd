@@ -60,6 +60,10 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         // owner's authority (execute policy still gates the real caller).
         "runs-as-owner",
         "query-input",
+        // `GET /operations` — the owner-scoped async-operation listing beside
+        // the `/operations/{id}` item route (ADR-0049). Unconditional: the
+        // operations table always exists.
+        "operations-listing",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -103,6 +107,12 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     // `RESTACT_ADMIN_RESET` configures it (the route 404s otherwise).
     if state.reset_policy.is_some() {
         features.push("admin-reset");
+    }
+    // Durable checkpoints (ADR-0048): advertised when the manual endpoint OR
+    // the interval loop is configured — either way `@host/checkpoint` carries
+    // lifecycle events a world can usefully subscribe to.
+    if state.checkpoint_policy.is_some() || crate::checkpoint::checkpoint_interval_configured() {
+        features.push("admin-checkpoint");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);

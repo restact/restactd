@@ -108,6 +108,9 @@ impl Executor for WasmtimeExecutor {
     fn reset(&self) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::reset(self)
     }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        WasmtimeExecutor::checkpoint(self, dest)
+    }
     fn object_get(
         &self,
         object_path: &str,

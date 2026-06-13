@@ -118,6 +118,13 @@ pub trait Executor: Send + Sync {
     /// bootstrap afterwards to restore the post-bootstrap baseline.
     fn reset(&self) -> Result<(), InvokeError>;
 
+    /// Durable checkpoint (ADR-0048): copy the backend's durable state to
+    /// `dest` as a best-effort point-in-time snapshot (crash-stop consistency —
+    /// each store file is internally atomic, no global lock). Delegates to the
+    /// backing `Store::checkpoint`; the snapshot of an `FsStore` is itself a
+    /// valid store root.
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()>;
+
     /// Read a bare object's instance data (the noun), filtered to what
     /// `principal` may read. `None` → the object has no stored data (ADR-0023).
     fn object_get(
