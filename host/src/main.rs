@@ -1039,7 +1039,16 @@ fn sse_subscribe(
         let _keep = &permit;
         ev
     });
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    // The stream's content is principal-dependent (read-ACL gated above), so mark
+    // it uncacheable-by-identity (spec §HTTP-semantics: `Cache-Control: private` +
+    // `Vary: Authorization`) — an intermediary must never serve one subscriber's
+    // authenticated stream to another. Browsers don't cache event streams in
+    // practice; the headers make the contract explicit for any cache in the path.
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
+    h.insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Authorization"));
+    resp
 }
 
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
