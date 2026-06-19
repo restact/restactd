@@ -8,10 +8,27 @@
 
 use super::*;
 
+use crate::coordinator::InProcessCoordinator;
+
 impl WasmtimeExecutor {
-    /// Build the executor over `store`, rebuilding the in-memory verb index
-    /// from the store's persisted deployments (durable restart).
+    /// Build the executor over `store` with the default single-node coordinator
+    /// (today's behavior). Used by tests and the isolation worker.
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        Self::with_backends(store, coordinator, quotas)
+    }
+
+    /// Build the executor over `store`, using `coordinator` for write-lock + schedule
+    /// coordination and `quotas` for the per-tenant ledger (ADR-0050) — the parent
+    /// injects the PostgreSQL backends here when clustered and shares the same `Arc`s
+    /// with `AppState`. Rebuilds the in-memory verb index from the store's persisted
+    /// deployments (durable restart).
+    pub fn with_backends(
+        store: Arc<dyn VerbStore>,
+        coordinator: Arc<dyn Coordinator>,
+        quotas: Arc<Quotas>,
+    ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.epoch_interruption(true);
@@ -28,9 +45,9 @@ impl WasmtimeExecutor {
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
         config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
-        // Pooling allocator: pre-reserved, bounded instance/memory pools with
-        // guard regions — DoS resistance + deterministic memory. Generous,
-        // tunable limits; falls back to on-demand if the pool can't initialize.
+                                            // Pooling allocator: pre-reserved, bounded instance/memory pools with
+                                            // guard regions — DoS resistance + deterministic memory. Generous,
+                                            // tunable limits; falls back to on-demand if the pool can't initialize.
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(1000);
         pool.total_core_instances(1000);
@@ -68,16 +85,21 @@ impl WasmtimeExecutor {
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
-            locks: Arc::new(Mutex::new(HashMap::new())),
+            // ADR-0050: the injected coordinator (single-node by default; the
+            // PostgreSQL backend swaps in a clustered impl).
+            coordinator,
             tick_ms,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
-            quotas: Arc::new(Quotas::from_env()),
+            quotas,
             // Opt-in durable event log (ADR-0039): persist a bounded global log so
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.
             event_bus: Arc::new(
-                if std::env::var("RESTACT_DURABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false) {
+                if std::env::var("RESTACT_DURABLE_EVENTS")
+                    .map(|v| v == "1" || v == "true")
+                    .unwrap_or(false)
+                {
                     crate::events::EventBus::with_store(store.clone())
                 } else {
                     crate::events::EventBus::new()
@@ -88,7 +110,12 @@ impl WasmtimeExecutor {
             // advertises, but lives here because firing happens in the engine.
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
-                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "off" | "0" | "false" | "no"
+                    )
+                })
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
             events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
@@ -104,7 +131,9 @@ impl WasmtimeExecutor {
         Ok(exec)
     }
 
-    /// Rebuild the in-memory resolution index from the durable store.
+    /// Rebuild the in-memory resolution index from the durable store. Each record goes
+    /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
+    /// same per-record path the cross-node reload uses (review M-B).
     fn load_from_store(&self) {
         let recs = match self.store.deployments() {
             Ok(r) => r,
@@ -113,45 +142,119 @@ impl WasmtimeExecutor {
                 return;
             }
         };
-        let mut loaded = 0;
-        for rec in &recs {
-            match self.store.get_blob(&rec.sha256) {
-                Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
-                    Ok(()) => loaded += 1,
-                    Err(e) => eprintln!("warning: skip '{}': {e:?}", rec.route),
-                },
-                Ok(None) => eprintln!("warning: blob {} missing for '{}'", rec.sha256, rec.route),
-                Err(e) => eprintln!("warning: blob read failed for '{}': {e}", rec.route),
-            }
-        }
-        // Reconstruct the source-language runtime registry (ADR-0024) from the
-        // records: a process-isolation worker never runs bootstrap, and a restart
-        // whose runner file is missing still has the runner blob in the store. So
-        // any record carrying a source binding re-registers its runtime (the
-        // record holds the runner's hash + imports).
-        for rec in &recs {
-            if rec.source_sha256.is_some() {
-                self.ctx
-                    .script_runners
-                    .lock_safe()
-                    .entry(rec.source_media_type.clone())
-                    .or_insert_with(|| ScriptRuntime {
-                        sha256: rec.sha256.clone(),
-                        imports: rec.imports.clone(),
-                    });
-            }
-        }
+        let loaded = recs.iter().filter(|rec| self.index_one(rec)).count();
         if loaded > 0 {
             // stderr, not stdout: a `--worker` process writes only its response to stdout.
             eprintln!("restored {loaded} verb(s) from {}", self.store.label());
         }
     }
 
+    /// Reload ONE route's registry entry from the durable store (ADR-0050 cross-node
+    /// control-plane sync). A peer node that deploys / removes / re-policies a verb
+    /// `pg_notify`s `restact_deployments` with the route; this node's deployment LISTEN
+    /// loop calls this so its in-memory registry converges. Re-index if a record
+    /// exists; drop the exact `(path, verb)` entry if the peer removed it. Best-effort —
+    /// a transient store error is logged, not fatal.
+    // Driven by the PostgreSQL deployment listener; unused in a default build.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub fn reload_route(&self, route: &str) {
+        // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
+        // scan `deployments` once per node per deploy.
+        let rec = match self.store.deployment(route) {
+            Ok(rec) => rec,
+            Err(e) => {
+                eprintln!("warning: registry reload of '{route}' failed to read store: {e}");
+                return;
+            }
+        };
+        match rec {
+            Some(rec) => {
+                self.index_one(&rec);
+            }
+            None => {
+                // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
+                let (object_path, verb) = split_route(route);
+                self.ctx.registry.remove_exact(object_path, verb);
+            }
+        }
+    }
+
+    /// Full registry reconcile from the durable store (ADR-0050): re-index every stored
+    /// deployment and DROP any in-memory entry the store no longer has. Run by the
+    /// deployment listener on each (re)connect, so a NOTIFY missed during a disconnect
+    /// can't leave a route permanently stale (the control-plane analogue of the event
+    /// catch-up drain).
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub fn reload_all(&self) {
+        let recs = match self.store.deployments() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("warning: registry reconcile failed to read store: {e}");
+                return;
+            }
+        };
+        let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
+        // Drop entries the store no longer carries (a peer removed them during a gap).
+        for d in self.ctx.registry.descriptors() {
+            if !want.contains(&d.route) {
+                let (object_path, verb) = split_route(&d.route);
+                self.ctx.registry.remove_exact(object_path, verb);
+            }
+        }
+        for rec in &recs {
+            self.index_one(rec);
+        }
+    }
+
+    /// Index a single deployment record into the registry: read its blob, index it, and
+    /// (for a source-language verb) ensure its interpreter runtime is registered. The
+    /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
+    /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
+    /// verb was indexed (for the startup count).
+    fn index_one(&self, rec: &DeploymentRecord) -> bool {
+        let indexed = match self.store.get_blob(&rec.sha256) {
+            Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("warning: skip '{}': {e:?}", rec.route);
+                    false
+                }
+            },
+            Ok(None) => {
+                eprintln!("warning: blob {} missing for '{}'", rec.sha256, rec.route);
+                false
+            }
+            Err(e) => {
+                eprintln!("warning: blob read failed for '{}': {e}", rec.route);
+                false
+            }
+        };
+        // A source verb's runtime is registered by every node at startup, but re-affirm it
+        // from the record (idempotent) so a reload is self-contained (a process-isolation
+        // worker never runs bootstrap; a restart whose runner file is gone still has the
+        // runner blob in the store).
+        if rec.source_sha256.is_some() {
+            self.ctx
+                .script_runners
+                .lock_safe()
+                .entry(rec.source_media_type.clone())
+                .or_insert_with(|| ScriptRuntime {
+                    sha256: rec.sha256.clone(),
+                    imports: rec.imports.clone(),
+                });
+        }
+        indexed
+    }
+
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
     /// the record; only a record that predates persisted imports falls back to a
     /// one-time compile to recover them. The runnable component is compiled on
     /// first invocation.
-    pub(crate) fn index_record(&self, rec: &DeploymentRecord, bytes: &[u8]) -> std::result::Result<(), DeployError> {
+    pub(crate) fn index_record(
+        &self,
+        rec: &DeploymentRecord,
+        bytes: &[u8],
+    ) -> std::result::Result<(), DeployError> {
         // A record from before ADR-0024 retired the core-module path points at
         // core-module bytes (no source binding, not a component) — it would
         // 500-trap at invoke. Skip it at load with a clear message rather than
@@ -229,8 +332,9 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
-        let component =
-            self.compile(bytes).map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+        let component = self
+            .compile(bytes)
+            .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
         let imports = self.import_names(&component);
         Ok((component, imports))
     }

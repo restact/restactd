@@ -13,16 +13,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use tower::ServiceExt;
 
+use crate::coordinator::InProcessCoordinator;
+use crate::shared_state::InProcessSharedState;
 use crate::store::MemStore;
 use crate::wasm_exec::WasmtimeExecutor;
-use crate::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+use crate::AppState;
 
 // ---- artifact locations -------------------------------------------------
 
@@ -81,7 +83,12 @@ fn mk_state(
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
 ) -> Arc<AppState> {
-    mk_state_bound(exec, jwt, trusted_headers, crate::policy::ObjectBinding::Implicit)
+    mk_state_bound(
+        exec,
+        jwt,
+        trusted_headers,
+        crate::policy::ObjectBinding::Implicit,
+    )
 }
 
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
@@ -98,9 +105,14 @@ fn mk_state_bound(
         jwt_secret: jwt,
         trusted_headers,
         oidc: None,
-        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
-        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
-        op_counter: AtomicU64::new(0),
+        shared: Arc::new(InProcessSharedState::new()),
+        // Single-node coordinator. Its store is unused by these tests (production
+        // shares the executor's store — see `main.rs`); object-write tests use its
+        // lock map, schedule tests use the always-wins claim + the live registry.
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
+        // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
+        store: Arc::new(MemStore::new()),
         // Tests that exercise SSE end-to-end go through the black-box conformance
         // suite; this in-process helper just needs a bus to satisfy the struct.
         event_bus: Arc::new(crate::events::EventBus::new()),
@@ -164,26 +176,41 @@ async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, HeaderM
     let resp: Response<Body> = router(state).oneshot(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (status, headers, bytes.to_vec())
 }
 
 /// GET, body returned as a String.
 async fn get(state: &Arc<AppState>, uri: &str) -> (StatusCode, String) {
-    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
 /// POST with a raw body.
 async fn post(state: &Arc<AppState>, uri: &str, body: &[u8]) -> (StatusCode, String) {
-    let req = Request::builder().method("POST").uri(uri).body(Body::from(body.to_vec())).unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
 /// POST with an `Authorization: Bearer <token>` header; body returned as String.
-async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
+async fn post_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
         .uri(uri)
@@ -226,7 +253,9 @@ async fn upload(
     content_type: Option<&str>,
     body: &[u8],
 ) -> (StatusCode, String) {
-    let mut rb = Request::builder().method("POST").uri(format!("/v1/modules?{query}"));
+    let mut rb = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"));
     if let Some(ct) = content_type {
         rb = rb.header(header::CONTENT_TYPE, ct);
     }
@@ -269,12 +298,21 @@ async fn upload_src_as(
 
 /// DELETE a bare object path (the data plane); returns the status.
 async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
-    let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
     send(state, req).await.0
 }
 
 /// Upload a wasm component under `query` as a bearer principal. Returns (status, body).
-async fn upload_as(state: &Arc<AppState>, query: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
+async fn upload_as(
+    state: &Arc<AppState>,
+    query: &str,
+    token: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/modules?{query}"))
@@ -309,9 +347,14 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         jwt_secret: None,
         trusted_headers: Default::default(),
         oidc: None,
-        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
-        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
-        op_counter: AtomicU64::new(0),
+        shared: Arc::new(InProcessSharedState::new()),
+        // Single-node coordinator. Its store is unused by these tests (production
+        // shares the executor's store — see `main.rs`); object-write tests use its
+        // lock map, schedule tests use the always-wins claim + the live registry.
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
+        // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
+        store: Arc::new(MemStore::new()),
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -344,7 +387,9 @@ fn fresh_state_no_events() -> Arc<AppState> {
     let mut st = mk_state(Arc::new(exec), None, Default::default());
     // `mk_state` just built this Arc, so it is the sole owner — flip the captured
     // flag in place before the state is shared with the router.
-    Arc::get_mut(&mut st).expect("sole owner of fresh AppState").events_enabled = false;
+    Arc::get_mut(&mut st)
+        .expect("sole owner of fresh AppState")
+        .events_enabled = false;
     st
 }
 
@@ -393,7 +438,10 @@ async fn discovery_lists_deployed_verb_descriptor() {
     let (_, body) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let verbs = v["verbs"].as_array().unwrap();
-    let entry = verbs.iter().find(|e| e["route"] == "disc:run").expect("disc:run in discovery");
+    let entry = verbs
+        .iter()
+        .find(|e| e["route"] == "disc:run")
+        .expect("disc:run in discovery");
     assert_eq!(entry["verb"]["kind"], "action");
     assert_eq!(entry["verb"]["sourceMediaType"], "application/wasm");
     // The declared call graph is surfaced with each callee's resolved kind.
@@ -463,7 +511,10 @@ async fn function_get_etag_and_conditional_304_and_query_input() {
         .body(Body::from(&b"count a b"[..]))
         .unwrap();
     let (_, _, b) = send(&st, req).await;
-    assert!(String::from_utf8_lossy(&b).contains('2'), "body should beat query");
+    assert!(
+        String::from_utf8_lossy(&b).contains('2'),
+        "body should beat query"
+    );
 }
 
 #[tokio::test]
@@ -548,9 +599,13 @@ async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     // A `produces` that is not a valid header value → 400 invalid-input.
-    let (s, body) =
-        upload(&st, "verb=bad:prod&produces=not%20a%20media%0Atype", Some("application/wasm"), &demo)
-            .await;
+    let (s, body) = upload(
+        &st,
+        "verb=bad:prod&produces=not%20a%20media%0Atype",
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(body.contains("invalid-input"), "{body}");
 }
@@ -558,8 +613,13 @@ async fn upload_invalid_produces_is_rejected() {
 #[tokio::test]
 async fn upload_unsupported_source_language_is_415() {
     let st = fresh_state();
-    let (s, body) =
-        upload(&st, "verb=bog:us&kind=function&lang=text/x-bogus", Some("text/x-bogus"), b"x").await;
+    let (s, body) = upload(
+        &st,
+        "verb=bog:us&kind=function&lang=text/x-bogus",
+        Some("text/x-bogus"),
+        b"x",
+    )
+    .await;
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(body.contains("unsupported-language"), "{body}");
 }
@@ -577,7 +637,11 @@ async fn management_plane_code_policy_meta_lifecycle() {
     // GET :code → 200 + ETag.
     let (s, h, _) = send(
         &st,
-        Request::builder().method("GET").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri("/v1/mgmt:op/code")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -605,21 +669,37 @@ async fn management_plane_code_policy_meta_lifecycle() {
     // OPTIONS advertises the property's methods.
     let (s, h, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/mgmt:op/code").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/mgmt:op/code")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
+    assert!(h
+        .get(header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("PUT"));
 
     // MOD-E4: OPTIONS discovers the `props` property (GET/PUT) rather than 404-ing.
     let (s, h, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/mgmt:op/props").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/mgmt:op/props")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let allow = h.get(header::ALLOW).unwrap().to_str().unwrap();
-    assert!(allow.contains("GET") && allow.contains("PUT"), "props OPTIONS: {allow}");
+    assert!(
+        allow.contains("GET") && allow.contains("PUT"),
+        "props OPTIONS: {allow}"
+    );
 
     // PUT code with a non-wasm content type → 415 (no runtime for text/plain).
     let (s, _, _) = send(
@@ -822,11 +902,17 @@ async fn idempotency_key_replays_per_route() {
         }
     };
 
-    assert!(post_key("/v1/demo:run", "K1", b"echo alpha").await.contains("alpha"));
+    assert!(post_key("/v1/demo:run", "K1", b"echo alpha")
+        .await
+        .contains("alpha"));
     // Same key, different body → replays the original (alpha), not beta.
-    assert!(post_key("/v1/demo:run", "K1", b"echo beta").await.contains("alpha"));
+    assert!(post_key("/v1/demo:run", "K1", b"echo beta")
+        .await
+        .contains("alpha"));
     // The same key on a DIFFERENT route re-executes (scoped to the route).
-    assert!(post_key("/v1/demo:other", "K1", b"echo delta").await.contains("delta"));
+    assert!(post_key("/v1/demo:other", "K1", b"echo delta")
+        .await
+        .contains("delta"));
 }
 
 /// M3 — an ANONYMOUS caller's Idempotency-Key is ignored (no stable identity, so
@@ -867,26 +953,49 @@ async fn anonymous_mutations_blocked_when_auth_configured() {
 
     // Deploy: anonymous → 401; alice → 201.
     let (s, _) = upload(&st, "verb=pub:run", Some("application/wasm"), &demo).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous deploy must be blocked");
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "anonymous deploy must be blocked"
+    );
     deploy_demo_as(&st, "verb=pub:run", &alice, &demo).await;
 
     // `:verb` management write (policy) by anonymous → 401.
     assert_eq!(
-        send(&st, put_json("/v1/pub:run/policy", br#"{"execute":"public"}"#)).await.0,
+        send(
+            &st,
+            put_json("/v1/pub:run/policy", br#"{"execute":"public"}"#)
+        )
+        .await
+        .0,
         StatusCode::UNAUTHORIZED,
         "anonymous :verb management write must be blocked"
     );
 
     // Data-plane write by anonymous → 401; by alice → ok.
-    assert_eq!(send(&st, put_json("/v1/thing/1", br#"{"k":"v"}"#)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(&st, put_json("/v1/thing/1", br#"{"k":"v"}"#)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(delete(&st, "/v1/thing/1").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/thing/1", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // Reads stay open for anonymous (default $policy.read = public).
-    assert_eq!(get(&st, "/v1/thing/1").await.0, StatusCode::OK, "anonymous read must not be blocked");
+    assert_eq!(
+        get(&st, "/v1/thing/1").await.0,
+        StatusCode::OK,
+        "anonymous read must not be blocked"
+    );
     // A public action is still INVOKABLE anonymously (execute is public).
     let (s, b) = post(&st, "/v1/pub:run", b"echo hi").await;
-    assert_eq!(s, StatusCode::OK, "public action invokable anonymously: {b}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "public action invokable anonymously: {b}"
+    );
 }
 
 /// M16 — the UNAUTHENTICATED discovery document does not leak owner-sensitive
@@ -899,18 +1008,33 @@ async fn discovery_redacts_property_defaults_and_acls() {
     let st = fresh_state();
     deploy_demo(&st, "verb=conf:probe&kind=action", &obj).await;
     let props = br#"[{"name":"apikey","default":"SECRET-XYZ","acl":{"read":["sub:alice"],"write":["owner"]}}]"#;
-    assert_eq!(send(&st, put_json("/v1/conf:probe/props", props)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/conf:probe/props", props)).await.0,
+        StatusCode::NO_CONTENT
+    );
 
     // Public discovery: the property NAME is advertised but NOT its default/acl.
     let (_, disc) = get(&st, "/.well-known/restact").await;
-    assert!(disc.contains("apikey"), "property name still advertised: {disc}");
-    assert!(!disc.contains("SECRET-XYZ"), "M16: the default value must be redacted: {disc}");
-    assert!(!disc.contains("sub:alice"), "M16: the ACL tokens must be redacted: {disc}");
+    assert!(
+        disc.contains("apikey"),
+        "property name still advertised: {disc}"
+    );
+    assert!(
+        !disc.contains("SECRET-XYZ"),
+        "M16: the default value must be redacted: {disc}"
+    );
+    assert!(
+        !disc.contains("sub:alice"),
+        "M16: the ACL tokens must be redacted: {disc}"
+    );
 
     // The read-gated `:meta` channel keeps full detail for an authorized reader.
     let (s, meta) = get(&st, "/v1/conf:probe/meta").await;
     assert_eq!(s, StatusCode::OK, "{meta}");
-    assert!(meta.contains("SECRET-XYZ"), "meta keeps the default: {meta}");
+    assert!(
+        meta.contains("SECRET-XYZ"),
+        "meta keeps the default: {meta}"
+    );
     assert!(meta.contains("sub:alice"), "meta keeps the acl: {meta}");
 }
 
@@ -933,9 +1057,18 @@ async fn sse_endpoint_inert_when_events_disabled() {
     let (s, h, b) = send(&st, req).await;
     assert_eq!(put, StatusCode::NO_CONTENT);
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(!ct.contains("event-stream"), "events disabled → not an SSE stream (ct={ct})");
-    assert!(String::from_utf8_lossy(&b).contains("\"k\":\"v\""), "served the data-plane JSON");
+    let ct = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !ct.contains("event-stream"),
+        "events disabled → not an SSE stream (ct={ct})"
+    );
+    assert!(
+        String::from_utf8_lossy(&b).contains("\"k\":\"v\""),
+        "served the data-plane JSON"
+    );
 }
 
 /// M18.4 — the SSE endpoint actually DELIVERS retained events and honors
@@ -946,7 +1079,10 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     use tokio_stream::StreamExt;
     let st = fresh_state();
     // The topic object must exist + be readable (the SSE read-gate).
-    assert_eq!(send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/room/1", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     // Two retained events on the bus (the SSE replay ring).
     let first = st.event_bus.publish("room/1", "enter", "{\"who\":\"a\"}");
     st.event_bus.publish("room/1", "leave", "{\"who\":\"b\"}");
@@ -960,9 +1096,16 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
         if let Some(id) = last_event_id {
             b = b.header("last-event-id", id);
         }
-        let resp = router(st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let resp = router(st)
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         assert!(ct.contains("text/event-stream"), "ct={ct}");
         let mut stream = resp.into_body().into_data_stream();
         let mut text = String::new();
@@ -991,8 +1134,14 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
 
     // Last-Event-ID = the first event's seq replays only events AFTER it ('leave').
     let after_first = read_sse(&st, Some(&first.seq.to_string())).await;
-    assert!(after_first.contains("leave"), "gap replay delivers 'leave': {after_first:?}");
-    assert!(!after_first.contains("enter"), "gap replay skips the acked 'enter': {after_first:?}");
+    assert!(
+        after_first.contains("leave"),
+        "gap replay delivers 'leave': {after_first:?}"
+    );
+    assert!(
+        !after_first.contains("enter"),
+        "gap replay skips the acked 'enter': {after_first:?}"
+    );
 }
 
 /// SSE subscribe is read-ACL gated PER PRINCIPAL and marked uncacheable-by-identity.
@@ -1010,10 +1159,17 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     // Alice creates a PRIVATE topic object: $policy.read = owner only.
     assert_eq!(
-        put_json_as(&st, "/v1/room/priv", &alice, br#"{"k":"v","$policy":{"read":["owner"]}}"#).await,
+        put_json_as(
+            &st,
+            "/v1/room/priv",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner"]}}"#
+        )
+        .await,
         StatusCode::NO_CONTENT
     );
-    st.event_bus.publish("room/priv", "enter", "{\"who\":\"a\"}");
+    st.event_bus
+        .publish("room/priv", "enter", "{\"who\":\"a\"}");
 
     // Anonymous subscribe → 404, no stream, no existence oracle.
     let anon = Request::builder()
@@ -1023,9 +1179,19 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
         .body(Body::empty())
         .unwrap();
     let (s, h, _) = send(&st, anon).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "anonymous subscribe to a private topic is not-found");
-    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(!ct.contains("event-stream"), "no stream for the anonymous caller (ct={ct})");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "anonymous subscribe to a private topic is not-found"
+    );
+    let ct = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !ct.contains("event-stream"),
+        "no stream for the anonymous caller (ct={ct})"
+    );
 
     // The owner's authenticated subscribe streams — with the cache contract.
     let authed = Request::builder()
@@ -1038,12 +1204,27 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
     let resp = router(&st).oneshot(authed).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "the owner subscribes");
     let h = resp.headers();
-    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ct = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     assert!(ct.contains("text/event-stream"), "ct={ct}");
-    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(cc.contains("private"), "Cache-Control marks the stream private: {cc}");
-    let vary = h.get(header::VARY).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(vary.contains("Authorization"), "Vary: Authorization on the stream: {vary}");
+    let cc = h
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cc.contains("private"),
+        "Cache-Control marks the stream private: {cc}"
+    );
+    let vary = h
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        vary.contains("Authorization"),
+        "Vary: Authorization on the stream: {vary}"
+    );
 }
 
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
@@ -1070,12 +1251,21 @@ async fn async_op_id_is_unguessable_and_owner_scoped() {
     let id = v["callId"].as_str().unwrap();
     // op-<counter>-<~22-char random base64> — carries an unguessable suffix.
     assert!(id.starts_with("op-"), "id: {id}");
-    assert!(id.len() >= "op-0-".len() + 16, "id must carry a random suffix: {id}");
+    assert!(
+        id.len() >= "op-0-".len() + 16,
+        "id must carry a random suffix: {id}"
+    );
 
     // A DIFFERENT principal cannot poll alice's operation (owner-scoped 404).
-    assert_eq!(get_as(&st, &format!("/operations/{id}"), &bob).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get_as(&st, &format!("/operations/{id}"), &bob).await.0,
+        StatusCode::NOT_FOUND
+    );
     // alice can.
-    assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
+    assert_eq!(
+        get_as(&st, &format!("/operations/{id}"), &alice).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -1093,7 +1283,12 @@ async fn async_operation_lifecycle_and_cancel() {
         .unwrap();
     let (s, h, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    let loc = h
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(v["statusUrl"].as_str().unwrap(), loc);
 
@@ -1108,7 +1303,10 @@ async fn async_operation_lifecycle_and_cancel() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(done_body.contains("polled"), "operation result: {done_body}");
+    assert!(
+        done_body.contains("polled"),
+        "operation result: {done_body}"
+    );
 
     // Unknown operation → 404.
     let (s, _) = get(&st, "/operations/op-nope").await;
@@ -1122,7 +1320,12 @@ async fn async_operation_lifecycle_and_cancel() {
         .body(Body::from(&b"loop"[..]))
         .unwrap();
     let (_, h, _) = send(&st, req).await;
-    let cloc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    let cloc = h
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let (s, body) = send_method(&st, "DELETE", &cloc).await;
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("cancel"), "{body}");
@@ -1139,8 +1342,11 @@ async fn async_operation_lifecycle_and_cancel() {
 async fn data_plane_put_get_and_validation() {
     let st = fresh_state();
     // PUT object data → 204; GET → JSON.
-    let (s, _, _) =
-        send(&st, put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##)).await;
+    let (s, _, _) = send(
+        &st,
+        put_json("/v1/things/1", br##"{"document":"# Title\n\nbody"}"##),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, b) = get(&st, "/v1/things/1").await;
     assert_eq!(s, StatusCode::OK);
@@ -1164,11 +1370,20 @@ async fn data_plane_put_get_and_validation() {
     // OPTIONS on a bare object advertises GET/PUT.
     let (s, h, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/things/1").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/things/1")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("PUT"));
+    assert!(h
+        .get(header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("PUT"));
 
     // The reserved @ namespace is not client-addressable → 400.
     let (s, _, _) = send(&st, put_json("/v1/@shared/x", br#"{"x":"pwn"}"#)).await;
@@ -1187,7 +1402,11 @@ async fn object_listing_lists_readable_objects_sorted() {
     assert_eq!(v["objects"].as_array().unwrap().len(), 0, "{b}");
 
     // Two objects written through the data plane.
-    send(&st, put_json("/v1/counters/1", br#"{"count":"1","title":"hi"}"#)).await;
+    send(
+        &st,
+        put_json("/v1/counters/1", br#"{"count":"1","title":"hi"}"#),
+    )
+    .await;
     send(&st, put_json("/v1/docs/intro", br#"{"body":"hello"}"#)).await;
 
     let (s, b) = get(&st, "/v1").await;
@@ -1226,8 +1445,14 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 
     // vault/1 has both props; vault/2 has ONLY the alice-only prop.
-    assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"s"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/2", &alice, br#"{"sec":"s"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // Count the `properties` reported for `path` in a `GET /v1` body, or None if absent.
     let count = |body: &str, path: &str| -> Option<u64> {
@@ -1250,8 +1475,16 @@ async fn object_listing_acl_filters_and_counts_under_auth() {
     // (all-unreadable to bob) is OMITTED entirely — the T-F1 invariant.
     let (s, lb) = get_as(&st, "/v1", &bob).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(count(&lb, "vault/1"), Some(1), "bob must not see sec's count: {lb}");
-    assert_eq!(count(&lb, "vault/2"), None, "vault/2 must be hidden from bob: {lb}");
+    assert_eq!(
+        count(&lb, "vault/1"),
+        Some(1),
+        "bob must not see sec's count: {lb}"
+    );
+    assert_eq!(
+        count(&lb, "vault/2"),
+        None,
+        "vault/2 must be hidden from bob: {lb}"
+    );
 }
 
 #[tokio::test]
@@ -1279,36 +1512,79 @@ async fn prop_matcher_per_instance_acl() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 
     // Two letters: mail/1 for bob, mail/2 for carol.
-    assert_eq!(put_json_as(&st, "/v1/mail/1", &alice, br#"{"for":"bob","body":"meet at dawn"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/mail/2", &alice, br#"{"for":"carol","body":"the cake is ready"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/mail/1",
+            &alice,
+            br#"{"for":"bob","body":"meet at dawn"}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/mail/2",
+            &alice,
+            br#"{"for":"carol","body":"the cake is ready"}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
 
     // Each addressee reads exactly their own letter's body; the matcher resolves
     // PER INSTANCE (the same declaration admits different subjects per object).
     let (s, b) = get_as(&st, "/v1/mail/1", &bob).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(b.contains("meet at dawn"), "addressee reads their letter: {b}");
+    assert!(
+        b.contains("meet at dawn"),
+        "addressee reads their letter: {b}"
+    );
     let (_, b) = get_as(&st, "/v1/mail/2", &bob).await;
     assert!(!b.contains("cake"), "bob must not read carol's letter: {b}");
     let (_, b) = get_as(&st, "/v1/mail/2", &carol).await;
     assert!(b.contains("the cake is ready"), "carol reads hers: {b}");
     // The owner matcher still composes (OR-list).
     let (_, b) = get_as(&st, "/v1/mail/1", &alice).await;
-    assert!(b.contains("meet at dawn"), "owner reads via the owner matcher: {b}");
+    assert!(
+        b.contains("meet at dawn"),
+        "owner reads via the owner matcher: {b}"
+    );
     // Anonymous: the `for` label is public, the body is not.
     let (_, b) = get(&st, "/v1/mail/1").await;
-    assert!(b.contains("bob") && !b.contains("meet at dawn"), "anon sees label only: {b}");
+    assert!(
+        b.contains("bob") && !b.contains("meet at dawn"),
+        "anon sees label only: {b}"
+    );
 
     // The documented LISTING residual closes: a `read_mask` projection can no
     // longer surface a value the bare GET would withhold (it goes through the
     // same ACL-filtered read).
     let (s, lb) = get_as(&st, "/v1?read_mask=body", &carol).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(!lb.contains("meet at dawn"), "listing must not leak bob's body to carol: {lb}");
-    assert!(lb.contains("the cake is ready"), "carol's own letter projects: {lb}");
+    assert!(
+        !lb.contains("meet at dawn"),
+        "listing must not leak bob's body to carol: {lb}"
+    );
+    assert!(
+        lb.contains("the cake is ready"),
+        "carol's own letter projects: {lb}"
+    );
 
     // `prop:` in a VERB policy is rejected (400): no instance exists to resolve it.
-    let s = put_json_as(&st, "/v1/mail/{id}:probe/policy", &alice, br#"{"execute":["prop:for"]}"#).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "prop: must be invalid in verb policy");
+    let s = put_json_as(
+        &st,
+        "/v1/mail/{id}:probe/policy",
+        &alice,
+        br#"{"execute":["prop:for"]}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "prop: must be invalid in verb policy"
+    );
 
     // `prop:` in object `$policy`: the WHOLE object readable only by addressee/owner.
     assert_eq!(
@@ -1324,7 +1600,11 @@ async fn prop_matcher_per_instance_acl() {
     let (s, _) = get_as(&st, "/v1/mail/3", &bob).await;
     assert_eq!(s, StatusCode::OK, "addressee passes the $policy.read gate");
     let (s, _) = get_as(&st, "/v1/mail/3", &carol).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "non-addressee: absent-indistinguishable 404");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "non-addressee: absent-indistinguishable 404"
+    );
 }
 
 #[tokio::test]
@@ -1356,28 +1636,51 @@ async fn object_policy_read_back_gated_by_manage_authority() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("\"owner\":\"alice\""), "owner echoed: {body}");
     assert!(body.contains("sub:bob"), "delegate token present: {body}");
-    assert!(body.contains("\"delete\":[\"owner\"]"), "effective delete: {body}");
+    assert!(
+        body.contains("\"delete\":[\"owner\"]"),
+        "effective delete: {body}"
+    );
 
     // Delegated manager (in the write set) may also read it.
     let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
     assert_eq!(s, StatusCode::OK);
 
     // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
-    assert_eq!(get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(get(&st, "/v1/widgets/1?meta=policy").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get_as(&st, "/v1/widgets/1?meta=policy", &carol).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&st, "/v1/widgets/1?meta=policy").await.0,
+        StatusCode::NOT_FOUND
+    );
 
     // Unknown facet → 400; missing object → 404.
-    assert_eq!(get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(get_as(&st, "/v1/widgets/absent?meta=policy", &alice).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get_as(&st, "/v1/widgets/1?meta=bogus", &alice).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_as(&st, "/v1/widgets/absent?meta=policy", &alice)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     // The reserved `@`-namespace is not a client-addressable object → 400 (parity
     // with the data plane; the `?meta=policy` channel must not read internal keys).
-    assert_eq!(get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get_as(&st, "/v1/@shared/x?meta=policy", &alice).await.0,
+        StatusCode::BAD_REQUEST
+    );
 
     // The plain representation still omits `$policy` (and the public read works).
     let (s, rep) = get_as(&st, "/v1/widgets/1", &carol).await;
     assert_eq!(s, StatusCode::OK);
     assert!(rep.contains("teal"), "public read of body: {rep}");
-    assert!(!rep.contains("$policy"), "$policy must not leak into the representation: {rep}");
+    assert!(
+        !rep.contains("$policy"),
+        "$policy must not leak into the representation: {rep}"
+    );
 }
 
 #[tokio::test]
@@ -1392,26 +1695,53 @@ async fn object_ownership_transfer_owner_only() {
 
     // alice creates the object (first-writer-owns) and delegates WRITE to bob.
     assert_eq!(
-        put_json_as(&st, "/v1/proj", &alice, br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#).await,
+        put_json_as(
+            &st,
+            "/v1/proj",
+            &alice,
+            br#"{"k":"v","$policy":{"write":["owner","sub:bob"]}}"#
+        )
+        .await,
         StatusCode::NO_CONTENT
     );
     // bob is a write-manager but NOT the owner → may not transfer ownership; carol
     // (no authority) certainly cannot.
-    assert_eq!(put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await, StatusCode::FORBIDDEN);
-    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await,
+        StatusCode::FORBIDDEN
+    );
     // An empty subject is a malformed value → 400 (caught at input validation).
-    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await,
+        StatusCode::BAD_REQUEST
+    );
 
     // alice (the owner) transfers ownership to carol.
-    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // The transfer took effect: carol is now owner (the manage-gated read echoes it),
     // alice can no longer transfer, and carol can transfer again.
     let (s, body) = get_as(&st, "/v1/proj?meta=policy", &carol).await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert!(body.contains("\"owner\":\"carol\""), "owner is now carol: {body}");
-    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await, StatusCode::FORBIDDEN);
-    assert_eq!(put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"alice"}"#).await, StatusCode::NO_CONTENT);
+    assert!(
+        body.contains("\"owner\":\"carol\""),
+        "owner is now carol: {body}"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"alice"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 }
 
 #[tokio::test]
@@ -1423,7 +1753,13 @@ async fn object_policy_raw_vs_effective_read() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     // Set ONLY the read dimension; write/delete left to default (owner).
     assert_eq!(
-        put_json_as(&st, "/v1/cfg", &alice, br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#).await,
+        put_json_as(
+            &st,
+            "/v1/cfg",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["role:viewer"]}}"#
+        )
+        .await,
         StatusCode::NO_CONTENT
     );
     // Effective: read set + write/delete defaults filled.
@@ -1449,11 +1785,15 @@ async fn object_query_filter_and_read_mask() {
     // MIN-12: the object-query (`filter=`/`read_mask=`, ADR-0038) had no unit coverage.
     let st = fresh_state();
     assert_eq!(
-        send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#)).await.0,
+        send(&st, put_json("/v1/q/1", br#"{"group":"a","name":"one"}"#))
+            .await
+            .0,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#)).await.0,
+        send(&st, put_json("/v1/q/2", br#"{"group":"b","name":"two"}"#))
+            .await
+            .0,
         StatusCode::NO_CONTENT
     );
     // filter keeps only the matching object; read_mask projects the named property.
@@ -1463,7 +1803,10 @@ async fn object_query_filter_and_read_mask() {
     let objs = v["objects"].as_array().unwrap();
     assert_eq!(objs.len(), 1, "filter group=a keeps only q/1: {b}");
     assert_eq!(objs[0]["path"], "q/1");
-    assert_eq!(objs[0]["values"]["name"], "one", "read_mask projects name: {b}");
+    assert_eq!(
+        objs[0]["values"]["name"], "one",
+        "read_mask projects name: {b}"
+    );
     // A malformed filter (no `=`) is a client error, not an empty result.
     assert_eq!(get(&st, "/v1?filter=oops").await.0, StatusCode::BAD_REQUEST);
 }
@@ -1481,16 +1824,25 @@ async fn object_listing_paginates() {
     assert_eq!(s, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["objects"].as_array().unwrap().len(), 2, "{b}");
-    let tok = v["nextPageToken"].as_str().expect("a full page carries nextPageToken");
+    let tok = v["nextPageToken"]
+        .as_str()
+        .expect("a full page carries nextPageToken");
     assert_eq!(tok, "a/2", "{b}");
 
     let (s, b) = get(&st, &format!("/v1?pageSize=2&pageToken={tok}")).await;
     assert_eq!(s, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-    let paths: Vec<&str> =
-        v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
+    let paths: Vec<&str> = v["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["path"].as_str().unwrap())
+        .collect();
     assert_eq!(paths, vec!["a/3"], "{b}");
-    assert!(v.get("nextPageToken").is_none(), "no token on the last page: {b}");
+    assert!(
+        v.get("nextPageToken").is_none(),
+        "no token on the last page: {b}"
+    );
 }
 
 #[test]
@@ -1505,7 +1857,10 @@ fn object_paths_filters_to_addressable() {
         store.put_attrs(p, &a).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    assert_eq!(exec.object_paths(), vec!["counters/1".to_string(), "foo/a'b".to_string()]);
+    assert_eq!(
+        exec.object_paths(),
+        vec!["counters/1".to_string(), "foo/a'b".to_string()]
+    );
 }
 
 #[test]
@@ -1560,14 +1915,22 @@ async fn function_call_graph_edges_are_function_kind() {
     deploy_demo(&st, "verb=fcg:caller&kind=function&calls=fcg:future", &demo).await;
     let (_, disc) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "fcg:caller").unwrap();
+    let entry = v["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "fcg:caller")
+        .unwrap();
     let edge = entry["verb"]["callGraph"]
         .as_array()
         .unwrap()
         .iter()
         .find(|e| e["verb"] == "fcg:future")
         .unwrap();
-    assert_eq!(edge["kind"], "function", "a function's edge is function-kind: {edge}");
+    assert_eq!(
+        edge["kind"], "function",
+        "a function's edge is function-kind: {edge}"
+    );
 }
 
 /// MIN-10 — `GET :verb/code` on a verb resolved from an ancestor (an INHERITED
@@ -1587,7 +1950,8 @@ async fn inherited_code_read_names_defining_object() {
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
-        h.get(header::CONTENT_LOCATION).and_then(|v| v.to_str().ok()),
+        h.get(header::CONTENT_LOCATION)
+            .and_then(|v| v.to_str().ok()),
         Some("/v1/doc/{id}:probe/code"),
         "inherited code names its defining object"
     );
@@ -1598,7 +1962,10 @@ async fn inherited_code_read_names_defining_object() {
 #[tokio::test]
 async fn conditional_delete_honors_if_match() {
     let st = fresh_state();
-    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/widget/1", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     // Stale If-Match → 412 (object not deleted).
     let req = Request::builder()
         .method("DELETE")
@@ -1607,8 +1974,13 @@ async fn conditional_delete_honors_if_match() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&st, req).await.0, StatusCode::PRECONDITION_FAILED);
-    let mk_get =
-        || Request::builder().method("GET").uri("/v1/widget/1").body(Body::empty()).unwrap();
+    let mk_get = || {
+        Request::builder()
+            .method("GET")
+            .uri("/v1/widget/1")
+            .body(Body::empty())
+            .unwrap()
+    };
     assert_eq!(send(&st, mk_get()).await.0, StatusCode::OK, "still present");
     // Current ETag → 204.
     let (_, h, _) = send(&st, mk_get()).await;
@@ -1637,9 +2009,15 @@ async fn function_response_is_privately_cacheable() {
         .unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK);
-    let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let cc = h
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     assert!(cc.contains("private"), "function response is private: {cc}");
-    assert!(h.get(header::VARY).is_some(), "function response varies on Authorization");
+    assert!(
+        h.get(header::VARY).is_some(),
+        "function response varies on Authorization"
+    );
 }
 
 /// MIN-8 — a `201` deploy carries `Location` for the created verb, and a budget
@@ -1656,7 +2034,10 @@ async fn deploy_location_and_budget_retry_after_headers() {
         .unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::CREATED);
-    assert_eq!(h.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/v1/loc:run"));
+    assert_eq!(
+        h.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/v1/loc:run")
+    );
 
     // An infinite loop trips the compute budget → 429 with Retry-After.
     let req = Request::builder()
@@ -1666,7 +2047,10 @@ async fn deploy_location_and_budget_retry_after_headers() {
         .unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-    assert!(h.get(header::RETRY_AFTER).is_some(), "429 carries Retry-After");
+    assert!(
+        h.get(header::RETRY_AFTER).is_some(),
+        "429 carries Retry-After"
+    );
 }
 
 /// M17 — a verb name is validated against the §Addressing grammar at deploy, so an
@@ -1676,13 +2060,28 @@ async fn deploy_rejects_invalid_verb_name() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     for bad in ["Run", "my-verb", "1st", "a_b"] {
-        let (s, b) = upload(&st, &format!("verb=obj:{bad}"), Some("application/wasm"), &demo).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "name '{bad}' must be rejected: {b}");
+        let (s, b) = upload(
+            &st,
+            &format!("verb=obj:{bad}"),
+            Some("application/wasm"),
+            &demo,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "name '{bad}' must be rejected: {b}"
+        );
     }
     // A valid camelCase application name still deploys, and so do the reserved
     // accessor/hook names (with the kind their role requires).
     deploy_demo(&st, "verb=obj:doThing&kind=action", &demo).await;
-    deploy_demo(&st, "verb=obj/{id}:onCreate&kind=action&object=allow", &demo).await;
+    deploy_demo(
+        &st,
+        "verb=obj/{id}:onCreate&kind=action&object=allow",
+        &demo,
+    )
+    .await;
 }
 
 /// C2 — function purity. A `function` (GET) verb must not mutate observable state
@@ -1710,11 +2109,20 @@ async fn function_purity_blocks_writes_and_action_composition() {
     // The write never landed — an action probe reads it back as absent.
     deploy_demo(&st, "verb=fp/{id}:act&kind=action", &obj).await;
     let (_, b) = post(&st, "/v1/fp/1:act", b"get greeting").await;
-    assert!(b.contains("<none>"), "the denied write must not have persisted: {b}");
+    assert!(
+        b.contains("<none>"),
+        "the denied write must not have persisted: {b}"
+    );
 
     // --- MUST #2 at deploy: a function may not declare a call to an action ---
     deploy_demo(&st, "verb=fa:callee&kind=action", &obj).await;
-    let (s, b) = upload(&st, "verb=fa:caller&kind=function&calls=fa:callee", Some("application/wasm"), &obj).await;
+    let (s, b) = upload(
+        &st,
+        "verb=fa:caller&kind=function&calls=fa:callee",
+        Some("application/wasm"),
+        &obj,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.contains("invalid-call-graph"), "{b}");
 
@@ -1723,7 +2131,10 @@ async fn function_purity_blocks_writes_and_action_composition() {
     deploy_demo(&st, "verb=ff:caller&kind=function&calls=ff:callee", &obj).await;
     let (s, b) = get(&st, "/v1/ff:caller?input=call%20ff:callee%20get%20x").await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert!(b.contains("<none>"), "function→function compose returns the callee's read: {b}");
+    assert!(
+        b.contains("<none>"),
+        "function→function compose returns the callee's read: {b}"
+    );
 
     // --- MUST #2 at runtime (defense): a callee redeployed as an action after the
     // edge was declared is still refused when the function tries to compose it. ---
@@ -1752,14 +2163,28 @@ async fn upload_limits_are_clamped_to_ceiling() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, disc) = get(&st, "/.well-known/restact").await;
     // The descriptor reports the clamped ceilings, not the requested values.
-    assert!(disc.contains("\"maxComputeUnits\":100000000000"), "fuel not clamped: {disc}");
-    assert!(disc.contains("\"maxMemoryBytes\":536870912"), "memory not clamped: {disc}"); // 512 MiB
-    assert!(disc.contains("\"maxDurationSeconds\":30.0"), "wall not clamped: {disc}"); // 30000 ms
+    assert!(
+        disc.contains("\"maxComputeUnits\":100000000000"),
+        "fuel not clamped: {disc}"
+    );
+    assert!(
+        disc.contains("\"maxMemoryBytes\":536870912"),
+        "memory not clamped: {disc}"
+    ); // 512 MiB
+    assert!(
+        disc.contains("\"maxDurationSeconds\":30.0"),
+        "wall not clamped: {disc}"
+    ); // 30000 ms
 
     // A `mem_mb` that overflows usize × 1 MiB is rejected, not wrapped (M1.2).
     let overflow = 20_000_000_000_000_000u64; // ×1 MiB overflows usize on 64-bit
-    let (s, b) =
-        upload(&st, &format!("verb=ovf:run&mem_mb={overflow}"), Some("application/wasm"), &demo).await;
+    let (s, b) = upload(
+        &st,
+        &format!("verb=ovf:run&mem_mb={overflow}"),
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     assert!(b.contains("overflow"), "{b}");
 }
@@ -1779,7 +2204,10 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     let anon = crate::auth::Principal::anonymous();
     let burn_opts = |fuel: u64, calls: &[&str]| DeployOptions {
         kind: VerbKind::Action,
-        limits: Limits { fuel, ..Limits::default() },
+        limits: Limits {
+            fuel,
+            ..Limits::default()
+        },
         allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
         source_media_type: "application/wasm".into(),
         policy: crate::policy::Policy::default_for("anonymous"),
@@ -1792,12 +2220,18 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     let n = 10_000_000u64;
 
     // Measure one frame's cost K for `burn N` under a generous (default) budget.
-    exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy solo");
-    let (r, k) =
-        exec.invoke_metered("burn:solo", Some(VerbKind::Action), &anon, format!("burn {n}").into_bytes());
+    exec.deploy("burn:solo", &demo, burn_opts(Limits::default().fuel, &[]))
+        .expect("deploy solo");
+    let (r, k) = exec.invoke_metered(
+        "burn:solo",
+        Some(VerbKind::Action),
+        &anon,
+        format!("burn {n}").into_bytes(),
+    );
     // Skip gracefully on an older demo build that predates the `burn`/`burncall`
     // commands (the artifact is a gitignored build product; CI rebuilds it).
-    if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command") {
+    if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command")
+    {
         eprintln!("skip: demo.wasm has no `burn` command (rebuild examples)");
         return;
     }
@@ -1806,15 +2240,23 @@ async fn composition_shares_one_fuel_budget_across_frames() {
 
     // Budget = ~1.5K: one such frame fits, two cannot.
     let budget = k + k / 2;
-    exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[])).expect("deploy b");
-    exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"])).expect("deploy a");
+    exec.deploy("burn:b", &demo, burn_opts(Limits::default().fuel, &[]))
+        .expect("deploy b");
+    exec.deploy("burn:a", &demo, burn_opts(budget, &["burn:b"]))
+        .expect("deploy a");
 
     // Ordering 1 — burn THEN compose: `a` burns K, then composes `b` which can't get
     // its K from the ~0.5K remaining, so the tree fails rather than overspending.
     let input = format!("burncall {n} burn:b burn {n}").into_bytes();
     let (r, consumed) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
-    assert!(r.is_err(), "two K-sized frames must not both run under a ~1.5K budget: {r:?}");
-    assert!(consumed <= budget, "tree consumed {consumed} > budget {budget} (overspend)");
+    assert!(
+        r.is_err(),
+        "two K-sized frames must not both run under a ~1.5K budget: {r:?}"
+    );
+    assert!(
+        consumed <= budget,
+        "tree consumed {consumed} > budget {budget} (overspend)"
+    );
 
     // Ordering 2 — compose THEN burn (the adversarial case the boundary-debit missed,
     // C3): `a` composes `b` (which burns K) BEFORE `a` burns its own K. With a pure
@@ -1824,8 +2266,14 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     // K-sized burn traps and the tree is bounded.
     let input = format!("callburn {n} burn:b burn {n}").into_bytes();
     let (r2, consumed2) = exec.invoke_metered("burn:a", Some(VerbKind::Action), &anon, input);
-    assert!(r2.is_err(), "compose-before-burn must not let both frames run: {r2:?}");
-    assert!(consumed2 <= budget, "compose-first tree consumed {consumed2} > budget {budget}");
+    assert!(
+        r2.is_err(),
+        "compose-before-burn must not let both frames run: {r2:?}"
+    );
+    assert!(
+        consumed2 <= budget,
+        "compose-first tree consumed {consumed2} > budget {budget}"
+    );
 }
 
 #[tokio::test]
@@ -1881,15 +2329,29 @@ async fn object_capability_shape_lists_properties_children_and_verbs() {
     let st = fresh_state();
     deploy_demo(&st, "verb=lib:probe&kind=action", &obj).await;
     // Seed the bound object and two direct children via the data plane.
-    assert_eq!(send(&st, put_json("/v1/lib", br#"{"title":"root"}"#)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/lib", br#"{"title":"root"}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&st, put_json("/v1/lib/a", br#"{"x":"1"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&st, put_json("/v1/lib/b", br#"{"y":"2"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
 
     // shape of `this` (lib): properties {title}, children {lib/a,lib/b}, verbs {probe}.
     let (s, body) = post(&st, "/v1/lib:probe", b"shape").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("props=[title]"), "props: {body}");
-    assert!(body.contains("lib/a") && body.contains("lib/b"), "children: {body}");
+    assert!(
+        body.contains("lib/a") && body.contains("lib/b"),
+        "children: {body}"
+    );
     assert!(body.contains("verbs=[probe]"), "verbs: {body}");
 
     // shape-at another object by path.
@@ -1920,28 +2382,43 @@ async fn object_capability_set_at_intersects_caller_authority() {
 
     // alice creates target object "data" (first-writer-owns → alice; default
     // object $policy.write = owner-only).
-    assert_eq!(put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/data", &alice, br#"{"seed":"0"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // bob invokes the probe (running as bob) and tries to write data.field →
     // forbidden (bob couldn't write alice's owner-only object via the data plane).
     let (_, body) = post_as(&st, "/v1/tool:probe", &bob, b"setat data field B").await;
-    assert!(body.contains("forbidden"), "bob's set-at must be forbidden: {body}");
+    assert!(
+        body.contains("forbidden"),
+        "bob's set-at must be forbidden: {body}"
+    );
     let (_, d) = get_as(&st, "/v1/data", &alice).await;
-    assert!(!d.contains("field"), "bob's denied set-at must not persist: {d}");
+    assert!(
+        !d.contains("field"),
+        "bob's denied set-at must not persist: {d}"
+    );
 
     // alice invokes the probe (running as alice) and writes data.field → ok,
     // commits synchronously, visible via the data plane.
     let (s, body) = post_as(&st, "/v1/tool:probe", &alice, b"setat data field A").await;
     assert_eq!(s, StatusCode::OK, "alice's set-at: {body}");
     let (_, d) = get_as(&st, "/v1/data", &alice).await;
-    assert!(d.contains("field") && d.contains('A'), "alice's set-at must persist: {d}");
+    assert!(
+        d.contains("field") && d.contains('A'),
+        "alice's set-at must persist: {d}"
+    );
 
     // set-at targeting the verb's OWN bound object ("tool") routes to the buffered
     // `set` (ADR-0033) and still persists on success — verify it lands.
     let (s, _) = post_as(&st, "/v1/tool:probe", &alice, b"setat tool selfkey S").await;
     assert_eq!(s, StatusCode::OK);
     let (_, t) = get_as(&st, "/v1/tool", &alice).await;
-    assert!(t.contains("selfkey") && t.contains('S'), "self set-at must persist: {t}");
+    assert!(
+        t.contains("selfkey") && t.contains('S'),
+        "self set-at must persist: {t}"
+    );
 }
 
 #[tokio::test]
@@ -1961,28 +2438,55 @@ async fn object_capability_shape_read_filters_properties_and_children() {
     deploy_demo_as(&st, "verb=vault:probe&kind=action", &alice, &obj).await;
     deploy_demo_as(&st, "verb=vault/{id}:probe&kind=action", &alice, &obj).await;
     let acl = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#;
-    assert_eq!(put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/vault/{id}:probe/props", &alice, acl).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/vault:probe/props", &alice, acl).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/{id}:probe/props", &alice, acl).await,
+        StatusCode::NO_CONTENT
+    );
 
     // Parent vault has both props; child vault/1 holds ONLY the alice-only prop.
-    assert_eq!(put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await, StatusCode::NO_CONTENT);
-    assert_eq!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/vault", &alice, br#"{"pub":"p","sec":"s"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/1", &alice, br#"{"sec":"s"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // PROPERTY filter: bob's shape(vault) shows `pub`, never `sec`; alice sees both.
     let (_, b) = post_as(&st, "/v1/vault:probe", &bob, b"shape").await;
     assert!(b.contains("pub"), "bob must see the public prop: {b}");
-    assert!(!b.contains("sec"), "bob must NOT see the alice-only prop in shape: {b}");
+    assert!(
+        !b.contains("sec"),
+        "bob must NOT see the alice-only prop in shape: {b}"
+    );
     let (_, a) = post_as(&st, "/v1/vault:probe", &alice, b"shape").await;
-    assert!(a.contains("pub") && a.contains("sec"), "alice sees both props: {a}");
+    assert!(
+        a.contains("pub") && a.contains("sec"),
+        "alice sees both props: {a}"
+    );
 
     // CHILD filter: vault/1's only prop is alice-only, so bob (non-owner, no
     // readable property there) must NOT see it as a child; alice does.
-    assert!(a.contains("vault/1"), "alice's shape lists the readable child: {a}");
-    assert!(!b.contains("vault/1"), "bob must NOT see the unreadable child: {b}");
+    assert!(
+        a.contains("vault/1"),
+        "alice's shape lists the readable child: {a}"
+    );
+    assert!(
+        !b.contains("vault/1"),
+        "bob must NOT see the unreadable child: {b}"
+    );
 
     // shape-at applies the same property filter on a foreign path.
     let (_, bsa) = post_as(&st, "/v1/vault:probe", &bob, b"shapeat vault").await;
-    assert!(bsa.contains("pub") && !bsa.contains("sec"), "shape-at filters props: {bsa}");
+    assert!(
+        bsa.contains("pub") && !bsa.contains("sec"),
+        "shape-at filters props: {bsa}"
+    );
 }
 
 #[tokio::test]
@@ -1992,19 +2496,34 @@ async fn object_capability_set_at_rejects_reserved_and_shared_namespaces() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=tool:probe&kind=action", &obj).await;
-    assert_eq!(send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/data", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
 
     // Reserved property names ($owner / $policy) → rejected, no persistence.
     let (_, b1) = post(&st, "/v1/tool:probe", b"setat data $owner mallory").await;
-    assert!(b1.contains("forbidden") || b1.contains("reserved"), "$owner set-at must be rejected: {b1}");
+    assert!(
+        b1.contains("forbidden") || b1.contains("reserved"),
+        "$owner set-at must be rejected: {b1}"
+    );
     let (_, b2) = post(&st, "/v1/tool:probe", b"setat data $policy x").await;
-    assert!(b2.contains("forbidden") || b2.contains("reserved"), "$policy set-at must be rejected: {b2}");
+    assert!(
+        b2.contains("forbidden") || b2.contains("reserved"),
+        "$policy set-at must be rejected: {b2}"
+    );
     // The internal @shared/<def> namespace is unaddressable → rejected.
     let (_, b3) = post(&st, "/v1/tool:probe", b"setat @shared/tool:probe note x").await;
-    assert!(b3.contains("forbidden"), "@shared path set-at must be rejected: {b3}");
+    assert!(
+        b3.contains("forbidden"),
+        "@shared path set-at must be rejected: {b3}"
+    );
     // None of the above wrote anything to `data`.
     let (_, d) = get(&st, "/v1/data").await;
-    assert!(!d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"), "no forge: {d}");
+    assert!(
+        !d.contains("mallory") && !d.contains("$owner") && !d.contains("$policy"),
+        "no forge: {d}"
+    );
 }
 
 // =========================================================================
@@ -2022,7 +2541,11 @@ async fn restact_sdk_function_deploys_and_invokes() {
     deploy_demo(&st, "verb=wcsdk:count&kind=function", &wc).await;
     let (s, body) = get(&st, "/v1/wcsdk:count?input=alpha%20beta%20gamma%20delta").await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(body.trim(), "4", "word-count-sdk should count 4 words: {body}");
+    assert_eq!(
+        body.trim(),
+        "4",
+        "word-count-sdk should count 4 words: {body}"
+    );
     // The SDK's default (no-feature) build targets the minimal `plugin` world.
     let (_, meta) = get(&st, "/v1/wcsdk:count/meta").await;
     let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
@@ -2036,7 +2559,12 @@ async fn restact_sdk_function_deploys_and_invokes() {
         .body(Body::from(vec![0xff, 0xfe]))
         .unwrap();
     let (s, _, body) = send(&st, req).await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     assert!(
         String::from_utf8_lossy(&body).contains("invalid-input"),
         "problem+json carries the code: {}",
@@ -2056,7 +2584,11 @@ async fn restact_sdk_compose_action_composes_callee() {
     deploy_demo(&st, "verb=ssdk:run&kind=action&calls=wcsdk:count", &sum).await;
     let (s, body) = post(&st, "/v1/ssdk:run", b"alpha beta gamma").await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(body.trim(), "words=3", "summarize-sdk should compose the count: {body}");
+    assert_eq!(
+        body.trim(),
+        "words=3",
+        "summarize-sdk should compose the count: {body}"
+    );
     // The compose-feature build targets plugin-compose (advertises the compose cap).
     let (_, meta) = get(&st, "/v1/ssdk:run/meta").await;
     let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
@@ -2076,7 +2608,11 @@ async fn accessor_list_dispatches_on_get_when_no_get() {
     deploy_demo(&st, "verb=things:list&kind=function", &wc).await;
     let (s, body) = get(&st, "/v1/things?input=a%20b%20c").await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(body.trim(), "3", ":list (word-count over 'a b c') dispatched: {body}");
+    assert_eq!(
+        body.trim(),
+        "3",
+        ":list (word-count over 'a b c') dispatched: {body}"
+    );
 }
 
 #[tokio::test]
@@ -2109,13 +2645,21 @@ async fn accessor_name_preference_beats_ancestry_specificity() {
     // actions (the kind `:set`/`:update` require).
     deploy_demo(&st, "verb=cfg:set&kind=action", &wc).await; // parent (wildcard ancestor)
     deploy_demo(&st, "verb=cfg/{id}:update&kind=action", &demo).await; // more specific
-    // PATCH /v1/cfg/1 "echo HIT": candidates [set, update]; `cfg:set` resolves first
-    // and wins despite being less specific → word-count returns "2" (not demo's "HIT").
-    let req = Request::builder().method("PATCH").uri("/v1/cfg/1").body(Body::from(&b"echo HIT"[..])).unwrap();
+                                                                       // PATCH /v1/cfg/1 "echo HIT": candidates [set, update]; `cfg:set` resolves first
+                                                                       // and wins despite being less specific → word-count returns "2" (not demo's "HIT").
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/v1/cfg/1")
+        .body(Body::from(&b"echo HIT"[..]))
+        .unwrap();
     let (s, _, body) = send(&st, req).await;
     let out = String::from_utf8_lossy(&body);
     assert_eq!(s, StatusCode::OK, "{out}");
-    assert_eq!(out.trim(), "2", "parent :set (word-count) preempted the more-specific :update (demo echo): {out}");
+    assert_eq!(
+        out.trim(),
+        "2",
+        "parent :set (word-count) preempted the more-specific :update (demo echo): {out}"
+    );
 }
 
 #[tokio::test]
@@ -2124,10 +2668,17 @@ async fn accessor_set_dispatches_on_patch() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=widget:set&kind=action", &demo).await;
-    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo SETHIT"[..])).unwrap();
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/v1/widget")
+        .body(Body::from(&b"echo SETHIT"[..]))
+        .unwrap();
     let (s, _, body) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(String::from_utf8_lossy(&body).contains("SETHIT"), ":set dispatched on PATCH");
+    assert!(
+        String::from_utf8_lossy(&body).contains("SETHIT"),
+        ":set dispatched on PATCH"
+    );
 }
 
 #[tokio::test]
@@ -2136,10 +2687,17 @@ async fn accessor_patch_falls_back_to_update_when_no_set() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=widget:update&kind=action", &demo).await;
-    let req = Request::builder().method("PATCH").uri("/v1/widget").body(Body::from(&b"echo UPDHIT"[..])).unwrap();
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/v1/widget")
+        .body(Body::from(&b"echo UPDHIT"[..]))
+        .unwrap();
     let (s, _, body) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert!(String::from_utf8_lossy(&body).contains("UPDHIT"), "PATCH fell back to :update");
+    assert!(
+        String::from_utf8_lossy(&body).contains("UPDHIT"),
+        "PATCH fell back to :update"
+    );
 }
 
 #[tokio::test]
@@ -2149,11 +2707,17 @@ async fn accessor_put_does_not_dispatch_to_set() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=gadget:set&kind=action", &demo).await;
-    assert_eq!(send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/gadget", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     // The stored data is what a PUT wrote — not demo's echo output.
     let (s, body) = get(&st, "/v1/gadget").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("\"k\":\"v\""), "PUT stored data, did not invoke :set: {body}");
+    assert!(
+        body.contains("\"k\":\"v\""),
+        "PUT stored data, did not invoke :set: {body}"
+    );
 }
 
 #[tokio::test]
@@ -2163,15 +2727,29 @@ async fn discovery_advertises_set_list_accessor_feature() {
     let (_, body) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let feats = v["service"]["features"].as_array().unwrap();
-    assert!(feats.iter().any(|f| f == "set-list-accessors"), "feature advertised");
+    assert!(
+        feats.iter().any(|f| f == "set-list-accessors"),
+        "feature advertised"
+    );
     // OPTIONS advertises PATCH once a :set resolves.
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     deploy_demo(&st, "verb=gizmo:set&kind=action", &demo).await;
-    let req = Request::builder().method("OPTIONS").uri("/v1/gizmo").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/v1/gizmo")
+        .body(Body::empty())
+        .unwrap();
     let (s, headers, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    let allow = headers.get(axum::http::header::ALLOW).unwrap().to_str().unwrap();
-    assert!(allow.contains("PATCH"), "OPTIONS advertises PATCH for :set: {allow}");
+    let allow = headers
+        .get(axum::http::header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        allow.contains("PATCH"),
+        "OPTIONS advertises PATCH for :set: {allow}"
+    );
 }
 
 #[tokio::test]
@@ -2185,12 +2763,25 @@ async fn accessor_mediated_write_does_not_fire_lifecycle_hook() {
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=acct/{id}:update&kind=action", &demo).await;
-    deploy_demo(&st, "verb=acct/{id}:onChange&kind=action&object=allow", &hook).await;
-    let req = Request::builder().method("PATCH").uri("/v1/acct/1").body(Body::from(&b"echo X"[..])).unwrap();
+    deploy_demo(
+        &st,
+        "verb=acct/{id}:onChange&kind=action&object=allow",
+        &hook,
+    )
+    .await;
+    let req = Request::builder()
+        .method("PATCH")
+        .uri("/v1/acct/1")
+        .body(Body::from(&b"echo X"[..]))
+        .unwrap();
     let (s, _, body) = send(&st, req).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     // The accessor wrote no object data → no onChange → no hooklog object.
-    assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND, "non-writing accessor fires no onChange");
+    assert_eq!(
+        get(&st, "/v1/hooklog").await.0,
+        StatusCode::NOT_FOUND,
+        "non-writing accessor fires no onChange"
+    );
 }
 
 // =========================================================================
@@ -2212,14 +2803,27 @@ async fn lifecycle_hooks_fire_on_create_change_and_delete() {
     deploy_demo(&st, "verb=widget/{id}:onDelete&kind=action", &hook).await;
 
     // First PUT creates widget/1 → onCreate fires.
-    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
     let (s, log) = get(&st, "/v1/hooklog").await;
     assert_eq!(s, StatusCode::OK, "hooklog after create: {log}");
-    assert!(log.contains("onCreate") && log.contains("widget/1"), "onCreate fired for widget/1: {log}");
+    assert!(
+        log.contains("onCreate") && log.contains("widget/1"),
+        "onCreate fired for widget/1: {log}"
+    );
 
     // Second PUT mutates the existing object → onChange fires (it has a stored
     // `$owner` now, so `existed` is true).
-    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/widget/1", br#"{"color":"blue"}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
     let (_, log) = get(&st, "/v1/hooklog").await;
     assert!(log.contains("onChange"), "onChange fired on re-PUT: {log}");
 
@@ -2245,7 +2849,10 @@ async fn lifecycle_hook_runs_as_registrant_not_caller() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
     // bob owns hooklog (default $policy.write = owner → only bob may write it).
-    assert_eq!(put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/hooklog", &bob, br#"{"seed":"x"}"#).await,
+        StatusCode::NO_CONTENT
+    );
     // Confirm the gate is real: alice cannot write bob's hooklog directly.
     assert_eq!(
         put_json_as(&st, "/v1/hooklog", &alice, br#"{"x":"y"}"#).await,
@@ -2254,20 +2861,35 @@ async fn lifecycle_hook_runs_as_registrant_not_caller() {
     );
 
     // bob registers the onCreate hook on widget/{id} (registrant = bob).
-    let (s, b) = upload_as(&st, "verb=widget/{id}:onCreate&kind=action&object=allow", &bob, &hook).await;
+    let (s, b) = upload_as(
+        &st,
+        "verb=widget/{id}:onCreate&kind=action&object=allow",
+        &bob,
+        &hook,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     // alice creates widget/1 → onCreate fires. The hook records on bob's hooklog.
-    assert_eq!(put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/widget/1", &alice, br#"{"color":"red"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // The hook's write LANDED on bob's hooklog → it ran as bob (registrant). Under
     // caller authority it would have run as alice and been denied (no `last` key).
     let (s, log) = get_as(&st, "/v1/hooklog", &bob).await;
     assert_eq!(s, StatusCode::OK, "{log}");
-    assert!(log.contains("last"), "registrant-authority hook wrote bob's hooklog: {log}");
+    assert!(
+        log.contains("last"),
+        "registrant-authority hook wrote bob's hooklog: {log}"
+    );
     assert!(log.contains("onCreate"), "the recorded event: {log}");
     // The triggering caller's subject rides in the payload as info only.
-    assert!(log.contains("alice"), "the triggering subject is conveyed in the payload: {log}");
+    assert!(
+        log.contains("alice"),
+        "the triggering subject is conveyed in the payload: {log}"
+    );
 }
 
 #[tokio::test]
@@ -2290,16 +2912,34 @@ async fn lifecycle_hook_onchange_after_nonput_creation() {
     let (_, b) = post(&st, "/v1/gizmo/1:probe", b"set k v").await;
     assert!(b.contains("ok"), "{b}");
     let (s, log) = get(&st, "/v1/hooklog").await;
-    assert_eq!(s, StatusCode::OK, "capability creation fires onCreate: {log}");
-    assert!(log.contains("onCreate"), "capability creation fired onCreate: {log}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "capability creation fires onCreate: {log}"
+    );
+    assert!(
+        log.contains("onCreate"),
+        "capability creation fired onCreate: {log}"
+    );
 
     // A data-plane PUT to the already-existing object → onChange, never onCreate.
     // The hook records only the LAST event, so onChange overwrites the onCreate.
-    assert_eq!(send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/gizmo/1", br#"{"k2":"v2"}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
     let (s, log) = get(&st, "/v1/hooklog").await;
     assert_eq!(s, StatusCode::OK, "{log}");
-    assert!(log.contains("onChange"), "must be onChange after prior creation: {log}");
-    assert!(!log.contains("onCreate"), "the last event must be onChange, not onCreate: {log}");
+    assert!(
+        log.contains("onChange"),
+        "must be onChange after prior creation: {log}"
+    );
+    assert!(
+        !log.contains("onCreate"),
+        "the last event must be onChange, not onCreate: {log}"
+    );
 }
 
 #[tokio::test]
@@ -2309,8 +2949,18 @@ async fn lifecycle_hook_must_be_an_action() {
     // action it is. (Mirrors the accessor kind gate, ADR-0031.)
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state();
-    let (s, body) = upload(&st, "verb=widget:onChange&kind=function", Some("application/wasm"), &hook).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "function-kind hook must be rejected: {body}");
+    let (s, body) = upload(
+        &st,
+        "verb=widget:onChange&kind=function",
+        Some("application/wasm"),
+        &hook,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "function-kind hook must be rejected: {body}"
+    );
     assert!(body.contains("must be an action"), "{body}");
 }
 
@@ -2321,12 +2971,24 @@ async fn lifecycle_hook_failure_keeps_the_mutation() {
     // hook with `object=deny` so its set-at is forbidden and it returns an error.
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state();
-    deploy_demo(&st, "verb=flaky/{id}:onCreate&kind=action&object=deny", &hook).await;
+    deploy_demo(
+        &st,
+        "verb=flaky/{id}:onCreate&kind=action&object=deny",
+        &hook,
+    )
+    .await;
 
     // PUT succeeds (204) even though the hook fails; the object is persisted.
-    assert_eq!(send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/flaky/1", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     let (s, body) = get(&st, "/v1/flaky/1").await;
-    assert_eq!(s, StatusCode::OK, "mutation kept despite failing hook: {body}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "mutation kept despite failing hook: {body}"
+    );
     assert!(body.contains("\"k\":\"v\""), "{body}");
     // The denied hook never wrote its log object.
     assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
@@ -2339,7 +3001,12 @@ async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
     let hook = require!(read_artifact(LIFECYCLE), "lifecycle_hook.wasm");
     let st = fresh_state_no_hooks();
     deploy_demo(&st, "verb=widget/{id}:onCreate&kind=action", &hook).await;
-    assert_eq!(send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/widget/1", br#"{"color":"red"}"#))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
     // The hook never AUTO-fired → no log object.
     assert_eq!(get(&st, "/v1/hooklog").await.0, StatusCode::NOT_FOUND);
 
@@ -2347,7 +3014,11 @@ async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
     // action, directly invocable as a plain verb (ADR-0035). A regression that
     // unregistered hooks when off would fail here.
     let (s, _) = post(&st, "/v1/widget/1:onCreate", b"onCreate").await;
-    assert_eq!(s, StatusCode::OK, "a disabled hook is still directly invocable");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "a disabled hook is still directly invocable"
+    );
     let (s, log) = get(&st, "/v1/hooklog").await;
     assert_eq!(s, StatusCode::OK, "direct invocation wrote the log: {log}");
     assert!(log.contains("onCreate"), "{log}");
@@ -2356,7 +3027,10 @@ async fn lifecycle_hooks_disabled_does_not_fire_and_omits_feature() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["service"]["lifecycleHooks"], false);
     let feats = v["service"]["features"].as_array().unwrap();
-    assert!(!feats.iter().any(|f| f == "lifecycle-hooks"), "feature must be omitted when off");
+    assert!(
+        !feats.iter().any(|f| f == "lifecycle-hooks"),
+        "feature must be omitted when off"
+    );
 }
 
 #[tokio::test]
@@ -2370,9 +3044,15 @@ async fn discovery_advertises_lifecycle_hook_role_and_feature() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["service"]["lifecycleHooks"], true);
     let feats = v["service"]["features"].as_array().unwrap();
-    assert!(feats.iter().any(|f| f == "lifecycle-hooks"), "feature advertised when on");
+    assert!(
+        feats.iter().any(|f| f == "lifecycle-hooks"),
+        "feature advertised when on"
+    );
     let verbs = v["verbs"].as_array().unwrap();
-    let entry = verbs.iter().find(|e| e["route"] == "widget/{id}:onChange").expect("hook in discovery");
+    let entry = verbs
+        .iter()
+        .find(|e| e["route"] == "widget/{id}:onChange")
+        .expect("hook in discovery");
     assert_eq!(entry["verb"]["role"], "lifecycle-hook");
 }
 
@@ -2384,10 +3064,20 @@ async fn verb_descriptor_renders_world_produces_and_props() {
 
     // obj-probe imports object + compose → world "plugin-object-compose"; deploy
     // it with a declared output media type, then declare a data property.
-    deploy_demo(&st, "verb=desc/{id}:probe&kind=action&produces=text/html", &obj).await;
-    let (s, _, _) =
-        send(&st, put_json("/v1/desc/{id}:probe/props", br#"[{"name":"tag","scope":"shared"}]"#))
-            .await;
+    deploy_demo(
+        &st,
+        "verb=desc/{id}:probe&kind=action&produces=text/html",
+        &obj,
+    )
+    .await;
+    let (s, _, _) = send(
+        &st,
+        put_json(
+            "/v1/desc/{id}:probe/props",
+            br#"[{"name":"tag","scope":"shared"}]"#,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
     let (s, body) = get(&st, "/v1/desc/{id}:probe/meta").await;
@@ -2395,7 +3085,9 @@ async fn verb_descriptor_renders_world_produces_and_props() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["verb"]["capabilities"]["world"], "plugin-object-compose");
     assert_eq!(v["verb"]["produces"], "text/html");
-    let props = v["verb"]["dataProperties"].as_array().expect("dataProperties array");
+    let props = v["verb"]["dataProperties"]
+        .as_array()
+        .expect("dataProperties array");
     assert!(props.iter().any(|p| p["name"] == "tag"));
 
     // word-count imports neither object nor compose → world "plugin".
@@ -2434,8 +3126,11 @@ async fn data_plane_rejects_malformed_json_and_oversize_payload() {
     // A single property value over the per-object byte cap → 413 object-too-large.
     let big = "x".repeat(1_100_000);
     let payload = serde_json::json!({ "big": big });
-    let (s, _, body) =
-        send(&st, put_json("/v1/dj/2", serde_json::to_vec(&payload).unwrap().as_slice())).await;
+    let (s, _, body) = send(
+        &st,
+        put_json("/v1/dj/2", serde_json::to_vec(&payload).unwrap().as_slice()),
+    )
+    .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(String::from_utf8_lossy(&body).contains("object-too-large"));
 }
@@ -2464,7 +3159,11 @@ async fn put_code_preconditions_and_validation() {
     // code is `precondition-failed` (pairs with 412), not `conflict` (409).
     let (s, _, body) = put_code("application/wasm", Some("\"deadbeef\""), demo.clone()).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED);
-    assert!(String::from_utf8_lossy(&body).contains("precondition-failed"), "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("precondition-failed"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
 
     // Invalid component bytes → 400 invalid-component.
     let (s, _, body) = put_code("application/wasm", None, b"not a component".to_vec()).await;
@@ -2495,7 +3194,12 @@ async fn async_operation_surfaces_verb_error() {
         .unwrap();
     let (s, h, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::ACCEPTED);
-    let loc = h.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    let loc = h
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
 
     let mut body = String::new();
     for _ in 0..100 {
@@ -2506,7 +3210,10 @@ async fn async_operation_surfaces_verb_error() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(body.contains("\"error\""), "operation should carry an error: {body}");
+    assert!(
+        body.contains("\"error\""),
+        "operation should carry an error: {body}"
+    );
     assert!(body.contains("memory-limit"), "{body}");
 }
 
@@ -2529,7 +3236,10 @@ async fn js_meta_compose_interface_and_source_replace() {
     let (_, body) = get(&st, "/v1/jm:op/meta").await;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let ifaces = v["verb"]["capabilities"]["interfaces"].as_array().unwrap();
-    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/compose"), "{body}");
+    assert!(
+        ifaces.iter().any(|i| i == "rest-act:plugin/compose"),
+        "{body}"
+    );
 
     // PUT :code with new JS source replaces it (source-replace branch → 204).
     let (s, _, _) = send(
@@ -2573,7 +3283,11 @@ fn put_json(uri: &str, body: &[u8]) -> Request<Body> {
 }
 
 async fn send_method(state: &Arc<AppState>, method: &str, uri: &str) -> (StatusCode, String) {
-    let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
     let (s, _, b) = send(state, req).await;
     (s, String::from_utf8_lossy(&b).to_string())
 }
@@ -2585,7 +3299,10 @@ async fn send_method(state: &Arc<AppState>, method: &str, uri: &str) -> (StatusC
 #[test]
 fn env_u64_falls_back_to_default() {
     // An unset key → the default; we don't mutate the env (other tests race).
-    assert_eq!(crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242), 4242);
+    assert_eq!(
+        crate::env_u64("RESTACT_DEFINITELY_UNSET_KEY_XYZ", 4242),
+        4242
+    );
 }
 
 #[test]
@@ -2600,20 +3317,24 @@ fn parse_kind_defaults_to_action() {
 #[test]
 fn operation_json_renders_done_result_and_error() {
     // Pending operation.
-    let op = crate::Operation::default();
+    let op = crate::OperationView::default();
     let v = crate::operation_json("op-1", &op);
     assert_eq!(v["name"], "operations/op-1");
     assert_eq!(v["done"], false);
     assert!(v.get("result").is_none() && v.get("error").is_none());
 
     // Completed with a result.
-    let op = crate::Operation { done: true, result: Some(b"hi".to_vec()), ..Default::default() };
+    let op = crate::OperationView {
+        done: true,
+        result: Some(b"hi".to_vec()),
+        ..Default::default()
+    };
     let v = crate::operation_json("op-2", &op);
     assert_eq!(v["done"], true);
     assert_eq!(v["result"], "hi");
 
     // Completed with an error.
-    let op = crate::Operation {
+    let op = crate::OperationView {
         done: true,
         error: Some(serde_json::json!({"restact_code": "trap"})),
         ..Default::default()
@@ -2709,7 +3430,11 @@ fn js_auth_state() -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -2724,7 +3449,11 @@ fn js_atomic_state() -> Option<Arc<AppState>> {
     let store = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     exec.set_atomic_invocation(true);
-    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -2748,7 +3477,10 @@ async fn js_tier_discovery_and_invocation() {
     // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
     let (s, b) = get(&st, "/v1/whoami:me").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "whoami: {b}");
+    assert!(
+        b.contains("\"anonymous\":true") && b.contains("\"subject\":null"),
+        "whoami: {b}"
+    );
 
     // Deploy + invoke a JS function.
     let (s, _) = upload_src(
@@ -2767,11 +3499,20 @@ async fn js_tier_discovery_and_invocation() {
     // returns the shared runner component.
     let (s, h, _) = send(
         &st,
-        Request::builder().method("GET").uri("/v1/jst:echo/code").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri("/v1/jst:echo/code")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/javascript"));
+    assert!(h
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/javascript"));
     let (_, h, _) = send(
         &st,
         Request::builder()
@@ -2782,7 +3523,12 @@ async fn js_tier_discovery_and_invocation() {
             .unwrap(),
     )
     .await;
-    assert!(h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("application/wasm"));
+    assert!(h
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/wasm"));
 }
 
 #[tokio::test]
@@ -2854,10 +3600,22 @@ async fn js_data_properties_shared_instance_final() {
     let q = "kind=action&lang=text/javascript";
 
     // shared: one count across all {id} instances.
-    let (s, _) = upload_src(&st, &format!("verb=dp/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    let (s, _) = upload_src(
+        &st,
+        &format!("verb=dp/{{id}}:bump&{q}"),
+        "text/javascript",
+        &counter,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _, _) =
-        send(&st, put_json("/v1/dp/{id}:bump/props", br#"[{"name":"count","scope":"shared"}]"#)).await;
+    let (s, _, _) = send(
+        &st,
+        put_json(
+            "/v1/dp/{id}:bump/props",
+            br#"[{"name":"count","scope":"shared"}]"#,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, b) = post(&st, "/v1/dp/1:bump", b"").await;
     assert!(b.contains("\"count\":1"), "{b}");
@@ -2865,8 +3623,13 @@ async fn js_data_properties_shared_instance_final() {
     assert!(b.contains("\"count\":2"), "shared across ids: {b}");
 
     // instance (undeclared): independent per id.
-    let (s, _) =
-        upload_src(&st, &format!("verb=dpi/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    let (s, _) = upload_src(
+        &st,
+        &format!("verb=dpi/{{id}}:bump&{q}"),
+        "text/javascript",
+        &counter,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
     let (_, b) = post(&st, "/v1/dpi/1:bump", b"").await;
     assert!(b.contains("\"count\":1"), "{b}");
@@ -2874,11 +3637,22 @@ async fn js_data_properties_shared_instance_final() {
     assert!(b.contains("\"count\":1"), "independent: {b}");
 
     // final: a second write to a write-once property → 409.
-    let (s, _) =
-        upload_src(&st, &format!("verb=dpf/{{id}}:bump&{q}"), "text/javascript", &counter).await;
+    let (s, _) = upload_src(
+        &st,
+        &format!("verb=dpf/{{id}}:bump&{q}"),
+        "text/javascript",
+        &counter,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _, _) =
-        send(&st, put_json("/v1/dpf/{id}:bump/props", br#"[{"name":"count","final":true}]"#)).await;
+    let (s, _, _) = send(
+        &st,
+        put_json(
+            "/v1/dpf/{id}:bump/props",
+            br#"[{"name":"count","final":true}]"#,
+        ),
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = post(&st, "/v1/dpf/3:bump", b"").await;
     assert_eq!(s, StatusCode::OK);
@@ -2910,7 +3684,11 @@ fn py_auth_state() -> Option<Arc<AppState>> {
     }
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
     Some(st)
 }
@@ -2931,7 +3709,10 @@ async fn py_tier_discovery_invoke_and_errors() {
     // The bootstrapped whoami playground example (ADR-0027) — anonymous here.
     let (s, b) = get(&st, "/v1/whoami-py:me").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(b.contains("\"anonymous\":true") && b.contains("\"subject\":null"), "whoami-py: {b}");
+    assert!(
+        b.contains("\"anonymous\":true") && b.contains("\"subject\":null"),
+        "whoami-py: {b}"
+    );
 
     // Deploy + invoke.
     let (s, _) = upload_src(
@@ -2993,7 +3774,11 @@ fn mint(payload_json: &str) -> String {
 fn auth_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default())
+    mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    )
 }
 
 /// Auth state with both HS256 bearer and a trusted forwarded-identity header
@@ -3022,7 +3807,8 @@ async fn auth_invalid_token_is_401() {
     assert!(String::from_utf8_lossy(&body).contains("unauthorized"));
     // MOD-E2: a 401 carries a WWW-Authenticate challenge (RFC 9110 / 6750).
     assert_eq!(
-        h.get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
+        h.get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
         Some("Bearer"),
         "401 must carry WWW-Authenticate"
     );
@@ -3091,7 +3877,12 @@ async fn caller_identity_wasm_tier() {
         .body(Body::from(ident.clone()))
         .unwrap();
     let (s, _, b) = send(&st, req).await;
-    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "deploy: {}",
+        String::from_utf8_lossy(&b)
+    );
 
     // Authenticated caller: the full principal is visible.
     let (s, b) = post_as(&st, "/v1/who:me", &alice, b"whoami").await;
@@ -3120,9 +3911,19 @@ async fn caller_identity_wasm_tier() {
     // The descriptor surfaces the ambient identity import in its manifest.
     let (_, disc) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "who:me").unwrap();
-    let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
-    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
+    let entry = v["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "who:me")
+        .unwrap();
+    let ifaces = entry["verb"]["capabilities"]["interfaces"]
+        .as_array()
+        .unwrap();
+    assert!(
+        ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
+        "manifest: {ifaces:?}"
+    );
     assert_eq!(entry["verb"]["capabilities"]["world"], "plugin-identity");
 }
 
@@ -3240,31 +4041,73 @@ async fn verb_policy_canonical_matchers() {
     assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
 
     // Re-policy execute to an OR-list of role matchers (alice owns write).
-    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["role:editor","role:admin"]}"#).await;
+    let s = put_json_as(
+        &st,
+        "/v1/rich:op/policy",
+        &alice,
+        br#"{"execute":["role:editor","role:admin"]}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
     // editor OR admin may invoke; viewer + owner-without-role → 403; anon → 401.
-    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::OK);
-    assert_eq!(post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0, StatusCode::OK);
-    assert_eq!(post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0, StatusCode::FORBIDDEN);
-    assert_eq!(post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0, StatusCode::FORBIDDEN);
-    assert_eq!(post(&st, "/v1/rich:op", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &admin, b"echo hi").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &viewer, b"echo hi").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &alice, b"echo hi").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&st, "/v1/rich:op", b"echo hi").await.0,
+        StatusCode::UNAUTHORIZED
+    );
 
     // GET policy round-trips: a single matcher renders as a string, a list as an array.
     let (_, b) = get(&st, "/v1/rich:op/policy").await;
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["read"], "public"); // single → string (backward compatible)
-    assert_eq!(v["execute"], serde_json::json!(["role:editor", "role:admin"])); // list → array
+    assert_eq!(
+        v["execute"],
+        serde_json::json!(["role:editor", "role:admin"])
+    ); // list → array
 
     // group: matcher — re-policy execute to a group; a group member invokes.
-    let s = put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"group:platform"}"#).await;
+    let s = put_json_as(
+        &st,
+        "/v1/rich:op/policy",
+        &alice,
+        br#"{"execute":"group:platform"}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert_eq!(post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0, StatusCode::OK);
-    assert_eq!(post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &grp, b"echo hi").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_as(&st, "/v1/rich:op", &editor, b"echo hi").await.0,
+        StatusCode::FORBIDDEN
+    );
 
     // Strict parse on the management path: an unknown matcher or empty list → 400.
     assert_eq!(
-        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":["team:x"]}"#).await,
+        put_json_as(
+            &st,
+            "/v1/rich:op/policy",
+            &alice,
+            br#"{"execute":["team:x"]}"#
+        )
+        .await,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
@@ -3273,7 +4116,13 @@ async fn verb_policy_canonical_matchers() {
     );
     // A bare string body still works (backward compatible).
     assert_eq!(
-        put_json_as(&st, "/v1/rich:op/policy", &alice, br#"{"execute":"public"}"#).await,
+        put_json_as(
+            &st,
+            "/v1/rich:op/policy",
+            &alice,
+            br#"{"execute":"public"}"#
+        )
+        .await,
         StatusCode::NO_CONTENT
     );
     // An over-long matcher list is rejected (input hygiene → 400).
@@ -3304,17 +4153,23 @@ fn oidc_state() -> Arc<AppState> {
         subject_claim: crate::oidc::OidcConfig::default_subject_claim(),
         ttl_secs: crate::oidc::DEFAULT_JWKS_TTL_SECS,
     };
-    let provider =
-        Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(crate::oidc::TEST_JWKS));
+    let provider = Arc::new(crate::oidc::StaticJwksProvider::from_jwks_json(
+        crate::oidc::TEST_JWKS,
+    ));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),
         oidc: Some(verifier),
-        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
-        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
-        op_counter: AtomicU64::new(0),
+        shared: Arc::new(InProcessSharedState::new()),
+        // Single-node coordinator. Its store is unused by these tests (production
+        // shares the executor's store — see `main.rs`); object-write tests use its
+        // lock map, schedule tests use the always-wins claim + the live registry.
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
+        // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
+        store: Arc::new(MemStore::new()),
         event_bus,
         wasm_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -3357,7 +4212,12 @@ async fn oidc_token_establishes_full_principal() {
         .body(Body::from(ident.clone()))
         .unwrap();
     let (s, _, b) = send(&st, req).await;
-    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "deploy: {}",
+        String::from_utf8_lossy(&b)
+    );
 
     let (s, b) = post_as(&st, "/v1/oidc:me", tok, b"whoami").await;
     assert_eq!(s, StatusCode::OK);
@@ -3387,7 +4247,12 @@ async fn oidc_es256_token_authenticates() {
         .body(Body::from(demo.clone()))
         .unwrap();
     let (s, _, b) = send(&st, req).await;
-    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "deploy: {}",
+        String::from_utf8_lossy(&b)
+    );
     let (s, b) = post_as(&st, "/v1/ec:op", tok, b"echo hi").await;
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("hi"), "body: {b}");
@@ -3410,7 +4275,12 @@ async fn oidc_configured_falls_through_to_hs256_and_rejects_bad_tokens() {
         .body(Body::from(demo.clone()))
         .unwrap();
     let (s, _, b) = send(&st, req).await;
-    assert_eq!(s, StatusCode::CREATED, "deploy: {}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "deploy: {}",
+        String::from_utf8_lossy(&b)
+    );
     let (s, _) = post_as(&st, "/v1/svc:op", &svc, b"echo hi").await;
     assert_eq!(s, StatusCode::OK);
 
@@ -3462,24 +4332,46 @@ async fn options_on_verbs_and_unknown() {
 
     let (s, h, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/opt:fn").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/opt:fn")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("GET"));
+    assert!(h
+        .get(header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("GET"));
 
     let (s, h, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/opt:act").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/opt:act")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert!(h.get(header::ALLOW).unwrap().to_str().unwrap().contains("POST"));
+    assert!(h
+        .get(header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("POST"));
 
     // OPTIONS on an unknown verb → 404.
     let (s, _, _) = send(
         &st,
-        Request::builder().method("OPTIONS").uri("/v1/no:such").body(Body::empty()).unwrap(),
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/no:such")
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -3541,9 +4433,19 @@ async fn js_caller_identity() {
     // The descriptor surfaces identity as an effective (ambient) interface.
     let (_, disc) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "jid:who").unwrap();
-    let ifaces = entry["verb"]["capabilities"]["interfaces"].as_array().unwrap();
-    assert!(ifaces.iter().any(|i| i == "rest-act:plugin/identity"), "manifest: {ifaces:?}");
+    let entry = v["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "jid:who")
+        .unwrap();
+    let ifaces = entry["verb"]["capabilities"]["interfaces"]
+        .as_array()
+        .unwrap();
+    assert!(
+        ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
+        "manifest: {ifaces:?}"
+    );
 }
 
 #[tokio::test]
@@ -3581,12 +4483,20 @@ async fn wildcard_compose_and_runs_as_owner() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // Seed the object so $owner = alice.
-    assert_eq!(put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/box", &alice, br#"{"note":"x"}"#).await,
+        StatusCode::NO_CONTENT
+    );
 
     // The descriptor advertises the authority switch.
     let (_, disc) = get(&st, "/.well-known/restact").await;
     let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
-    let entry = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "box:accept").unwrap();
+    let entry = v["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "box:accept")
+        .unwrap();
     assert_eq!(entry["verb"]["runsAs"], "owner", "descriptor: {entry}");
 
     // Bob invokes it DIRECTLY: inside, the frame acts as alice — the identity
@@ -3598,7 +4508,11 @@ async fn wildcard_compose_and_runs_as_owner() {
     assert!(repr.contains("sword"), "owner-gated write landed: {repr}");
     // Bob's own authority still can't write that prop through the data plane.
     let s = put_json_as(&st, "/v1/box", &bob, br#"{"lastAccepted":"hax"}"#).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "the ACL still gates the real caller's writes");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the ACL still gates the real caller's writes"
+    );
 
     // Control: the same verb WITHOUT the flag runs as the caller — bob's
     // authority fails the owner-gated write and the invocation aborts.
@@ -3612,7 +4526,11 @@ async fn wildcard_compose_and_runs_as_owner() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = post_as(&st, "/v1/box:acceptAsCaller", &bob, b"axe").await;
-    assert_ne!(s, StatusCode::OK, "runs-as-caller must be refused the owner-gated write: {b}");
+    assert_ne!(
+        s,
+        StatusCode::OK,
+        "runs-as-caller must be refused the owner-gated write: {b}"
+    );
 
     // Wildcard dispatcher (ADR-0043): `go` declares `*:accept` and composes a
     // CALLER-CHOSEN destination's :accept.
@@ -3627,8 +4545,15 @@ async fn wildcard_compose_and_runs_as_owner() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (s, b) = post_as(&st, "/v1/hall:go", &bob, b"box").await;
-    assert_eq!(s, StatusCode::OK, "dynamic dispatch through the pattern: {b}");
-    assert_eq!(b, "alice", "the composed runs-as-owner callee acts as its owner");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "dynamic dispatch through the pattern: {b}"
+    );
+    assert_eq!(
+        b, "alice",
+        "the composed runs-as-owner callee acts as its owner"
+    );
 
     // Deny-by-default holds: an edge OUTSIDE the pattern is refused.
     let other = r#"function invoke(i){ return compose("box:acceptAsCaller", "x"); }"#;
@@ -3655,7 +4580,11 @@ async fn wildcard_compose_and_runs_as_owner() {
         f,
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "function + wildcard must be rejected: {b}");
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "function + wildcard must be rejected: {b}"
+    );
     // Malformed pattern → 400 too.
     let (s, b) = upload_src_as(
         &st,
@@ -3665,7 +4594,11 @@ async fn wildcard_compose_and_runs_as_owner() {
         f,
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "partial-path glob must be rejected: {b}");
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "partial-path glob must be rejected: {b}"
+    );
     // An invalid runs_as token → 400.
     let (s, b) = upload_src_as(
         &st,
@@ -3675,7 +4608,11 @@ async fn wildcard_compose_and_runs_as_owner() {
         f,
     )
     .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "runs_as=root must be rejected: {b}");
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "runs_as=root must be rejected: {b}"
+    );
 }
 
 #[tokio::test]
@@ -3727,20 +4664,62 @@ async fn schedules_and_subscriptions_register_and_fire() {
     // Validation: anonymous (auth configured) -> 401; unresolvable / function /
     // below-floor -> 400; a target the registrant's subject-only authority can't
     // execute -> 403 (fail fast -- it would never fire).
-    let (s, _) = post(&st, "/v1/schedules", br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous registration under auth");
-    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"no:such","intervalSeconds":10}"#).await;
+    let (s, _) = post(
+        &st,
+        "/v1/schedules",
+        br#"{"target":"npc:tick","intervalSeconds":10}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "anonymous registration under auth"
+    );
+    let (s, _) = post_as(
+        &st,
+        "/v1/schedules",
+        &alice,
+        br#"{"target":"no:such","intervalSeconds":10}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:peek","intervalSeconds":10}"#).await;
+    let (s, _) = post_as(
+        &st,
+        "/v1/schedules",
+        &alice,
+        br#"{"target":"npc:peek","intervalSeconds":10}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "a function target is refused");
-    let (s, _) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":1}"#).await;
+    let (s, _) = post_as(
+        &st,
+        "/v1/schedules",
+        &alice,
+        br#"{"target":"npc:tick","intervalSeconds":1}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "below the interval floor");
-    let (s, b) =
-        post_as(&st, "/v1/schedules", &bob, br#"{"target":"npc:ownerOnly","intervalSeconds":10}"#).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "bob can't register alice's owner-only verb: {b}");
+    let (s, b) = post_as(
+        &st,
+        "/v1/schedules",
+        &bob,
+        br#"{"target":"npc:ownerOnly","intervalSeconds":10}"#,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "bob can't register alice's owner-only verb: {b}"
+    );
 
     // Register a valid schedule as alice.
-    let (s, b) = post_as(&st, "/v1/schedules", &alice, br#"{"target":"npc:tick","intervalSeconds":10}"#).await;
+    let (s, b) = post_as(
+        &st,
+        "/v1/schedules",
+        &alice,
+        br#"{"target":"npc:tick","intervalSeconds":10}"#,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let rec: serde_json::Value = serde_json::from_str(&b).unwrap();
     let sched_id = rec["id"].as_str().unwrap().to_string();
@@ -3752,7 +4731,10 @@ async fn schedules_and_subscriptions_register_and_fire() {
     assert_eq!(s, StatusCode::OK);
     assert!(lb.contains(&sched_id), "{lb}");
     let (_, lb) = get_as(&st, "/v1/schedules", &bob).await;
-    assert!(!lb.contains(&sched_id), "bob must not see alice's schedule: {lb}");
+    assert!(
+        !lb.contains(&sched_id),
+        "bob must not see alice's schedule: {lb}"
+    );
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &alice).await;
@@ -3761,14 +4743,30 @@ async fn schedules_and_subscriptions_register_and_fire() {
     // Firing: not due yet at +5s; due at +10s; the same instant doesn't
     // double-fire; due again at +20s.
     let t0 = crate::store::now_unix();
-    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 5).await, 0);
-    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
-    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 0, "no double-fire");
-    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 20).await, 1);
+    assert_eq!(
+        crate::registrations::fire_due_schedules(&st, t0 + 5).await,
+        0
+    );
+    assert_eq!(
+        crate::registrations::fire_due_schedules(&st, t0 + 10).await,
+        1
+    );
+    assert_eq!(
+        crate::registrations::fire_due_schedules(&st, t0 + 10).await,
+        0,
+        "no double-fire"
+    );
+    assert_eq!(
+        crate::registrations::fire_due_schedules(&st, t0 + 20).await,
+        1
+    );
     // The target ran under ALICE's (registrant) authority and wrote its object.
     let (s, repr) = get_as(&st, "/v1/npc", &alice).await;
     assert_eq!(s, StatusCode::OK, "{repr}");
-    assert!(repr.contains(r#""count":"2""#), "two firings landed: {repr}");
+    assert!(
+        repr.contains(r#""count":"2""#),
+        "two firings landed: {repr}"
+    );
 
     // Subscriptions: topic-bound, optional event filter, min-gap rate limit.
     let (s, b) = post_as(
@@ -3785,16 +4783,43 @@ async fn schedules_and_subscriptions_register_and_fire() {
         name: "say".into(),
         data: "hi".into(),
     };
-    let ev_enter = crate::events::Event { name: "enter".into(), seq: 2, ..ev_say.clone() };
-    let ev_other_topic = crate::events::Event { topic: "rooms/cafe".into(), seq: 3, ..ev_say.clone() };
+    let ev_enter = crate::events::Event {
+        name: "enter".into(),
+        seq: 2,
+        ..ev_say.clone()
+    };
+    let ev_other_topic = crate::events::Event {
+        topic: "rooms/cafe".into(),
+        seq: 3,
+        ..ev_say.clone()
+    };
     // The event filter and the topic must both match.
-    assert_eq!(crate::registrations::deliver_event(&st, &ev_enter).await, 0, "filtered by event name");
-    assert_eq!(crate::registrations::deliver_event(&st, &ev_other_topic).await, 0, "different topic");
-    assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 1, "matching event fires");
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev_enter).await,
+        0,
+        "filtered by event name"
+    );
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev_other_topic).await,
+        0,
+        "different topic"
+    );
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev_say).await,
+        1,
+        "matching event fires"
+    );
     // The min-gap rate limit drops an immediate re-fire (the loop bound).
-    assert_eq!(crate::registrations::deliver_event(&st, &ev_say).await, 0, "inside the min gap");
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev_say).await,
+        0,
+        "inside the min gap"
+    );
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
-    assert!(repr.contains(r#""count":"3""#), "the subscription firing landed: {repr}");
+    assert!(
+        repr.contains(r#""count":"3""#),
+        "the subscription firing landed: {repr}"
+    );
 
     // DELETE is owner-scoped; a deleted schedule stops firing.
     let (s, _, _) = send(
@@ -3807,7 +4832,11 @@ async fn schedules_and_subscriptions_register_and_fire() {
             .unwrap(),
     )
     .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "bob can't delete alice's schedule");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "bob can't delete alice's schedule"
+    );
     let (s, _, _) = send(
         &st,
         Request::builder()
@@ -3819,7 +4848,11 @@ async fn schedules_and_subscriptions_register_and_fire() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 100).await, 0, "deleted -> inert");
+    assert_eq!(
+        crate::registrations::fire_due_schedules(&st, t0 + 100).await,
+        0,
+        "deleted -> inert"
+    );
 }
 
 #[tokio::test]
@@ -3857,24 +4890,44 @@ async fn atomic_invocation_commits_all_or_nothing() {
     let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"boom").await;
     assert_ne!(s, StatusCode::OK, "the trap must surface: {b}");
     let (s, _) = get_as(&st, "/v1/bank", &alice).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "bound write discarded with the trap");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "bound write discarded with the trap"
+    );
     let (s, _) = get_as(&st, "/v1/vault/1", &alice).await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "foreign set-at discarded with the trap");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "foreign set-at discarded with the trap"
+    );
 
     // Success: the whole set lands, and the in-flight read already saw the
     // buffered foreign write (read-your-writes).
     let (s, b) = post_as(&st, "/v1/bank:trade", &alice, b"ok").await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b, "alice", "get-at reads this invocation's own buffered foreign write");
+    assert_eq!(
+        b, "alice",
+        "get-at reads this invocation's own buffered foreign write"
+    );
     let (s, repr) = get_as(&st, "/v1/bank", &alice).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(repr.contains(r#""gold":"10""#), "bound write committed: {repr}");
+    assert!(
+        repr.contains(r#""gold":"10""#),
+        "bound write committed: {repr}"
+    );
     let (s, repr) = get_as(&st, "/v1/vault/1", &alice).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(repr.contains(r#""holder":"alice""#), "foreign write committed: {repr}");
+    assert!(
+        repr.contains(r#""holder":"alice""#),
+        "foreign write committed: {repr}"
+    );
     // The foreign commit kept the data-plane PUT semantics: first-writer-owns.
     let (_, repr) = get_as(&st, "/v1/vault/1?meta=policy", &alice).await;
-    assert!(repr.contains(r#""owner":"alice""#), "foreign commit stamped $owner: {repr}");
+    assert!(
+        repr.contains(r#""owner":"alice""#),
+        "foreign commit stamped $owner: {repr}"
+    );
 }
 
 #[tokio::test]
@@ -3893,9 +4946,14 @@ async fn py_caller_identity() {
         \x20   if i == 'groups': return caller.groups()\n\
         \x20   if i == 'dept': return caller.claim('dept') or '<none>'\n\
         \x20   return 'x'\n";
-    let (s, b) =
-        upload_src_as(&st, "verb=pid:who&kind=action&lang=text/x-python", &alice, "text/x-python", src)
-            .await;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=pid:who&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
     let (s, b) = post_as(&st, "/v1/pid:who", &alice, b"who").await;
@@ -3930,7 +4988,10 @@ async fn object_binding_advertised_in_discovery() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["service"]["objectBinding"], "implicit");
     let feats = v["service"]["features"].as_array().unwrap();
-    assert!(feats.iter().any(|f| f == "object-binding"), "feature token missing: {body}");
+    assert!(
+        feats.iter().any(|f| f == "object-binding"),
+        "feature token missing: {body}"
+    );
 
     // A coupled server advertises its mode.
     let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
@@ -3944,14 +5005,37 @@ async fn object_binding_strict_refuses_verb_without_object() {
     // The deploy gate fires BEFORE the component is compiled, so a missing object
     // is a 409 even with dummy bytes — no built artifact required.
     let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-    let (s, body) = upload(&st, "verb=zzz:yyy", Some("application/wasm"), b"not a component").await;
-    assert_eq!(s, StatusCode::CONFLICT, "strict should refuse a verb on a missing object: {body}");
-    assert!(body.contains("object-binding"), "restact_code should be object-binding: {body}");
+    let (s, body) = upload(
+        &st,
+        "verb=zzz:yyy",
+        Some("application/wasm"),
+        b"not a component",
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "strict should refuse a verb on a missing object: {body}"
+    );
+    assert!(
+        body.contains("object-binding"),
+        "restact_code should be object-binding: {body}"
+    );
 
     // An unbound (service-root) verb has no concrete object to require → exempt:
     // it proceeds to compile and fails as an invalid component, NOT a 409.
-    let (s, body) = upload(&st, "verb=:bulk", Some("application/wasm"), b"not a component").await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "unbound verb is exempt from the gate: {body}");
+    let (s, body) = upload(
+        &st,
+        "verb=:bulk",
+        Some("application/wasm"),
+        b"not a component",
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "unbound verb is exempt from the gate: {body}"
+    );
 }
 
 #[tokio::test]
@@ -3959,11 +5043,20 @@ async fn object_binding_strict_allows_after_object_created() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
     // Missing object → refused.
-    let (s, _) = upload(&st, "verb=zzz:yyy&kind=action", Some("application/wasm"), &demo).await;
+    let (s, _) = upload(
+        &st,
+        "verb=zzz:yyy&kind=action",
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT);
     // Create the object, then the same deploy succeeds, and re-deploys stay green
     // (the object still exists — the gate never spuriously re-fires).
-    assert_eq!(send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/zzz", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
     deploy_demo(&st, "verb=zzz:yyy&kind=action", &demo).await;
     // A second verb on the same existing object is fine too.
@@ -3979,12 +5072,19 @@ async fn object_binding_autocreate_materializes_object() {
     deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
     // GET now returns 200 {} (auto-created, empty, caller-owned).
     let (s, body) = get(&st, "/v1/aaa").await;
-    assert_eq!(s, StatusCode::OK, "auto-created object should be GETable: {body}");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "auto-created object should be GETable: {body}"
+    );
     assert_eq!(body.trim(), "{}");
     // …and is listed in the object collection (anonymous-owned, anonymous caller).
     let (s, body) = get(&st, "/v1").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("\"aaa\""), "auto-created object should be listed: {body}");
+    assert!(
+        body.contains("\"aaa\""),
+        "auto-created object should be listed: {body}"
+    );
 }
 
 #[tokio::test]
@@ -3997,7 +5097,11 @@ async fn object_binding_coupled_delete_cascades_to_verbs() {
     assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
     // DELETE the object → 204, cascading to the bound verb (coupled mode).
     assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
-    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "object gone");
+    assert_eq!(
+        get(&st, "/v1/obj").await.0,
+        StatusCode::NOT_FOUND,
+        "object gone"
+    );
     assert_eq!(
         get(&st, "/v1/obj:act/code").await.0,
         StatusCode::NOT_FOUND,
@@ -4011,10 +5115,17 @@ async fn object_binding_coupled_delete_cascades_to_verbs() {
 async fn object_binding_implicit_delete_keeps_verbs() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state(); // implicit (default): planes are independent
-    // Deploy a verb (no backing object created) and PUT object data separately.
+                            // Deploy a verb (no backing object created) and PUT object data separately.
     deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
-    assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND, "no auto-create in implicit");
-    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get(&st, "/v1/obj").await.0,
+        StatusCode::NOT_FOUND,
+        "no auto-create in implicit"
+    );
+    assert_eq!(
+        send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     // DELETE removes the data only — the verb survives (no cascade).
     assert_eq!(delete(&st, "/v1/obj").await, StatusCode::NO_CONTENT);
     assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::NOT_FOUND);
@@ -4047,7 +5158,11 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
     let (s, b) = upload_as(&st, "verb=proj:b&kind=action", &bob, &demo).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not deploy on alice's object: {b}");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "bob must not deploy on alice's object: {b}"
+    );
     // Alice can add another verb to her own object.
     let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -4068,7 +5183,11 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
             .unwrap()
     };
     let (s, _, b) = send(&st, put_code(&bob)).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not PUT :code on alice's object");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "bob must not PUT :code on alice's object"
+    );
     assert!(
         String::from_utf8_lossy(&b).contains("may not define or modify"),
         "object-binding gate should fire first: {}",
@@ -4084,7 +5203,11 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(&br#"{"owner":"bob"}"#[..]))
         .unwrap();
-    assert_eq!(send(&st, put_policy).await.0, StatusCode::FORBIDDEN, "bob must not steal the verb via policy");
+    assert_eq!(
+        send(&st, put_policy).await.0,
+        StatusCode::FORBIDDEN,
+        "bob must not steal the verb via policy"
+    );
 }
 
 #[tokio::test]
@@ -4096,7 +5219,10 @@ async fn object_binding_strict_blocks_shadow_create_via_put_code() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
     // Create object `coll` and deploy a collection verb on it.
-    assert_eq!(send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/coll", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     deploy_demo(&st, "verb=coll:do&kind=action", &demo).await;
     // `coll/9:do` resolves to `coll:do` by inheritance, but object `coll/9` does
     // not exist — a shadow-create via PUT :code must be refused (409), not slip
@@ -4108,16 +5234,28 @@ async fn object_binding_strict_blocks_shadow_create_via_put_code() {
         .body(Body::from(demo.clone()))
         .unwrap();
     let (s, _, b) = send(&st, req).await;
-    assert_eq!(s, StatusCode::CONFLICT, "shadow-create on a missing object must 409: {}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "shadow-create on a missing object must 409: {}",
+        String::from_utf8_lossy(&b)
+    );
     // After creating coll/9, the shadow-create is allowed.
-    assert_eq!(send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/coll/9", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     let req = Request::builder()
         .method("PUT")
         .uri("/v1/coll/9:do/code")
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(demo.clone()))
         .unwrap();
-    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "shadow-create allowed once the object exists");
+    assert_eq!(
+        send(&st, req).await.0,
+        StatusCode::NO_CONTENT,
+        "shadow-create allowed once the object exists"
+    );
 }
 
 #[tokio::test]
@@ -4171,18 +5309,45 @@ async fn object_binding_strict_refuses_wildcard_rooted_verb() {
     // objects). A truly unbound (`:v`) verb stays exempt (it binds to root).
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-    let (s, b) = upload(&st, "verb=%7Bid%7D:wild&kind=action", Some("application/wasm"), &demo).await;
-    assert_eq!(s, StatusCode::CONFLICT, "wildcard-rooted verb must be refused under strict: {b}");
+    let (s, b) = upload(
+        &st,
+        "verb=%7Bid%7D:wild&kind=action",
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "wildcard-rooted verb must be refused under strict: {b}"
+    );
     assert!(b.contains("object-binding"), "restact_code: {b}");
-    let (s, _) = upload(&st, "verb=%7Bid%7D/cfg:set&kind=action", Some("application/wasm"), &demo).await;
-    assert_eq!(s, StatusCode::CONFLICT, "nested leading-wildcard must also be refused");
+    let (s, _) = upload(
+        &st,
+        "verb=%7Bid%7D/cfg:set&kind=action",
+        Some("application/wasm"),
+        &demo,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "nested leading-wildcard must also be refused"
+    );
     // The exploit is actually closed: the wildcard verb is neither registered nor
     // invokable on ANY object. A 409 that still inserted the verb would re-open SEC-1
     // (it would then resolve and execute on every entity), so pin non-execution:
     // create an object and confirm `<obj>:wild` does not resolve.
-    assert_eq!(send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&st, put_json("/v1/secret", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
     let (s, _) = post(&st, "/v1/secret:wild", b"echo pwned").await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "wildcard verb must not be registered/executable on any object");
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "wildcard verb must not be registered/executable on any object"
+    );
     // Unbound service-root verb is still allowed (binds to root, owns nothing).
     deploy_demo(&st, "verb=:root&kind=action", &demo).await;
 }
@@ -4204,7 +5369,12 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
-    assert_eq!(upload_as(&st, "verb=proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    assert_eq!(
+        upload_as(&st, "verb=proj:v&kind=action", &alice, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
     // Alice (the object owner) transfers the verb to Bob via PUT :policy.
     let xfer = Request::builder()
         .method("PUT")
@@ -4235,7 +5405,10 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
         "object DELETE must be fail-closed when it would cascade a foreign-owned verb"
     );
     // The verb survived.
-    assert_eq!(get_as(&st, "/v1/proj:v/code", &alice).await.0, StatusCode::OK);
+    assert_eq!(
+        get_as(&st, "/v1/proj:v/code", &alice).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -4258,7 +5431,12 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
-    assert_eq!(upload_as(&st, "verb=ob:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    assert_eq!(
+        upload_as(&st, "verb=ob:v&kind=action", &alice, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
     let open = Request::builder()
         .method("PUT")
         .uri("/v1/ob:v/policy")
@@ -4299,12 +5477,24 @@ async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
     // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
     // (invalid) upload does not mint a permanent squatted object.
     let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let (s, _) = upload(&st, "verb=ghost:do&kind=action", Some("application/wasm"), b"not a component").await;
+    let (s, _) = upload(
+        &st,
+        "verb=ghost:do&kind=action",
+        Some("application/wasm"),
+        b"not a component",
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(get(&st, "/v1/ghost").await.0, StatusCode::NOT_FOUND, "rejected upload must not mint an object");
-    assert!(!get(&st, "/v1").await.1.contains("ghost"), "ghost object must not be listed");
+    assert_eq!(
+        get(&st, "/v1/ghost").await.0,
+        StatusCode::NOT_FOUND,
+        "rejected upload must not mint an object"
+    );
+    assert!(
+        !get(&st, "/v1").await.1.contains("ghost"),
+        "ghost object must not be listed"
+    );
 }
-
 
 // ---- operator clean-reset (POST /admin/reset, ADR-0047) -------------------
 
@@ -4315,19 +5505,32 @@ async fn admin_reset_off_by_default_404s_and_is_undiscovered() {
     let st = fresh_state();
     let (s, _) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let req = Request::builder().method("OPTIONS").uri("/admin/reset").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/admin/reset")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
     let (_, disc) = get(&st, "/.well-known/restact").await;
-    assert!(!disc.contains("admin-reset"), "discovery must omit the token when off: {disc}");
+    assert!(
+        !disc.contains("admin-reset"),
+        "discovery must omit the token when off: {disc}"
+    );
 }
 
 #[tokio::test]
 async fn admin_reset_public_wipes_objects_advertises_and_is_idempotent() {
     let st = with_reset_policy(fresh_state(), &["public"]);
     let (_, disc) = get(&st, "/.well-known/restact").await;
-    assert!(disc.contains("admin-reset"), "configured reset must be advertised");
+    assert!(
+        disc.contains("admin-reset"),
+        "configured reset must be advertised"
+    );
     // Accumulate tenant state: an object on the data plane.
-    assert!(send(&st, put_json("/v1/things/1", br#"{"name":"stray"}"#)).await.0.is_success());
+    assert!(send(&st, put_json("/v1/things/1", br#"{"name":"stray"}"#))
+        .await
+        .0
+        .is_success());
     let (s, body) = get(&st, "/v1/things/1").await;
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("stray"));
@@ -4336,8 +5539,15 @@ async fn admin_reset_public_wipes_objects_advertises_and_is_idempotent() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(body.contains("\"reset\":true"), "{body}");
     // The object is gone — data AND listing.
-    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "object data wiped");
-    assert!(!get(&st, "/v1").await.1.contains("things/1"), "object listing wiped");
+    assert_eq!(
+        get(&st, "/v1/things/1").await.0,
+        StatusCode::NOT_FOUND,
+        "object data wiped"
+    );
+    assert!(
+        !get(&st, "/v1").await.1.contains("things/1"),
+        "object listing wiped"
+    );
     // Discovery still answers and still advertises (post-bootstrap invariant).
     let (s, disc) = get(&st, "/.well-known/restact").await;
     assert_eq!(s, StatusCode::OK);
@@ -4353,14 +5563,26 @@ async fn admin_reset_auth_matrix_401_403_200() {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let st = with_reset_policy(
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
         &["role:admin"],
     );
     let (s, _) = post(&st, "/admin/reset", b"").await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not reset once auth is configured");
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "anonymous may not reset once auth is configured"
+    );
     let editor = mint(r#"{"sub":"ed","exp":9999999999,"roles":["editor"]}"#);
     let (s, _) = post_as(&st, "/admin/reset", &editor, b"").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "non-matching principal is refused"
+    );
     let admin = mint(r#"{"sub":"adm","exp":9999999999,"roles":["admin"]}"#);
     let (s, body) = post_as(&st, "/admin/reset", &admin, b"").await;
     assert_eq!(s, StatusCode::OK, "{body}");
@@ -4390,22 +5612,36 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
     let (s, _) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::OK);
     assert!(st.regs.live.read_safe().is_empty(), "live registry cleared");
-    assert!(st.regs.store.registrations().unwrap().is_empty(), "registration records deleted");
+    assert!(
+        st.regs.store.registrations().unwrap().is_empty(),
+        "registration records deleted"
+    );
 }
 
 #[tokio::test]
 async fn admin_reset_forgets_idempotency_replays() {
     // A cached Idempotency-Key result must not replay across a reset — the key
     // belongs to the pre-reset world.
-    use crate::sync::LockExt;
+    use crate::shared_state::IdemOutcome;
     let st = with_reset_policy(fresh_state(), &["public"]);
-    st.idempotency
-        .lock_safe()
-        .insert("anon\0demo:run\0key1".into(), crate::app_state::IdemEntry::Done(b"old".to_vec()));
+    // Seed a cached (Done) result through the SharedState seam; confirm it replays.
+    st.shared
+        .idem_commit("anon\0demo:run\0key1", b"old".to_vec());
+    assert!(
+        matches!(
+            st.shared.idem_claim("anon\0demo:run\0key1"),
+            IdemOutcome::Replay(_)
+        ),
+        "the seeded key should replay before the reset"
+    );
     let (s, _) = post(&st, "/admin/reset", b"").await;
     assert_eq!(s, StatusCode::OK);
+    // After reset the entry is gone, so a fresh claim succeeds (no replay).
     assert!(
-        st.idempotency.lock_safe().get("anon\0demo:run\0key1").is_none(),
+        matches!(
+            st.shared.idem_claim("anon\0demo:run\0key1"),
+            IdemOutcome::Claimed
+        ),
         "idempotency cache must start empty after reset"
     );
 }
@@ -4425,11 +5661,17 @@ async fn admin_checkpoint_off_by_default_404s_and_is_undiscovered() {
     let st = fresh_state();
     let (s, _) = post(&st, "/admin/checkpoint", b"").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let req =
-        Request::builder().method("OPTIONS").uri("/admin/checkpoint").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/admin/checkpoint")
+        .body(Body::empty())
+        .unwrap();
     assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
     let (_, disc) = get(&st, "/.well-known/restact").await;
-    assert!(!disc.contains("admin-checkpoint"), "discovery must omit the token when off: {disc}");
+    assert!(
+        !disc.contains("admin-checkpoint"),
+        "discovery must omit the token when off: {disc}"
+    );
 }
 
 #[tokio::test]
@@ -4442,7 +5684,11 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let st = with_checkpoint_policy(
-        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        ),
         &["role:wizard"],
         snaps.path(),
     );
@@ -4451,13 +5697,23 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     assert!(disc.contains("admin-checkpoint"), "{disc}");
     // Something durable to snapshot.
     let wiz = mint(r#"{"sub":"wiz","exp":9999999999,"roles":["wizard"]}"#);
-    assert!(put_json_as(&st, "/v1/ck/probe", &wiz, br#"{"v":"before"}"#).await.is_success());
+    assert!(put_json_as(&st, "/v1/ck/probe", &wiz, br#"{"v":"before"}"#)
+        .await
+        .is_success());
 
     let (s, _) = post(&st, "/admin/checkpoint", b"").await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous may not checkpoint once auth is configured");
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "anonymous may not checkpoint once auth is configured"
+    );
     let player = mint(r#"{"sub":"pl","exp":9999999999,"roles":["player"]}"#);
     let (s, _) = post_as(&st, "/admin/checkpoint", &player, b"").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "non-matching principal is refused");
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "non-matching principal is refused"
+    );
     let (s, body) = post_as(&st, "/admin/checkpoint", &wiz, b"").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -4470,11 +5726,18 @@ async fn admin_checkpoint_auth_matrix_and_snapshot_layout() {
     let dir = snaps.path().join(snap);
     assert!(dir.join("state").is_dir(), "state/ copied");
     assert!(dir.join("format.json").is_file(), "store stamp copied");
-    assert!(dir.join("CHECKPOINT.json").is_file(), "checkpoint metadata stamped");
+    assert!(
+        dir.join("CHECKPOINT.json").is_file(),
+        "checkpoint metadata stamped"
+    );
     use crate::store::Store as _;
     let restored = crate::store::FsStore::open(&dir).unwrap();
     assert_eq!(
-        restored.get_attrs("ck/probe").unwrap().get("v").map(String::as_str),
+        restored
+            .get_attrs("ck/probe")
+            .unwrap()
+            .get("v")
+            .map(String::as_str),
         Some("before"),
         "snapshot holds the pre-checkpoint value"
     );
@@ -4486,16 +5749,30 @@ async fn checkpoint_publishes_started_and_finished_on_host_topic() {
     // checkpoint-finished{ok:true} on the unspoofable @host/checkpoint topic.
     let snaps = tempfile::tempdir().unwrap();
     let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
-    let (replay_before, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    let (replay_before, _rx) = st
+        .event_bus
+        .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
     assert!(replay_before.is_empty());
     let (s, body) = post(&st, "/admin/checkpoint", b"").await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    let (replay, _rx) = st
+        .event_bus
+        .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
     let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec!["checkpoint-started", "checkpoint-finished"], "{names:?}");
+    assert_eq!(
+        names,
+        vec!["checkpoint-started", "checkpoint-finished"],
+        "{names:?}"
+    );
     let fin: serde_json::Value = serde_json::from_str(&replay[1].data).unwrap();
     assert_eq!(fin["ok"], true, "{fin}");
-    assert!(fin["snapshot"].as_str().unwrap_or("").starts_with("checkpoint-"), "{fin}");
+    assert!(
+        fin["snapshot"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("checkpoint-"),
+        "{fin}"
+    );
 }
 
 #[tokio::test]
@@ -4526,7 +5803,11 @@ async fn host_topic_subscription_registers_and_fires() {
         br#"{"topic":"@host/checkpoint","target":"npc:onCheckpoint","event":"checkpoint-finished"}"#,
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "host topic must be subscribable: {b}");
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "host topic must be subscribable: {b}"
+    );
     // Fire: a checkpoint-finished event on the host topic reaches the target;
     // a different event name on the topic is filtered.
     let fin = crate::events::Event {
@@ -4535,11 +5816,26 @@ async fn host_topic_subscription_registers_and_fires() {
         name: "checkpoint-finished".into(),
         data: r#"{"ok":true}"#.into(),
     };
-    let started = crate::events::Event { name: "checkpoint-started".into(), seq: 2, ..fin.clone() };
-    assert_eq!(crate::registrations::deliver_event(&st, &started).await, 0, "event filter");
-    assert_eq!(crate::registrations::deliver_event(&st, &fin).await, 1, "finished fires");
+    let started = crate::events::Event {
+        name: "checkpoint-started".into(),
+        seq: 2,
+        ..fin.clone()
+    };
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &started).await,
+        0,
+        "event filter"
+    );
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &fin).await,
+        1,
+        "finished fires"
+    );
     let (_, repr) = get_as(&st, "/v1/npc", &alice).await;
-    assert!(repr.contains(r#""count":"1""#), "the subscription firing landed: {repr}");
+    assert!(
+        repr.contains(r#""count":"1""#),
+        "the subscription firing landed: {repr}"
+    );
 }
 
 #[tokio::test]
@@ -4549,7 +5845,11 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
     // On an open (no-auth) deployment anonymous may listen.
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
-    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
     let anon = Request::builder()
         .method("GET")
         .uri("/v1/@host/checkpoint")
@@ -4593,13 +5893,19 @@ async fn repeated_checkpoints_get_distinct_names_and_prune_keeps_newest() {
     // snapshot names (the AtomicU64 seq) — deterministic, no timer needed.
     let snaps = tempfile::tempdir().unwrap();
     let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
-    let a = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
-    let b = crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+    let a = crate::checkpoint::run_checkpoint(&st, "interval")
+        .await
+        .unwrap();
+    let b = crate::checkpoint::run_checkpoint(&st, "interval")
+        .await
+        .unwrap();
     assert_ne!(a.name, b.name, "same-second snapshots must not collide");
     assert!(snaps.path().join(&a.name).is_dir());
     assert!(snaps.path().join(&b.name).is_dir());
     // Both events fired twice on the host topic (started+finished per run).
-    let (replay, _rx) = st.event_bus.subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
+    let (replay, _rx) = st
+        .event_bus
+        .subscribe(crate::checkpoint::HOST_CHECKPOINT_TOPIC, 0);
     assert_eq!(replay.len(), 4, "two started + two finished");
 }
 
@@ -4617,7 +5923,10 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
     deploy_demo_as(&st, "verb=demo:run", &alice, &demo).await;
 
     let (_, disc) = get(&st, "/.well-known/restact").await;
-    assert!(disc.contains("operations-listing"), "always-on token advertised: {disc}");
+    assert!(
+        disc.contains("operations-listing"),
+        "always-on token advertised: {disc}"
+    );
 
     let start_async = |token: String| {
         let st = st.clone();
@@ -4649,7 +5958,10 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
         vec![format!("operations/{a1}"), format!("operations/{a2}")],
         "alice sees exactly her two ops, oldest first"
     );
-    assert!(!body.contains(&b1), "bob's operation must not leak into alice's listing");
+    assert!(
+        !body.contains(&b1),
+        "bob's operation must not leak into alice's listing"
+    );
     let (_, bob_body) = get_as(&st, "/operations", &bob).await;
     assert!(bob_body.contains(&b1), "bob sees his own: {bob_body}");
     assert!(!bob_body.contains(&a1), "…and none of alice's: {bob_body}");
@@ -4665,5 +5977,9 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
     assert_eq!(send(&st, req).await.0, StatusCode::UNAUTHORIZED);
     let (s, anon_body) = get(&st, "/operations").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(anon_body.replace(' ', ""), r#"{"operations":[]}"#, "{anon_body}");
+    assert_eq!(
+        anon_body.replace(' ', ""),
+        r#"{"operations":[]}"#,
+        "{anon_body}"
+    );
 }

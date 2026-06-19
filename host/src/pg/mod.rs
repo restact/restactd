@@ -1,0 +1,555 @@
+//! Optional PostgreSQL backend (ADR-0050): durable, cross-node shared state for
+//! active-active horizontal scaling. Compiled only under the `postgres` feature, so
+//! a default build gains zero new dependencies.
+//!
+//! [`PgStore`] implements the existing [`Store`](crate::store::Store) trait, so a
+//! deployment that sets `RESTACT_DATABASE_URL` gets durable blobs / deployments /
+//! object-state / registrations in Postgres with no other change. The cross-node
+//! COORDINATION pieces — advisory-lock write commit + single-fire schedules
+//! (`Coordinator`, Phase 5), idempotency/ops/quota rows (`SharedState`, Phase 6),
+//! and event `LISTEN`/`NOTIFY` fan-out (Phase 7) — layer on over the same
+//! [`PgBackend`].
+//!
+//! ## Async / sync bridge (the key design point)
+//!
+//! The `Store` trait is synchronous (`io::Result`), but `sqlx` is async. Rather
+//! than thread async through the whole executor, the backend owns a DEDICATED
+//! multi-threaded Tokio runtime and bridges via [`run_blocking`]: the calling
+//! thread blocks on a sync channel while the dedicated runtime's own worker threads
+//! drive the query. This is safe from EVERY context the host calls a store from —
+//! the async reactor (startup: `load_from_store` / bootstrap / `RegState`), a
+//! `spawn_blocking` hot-path thread, and (Phase 8) the isolation worker's plain OS
+//! thread — because it never calls `block_on` on the current thread, which would
+//! panic inside an async context.
+
+mod coordinator;
+mod events;
+mod shared;
+mod store;
+
+pub use coordinator::PgCoordinator;
+pub use events::PgEventTransport;
+pub use shared::{PgQuotaStore, PgSharedState};
+pub use store::PgStore;
+
+use std::future::Future;
+use std::io;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+
+/// Parse a `u64` env tunable, falling back to `default` (ADR-0050).
+pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Embedded schema migrations, run once at startup. sqlx guards concurrent migrators
+/// with a Postgres advisory lock, so a cold cluster racing the first migration is
+/// safe (one applies, the rest wait). Embedding needs no database at build time.
+static MIGRATOR: Migrator = sqlx::migrate!("src/pg/migrations");
+
+/// Map any driver error to the `io::Error` the `Store` trait speaks.
+pub(crate) fn to_io<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
+    io::Error::other(e)
+}
+
+/// The shared connection pools + dedicated runtime that every PG backend object
+/// wraps (the store + coordinator + shared-state).
+pub(crate) struct PgBackend {
+    /// The dedicated runtime, kept alive for the backend's lifetime. Held in an
+    /// `Option` so [`Drop`] can shut it down NON-blocking (`shutdown_background`):
+    /// a `tokio::runtime::Runtime`'s default drop blocks (joins its worker threads),
+    /// and this backend's `Arc` is itself dropped from WITHIN the main async runtime
+    /// (at graceful shutdown, or on a connect failure) — where a blocking drop
+    /// panics ("Cannot drop a runtime in a context where blocking is not allowed").
+    rt: Option<tokio::runtime::Runtime>,
+    /// A spawn handle for the runtime (cloneable, no drop hazard) — all task
+    /// scheduling goes through this, never through `rt` directly.
+    handle: tokio::runtime::Handle,
+    /// Query pool — every store read/write + the schedule CAS.
+    pool: sqlx::PgPool,
+    /// A SEPARATE pool dedicated to `with_locks` advisory-lock holders. It MUST be
+    /// distinct from `pool`: a lock holder parks on its connection while the write
+    /// body runs, and contending holders block (on their connection) waiting for the
+    /// lock — so if they drew from the query pool they would starve the body's own
+    /// connection and DEADLOCK. With a separate pool the body's query connection is
+    /// always available, so the lock winner always makes progress + releases.
+    lock_pool: sqlx::PgPool,
+    /// A small DEDICATED pool for the long-lived `LISTEN` connections (events +
+    /// deployments + registrations). Each holds its connection open for the process
+    /// lifetime; drawing them from `pool` would permanently pin query slots (review
+    /// P-M2), so they get their own (lazy) pool — the catch-up SELECTs still use `pool`.
+    listener_pool: sqlx::PgPool,
+    /// Hard ceiling on how long [`block`](Self::block) parks the calling thread waiting
+    /// for a query (review SEC-H2/P-H5): even with a server `statement_timeout`, a wedged
+    /// dedicated runtime could otherwise pin a blocking-pool thread forever.
+    op_timeout: Duration,
+}
+
+impl Drop for PgBackend {
+    fn drop(&mut self) {
+        // Non-blocking shutdown so dropping the backend (inside the main async
+        // runtime, at shutdown) never panics on a blocking runtime drop.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl PgBackend {
+    /// Connect to `url`, build the dedicated runtime, and run migrations. Safe to
+    /// call from an async context: it bridges via [`run_blocking`] (never `block_on`
+    /// on the caller), and on failure shuts the runtime down non-blocking.
+    pub(crate) fn connect(url: &str) -> io::Result<Arc<Self>> {
+        // Headroom for the concurrent load the parent drives: each object write runs
+        // an advisory-lock holder + its query tasks, and every publish adds an
+        // INSERT/NOTIFY + the LISTEN loop's catch-up SELECT (ADR-0050). Pool sizes are
+        // env-tunable (review P-C2/SEC-M5: the lock pool bounds concurrent object
+        // writes, so a low fixed cap is a silent write-throughput ceiling).
+        let threads = env_u64("RESTACT_PG_RUNTIME_THREADS", 4).max(1) as usize;
+        let query_conns = env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32;
+        let lock_conns = env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32;
+        Self::connect_inner(url, threads, query_conns, lock_conns, true, false)
+    }
+
+    /// Connect a MINIMAL backend for the process-isolation worker (ADR-0050 Phase 8):
+    /// a per-invocation subprocess that runs ONE verb tree and exits. SKIPS migrations
+    /// (the parent applied them) and uses a SINGLE LAZY connection per pool (review
+    /// P-C1): a worker that opened eager pools would multiply connections by
+    /// `RESTACT_MAX_WASM_INFLIGHT` and exhaust Postgres' `max_connections`; lazy means
+    /// the connection is opened on first use and a verb that never touches the store
+    /// opens none. (The worker sets no event transport — it captures events and the
+    /// parent republishes — so [`connect_worker`] builds only the store + coordinator.)
+    pub(crate) fn connect_worker(url: &str) -> io::Result<Arc<Self>> {
+        Self::connect_inner(url, 1, 1, 1, false, true)
+    }
+
+    /// Shared connect path: build the dedicated runtime, connect the query + lock pools,
+    /// and optionally run migrations. Applies the connection policy (fail-safe TLS +
+    /// `statement_timeout`, [`connect_options`]). Safe to call from any context — async
+    /// reactor, `spawn_blocking` thread, or the worker's plain OS thread — because it
+    /// bridges via [`run_blocking`] and never `block_on`s the caller; on failure it shuts
+    /// the runtime down non-blocking.
+    fn connect_inner(
+        url: &str,
+        worker_threads: usize,
+        query_conns: u32,
+        lock_conns: u32,
+        migrate: bool,
+        lazy: bool,
+    ) -> io::Result<Arc<Self>> {
+        // A malformed URL / disallowed TLS mode is a CONFIG error — fail fast (before the
+        // runtime is even built), never retried.
+        let opts = connect_options(url)?;
+        let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
+        let op_timeout = Duration::from_millis(
+            env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000) + 5_000)
+                .max(1),
+        );
+        // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
+        // failing-over DB would otherwise crash-loop the pod), so give run_blocking a
+        // generous setup budget covering the retry schedule. The lazy worker pool opens
+        // nothing here, so it keeps the normal op timeout.
+        let setup_timeout = if lazy {
+            op_timeout
+        } else {
+            Duration::from_secs(env_u64("RESTACT_PG_CONNECT_TIMEOUT_SECS", 180).max(1))
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .enable_all()
+            .thread_name("restact-pg")
+            .build()?;
+        let handle = rt.handle().clone();
+        let result = run_blocking(&handle, setup_timeout, async move {
+            // The lock pool is separate (see the field doc) so advisory-lock holders
+            // never starve query connections. `acquire_timeout` bounds pool exhaustion
+            // (review SEC-H2): the 17th concurrent writer fails fast instead of parking.
+            let mk = |conns: u32| {
+                PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire)
+            };
+            let pool = if lazy {
+                mk(query_conns).connect_lazy_with(opts.clone())
+            } else {
+                connect_pool_with_retry(mk(query_conns), opts.clone(), "query").await?
+            };
+            if migrate {
+                MIGRATOR.run(&pool).await.map_err(to_io)?;
+            }
+            let lock_pool = if lazy {
+                mk(lock_conns).connect_lazy_with(opts.clone())
+            } else {
+                connect_pool_with_retry(mk(lock_conns), opts.clone(), "lock").await?
+            };
+            // LISTEN connections live on their own LAZY pool (review P-M2): a slot opens
+            // only when a listener connects, never pinning a query slot. Lazy even on the
+            // parent so it can't fail the eager connect; the LISTEN loops retry anyway.
+            let listener_pool = mk(4).connect_lazy_with(opts);
+            Ok((pool, lock_pool, listener_pool))
+        });
+        match result {
+            Ok((pool, lock_pool, listener_pool)) => {
+                Ok(Arc::new(Self { rt: Some(rt), handle, pool, lock_pool, listener_pool, op_timeout }))
+            }
+            Err(e) => {
+                // Don't block-drop `rt` in this async context (it would panic).
+                rt.shutdown_background();
+                Err(e)
+            }
+        }
+    }
+
+    /// A cloneable handle to the query pool (cheap — `PgPool` is an `Arc` inside).
+    pub(crate) fn pool(&self) -> sqlx::PgPool {
+        self.pool.clone()
+    }
+
+    /// A cloneable handle to the dedicated advisory-lock pool (`with_locks`).
+    pub(crate) fn lock_pool(&self) -> sqlx::PgPool {
+        self.lock_pool.clone()
+    }
+
+    /// A cloneable handle to the dedicated LISTEN-connection pool (review P-M2).
+    pub(crate) fn listener_pool(&self) -> sqlx::PgPool {
+        self.listener_pool.clone()
+    }
+
+    /// The per-op deadline (`RESTACT_PG_OP_TIMEOUT_MS`). [`block`](Self::block) applies
+    /// it automatically; `PgCoordinator::with_locks` reads it directly to bound its
+    /// hand-rolled advisory-lock-acquire wait, which does not go through `block`.
+    pub(crate) fn op_timeout(&self) -> Duration {
+        self.op_timeout
+    }
+
+    /// Run `fut` on the dedicated runtime, blocking the calling thread on its
+    /// `io::Result`.
+    pub(crate) fn block<T, F>(&self, fut: F) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        run_blocking(&self.handle, self.op_timeout, fut)
+    }
+
+    /// Spawn a fire-and-forget task on the dedicated runtime (the advisory-lock
+    /// holder in `PgCoordinator::with_locks` — it must outlive the spawning call,
+    /// parking on a connection while the sync body runs).
+    pub(crate) fn spawn<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.handle.spawn(fut);
+    }
+}
+
+/// The PostgreSQL backends, all over ONE shared [`PgBackend`] (one runtime + pools):
+/// the [`Store`](crate::store::Store), the [`Coordinator`](crate::coordinator::Coordinator)
+/// (write locks + schedule claims), the [`SharedState`](crate::shared_state::SharedState)
+/// (idempotency + async ops), and the [`Quotas`](crate::quota::Quotas) cross-node
+/// ledger. They must agree — the coordinator's advisory locks guard the store's writes
+/// — so they are built together.
+pub struct PgBackends {
+    pub store: Arc<dyn crate::store::Store>,
+    pub coordinator: Arc<dyn crate::coordinator::Coordinator>,
+    pub shared: Arc<dyn crate::shared_state::SharedState>,
+    pub quotas: Arc<crate::quota::Quotas>,
+    /// The cross-node event transport (ADR-0050) — set on the `EventBus` + used to
+    /// spawn the per-node LISTEN loop (kept concrete so the caller can do both).
+    pub event_transport: Arc<PgEventTransport>,
+}
+
+/// Connect the PostgreSQL backend (running migrations once) and build all the backends
+/// over the shared connection backend. Also starts the background prune loop.
+pub fn connect(url: &str) -> io::Result<PgBackends> {
+    let backend = PgBackend::connect(url)?;
+    spawn_prune_loop(&backend);
+    Ok(PgBackends {
+        store: Arc::new(PgStore::from_backend(backend.clone())),
+        coordinator: Arc::new(PgCoordinator::new(backend.clone())),
+        shared: Arc::new(PgSharedState::new(backend.clone())),
+        quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
+            backend.clone(),
+        )))),
+        event_transport: Arc::new(PgEventTransport::new(backend)),
+    })
+}
+
+/// The minimal PostgreSQL backends the process-isolation worker needs (ADR-0050
+/// Phase 8): the [`Store`](crate::store::Store) + [`Coordinator`](crate::coordinator::Coordinator)
+/// over a small, migration-skipping [`PgBackend`]. There is deliberately NO prune
+/// loop (the parent runs it) and NO event transport (the worker captures events and
+/// the parent republishes them to the real SSE bus), so the worker neither
+/// double-publishes nor double-prunes.
+pub struct PgWorkerBackends {
+    pub store: Arc<dyn crate::store::Store>,
+    pub coordinator: Arc<dyn crate::coordinator::Coordinator>,
+}
+
+/// Connect the minimal worker-side PostgreSQL backend (ADR-0050 Phase 8). The worker
+/// shares the parent's database, so its `object.set`/`set-at` commits serialize
+/// cluster-wide against the parent's data-plane writes through the same advisory locks
+/// — strictly better than the FsStore worker's per-process locks. Skips migrations
+/// (the parent applied them) and starts no prune loop / LISTEN loop.
+pub fn connect_worker(url: &str) -> io::Result<PgWorkerBackends> {
+    let backend = PgBackend::connect_worker(url)?;
+    Ok(PgWorkerBackends {
+        store: Arc::new(PgStore::from_backend(backend.clone())),
+        coordinator: Arc::new(PgCoordinator::new(backend)),
+    })
+}
+
+/// A fixed advisory-lock key so EXACTLY ONE node prunes per tick (review 4B-M3).
+const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
+
+/// Spawn the background prune loop (ADR-0050) on the dedicated runtime. The PG
+/// idempotency / operations / event_log / subscription_fires tables have NO analogue
+/// of the in-memory `BoundedMap`'s FIFO cap, so without periodic pruning they grow
+/// without bound — the SEC-M1 unbounded-table DoS. A failed prune is logged and retried
+/// next tick.
+///
+/// **Leader-elected** (review 4B-M3): each tick a node `pg_try_advisory_lock`s a fixed
+/// key on ONE held connection; only the winner prunes (the rest skip), so the scan +
+/// dead-tuple churn on the shared DB is paid once per interval, not once per node.
+///
+/// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
+/// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
+/// dropped; the event_log is capped to the most recent `RESTACT_PG_EVENT_LOG_CAP` rows
+/// (default 10000) for SSE replay; and `subscription_fires` markers are dropped once
+/// their event has fallen out of that replay window (review SEC-M4: a marker outlives
+/// its event exactly, so a delayed delivery of a still-replayable event can never
+/// re-fire — the dedup window can't disagree with the replay window). All four tables
+/// stay bounded by the event_cap / retention.
+fn spawn_prune_loop(backend: &PgBackend) {
+    let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
+    let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
+    let event_cap = env_u64("RESTACT_PG_EVENT_LOG_CAP", 10_000) as i64;
+    let pool = backend.pool();
+    backend.spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            // One connection for the whole tick: the advisory lock is session-scoped, so
+            // acquire + DELETEs + unlock MUST share it (else the lock leaks to a pooled
+            // connection). A non-leader (`false`) just drops the connection and skips.
+            let mut conn = match pool.acquire().await {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("restact.pg.prune acquire_failed err={e}");
+                    continue;
+                }
+            };
+            match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(PRUNE_LEADER_KEY)
+                .fetch_one(&mut *conn)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue, // another node is the pruner this tick
+                Err(e) => {
+                    eprintln!("restact.pg.prune lock_failed err={e}");
+                    continue;
+                }
+            }
+            let cutoff = crate::store::now_unix() as i64 - retention;
+            prune(&mut conn, "DELETE FROM idempotency WHERE created_at < $1", cutoff).await;
+            prune(&mut conn, "DELETE FROM operations WHERE done AND created_at < $1", cutoff).await;
+            // event_log: keep the most recent `event_cap` rows by seq. subscription_fires:
+            // drop a marker only once its `ev_seq` has fallen out of that same window, so a
+            // still-replayable event always retains its dedup marker (SEC-M4).
+            prune(&mut conn, "DELETE FROM event_log WHERE seq <= (SELECT COALESCE(max(seq), 0) FROM event_log) - $1", event_cap).await;
+            prune(&mut conn, "DELETE FROM subscription_fires WHERE ev_seq <= (SELECT COALESCE(max(seq), 0) FROM event_log) - $1", event_cap).await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(PRUNE_LEADER_KEY)
+                .execute(&mut *conn)
+                .await;
+        }
+    });
+}
+
+/// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
+/// failure rather than aborting the loop.
+async fn prune(conn: &mut sqlx::PgConnection, sql: &str, bound: i64) {
+    if let Err(e) = sqlx::query(sql).bind(bound).execute(&mut *conn).await {
+        eprintln!("restact.pg.prune delete_failed sql={sql:?} err={e}");
+    }
+}
+
+/// Drive `fut` to completion on `rt`'s worker threads while blocking the CURRENT
+/// thread on a sync channel, bounded by `timeout`. Never calls `block_on` on the
+/// current thread, so it is panic-safe from an async reactor worker, a `spawn_blocking`
+/// thread, OR a plain OS thread (the isolation worker). A channel error means the
+/// spawned task panicked; a timeout means the dedicated runtime/DB is wedged — both are
+/// surfaced as an io error rather than re-panicking or parking the thread forever
+/// (review SEC-H2/P-H5: the server `statement_timeout` should normally fire first).
+fn run_blocking<T, F>(handle: &tokio::runtime::Handle, timeout: Duration, fut: F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        // Cap the task itself (review 4A-M2): on timeout the future is DROPPED, so sqlx
+        // cancels the query and returns the connection — cooperative cancellation, rather
+        // than orphaning a task that pins a pool connection until the server statement
+        // timeout fires. The caller's `recv_timeout` below is a slightly-later backstop.
+        let r = match tokio::time::timeout(timeout, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "postgres operation exceeded RESTACT_PG_OP_TIMEOUT_MS",
+            )),
+        };
+        let _ = tx.send(r);
+    });
+    // A hair longer than the task deadline so the task's own timeout fires first (a clean
+    // error) and this only trips if the dedicated runtime itself is wedged.
+    match rx.recv_timeout(timeout + Duration::from_secs(1)) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "postgres operation timed out (runtime or database wedged)",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("postgres task did not complete (worker panicked)"))
+        }
+    }
+}
+
+/// Eagerly connect a pool, retrying a TRANSIENT failure with bounded exponential backoff
+/// (review 4B-H4): a DB that is up but slow to accept connections (a rolling Postgres
+/// restart, a managed-DB failover, a cold instance, an orchestrator starting the host and
+/// DB together) would otherwise crash-loop the node, since `open_backends` treats a connect
+/// failure as fatal. A genuinely bad URL / disallowed TLS mode failed earlier in
+/// [`connect_options`] (never reaching here), so this only retries reachability; a
+/// persistent failure (e.g. bad auth) still surfaces after the bounded attempts. Tunable
+/// via `RESTACT_PG_CONNECT_ATTEMPTS` (default 5).
+async fn connect_pool_with_retry(
+    pool_opts: PgPoolOptions,
+    conn: PgConnectOptions,
+    label: &str,
+) -> io::Result<sqlx::PgPool> {
+    let attempts = env_u64("RESTACT_PG_CONNECT_ATTEMPTS", 5).max(1);
+    let mut delay = Duration::from_millis(500);
+    let mut last = io::Error::other("postgres connect not attempted");
+    for i in 1..=attempts {
+        match pool_opts.clone().connect_with(conn.clone()).await {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                last = to_io(e);
+                if i < attempts {
+                    eprintln!(
+                        "restact.pg connect {label} attempt {i}/{attempts} failed ({last}); \
+                         retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
+/// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
+///
+/// TLS (review SEC-H1): cluster state (object data, the `$owner`/`$policy` ACL fields,
+/// idempotency results) crosses this link, so we never transmit it in plaintext by
+/// accident. If the DSN names no `sslmode`, default to `require` (encrypt; refuse a
+/// plaintext-only server). The plaintext-permitting modes (`disable`/`allow`/`prefer`)
+/// are refused unless `RESTACT_PG_ALLOW_PLAINTEXT` is set — the local-loopback / dev /
+/// CI case (a throwaway `postgres:16` offers no TLS), where we then default to `prefer`
+/// so the connection still succeeds. `require` encrypts but does NOT verify the server
+/// certificate; `verify-full` (with a CA) is recommended for MITM protection.
+///
+/// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
+/// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
+/// operation can't pin a connection or stall a hot key cluster-wide forever.
+fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
+    let allow_plaintext = std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").is_ok();
+    let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
+    if !url.contains("sslmode=") {
+        opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
+    }
+    let mode = opts.get_ssl_mode();
+    if matches!(mode, PgSslMode::Disable | PgSslMode::Allow | PgSslMode::Prefer) && !allow_plaintext {
+        return Err(io::Error::other(
+            "RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection \
+             (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set \
+             RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)",
+        ));
+    }
+    if matches!(mode, PgSslMode::Require) {
+        eprintln!(
+            "warning: postgresql sslmode=require encrypts but does NOT verify the server \
+             certificate; use sslmode=verify-full with a CA for MITM protection"
+        );
+    }
+    let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
+    if stmt_ms > 0 {
+        opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
+    }
+    Ok(opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{connect_options, run_blocking};
+    use sqlx::postgres::PgSslMode;
+    use std::io;
+    use std::time::Duration;
+
+    // `connect_options` reads a process-global env var; serialize the tests that mutate it.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// SEC-H1 regression guard: without the opt-out, the downgradeable TLS modes are
+    /// REFUSED (the actual security control — the integration test only ever exercises the
+    /// opt-out/permit path). Pure + DB-free, so it runs in the default `--features postgres`
+    /// test run with no Postgres.
+    #[test]
+    fn connect_options_refuses_plaintext_without_optout() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+        for mode in ["disable", "allow", "prefer"] {
+            let url = format!("postgres://u:p@h/db?sslmode={mode}");
+            assert!(
+                connect_options(&url).is_err(),
+                "sslmode={mode} must be refused without RESTACT_PG_ALLOW_PLAINTEXT"
+            );
+        }
+    }
+
+    /// No `sslmode` defaults to `require` (encrypt, no silent plaintext); `verify-full` is
+    /// always allowed; the loopback opt-out permits + defaults to `prefer`.
+    #[test]
+    fn connect_options_default_require_then_optout_prefer() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+        let o = connect_options("postgres://u:p@h/db").expect("require default");
+        assert!(matches!(o.get_ssl_mode(), PgSslMode::Require));
+        assert!(connect_options("postgres://u:p@h/db?sslmode=verify-full").is_ok());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        let o = connect_options("postgres://u:p@h/db").expect("opt-out permits");
+        assert!(matches!(o.get_ssl_mode(), PgSslMode::Prefer));
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
+    /// SEC-H2/P-H5 regression guard: a wedged future does not park the calling thread
+    /// forever — `run_blocking` returns `TimedOut`. DB-free.
+    #[test]
+    fn run_blocking_times_out_on_a_wedged_future() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let handle = rt.handle().clone();
+        let r: io::Result<()> = run_blocking(&handle, Duration::from_millis(50), async {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        assert_eq!(r.expect_err("should time out").kind(), io::ErrorKind::TimedOut);
+    }
+}

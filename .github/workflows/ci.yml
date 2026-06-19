@@ -176,6 +176,54 @@ jobs:
       - name: process-isolation worker fuel debiting
         run: bash scripts/isolation-test.sh
 
+  postgres:
+    name: postgres backend — active-active (ADR-0050)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: restact
+          POSTGRES_DB: restact
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
+      # the default `lint-test` clippy does NOT compile it, so gate it here.
+      - name: clippy (--features postgres, warnings are errors)
+        run: cargo clippy -p restact-host --features postgres --all-targets -- -D warnings
+      - name: unit tests (--features postgres)
+        run: cargo test -p restact-host --features postgres
+      # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
+      # must be built first (cargo-component, like the suites job).
+      - name: Install cargo-component
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component
+      - name: Build JS runner (TCB)
+        run: bash scripts/build-js-runner.sh
+      # Two host instances against the service-container Postgres prove the cross-node
+      # guarantees (shared state, no lost update, idempotency replay, async-op
+      # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
+      # propagation), plus a single-node phase proving process isolation runs its worker
+      # over the same PG backend (ADR-0050 Phase 8). RESTACT_DATABASE_URL set → the
+      # script uses the service container, not its own.
+      - name: active-active + isolation + propagation test (ADR-0050)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+        run: bash scripts/postgres-test.sh
+
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
     runs-on: ubuntu-latest
@@ -191,6 +239,11 @@ jobs:
       # tracked manually; see DEFERRED.md.
       - name: deny — workspace
         run: cargo deny check
+      # The optional `postgres` backend (ADR-0050) pulls sqlx + its rustls TLS chain,
+      # which the default workspace check does not exercise as compiled deps. `--all-features`
+      # brings the sqlx/rustls graph into the advisory gate (review 4B-M5).
+      - name: deny — host postgres feature (sqlx / rustls tree)
+        run: cargo deny check --all-features
       # The js-runner is workspace-excluded, so check its rquickjs/QuickJS tree
       # (the TCB) separately against the same config.
       - name: deny — js-runner TCB

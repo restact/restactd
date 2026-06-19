@@ -110,8 +110,12 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     }
     // Durable checkpoints (ADR-0048): advertised when the manual endpoint OR
     // the interval loop is configured — either way `@host/checkpoint` carries
-    // lifecycle events a world can usefully subscribe to.
-    if state.checkpoint_policy.is_some() || crate::checkpoint::checkpoint_interval_configured() {
+    // lifecycle events a world can usefully subscribe to. Suppressed when the
+    // configured store can't checkpoint (the PostgreSQL backend, ADR-0050), so a
+    // client never sees a token for an endpoint that would error.
+    if (state.checkpoint_policy.is_some() || crate::checkpoint::checkpoint_interval_configured())
+        && state.store.supports_checkpoint()
+    {
         features.push("admin-checkpoint");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];

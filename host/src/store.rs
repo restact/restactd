@@ -289,11 +289,30 @@ pub trait Store: Send + Sync {
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()>;
     /// All deployment records (to rebuild the in-memory index on startup).
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>>;
+
+    /// A SINGLE deployment record by route (ADR-0050 / review P-H1): the cross-node
+    /// reload path (`reload_route`) needs ONE route, not the whole table. The default
+    /// filters `deployments()` (fine for the in-memory / filesystem stores, which already
+    /// hold every record in memory); the PostgreSQL backend overrides it with an indexed
+    /// `WHERE route = $1` point lookup (route is the PK) so a per-deploy notification on a
+    /// large cluster doesn't full-table-scan once per node.
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        Ok(self.deployments()?.into_iter().find(|r| r.route == route))
+    }
     /// Remove a deployment record by route (the content-addressed blob is left
     /// in place — it may be shared by other verbs).
     fn delete_deployment(&self, route: &str) -> io::Result<()>;
     /// Human label for logs.
     fn label(&self) -> &'static str;
+
+    /// Readiness probe for the store's connectivity (ADR-0050 / review 4B-H3): a cheap
+    /// check that the backend is reachable, so a node whose DB link is down can be DRAINED
+    /// by an orchestrator readiness probe rather than silently fail-opening idempotency /
+    /// quota. The default (in-memory / filesystem) is always ready; the PostgreSQL backend
+    /// runs `SELECT 1`.
+    fn ping(&self) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Read the attribute map for a CONCRETE object path (e.g. `counters/42`).
     /// Empty if the object has no state yet. This is the per-object state that a
@@ -302,6 +321,25 @@ pub trait Store: Send + Sync {
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>>;
     /// Replace the attribute map for a concrete object path.
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
+
+    /// Persist a SET of object writes as ONE unit where the backend can (ADR-0050 /
+    /// review C1): the whole set commits together or not at all, and a concurrent
+    /// reader on ANOTHER node never observes a torn subset (key 1 new, key 2 old). Used
+    /// for the `atomic-invocation` commit (ADR-0046), whose caller holds all the keys'
+    /// write locks across this call. The default writes each key in turn — the
+    /// `MemStore`/`FsStore` per-key best-effort, the same crash semantics as before (no
+    /// multi-key journal). The PostgreSQL backend overrides it with a single transaction,
+    /// so on PG the multi-key commit is genuinely atomic + isolated.
+    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+        let mut result = Ok(());
+        for (key, attrs) in writes {
+            if let Err(e) = self.put_attrs(key, attrs) {
+                result = Err(e); // attempt all keys (per-key best-effort), surface an error
+            }
+        }
+        result
+    }
+
     /// Delete an object's stored state and remove it from the object index, so it
     /// no longer appears in `list_objects` (`GET /v1`). Backs `DELETE /v1/<obj>`
     /// (ADR-0028 "prune-on-DELETE" / ADR-0030). Deleting a path that was never
@@ -343,6 +381,17 @@ pub trait Store: Send + Sync {
     /// a crash-stop image (exactly LambdaMOO fork-and-dump's consistency;
     /// ADR-0048 records the race).
     fn checkpoint(&self, dest: &Path) -> io::Result<()>;
+
+    /// Whether [`checkpoint`](Self::checkpoint) is meaningful for this backend
+    /// (ADR-0050). The file-copy checkpoint (ADR-0048) is an `FsStore`/`MemStore`
+    /// affordance; the PostgreSQL backend has its own backup story (`pg_dump`, WAL
+    /// archiving, managed snapshots) and refuses, so it returns `false`. The host
+    /// uses this to keep discovery honest — `admin-checkpoint` is advertised only
+    /// when the configured store actually supports it, so a client never sees a
+    /// token for an endpoint that would error.
+    fn supports_checkpoint(&self) -> bool {
+        true
+    }
 }
 
 /// A persisted server-initiated-invocation registration (ADR-0014/ADR-0045):

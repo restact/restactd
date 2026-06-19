@@ -91,6 +91,36 @@ publishes to the private GHCR package `ghcr.io/cognitivegears/restact` on `main`
 (`linux/amd64`).
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
+`RESTACT_DATABASE_URL` (ADR-0050: the optional **PostgreSQL active-active backend** — N stateless
+nodes behind a load balancer share ONE Postgres so object writes (advisory-lock-serialized — no
+lost updates), schedules (fire once cluster-wide **and** fail over), idempotency + async ops, quota,
+and SSE/events all span nodes. Needs the `postgres` Cargo feature (`cargo build -p restact-host
+--features postgres`; else it warns + falls back). Takes precedence over `RESTACT_DATA_DIR`; a bad
+URL is fatal. **Fail-safe TLS:** defaults to `sslmode=require`; the downgradeable modes
+(`disable`/`allow`/`prefer`) are REFUSED unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev
+opt-out — the test harness + compose set it; a throwaway `postgres:16` has no TLS); use
+`sslmode=verify-full` for MITM protection. **Degradation:** the idempotency claim **fails closed**
+(→ 409) and the cross-node quota read **fails open** (`restact.pg.quota read_failed fail_open=true`)
+on a DB error; the prune is **leader-elected** (one node/tick via `pg_try_advisory_lock`). **Composes
+with `RESTACT_ISOLATION=process`** (Phase 8): the worker inherits the URL + shares the DB via ONE
+lazy connection (no data dir needed; the parent owns the prune loop / event transport / quota debit).
+**Ops:** wire `GET /readyz` (`SELECT 1`) as the k8s readiness probe + `/healthz` as liveness; size
+`max_connections` ≈ N × (`PG_POOL_SIZE` + `PG_LOCK_POOL_SIZE` + a few LISTEN conns) + up to
+`RESTACT_MAX_WASM_INFLIGHT` worker conns under isolation; front a large cluster with PgBouncer in
+**session** mode. GHCR ships a `-pg` image variant (`WITH_PG=true`); verified by
+`scripts/postgres-test.sh`; **full knob table + checklist in [`docs/configuration.md`](docs/configuration.md)**.
+`RESTACT_PG_*` tunables (defaults): `RESTACT_PG_ALLOW_PLAINTEXT` (permit plaintext link — loopback/dev only) ·
+`RESTACT_PG_POOL_SIZE` 16 (query pool) · `RESTACT_PG_LOCK_POOL_SIZE` 16 (advisory-lock holders = the
+per-node concurrent-object-write ceiling) · `RESTACT_PG_RUNTIME_THREADS` 4 ·
+`RESTACT_PG_STATEMENT_TIMEOUT_MS` 30000 (bounds a stuck write OR a hot-key lock wait; `0` disables the
+server bound — a contended lock can then tie up a lock-pool connection, though the `with_locks`
+calling thread is still bounded by `PG_OP_TIMEOUT_MS`) · `RESTACT_PG_ACQUIRE_TIMEOUT_MS` 10000 ·
+`RESTACT_PG_OP_TIMEOUT_MS` stmt+5000 (sync-call park deadline; also backstops the `with_locks` acquire) ·
+`RESTACT_PG_CONNECT_ATTEMPTS` 5 (transient-connect retry; bad URL still fatal) ·
+`RESTACT_PG_CONNECT_TIMEOUT_SECS` 180 · `RESTACT_PG_PRUNE_INTERVAL_SECS` 300 ·
+`RESTACT_PG_RETENTION_SECS` 3600 · `RESTACT_PG_EVENT_LOG_CAP` 10000 (GLOBAL most-recent-N SSE replay
+window across topics) — the last three bound the otherwise-unbounded idempotency/operations/event_log/
+subscription_fires tables),
 `RESTACT_JWT_SECRET` (enable HS256 bearer auth; absent → anonymous-only). **M3 posture:** once ANY
 auth is configured (HS256 or OIDC), an anonymous caller may not MUTATE — deploy, `:verb` management
 writes, and data-plane PUT/PATCH/DELETE return `401` (so an unauthenticated attacker can't match the
@@ -112,7 +142,8 @@ mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls
 `oidc.rs`) / `RESTACT_OIDC_JWT_HEADER` (optional, default `Authorization`) /
 `RESTACT_OIDC_SUBJECT_CLAIM` (optional, default `sub`) / `RESTACT_OIDC_JWKS_TTL_SECS` (optional,
 default 3600), `RESTACT_ISOLATION=process`
-(per-request worker isolation, requires `RESTACT_DATA_DIR`), `RESTACT_DEMO_WASM` (demo bootstrap path),
+(per-request worker isolation, requires `RESTACT_DATA_DIR` *or* `RESTACT_DATABASE_URL` — the worker
+re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo bootstrap path),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →

@@ -78,6 +78,15 @@ test-runners: ## Unit tests for the workspace-excluded JS + Python runners
 	cargo test --manifest-path $(JS_MANIFEST)
 	cargo test --manifest-path $(PY_MANIFEST)
 
+.PHONY: coverage
+coverage: ## UNIT line coverage (host crate, default features). Excludes the PostgreSQL backend (not compiled) — it is non-unit-testable; see coverage-functional
+	cargo build -p restact-host  # the standalone bin the process-isolation worker tests spawn
+	cargo llvm-cov --package restact-host --bin restact-host --summary-only
+
+.PHONY: coverage-functional
+coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the host + runs postgres-test + spike-smoke; the ONLY coverage of pg/*.rs + the cross-node wiring
+	./scripts/coverage-functional.sh
+
 .PHONY: clippy
 clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -165,6 +174,10 @@ reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, 
 checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
 	./scripts/checkpoint-test.sh
 
+.PHONY: postgres-test
+postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propagation (ADR-0050; needs docker, builds --features postgres)
+	./scripts/postgres-test.sh
+
 .PHONY: bench
 bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
@@ -203,6 +216,10 @@ docker-build: ## Build the image $(IMAGE):$(TAG) (both JS + Python tiers)
 .PHONY: docker-build-core
 docker-build-core: ## Build a lighter image with no scripting tiers (fast iteration)
 	docker build --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
+
+.PHONY: docker-build-pg
+docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-0050; tag -pg)
+	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, :$(PORT) -> 8080, persisting to volume $(DATA_VOL)

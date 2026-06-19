@@ -51,14 +51,20 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`bootstrap_docs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
-        self.ctx.write_object_props(object_path, principal, incoming)
+        self.ctx
+            .write_object_props(object_path, principal, incoming)
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
     pub fn object_owner(&self, object_path: &str) -> Option<String> {
-        self.ctx.store.get_attrs(object_path).ok()?.get("$owner").cloned()
+        self.ctx
+            .store
+            .get_attrs(object_path)
+            .ok()?
+            .get("$owner")
+            .cloned()
     }
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) for
@@ -88,7 +94,10 @@ impl WasmtimeExecutor {
         if attrs.is_empty() {
             return None;
         }
-        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        let owner = attrs
+            .get("$owner")
+            .map(String::as_str)
+            .unwrap_or("anonymous");
         // Gate on the EFFECTIVE write policy (manage authority) regardless of the
         // view requested — "if you can change it, you can read it" (ADR-0031).
         let pol = crate::store::object_policy_from_attrs(&attrs);
@@ -140,59 +149,61 @@ impl WasmtimeExecutor {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        let lock = self.ctx.lock_for(object_path);
-        let _held = lock.lock_safe();
-        // Existence + object-level delete gate (ADR-0031), under the lock so the
-        // decision can't race a concurrent write/delete (TOCTOU). `$owner` is
-        // present iff the object exists; the default `$policy.delete` is owner-only
-        // (today's behavior), and an owner MAY open it (e.g. `delete:[role:admin]`).
-        // A denial does not name the owner (SEC-4); not-found is distinct from
-        // forbidden so the HTTP layer can map 404 vs 403.
-        let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
-        if attrs.is_empty() {
-            return Err(InvokeError::NotFound);
-        }
-        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-        if !crate::store::object_policy_from_attrs(&attrs).allows_delete_ctx(principal, owner, Some(&attrs))
-        {
-            return Err(InvokeError::Forbidden(format!(
-                "'{}' may not delete object '{object_path}'",
-                principal.label()
-            )));
-        }
-        if cascade {
-            let routes = self.ctx.registry.verbs_on_exact_path(object_path);
-            // Fail-closed precheck: every bound verb must be the caller's to delete.
-            for route in &routes {
-                let (op, v) = split_route(route);
-                if let Some(dv) = self.ctx.registry.resolve(op, v) {
-                    if !dv.policy.allows(crate::policy::Action::Write, principal) {
-                        return Err(InvokeError::Forbidden(format!(
-                            "object '{object_path}' carries a verb ('{route}') you may not remove; \
-                             delete or reassign it before deleting the object"
-                        )));
+        // The existence/policy gate + cascade + delete all run under the object's
+        // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
+        // the PostgreSQL backend), so the decision can't race a concurrent
+        // write/delete (TOCTOU / SEC-6). `$owner` is present iff the object exists;
+        // the default `$policy.delete` is owner-only (today's behavior), and an owner
+        // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
+        // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
+        self.ctx.coordinator.with_locks(&[object_path], &mut || {
+            let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+            if attrs.is_empty() {
+                return Err(InvokeError::NotFound);
+            }
+            let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+            if !crate::store::object_policy_from_attrs(&attrs)
+                .allows_delete_ctx(principal, owner, Some(&attrs))
+            {
+                return Err(InvokeError::Forbidden(format!(
+                    "'{}' may not delete object '{object_path}'",
+                    principal.label()
+                )));
+            }
+            if cascade {
+                let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+                // Fail-closed precheck: every bound verb must be the caller's to delete.
+                for route in &routes {
+                    let (op, v) = split_route(route);
+                    if let Some(dv) = self.ctx.registry.resolve(op, v) {
+                        if !dv.policy.allows(crate::policy::Action::Write, principal) {
+                            return Err(InvokeError::Forbidden(format!(
+                                "object '{object_path}' carries a verb ('{route}') you may not remove; \
+                                 delete or reassign it before deleting the object"
+                            )));
+                        }
                     }
                 }
-            }
-            // Authorized: a verb bound to a concrete object has that object AS its
-            // definition path, so the only shared-state key to prune is `@shared/<object>`.
-            for route in &routes {
-                let (op, v) = split_route(route);
-                if self.ctx.registry.remove_exact(op, v) {
-                    let _ = self.ctx.store.delete_deployment(route);
+                // Authorized: a verb bound to a concrete object has that object AS its
+                // definition path, so the only shared-state key to prune is `@shared/<object>`.
+                for route in &routes {
+                    let (op, v) = split_route(route);
+                    if self.ctx.registry.remove_exact(op, v) {
+                        let _ = self.ctx.store.delete_deployment(route);
+                        // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
+                        self.ctx.coordinator.notify_registry_change(route);
+                    }
                 }
+                let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
             }
-            let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
-        }
-        self.ctx
-            .store
-            .delete_attrs(object_path)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        // Release the per-object lock BEFORE firing the onDelete hook (a hook that
-        // writes via `object.set` re-acquires `lock_for`; the std mutex is not
-        // reentrant). Then auto-publish + fire under registrant authority (ADR-0035/
-        // 0039), best-effort.
-        drop(_held);
+            self.ctx
+                .store
+                .delete_attrs(object_path)
+                .map_err(|e| InvokeError::Trap(e.to_string()))
+        })?;
+        // The lock is released BEFORE firing the onDelete hook (a hook that writes via
+        // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
+        // auto-publish + fire under registrant authority (ADR-0035/0039), best-effort.
         on_object_delete(&self.ctx, object_path, principal.subject.as_deref());
         Ok(())
     }
@@ -255,9 +266,15 @@ impl ExecCtx {
         // restrictive `$policy`. A denial reads as `None` → 404 (and the object is
         // omitted from `GET /v1` listing), matching the absent-indistinguishable
         // convention — no existence oracle.
-        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-        if !crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(principal, owner, Some(&attrs))
-        {
+        let owner = attrs
+            .get("$owner")
+            .map(String::as_str)
+            .unwrap_or("anonymous");
+        if !crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(
+            principal,
+            owner,
+            Some(&attrs),
+        ) {
             return None;
         }
         // Per-property read filter. We resolve each name's declaration individually
@@ -291,7 +308,8 @@ impl ExecCtx {
             if !p.acl.allows_read_ctx(principal, &decl_owner, Some(&attrs)) {
                 continue;
             }
-            if let Some(v) = inherited_value(self.store.as_ref(), object_path, &p.name, &p.default) {
+            if let Some(v) = inherited_value(self.store.as_ref(), object_path, &p.name, &p.default)
+            {
                 readable.insert(p.name.clone(), v);
             }
         }
@@ -339,15 +357,10 @@ impl ExecCtx {
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
         // guard and forge component-private state through this shared core.
-        debug_assert!(is_addressable_object_path(object_path), "write_object_props: unaddressable path");
-        let lock = self.lock_for(object_path);
-        let _held = lock.lock_safe();
-        // A reload error must NOT default to empty — the write-back below would
-        // then erase every other key on the object (review H1 / M-int1). Fail.
-        let mut fresh = match self.store.get_attrs(object_path) {
-            Ok(m) => m,
-            Err(e) => return Err(InvokeError::Trap(format!("object reload failed: {e}"))),
-        };
+        debug_assert!(
+            is_addressable_object_path(object_path),
+            "write_object_props: unaddressable path"
+        );
         // The write-authorization core lives in `check_object_write` (shared with
         // the atomic-invocation buffered/commit paths, ADR-0046).
         let caller = principal.label();
@@ -356,24 +369,37 @@ impl ExecCtx {
         // a `PUT` to an object that already exists (however it was first written —
         // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which does
         // NOT stamp `$owner`) is correctly an `onChange`, not an `onCreate`. Decided
-        // HERE, under the per-object lock that serializes the write, so the
-        // classification can't race a concurrent first PUT (a pre-read outside the
-        // lock could mis-fire `onCreate` twice).
-        let was_created = fresh.is_empty();
-        check_object_write(&self.registry, object_path, principal, &fresh, &incoming)?;
-        for (name, value) in incoming {
-            fresh.insert(name, value);
-        }
-        fresh.entry("$owner".to_string()).or_insert_with(|| caller.to_string());
-        check_object_size(&fresh)?;
-        // Persist, then release the per-object lock BEFORE firing hooks: a hook may
-        // write this same object via `object.set`/`set-at`, whose persist re-acquires
-        // `lock_for` (a non-reentrant std mutex) — holding it across the synchronous
-        // hook would self-deadlock.
-        let put_result =
-            self.store.put_attrs(object_path, &fresh).map_err(|e| InvokeError::Trap(e.to_string()));
-        drop(_held);
-        put_result?;
+        // UNDER the write lock that serializes the write, so the classification can't
+        // race a concurrent first PUT (a pre-read outside the lock could mis-fire
+        // `onCreate` twice).
+        let mut was_created = false;
+        // The whole reload→validate→merge→persist runs under the object's write lock
+        // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
+        // PostgreSQL backend — so two nodes incrementing one object can't lose an
+        // update). A reload error must NOT default to empty — the write-back would
+        // then erase every other key on the object (review H1 / M-int1) — so it fails.
+        self.coordinator.with_locks(&[object_path], &mut || {
+            let mut fresh = self
+                .store
+                .get_attrs(object_path)
+                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+            was_created = fresh.is_empty();
+            check_object_write(&self.registry, object_path, principal, &fresh, &incoming)?;
+            for (name, value) in &incoming {
+                fresh.insert(name.clone(), value.clone());
+            }
+            fresh
+                .entry("$owner".to_string())
+                .or_insert_with(|| caller.to_string());
+            check_object_size(&fresh)?;
+            self.store
+                .put_attrs(object_path, &fresh)
+                .map_err(|e| InvokeError::Trap(e.to_string()))
+        })?;
+        // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
+        // write this same object via `object.set`/`set-at`, which re-acquires the
+        // lock (a non-reentrant std mutex) — holding it across the synchronous hook
+        // would self-deadlock.
         // Lifecycle reaction (ADR-0035/0039), after the write persisted: auto-publish
         // to the bus (so SSE subscribers see the mutation) and fire any guest
         // `on<Event>` hook under registrant authority. Synchronous, fire-and-observe —
@@ -394,8 +420,10 @@ impl ExecCtx {
     /// path. Fine at reference scale; a prefix-scoped store query would replace the
     /// full scan if object counts grow.
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
-        let properties =
-            self.read_object(object_path, principal).map(|m| m.into_keys().collect()).unwrap_or_default();
+        let properties = self
+            .read_object(object_path, principal)
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default();
         // Direct children: an addressable object path exactly one segment deeper,
         // included on the SAME rule as `GET /v1` (ADR-0028, so shape's children ⊆
         // what the collection listing would show — no extra existence oracle): a
@@ -430,7 +458,11 @@ impl ExecCtx {
             })
             .collect();
         let verbs = self.registry.resolvable_verbs(object_path);
-        ObjShape { properties, children, verbs }
+        ObjShape {
+            properties,
+            children,
+            verbs,
+        }
     }
 
     /// `object.get-at` (ADR-0033): read one property on a (possibly FOREIGN) object
@@ -554,7 +586,10 @@ impl ExecCtx {
                     // it). The bound object's `$policy` does not gate component-private
                     // shared state of a foreign verb. A `prop:` matcher resolves
                     // against the BOUND object's instance attrs (ADR-0042).
-                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(instance_attrs)) {
+                    if !p
+                        .acl
+                        .allows_read_ctx(principal, &decl_owner, Some(instance_attrs))
+                    {
                         return None;
                     }
                     return self
@@ -569,7 +604,14 @@ impl ExecCtx {
                 // scope routing, and declared-default fallback are the same decision
                 // the data plane makes — reuse it, against the DECLARING owner.
                 let single = std::iter::once((name.to_string(), p)).collect();
-                prop_read(&single, principal, &decl_owner, instance_attrs, shared_attrs, name)
+                prop_read(
+                    &single,
+                    principal,
+                    &decl_owner,
+                    instance_attrs,
+                    shared_attrs,
+                    name,
+                )
             }
             // Undeclared → instance-scoped, public per-property read; the value comes
             // from the buffer. (The object `$policy.read` gate above already ran.)
@@ -595,7 +637,9 @@ impl ExecCtx {
         name: &str,
     ) -> Result<bool, Deny> {
         if is_reserved_property(name) {
-            return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
+            return Err(Deny::Forbidden(format!(
+                "'{name}' is a reserved system field"
+            )));
         }
         match self.registry.resolve_property(object_path, name) {
             Some((p, decl_owner, p_def_path)) => {
@@ -608,7 +652,14 @@ impl ExecCtx {
                     )));
                 }
                 let single = std::iter::once((name.to_string(), p)).collect();
-                prop_write_check(&single, principal, &decl_owner, instance_attrs, shared_attrs, name)
+                prop_write_check(
+                    &single,
+                    principal,
+                    &decl_owner,
+                    instance_attrs,
+                    shared_attrs,
+                    name,
+                )
             }
             None => {
                 // Undeclared → instance-scoped, governed by the object-level
@@ -616,9 +667,11 @@ impl ExecCtx {
                 // An unowned object's first writer is allowed (first-writer-owns),
                 // exactly as `write_object_props` gates undeclared writes.
                 if let Some(owner) = instance_attrs.get("$owner") {
-                    if !crate::store::object_policy_from_attrs(instance_attrs)
-                        .allows_write_ctx(principal, owner, Some(instance_attrs))
-                    {
+                    if !crate::store::object_policy_from_attrs(instance_attrs).allows_write_ctx(
+                        principal,
+                        owner,
+                        Some(instance_attrs),
+                    ) {
                         return Err(Deny::Forbidden(format!(
                             "'{}' may not write property '{name}'",
                             principal.label()
@@ -649,12 +702,15 @@ impl ExecCtx {
             ));
         }
         if is_reserved_property(name) {
-            return Err(InvokeError::Forbidden(format!("'{name}' is a reserved system field")));
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is a reserved system field"
+            )));
         }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props(path, principal, incoming).map(|_| ())
+        self.write_object_props(path, principal, incoming)
+            .map(|_| ())
     }
 }
 
@@ -748,7 +804,9 @@ pub(crate) fn check_object_write(
 
 /// The per-object size caps, applied to the candidate post-merge map (shared by
 /// `write_object_props` and the atomic-invocation buffered/commit paths).
-pub(crate) fn check_object_size(merged: &BTreeMap<String, String>) -> std::result::Result<(), InvokeError> {
+pub(crate) fn check_object_size(
+    merged: &BTreeMap<String, String>,
+) -> std::result::Result<(), InvokeError> {
     if merged.len() > MAX_OBJECT_KEYS {
         return Err(InvokeError::TooLarge(format!(
             "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
@@ -771,11 +829,11 @@ pub(crate) fn check_object_size(merged: &BTreeMap<String, String>) -> std::resul
 /// for an unowned/unset object) for the `owner` matcher. An empty attr map (a
 /// non-existent object) carries the default public-read policy, so it never gates
 /// here — the caller's own value lookups return absence.
-pub(crate) fn object_read_allowed(
-    attrs: &BTreeMap<String, String>,
-    principal: &Principal,
-) -> bool {
-    let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+pub(crate) fn object_read_allowed(attrs: &BTreeMap<String, String>, principal: &Principal) -> bool {
+    let owner = attrs
+        .get("$owner")
+        .map(String::as_str)
+        .unwrap_or("anonymous");
     crate::store::object_policy_from_attrs(attrs).allows_read_ctx(principal, owner, Some(attrs))
 }
 
@@ -824,7 +882,10 @@ mod tests {
     #[test]
     fn ancestor_paths_walks_strict_ancestors_nearest_first() {
         assert_eq!(ancestor_paths("docs/123"), vec!["docs".to_string()]);
-        assert_eq!(ancestor_paths("a/b/c"), vec!["a/b".to_string(), "a".to_string()]);
+        assert_eq!(
+            ancestor_paths("a/b/c"),
+            vec!["a/b".to_string(), "a".to_string()]
+        );
         // A single-segment object inherits only from the (non-writable) root → none.
         assert!(ancestor_paths("docs").is_empty());
         assert!(ancestor_paths("").is_empty());
@@ -879,7 +940,11 @@ mod tests {
         // Declare `aura` (inherit + default) on the `things` collection — no wasm
         // needed; inject straight into the registry the same way the registry tests
         // build verbs. Instances of `things` would inherit `aura` if they existed.
-        exec.ctx.registry.insert("things", "examine", verb_with_prop(inherit_pdef("aura", "an unremarkable presence.")));
+        exec.ctx.registry.insert(
+            "things",
+            "examine",
+            verb_with_prop(inherit_pdef("aura", "an unremarkable presence.")),
+        );
         let anon = Principal::anonymous();
 
         // A never-created child is absent despite the inheritable default.
@@ -890,7 +955,9 @@ mod tests {
         // `object.get-at` into the same foreign phantom must agree (no inheritance
         // oracle that the data plane would 404 on).
         assert!(
-            exec.ctx.object_get_at("things/phantom", "aura", &anon).is_none(),
+            exec.ctx
+                .object_get_at("things/phantom", "aura", &anon)
+                .is_none(),
             "get-at must not read an inherited default off a foreign phantom path"
         );
 
@@ -899,13 +966,19 @@ mod tests {
         let mut attrs = BTreeMap::new();
         attrs.insert("note".to_string(), "n".to_string());
         exec.object_put("things/real", &anon, attrs).expect("put");
-        let repr = exec.object_get("things/real", &anon).expect("existing object is readable");
+        let repr = exec
+            .object_get("things/real", &anon)
+            .expect("existing object is readable");
         assert_eq!(
             repr.get("aura").map(String::as_str),
             Some("an unremarkable presence."),
             "an existing object still inherits the declared default"
         );
-        assert_eq!(repr.get("note").map(String::as_str), Some("n"), "own stored data is present");
+        assert_eq!(
+            repr.get("note").map(String::as_str),
+            Some("n"),
+            "own stored data is present"
+        );
     }
 
     /// An object that exists but stores a LOCAL value for the inheriting property
@@ -915,23 +988,38 @@ mod tests {
     fn local_value_wins_and_empty_object_still_exists() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        exec.ctx.registry.insert("things", "examine", verb_with_prop(inherit_pdef("aura", "default")));
+        exec.ctx.registry.insert(
+            "things",
+            "examine",
+            verb_with_prop(inherit_pdef("aura", "default")),
+        );
         let anon = Principal::anonymous();
 
         let mut attrs = BTreeMap::new();
         attrs.insert("aura".to_string(), "a haunting chill.".to_string());
-        exec.object_put("things/haunted", &anon, attrs).expect("put");
+        exec.object_put("things/haunted", &anon, attrs)
+            .expect("put");
         let repr = exec.object_get("things/haunted", &anon).expect("exists");
-        assert_eq!(repr.get("aura").map(String::as_str), Some("a haunting chill."), "local value overrides the default");
+        assert_eq!(
+            repr.get("aura").map(String::as_str),
+            Some("a haunting chill."),
+            "local value overrides the default"
+        );
     }
 
     // ---- C1: the `object` capability mirrors the data-plane enforcement core ----
 
     fn alice() -> Principal {
-        Principal { subject: Some("alice".into()), ..Default::default() }
+        Principal {
+            subject: Some("alice".into()),
+            ..Default::default()
+        }
     }
     fn bob() -> Principal {
-        Principal { subject: Some("bob".into()), ..Default::default() }
+        Principal {
+            subject: Some("bob".into()),
+            ..Default::default()
+        }
     }
 
     /// A verb owned by `owner` declaring one property (so `resolve_property` returns
@@ -951,12 +1039,21 @@ mod tests {
             ty: None,
             default: None,
             inherit: false,
-            acl: PropAcl { read: vec![read], write: vec![write] },
+            acl: PropAcl {
+                read: vec![read],
+                write: vec![write],
+            },
         }
     }
 
     /// Store an object with an explicit `$owner` and a restrictive `$policy`.
-    fn put_protected(exec: &WasmtimeExecutor, path: &str, owner: &str, policy_json: &str, body: &[(&str, &str)]) {
+    fn put_protected(
+        exec: &WasmtimeExecutor,
+        path: &str,
+        owner: &str,
+        policy_json: &str,
+        body: &[(&str, &str)],
+    ) {
         let mut attrs = BTreeMap::new();
         attrs.insert("$owner".to_string(), owner.to_string());
         attrs.insert("$policy".to_string(), policy_json.to_string());
@@ -973,13 +1070,29 @@ mod tests {
     fn get_at_honors_object_policy_read() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        put_protected(&exec, "vault/1", "alice", r#"{"read":["owner"]}"#, &[("body", "top secret")]);
+        put_protected(
+            &exec,
+            "vault/1",
+            "alice",
+            r#"{"read":["owner"]}"#,
+            &[("body", "top secret")],
+        );
         let anon = Principal::anonymous();
         // Before the C1 fix this leaked `top secret` to anyone via get-at.
-        assert_eq!(exec.ctx.object_get_at("vault/1", "body", &anon), None, "non-owner read blocked by $policy.read");
-        assert_eq!(exec.ctx.object_get_at("vault/1", "body", &bob()), None, "another tenant blocked too");
         assert_eq!(
-            exec.ctx.object_get_at("vault/1", "body", &alice()).as_deref(),
+            exec.ctx.object_get_at("vault/1", "body", &anon),
+            None,
+            "non-owner read blocked by $policy.read"
+        );
+        assert_eq!(
+            exec.ctx.object_get_at("vault/1", "body", &bob()),
+            None,
+            "another tenant blocked too"
+        );
+        assert_eq!(
+            exec.ctx
+                .object_get_at("vault/1", "body", &alice())
+                .as_deref(),
             Some("top secret"),
             "the owner still reads it"
         );
@@ -993,18 +1106,27 @@ mod tests {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
         // alice owns vault/1; an undeclared `body` plus a restrictive object policy.
-        put_protected(&exec, "vault/1", "alice", r#"{"read":["owner"]}"#, &[("body", "top secret")]);
+        put_protected(
+            &exec,
+            "vault/1",
+            "alice",
+            r#"{"read":["owner"]}"#,
+            &[("body", "top secret")],
+        );
         let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
         let shared = BTreeMap::new();
         let anon = Principal::anonymous();
         // A foreign verb's bound `get` (def-path "vault/1") cannot read the data.
         assert_eq!(
-            exec.ctx.buffered_prop_read("vault/1", &instance, &shared, "vault/1", &anon, "body"),
+            exec.ctx
+                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &anon, "body"),
             None,
             "object $policy.read gates the buffered read for a non-owner"
         );
         assert_eq!(
-            exec.ctx.buffered_prop_read("vault/1", &instance, &shared, "vault/1", &alice(), "body").as_deref(),
+            exec.ctx
+                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &alice(), "body")
+                .as_deref(),
             Some("top secret"),
             "the owner reads it through the capability"
         );
@@ -1021,7 +1143,15 @@ mod tests {
         exec.ctx.registry.insert(
             "doc/1",
             "reveal",
-            verb_owned_by("alice", acl_pdef("secret", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            verb_owned_by(
+                "alice",
+                acl_pdef(
+                    "secret",
+                    PropScope::Instance,
+                    Subject::Owner,
+                    Subject::Owner,
+                ),
+            ),
         );
         let mut attrs = BTreeMap::new();
         attrs.insert("$owner".to_string(), "alice".to_string());
@@ -1032,12 +1162,15 @@ mod tests {
         // bob's bound get on doc/1 (some other verb, def-path doc/1) must obey B's
         // owner-only ACL — bob is not the declaring owner, so None.
         assert_eq!(
-            exec.ctx.buffered_prop_read("doc/1", &instance, &shared, "doc/1", &bob(), "secret"),
+            exec.ctx
+                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &bob(), "secret"),
             None,
             "another verb's read:owner ACL is honored registry-wide"
         );
         assert_eq!(
-            exec.ctx.buffered_prop_read("doc/1", &instance, &shared, "doc/1", &alice(), "secret").as_deref(),
+            exec.ctx
+                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &alice(), "secret")
+                .as_deref(),
             Some("classified"),
             "the declaring owner reads it"
         );
@@ -1051,26 +1184,47 @@ mod tests {
     fn buffered_write_gates_undeclared_on_object_policy() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        put_protected(&exec, "vault/1", "alice", r#"{"write":["owner"]}"#, &[("body", "v")]);
+        put_protected(
+            &exec,
+            "vault/1",
+            "alice",
+            r#"{"write":["owner"]}"#,
+            &[("body", "v")],
+        );
         let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
         let shared = BTreeMap::new();
         // bob may NOT write an undeclared prop on alice's object (default-ACL bypass).
         assert!(
             matches!(
-                exec.ctx.buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &bob(), "x"),
+                exec.ctx.buffered_prop_write_check(
+                    "vault/1",
+                    &instance,
+                    &shared,
+                    "vault/1",
+                    &bob(),
+                    "x"
+                ),
                 Err(Deny::Forbidden(_))
             ),
             "undeclared write blocked by object $policy.write"
         );
         // alice (owner) may.
         assert!(matches!(
-            exec.ctx.buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &alice(), "x"),
+            exec.ctx.buffered_prop_write_check(
+                "vault/1",
+                &instance,
+                &shared,
+                "vault/1",
+                &alice(),
+                "x"
+            ),
             Ok(false)
         ));
         // First-writer-owns: an UNOWNED object (no `$owner`) admits the first writer.
         let empty = BTreeMap::new();
         assert!(matches!(
-            exec.ctx.buffered_prop_write_check("fresh/1", &empty, &shared, "fresh/1", &bob(), "x"),
+            exec.ctx
+                .buffered_prop_write_check("fresh/1", &empty, &shared, "fresh/1", &bob(), "x"),
             Ok(false)
         ));
     }
@@ -1085,7 +1239,15 @@ mod tests {
         exec.ctx.registry.insert(
             "doc/1",
             "edit",
-            verb_owned_by("alice", acl_pdef("title", PropScope::Instance, Subject::Public, Subject::Owner)),
+            verb_owned_by(
+                "alice",
+                acl_pdef(
+                    "title",
+                    PropScope::Instance,
+                    Subject::Public,
+                    Subject::Owner,
+                ),
+            ),
         );
         let mut attrs = BTreeMap::new();
         attrs.insert("$owner".to_string(), "alice".to_string());
@@ -1094,13 +1256,27 @@ mod tests {
         let shared = BTreeMap::new();
         assert!(
             matches!(
-                exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "title"),
+                exec.ctx.buffered_prop_write_check(
+                    "doc/1",
+                    &instance,
+                    &shared,
+                    "doc/1",
+                    &bob(),
+                    "title"
+                ),
                 Err(Deny::Forbidden(_))
             ),
             "declared write:owner ACL is honored for a non-owner verb"
         );
         assert!(matches!(
-            exec.ctx.buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "title"),
+            exec.ctx.buffered_prop_write_check(
+                "doc/1",
+                &instance,
+                &shared,
+                "doc/1",
+                &alice(),
+                "title"
+            ),
             Ok(false)
         ));
     }
@@ -1118,7 +1294,12 @@ mod tests {
             "probe",
             verb_owned_by(
                 "alice",
-                acl_pdef("body", PropScope::Instance, Subject::parse("prop:for"), Subject::Public),
+                acl_pdef(
+                    "body",
+                    PropScope::Instance,
+                    Subject::parse("prop:for"),
+                    Subject::Public,
+                ),
             ),
         );
         let mut attrs = BTreeMap::new();
@@ -1129,7 +1310,9 @@ mod tests {
         let instance = exec.ctx.store.get_attrs("mail/1").expect("attrs");
         let shared = BTreeMap::new();
         assert_eq!(
-            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body").as_deref(),
+            exec.ctx
+                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body")
+                .as_deref(),
             Some("meet at dawn"),
             "the addressee the instance names reads it through the capability"
         );
@@ -1139,8 +1322,14 @@ mod tests {
             "even the declaring owner is not admitted by prop:for alone (no owner matcher in the list)"
         );
         assert_eq!(
-            exec.ctx
-                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &Principal::anonymous(), "body"),
+            exec.ctx.buffered_prop_read(
+                "mail/1",
+                &instance,
+                &shared,
+                "mail/1",
+                &Principal::anonymous(),
+                "body"
+            ),
             None,
             "anonymous never matches prop: (fail closed)"
         );
@@ -1160,12 +1349,89 @@ mod tests {
         let instance = exec.ctx.store.get_attrs("notes/1").expect("attrs");
         let shared = BTreeMap::new();
         assert_eq!(
-            exec.ctx.buffered_prop_read("notes/1", &instance, &shared, "notes/1", &anon, "note").as_deref(),
+            exec.ctx
+                .buffered_prop_read("notes/1", &instance, &shared, "notes/1", &anon, "note")
+                .as_deref(),
             Some("hi"),
         );
         assert!(matches!(
-            exec.ctx.buffered_prop_write_check("notes/1", &instance, &shared, "notes/1", &anon, "note"),
+            exec.ctx
+                .buffered_prop_write_check("notes/1", &instance, &shared, "notes/1", &anon, "note"),
             Ok(false)
         ));
+    }
+
+    /// The demo component bytes, or `None` (skip) if the example isn't built.
+    fn demo_component() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
+        std::fs::read(p).ok()
+    }
+
+    fn deploy_opts() -> crate::wasm_exec::DeployOptions {
+        crate::wasm_exec::DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: true,
+            grant_data: true,
+            grant_event: true,
+            produces: None,
+            runs_as_owner: false,
+        }
+    }
+
+    /// Cross-node control-plane sync (ADR-0050): a verb deployed/removed on a PEER
+    /// (here, a second executor over the SAME store) is invisible to this node's
+    /// in-memory registry until `reload_route`/`reload_all` re-reads the shared store.
+    /// This is exactly what the PostgreSQL deployment LISTEN loop drives; the store
+    /// sharing stands in for the cross-node DB.
+    #[test]
+    fn reload_route_and_reload_all_converge_a_peer_change() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        // node A and node B share ONE store (the stand-in for a shared Postgres).
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let node_a = WasmtimeExecutor::new(store.clone()).expect("node A");
+        let node_b = WasmtimeExecutor::new(store).expect("node B");
+
+        // A deploys; B's registry is built and does NOT see it yet.
+        node_a.deploy("widgets/{id}:poke", &demo, deploy_opts()).expect("deploy on A");
+        assert_eq!(node_a.resolve_kind("widgets/7:poke"), Some(VerbKind::Action));
+        assert!(node_b.resolve_kind("widgets/7:poke").is_none(), "B is stale before reload");
+
+        // A single-route reload converges B (the per-notification path).
+        node_b.reload_route("widgets/{id}:poke");
+        assert_eq!(
+            node_b.resolve_kind("widgets/7:poke"),
+            Some(VerbKind::Action),
+            "reload_route picks up the peer's deploy"
+        );
+
+        // A removes it; B still resolves the stale entry until it reloads.
+        assert!(node_a.remove("widgets/{id}:poke"));
+        assert!(node_b.resolve_kind("widgets/7:poke").is_some(), "B still stale before reload");
+        node_b.reload_route("widgets/{id}:poke");
+        assert!(
+            node_b.resolve_kind("widgets/7:poke").is_none(),
+            "reload_route drops a route the peer removed"
+        );
+
+        // reload_all reconciles in bulk: a fresh deploy appears, and an entry the
+        // store no longer has is dropped even without a per-route signal.
+        node_a.deploy("gadgets:run", &demo, deploy_opts()).expect("redeploy on A");
+        // Inject a phantom directly into B's registry that the store never had.
+        node_b.ctx.registry.insert("ghost", "boo", verb_with_prop(inherit_pdef("x", "y")));
+        node_b.reload_all();
+        assert_eq!(node_b.resolve_kind("gadgets:run"), Some(VerbKind::Action), "reload_all adds");
+        assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
     }
 }

@@ -82,6 +82,7 @@ running instance first.
 | `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
+| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend (ADR-0050): two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -101,6 +102,30 @@ RESTACT_BASE_URL=https://your-host ./target/debug/restact-conformance
 # (the AUTHZ checks; empty → skipped), RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures),
 # RESTACT_FIX_DEMO/_WC/_NET/_COUNTER (fixture component paths the runner deploys).
 ```
+
+### Coverage
+
+Coverage is **informational** (no CI gate) and reported as **two separate numbers**, because a single
+percentage would conflate code that is verifiable two very different ways:
+
+| Command | What it measures |
+|---|---|
+| `make coverage` | **Unit** line coverage of the host crate, **default features**. The in-process `cargo test` suite (`http_tests.rs` + the per-module `#[cfg(test)]` tests). ~86%. |
+| `make coverage-functional` | **Functional** line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary **and its worker subprocesses**. |
+
+**Why two numbers.** The optional PostgreSQL backend (`host/src/pg/*.rs`, ADR-0050) and the cross-node
+wiring in `main.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
+are **not unit-testable in-process** — they need a real database or a separate worker process. A real-DB
+"unit" test would also stop being a unit test (it would exercise Postgres, not the type under test). So
+the PostgreSQL backend is deliberately **excluded from the unit number** — `make coverage` builds
+default-features, so `pg/*.rs` isn't even compiled — and earns its confidence as a **functional**
+percentage instead.
+
+**The policy that follows:** a module with thin (or zero) unit coverage must carry a correspondingly
+**higher functional** number. `pg/*.rs` should be near-fully covered by `make coverage-functional`
+(it is exercised end-to-end by `postgres-test.sh`); a unit-heavy module like `policy.rs` leans on the
+unit number. When you add code that can only be reached cross-node or through a real DB, add the
+assertion to the relevant black-box suite rather than reaching for a unit test that can't exist.
 
 ## Docker
 

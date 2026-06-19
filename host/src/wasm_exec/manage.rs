@@ -166,6 +166,8 @@ impl WasmtimeExecutor {
         let removed = self.ctx.registry.remove_exact(op, v);
         if removed {
             let _ = self.store.delete_deployment(route);
+            // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
+            self.ctx.coordinator.notify_registry_change(route);
         }
         removed
     }
@@ -207,7 +209,12 @@ impl WasmtimeExecutor {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
         };
-        Some(self.index_record(&rec, &bytes))
+        let indexed = self.index_record(&rec, &bytes);
+        if indexed.is_ok() {
+            // Tell peer nodes to reload this route's (changed) properties (ADR-0050).
+            self.ctx.coordinator.notify_registry_change(route);
+        }
+        Some(indexed)
     }
 
     /// Verb descriptors for the discovery document.

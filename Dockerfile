@@ -47,10 +47,12 @@ COPY . .
 # Each step copies its artifact OUT of the BuildKit cache mount before the mount
 # is unmounted — cache-mount contents do not persist into the image layer.
 
-# 1) Native host binary (the shipped artifact).
+# 1) Native host binary (the shipped artifact). `WITH_PG=true` compiles the optional
+# PostgreSQL active-active backend (ADR-0050; default build is unchanged).
+ARG WITH_PG=false
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build -p restact-host --release && \
+    cargo build -p restact-host --release $([ "$WITH_PG" = true ] && echo --features postgres) && \
     cp target/release/restact-host /restact-host
 
 # 2) demo guest — gates demo:run / demo:other (NOT built by build-examples.sh).

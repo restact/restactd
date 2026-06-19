@@ -48,9 +48,25 @@ struct Topic {
 /// listings (ADR-0028).
 const DURABLE_KEY: &str = "@events/log";
 
+/// Cross-node event transport (ADR-0050): persist + broadcast cluster-wide. `None`
+/// in-process (today's local-only bus). The PostgreSQL impl INSERTs into `event_log`
+/// (allocating the cluster-wide seq) + `NOTIFY`s a seq pointer; a per-node LISTEN
+/// loop SELECTs the row and re-injects it via [`EventBus::publish_local`], so SSE
+/// subscribers + the subscription-delivery loop on EVERY node see it.
+pub trait EventTransport: Send + Sync {
+    /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq.
+    fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
+    /// Persisted events on `topic` with `seq > after` (cross-node replay history).
+    fn replay(&self, topic: &str, after: u64) -> Vec<Event>;
+}
+
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
+    /// Cross-node transport (ADR-0050), set once at startup on the PostgreSQL
+    /// backend. When present, the cluster seq + fan-out flow through it + the LISTEN
+    /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
+    transport: std::sync::OnceLock<std::sync::Arc<dyn EventTransport>>,
     topics: Mutex<HashMap<String, Topic>>,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
@@ -84,6 +100,7 @@ impl EventBus {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            transport: std::sync::OnceLock::new(),
             topics: Mutex::new(HashMap::new()),
             ring_cap: 256,
             chan_cap: 256,
@@ -114,7 +131,11 @@ impl EventBus {
                 t.ring.push_back(ev.clone());
             }
         }
-        bus.durable = Some(DurableLog { store, recent: Mutex::new(recent), cap });
+        bus.durable = Some(DurableLog {
+            store,
+            recent: Mutex::new(recent),
+            cap,
+        });
         bus
     }
 
@@ -138,34 +159,80 @@ impl EventBus {
         f(t)
     }
 
+    /// Set the cross-node transport (ADR-0050), once, at startup. A no-op if already set.
+    pub fn set_transport(&self, transport: std::sync::Arc<dyn EventTransport>) {
+        let _ = self.transport.set(transport);
+    }
+
     /// Publish `name`/`data` on `topic`. In capture mode, record it for the parent
-    /// (no fan-out). Otherwise append to the ring, fan out to live subscribers, and
-    /// (when durable) persist. Returns the event.
+    /// (no fan-out). With a cross-node transport, the transport assigns the cluster
+    /// seq + NOTIFYs and the LISTEN loop fans out on every node. Otherwise (in-process)
+    /// append to the ring, fan out to live subscribers, and (when durable) persist.
+    /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
         // (the parent persists on republish).
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string()));
-            return Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string() };
+            return Event {
+                seq: 0,
+                topic: topic.to_string(),
+                name: name.to_string(),
+                data: data.to_string(),
+            };
         }
+        // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
+        // bigserial), which also NOTIFYs. Fan-out then happens on EVERY node — incl.
+        // this one — via the LISTEN loop → `publish_local`, so we do NOT fan out here
+        // (uniform delivery, no self-vs-peer double-send).
+        if let Some(t) = self.transport.get() {
+            let seq = t.publish(topic, name, data);
+            return Event {
+                seq,
+                topic: topic.to_string(),
+                name: name.to_string(),
+                data: data.to_string(),
+            };
+        }
+        // In-process: a local monotonic seq + immediate fan-out.
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let ev = Event { seq, topic: topic.to_string(), name: name.to_string(), data: data.to_string() };
+        let ev = Event {
+            seq,
+            topic: topic.to_string(),
+            name: name.to_string(),
+            data: data.to_string(),
+        };
+        self.fan_out(ev.clone());
+        ev
+    }
+
+    /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
+    /// bus — the LISTEN loop calls this for every event NOTIFYed cluster-wide. Never
+    /// re-enters the transport (so there is no INSERT/NOTIFY echo loop). PostgreSQL-only
+    /// (the only caller is the LISTEN loop).
+    #[cfg(feature = "postgres")]
+    pub fn publish_local(&self, ev: Event) {
+        self.fan_out(ev);
+    }
+
+    /// Append to the topic ring, fan out to live SSE subscribers + the global tap, and
+    /// (when durable) persist. The shared tail of `publish`/`publish_local`.
+    fn fan_out(&self, ev: Event) {
         let ring_cap = self.ring_cap;
-        self.with_topic(topic, |t| {
+        self.with_topic(&ev.topic, |t| {
             t.ring.push_back(ev.clone());
             while t.ring.len() > ring_cap {
                 t.ring.pop_front();
             }
             let _ = t.tx.send(ev.clone());
         });
-        // Global tap (ADR-0045): the subscription-delivery loop sees every
-        // publish; a lagging/absent receiver is fine (send just returns Err).
+        // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
+        // lagging/absent receiver is fine (send just returns Err).
         let _ = self.tap.send(ev.clone());
         if let Some(d) = &self.durable {
             d.append(&ev);
         }
-        ev
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -175,12 +242,22 @@ impl EventBus {
     }
 
     /// Subscribe to `topic`: returns the retained events with `seq > after` (for
-    /// replay / `Last-Event-ID`) plus a live receiver for everything after.
+    /// replay / `Last-Event-ID`) plus a live receiver for everything after. With a
+    /// cross-node transport (ADR-0050) the replay comes from the shared `event_log`
+    /// (cluster-wide history, so a node that just started still serves the backlog);
+    /// the live receiver is the local broadcast, fed by the LISTEN loop.
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
-        self.with_topic(topic, |t| {
+        // Take the receiver + the local ring replay under the lock; do the (DB-backed)
+        // transport replay OUTSIDE it so a query never blocks other publishes.
+        let (ring_replay, rx) = self.with_topic(topic, |t| {
             let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after).cloned().collect();
             (replay, t.tx.subscribe())
-        })
+        });
+        let replay = match self.transport.get() {
+            Some(t) => t.replay(topic, after),
+            None => ring_replay,
+        };
+        (replay, rx)
     }
 
     /// The operator clean-reset (ADR-0047): drop every topic — replay rings gone,
@@ -264,6 +341,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "postgres")]
+    fn publish_local_fans_out_with_the_provided_seq() {
+        // The cross-node fan-out entry (ADR-0050): the LISTEN loop injects an event
+        // that ALREADY carries its cluster-assigned seq, and `publish_local` fans it
+        // out using THAT seq (no local counter), so SSE ids stay the cluster seq.
+        let bus = EventBus::new();
+        bus.publish_local(Event {
+            seq: 42,
+            topic: "rooms/1".into(),
+            name: "say".into(),
+            data: "hi".into(),
+        });
+        let (replay, _rx) = bus.subscribe("rooms/1", 0);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].seq, 42, "uses the provided cluster seq, not a local counter");
+        assert_eq!(replay[0].name, "say");
+    }
+
+    #[test]
     fn durable_log_persists_and_repopulates_on_reopen() {
         // MOD-T3: with a store, the bounded global log is persisted; a fresh bus
         // reloads it, resumes the seq cursor, and repopulates per-topic rings so a
@@ -329,7 +425,10 @@ mod tests {
             "the live stream ends when its topic's sender drops"
         );
         let after = bus.publish("rooms/1", "say", "after").seq;
-        assert!(after > last, "seq stays monotonic across reset ({after} > {last})");
+        assert!(
+            after > last,
+            "seq stays monotonic across reset ({after} > {last})"
+        );
         // The post-reset event replays for a client holding the OLD cursor.
         let (replay, _rx) = bus.subscribe("rooms/1", last);
         assert_eq!(replay.len(), 1);
@@ -351,7 +450,11 @@ mod tests {
         // A fresh bus over the same store sees ONLY the post-reset event.
         let bus2 = EventBus::with_store(store);
         let (replay, _rx) = bus2.subscribe("room/1", 0);
-        assert_eq!(replay.len(), 1, "pre-reset events must not resurrect: {replay:?}");
+        assert_eq!(
+            replay.len(),
+            1,
+            "pre-reset events must not resurrect: {replay:?}"
+        );
         assert_eq!(replay[0].data, "new");
     }
 }

@@ -17,10 +17,11 @@
 //! `Executor` seam ([`wasm_exec`] is the in-process implementation).
 
 mod admin;
-mod checkpoint;
 mod app_state;
 mod auth;
 mod bootstrap;
+mod checkpoint;
+mod coordinator;
 mod data_plane;
 mod discovery;
 mod events;
@@ -30,11 +31,14 @@ mod invoke;
 mod management;
 mod object_list;
 mod oidc;
+#[cfg(feature = "postgres")]
+mod pg;
 mod policy;
 mod process_exec;
 mod quota;
 mod registrations;
 mod registry;
+mod shared_state;
 mod site;
 mod store;
 mod sync;
@@ -44,8 +48,8 @@ mod wasm_exec;
 mod http_tests;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use axum::{
     body::{Body, Bytes},
@@ -54,18 +58,21 @@ use axum::{
         header::{ACCEPT, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json,
 };
 use serde::Deserialize;
 
 use auth::{AuthError, Principal};
+use coordinator::{Coordinator, InProcessCoordinator};
+use events::EventTransport;
 use executors::Executor;
 use policy::{ObjectBinding, Policy};
+use quota::Quotas;
 use registry::VerbInfo;
+use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
-use sync::LockExt;
 use wasm_exec::{
     is_addressable_object_path, DeployError, DeployOptions, InvokeError, Limits, VerbKind,
     WasmtimeExecutor,
@@ -80,23 +87,24 @@ use site::{healthz, repo_doc, site_asset, use_case_page};
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
-use app_state::{AppState, BoundedMap, IdemEntry, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+use app_state::AppState;
 use data_plane::{data_plane_op, meta_op, options_data_plane};
-use object_list::list_objects_op;
 use discovery::discovery;
 use invoke::{
     cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
 };
 use management::{options_for, property_op, upload_module};
+use object_list::list_objects_op;
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
 // `crate::…`, and so these test-/module-only items don't read as unused imports
 // in a non-test build.
-pub(crate) use app_state::Operation;
 #[cfg(test)]
 pub(crate) use invoke::operation_json;
 #[cfg(test)]
 pub(crate) use management::parse_kind;
+#[cfg(test)]
+pub(crate) use shared_state::OperationView;
 
 /// Version of the x-restact extension this host targets.
 const EXT_VERSION: &str = "0.1.0";
@@ -109,19 +117,71 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 /// validation budget; the actual work is bounded well under it.
 const DEPLOY_FUEL: u64 = 50_000_000;
 
+/// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
+/// and `RegState` exist (ADR-0050): cross-node event fan-out, deployment-registry
+/// propagation, and registration (schedule/subscription) reconcile. One boxed closure
+/// (it captures the PG transport once) so backend selection stays a single value, not
+/// three parallel spawn handles + Arc clones (review M-F).
+type ListenerSpawner =
+    Box<dyn FnOnce(Arc<events::EventBus>, Arc<dyn Executor>, Arc<registrations::RegState>) + Send>;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation
-    // in isolation and exits, writing only its response to stdout.
-    if std::env::var("RESTACT_WORKER").is_ok() {
-        return run_worker();
+/// The selected backends (ADR-0050): they must all AGREE on the same store, so one
+/// function picks them together.
+struct Backends {
+    store: Arc<dyn Store>,
+    coordinator: Arc<dyn Coordinator>,
+    shared: Arc<dyn SharedState>,
+    quotas: Arc<Quotas>,
+    /// Cross-node event transport (ADR-0050): `Some` on PostgreSQL (set on the
+    /// `EventBus`); `None` in-process (local-only bus).
+    event_transport: Option<Arc<dyn EventTransport>>,
+    /// Spawns this node's PostgreSQL LISTEN loops (events + deployment + registration)
+    /// once the bus / executor / RegState exist — PostgreSQL only, invoked once after
+    /// backend selection + bootstrap.
+    listeners: Option<ListenerSpawner>,
+}
+
+/// Select the durable store + the matching coordinator / shared-state / quota ledger
+/// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
+/// backends over one `PgBackend` (requires the `postgres` feature, else a warning +
+/// fallback); else a data dir → durable filesystem; else in-memory (ephemeral); both
+/// with the single-node in-process backends. A bad DB URL is fatal — silently falling
+/// back to a per-node store would split a cluster's state.
+fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = pg_url {
+        match pg::connect(url) {
+            Ok(b) => {
+                println!("store: postgresql (durable, active-active capable; ADR-0050)");
+                let transport = b.event_transport; // Arc<PgEventTransport>
+                let transport_dyn: Arc<dyn EventTransport> = transport.clone();
+                return Backends {
+                    store: b.store,
+                    coordinator: b.coordinator,
+                    shared: b.shared,
+                    quotas: b.quotas,
+                    event_transport: Some(transport_dyn),
+                    listeners: Some(Box::new(move |bus, exec, regs| {
+                        transport.spawn_listener(bus);
+                        transport.spawn_deployment_listener(exec);
+                        transport.spawn_registration_listener(regs);
+                    })),
+                };
+            }
+            Err(e) => {
+                eprintln!("fatal: cannot connect to RESTACT_DATABASE_URL: {e}");
+                std::process::exit(1);
+            }
+        }
     }
-
-    let data_dir = std::env::var("RESTACT_DATA_DIR").ok().filter(|s| !s.is_empty());
-    // Store backend: a data dir → durable filesystem store; else in-memory
-    // (ephemeral). See ADR-0016.
-    let store: Arc<dyn Store> = match &data_dir {
+    #[cfg(not(feature = "postgres"))]
+    if pg_url.is_some() {
+        eprintln!(
+            "warning: RESTACT_DATABASE_URL is set but this binary was built without the \
+             `postgres` feature; falling back to the filesystem/in-memory store"
+        );
+    }
+    let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
@@ -137,33 +197,95 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(MemStore::new())
         }
     };
-    let wexec = WasmtimeExecutor::new(store.clone())?;
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
+    let quotas = Arc::new(Quotas::from_env());
+    Backends {
+        store,
+        coordinator,
+        shared,
+        quotas,
+        event_transport: None,
+        listeners: None,
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation
+    // in isolation and exits, writing only its response to stdout.
+    if std::env::var("RESTACT_WORKER").is_ok() {
+        return run_worker();
+    }
+
+    let data_dir = std::env::var("RESTACT_DATA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let pg_url = std::env::var("RESTACT_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let Backends {
+        store,
+        coordinator,
+        shared,
+        quotas,
+        event_transport,
+        listeners,
+    } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // The coordinator + quota ledger are shared (ADR-0050): the executor uses them for
+    // write locks / metering, and the schedule loop (via AppState) claims through the
+    // same coordinator — all over one backend. `shared` (idempotency + async ops) is
+    // HTTP-layer only and lives in AppState.
+    let wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
     let event_bus = wexec.event_bus();
+    // ADR-0050: wire the cross-node event transport onto the bus BEFORE bootstrap (so
+    // bootstrap publishes are written to the shared event_log). No-op in-process. The
+    // LISTEN loops are started later (after bootstrap + AppState), via `listeners`.
+    if let Some(t) = &event_transport {
+        event_bus.set_transport(t.clone());
+    }
 
-    // Isolation backend (ADR-0019): RESTACT_ISOLATION=process runs each
-    // invocation in a worker subprocess (needs a durable data dir).
-    let isolate = std::env::var("RESTACT_ISOLATION").map(|v| v == "process").unwrap_or(false);
-    let exec: Arc<dyn Executor> = match (isolate, &data_dir) {
-        (true, Some(dir)) => {
-            println!("isolation: per-request worker process (ADR-0019)");
-            Arc::new(process_exec::ProcessExecutor::new(wexec, dir.clone())?)
+    // Isolation backend (ADR-0019): RESTACT_ISOLATION=process runs each invocation in
+    // a worker subprocess. The worker reaches the verbs through a durable backend it
+    // re-opens per request — a filesystem data dir, OR (ADR-0050 Phase 8) the same
+    // PostgreSQL database as the parent (the worker inherits RESTACT_DATABASE_URL and
+    // shares the backend, so its capability writes serialize cluster-wide for free).
+    let pg_active = cfg!(feature = "postgres") && pg_url.is_some();
+    let isolate = std::env::var("RESTACT_ISOLATION")
+        .map(|v| v == "process")
+        .unwrap_or(false);
+    let exec: Arc<dyn Executor> = if isolate && (data_dir.is_some() || pg_active) {
+        println!(
+            "isolation: per-request worker process (ADR-0019){}",
+            if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
+        );
+        Arc::new(process_exec::ProcessExecutor::new(wexec, data_dir.clone())?)
+    } else {
+        if isolate {
+            eprintln!(
+                "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or \
+                 RESTACT_DATABASE_URL; using in-process"
+            );
         }
-        (true, None) => {
-            eprintln!("warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR; using in-process");
-            Arc::new(wexec)
-        }
-        _ => Arc::new(wexec),
+        Arc::new(wexec)
     };
 
     // Auth: a configured HS256 secret enables bearer-JWT validation; otherwise
     // the host is anonymous-only (open), preserving the spike's behavior.
-    let jwt_secret = std::env::var("RESTACT_JWT_SECRET").ok().filter(|s| !s.is_empty()).map(String::into_bytes);
+    let jwt_secret = std::env::var("RESTACT_JWT_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
     println!(
         "auth: {}",
-        if jwt_secret.is_some() { "HS256 bearer tokens" } else { "anonymous-only (set RESTACT_JWT_SECRET)" }
+        if jwt_secret.is_some() {
+            "HS256 bearer tokens"
+        } else {
+            "anonymous-only (set RESTACT_JWT_SECRET)"
+        }
     );
     // Trusted forwarded identity (ADR-0026, Phase 1): a perimeter proxy that has
     // already authenticated the user forwards the identity in a header, consulted
@@ -212,7 +334,9 @@ async fn main() -> anyhow::Result<()> {
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
     let object_binding = ObjectBinding::from_env_str(raw_binding.as_deref());
     if let Some(raw) = &raw_binding {
-        if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit && raw.trim() != "implicit" {
+        if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit
+            && raw.trim() != "implicit"
+        {
             eprintln!(
                 "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized \
                  (expected implicit|auto-create|strict); using implicit"
@@ -224,7 +348,12 @@ async fn main() -> anyhow::Result<()> {
     // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
     // forces stored-data serving even when an accessor is deployed.
     let accessor_dispatch = env_opt("RESTACT_ACCESSOR_DISPATCH")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
         .unwrap_or(true);
     println!(
         "accessor dispatch: {} (ADR-0031)",
@@ -237,9 +366,17 @@ async fn main() -> anyhow::Result<()> {
     // depth-capped. On by default (inert until a hook is deployed);
     // `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated invocation.
     let lifecycle_hooks = env_opt("RESTACT_LIFECYCLE_HOOKS")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
         .unwrap_or(true);
-    println!("lifecycle hooks: {} (ADR-0035/0039)", if lifecycle_hooks { "on" } else { "off" });
+    println!(
+        "lifecycle hooks: {} (ADR-0035/0039)",
+        if lifecycle_hooks { "on" } else { "off" }
+    );
     // Operator clean-reset (ADR-0047): OFF unless RESTACT_ADMIN_RESET names the
     // subject matchers admitted to POST /admin/reset. Reuses the one canonical
     // matcher vocabulary; `owner`/`prop:` have no meaning here (there is no
@@ -258,12 +395,12 @@ async fn main() -> anyhow::Result<()> {
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
-    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        match &data_dir {
+    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| match &data_dir {
             Some(dir) => std::path::Path::new(dir).join("snapshots"),
             None => std::env::temp_dir().join("restact-snapshots"),
-        }
-    });
+        });
     match &checkpoint_policy {
         Some(subs) => println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
@@ -279,9 +416,15 @@ async fn main() -> anyhow::Result<()> {
         jwt_secret,
         trusted_headers,
         oidc,
-        idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
-        operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
-        op_counter: AtomicU64::new(0),
+        // HTTP-layer shared state (idempotency + async ops) behind the SharedState
+        // seam (ADR-0050) — the PG-backed `shared` when clustered, else in-process.
+        shared,
+        // The SAME coordinator the executor uses (ADR-0050), so the schedule loop
+        // claims a due schedule through the same backend (single-fire on PostgreSQL).
+        coordinator,
+        // The SAME store the executor + registrations use — held directly for the
+        // `/readyz` probe and the discovery `admin-checkpoint` gate (ADR-0050).
+        store: store.clone(),
         event_bus,
         // M2: bound concurrently-running wasm independently of the HTTP request.
         // Default 256 (≤ tokio's default 512-thread blocking pool); 0 → unbounded.
@@ -316,6 +459,15 @@ async fn main() -> anyhow::Result<()> {
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state);
 
+    // Cross-node sync (ADR-0050): start this node's PostgreSQL LISTEN loops — event
+    // fan-out, deployment-registry propagation, and registration (schedule/subscription)
+    // reconcile — so a publish/deploy/registration on any PEER node converges here. No-op
+    // (absent) in-process. Started AFTER bootstrap so this node's own bootstrap writes
+    // don't round-trip through it (each loop reconciles from the shared store on connect).
+    if let Some(spawn_listeners) = listeners {
+        spawn_listeners(state.event_bus.clone(), state.exec.clone(), state.regs.clone());
+    }
+
     // Schedules + subscriptions firing loops (ADR-0045). The schedule timer
     // sweeps ~1s for due schedules (RESTACT_DISABLE_SCHEDULES kills it +
     // registration); subscription delivery tails the event bus's global tap
@@ -346,7 +498,11 @@ async fn main() -> anyhow::Result<()> {
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer() { app.layer(cors) } else { app };
+    let app = if let Some(cors) = cors_layer() {
+        app.layer(cors)
+    } else {
+        app
+    };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
     // applied OUTERMOST so excess requests queue before any work; the timeout
@@ -399,7 +555,9 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("REST/ACT host (spike) on http://{addr}");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     println!("shutdown complete");
     Ok(())
 }
@@ -408,42 +566,133 @@ async fn main() -> anyhow::Result<()> {
 /// so the in-crate HTTP tests can drive the exact same route table + dispatch
 /// via `ServiceExt::oneshot` without binding a socket. The outer hardening layers
 /// (request timeout, global concurrency cap) wrap the value `main` gets back.
+/// Readiness probe (ADR-0050 / review 4B-H3): 200 when the backing store is reachable,
+/// 503 when it is not — so a load balancer / k8s readiness probe drains a node whose
+/// PostgreSQL link is down instead of routing requests it would fail-open. The store ping
+/// is synchronous (it bridges to sqlx), so run it off the reactor.
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.ping()).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
+        Ok(Err(e)) => {
+            eprintln!("restact.readyz store_unreachable err={e}");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "backing store is unreachable".into(),
+                "",
+            )
+        }
+        Err(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "readiness check failed".into(),
+            "",
+        ),
+    }
+}
+
 fn build_router(state: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/healthz", get(healthz))
+        // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
+        // HTTP listener is up; `/readyz` additionally probes the store (a `SELECT 1` on
+        // PostgreSQL), so an orchestrator drains a node whose DB link is down instead of
+        // routing to one that would fail-open. In-memory/filesystem stores are always ready.
+        .route("/readyz", get(readyz))
         // Static site (Phase 6): served same-origin so the playground can call
         // the API without CORS. Fixed filenames only — no path traversal.
-        .route("/", get(|| site_asset("index.html", "text/html; charset=utf-8")))
-        .route("/index.html", get(|| site_asset("index.html", "text/html; charset=utf-8")))
-        .route("/playground.html", get(|| site_asset("playground.html", "text/html; charset=utf-8")))
-        .route("/why.html", get(|| site_asset("why.html", "text/html; charset=utf-8")))
-        .route("/concepts.html", get(|| site_asset("concepts.html", "text/html; charset=utf-8")))
-        .route("/demos.html", get(|| site_asset("demos.html", "text/html; charset=utf-8")))
-        .route("/docs.html", get(|| site_asset("docs.html", "text/html; charset=utf-8")))
-        .route("/use-cases.html", get(|| site_asset("use-cases.html", "text/html; charset=utf-8")))
-        .route("/history.html", get(|| site_asset("history.html", "text/html; charset=utf-8")))
-        .route("/reference.html", get(|| site_asset("reference.html", "text/html; charset=utf-8")))
+        .route(
+            "/",
+            get(|| site_asset("index.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/index.html",
+            get(|| site_asset("index.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/playground.html",
+            get(|| site_asset("playground.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/why.html",
+            get(|| site_asset("why.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/concepts.html",
+            get(|| site_asset("concepts.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/demos.html",
+            get(|| site_asset("demos.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/docs.html",
+            get(|| site_asset("docs.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/use-cases.html",
+            get(|| site_asset("use-cases.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/history.html",
+            get(|| site_asset("history.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/reference.html",
+            get(|| site_asset("reference.html", "text/html; charset=utf-8")),
+        )
         // Use-case detail pages live under site/uses/<name>.html — one handler,
         // name validated to a bare *.html filename (no traversal).
         .route("/uses/{name}", get(use_case_page))
-        .route("/style.css", get(|| site_asset("style.css", "text/css; charset=utf-8")))
-        .route("/play.js", get(|| site_asset("play.js", "application/javascript; charset=utf-8")))
-        .route("/reference.js", get(|| site_asset("reference.js", "application/javascript; charset=utf-8")))
+        .route(
+            "/style.css",
+            get(|| site_asset("style.css", "text/css; charset=utf-8")),
+        )
+        .route(
+            "/play.js",
+            get(|| site_asset("play.js", "application/javascript; charset=utf-8")),
+        )
+        .route(
+            "/reference.js",
+            get(|| site_asset("reference.js", "application/javascript; charset=utf-8")),
+        )
         // The example verb sources, served so the playground editor's "load
         // example" can fetch them — the same files the host bootstraps as the JS
         // example verbs (ADR-0024).
-        .route("/examples/hello.js", get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")))
-        .route("/examples/whoami.js", get(|| site_asset("examples/whoami.js", "text/javascript; charset=utf-8")))
-        .route("/examples/counter.js", get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")))
-        .route("/examples/hello.py", get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")))
-        .route("/examples/whoami.py", get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")))
-        .route("/examples/counter.py", get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")))
+        .route(
+            "/examples/hello.js",
+            get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/whoami.js",
+            get(|| site_asset("examples/whoami.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/counter.js",
+            get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/hello.py",
+            get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")),
+        )
+        .route(
+            "/examples/whoami.py",
+            get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")),
+        )
+        .route(
+            "/examples/counter.py",
+            get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")),
+        )
         .route("/.well-known/restact", get(discovery))
         // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
         // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
         // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
         // so there's no route overlap.
-        .route("/v1", get(list_objects_handler).options(options_object_collection))
+        .route(
+            "/v1",
+            get(list_objects_handler).options(options_object_collection),
+        )
         .route("/v1/modules", post(upload_module))
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
@@ -460,11 +709,17 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
         .route("/operations", get(invoke::list_operations))
-        .route("/operations/{id}", get(get_operation).delete(cancel_operation))
+        .route(
+            "/operations/{id}",
+            get(get_operation).delete(cancel_operation),
+        )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
         // handler 404s when unconfigured (deny-by-default — indistinguishable
         // from no route, OPTIONS included).
-        .route("/admin/reset", post(admin::admin_reset).options(admin::options_admin_reset))
+        .route(
+            "/admin/reset",
+            post(admin::admin_reset).options(admin::options_admin_reset),
+        )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
         // the handler 404s (OPTIONS included) when unconfigured.
         .route(
@@ -499,20 +754,27 @@ fn build_router(state: Arc<AppState>) -> axum::Router {
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_MODULE_BYTES + 2 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_MODULE_BYTES + 2 * 1024 * 1024,
+        ))
         .with_state(state)
 }
 
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 fn env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Is eventing enabled? The SAME flag (`RESTACT_DISABLE_EVENTS`) that suppresses the
 /// discovery `event-subscriptions` token and host auto-publish; when disabled the
 /// SSE endpoint is inert too (M5 — a complete kill-switch).
 fn events_enabled() -> bool {
-    !std::env::var("RESTACT_DISABLE_EVENTS").map(|v| v == "1" || v == "true").unwrap_or(false)
+    !std::env::var("RESTACT_DISABLE_EVENTS")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
 }
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
@@ -555,7 +817,9 @@ fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
 /// bearer token, not cookies, so no credentials are reflected — which is what keeps
 /// `*` legal (the CORS spec forbids `*` together with credentials).
 fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
-    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION};
+    use axum::http::header::{
+        AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
+    };
     use axum::http::HeaderName;
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -568,8 +832,12 @@ fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
     let origin = if raw == "*" {
         AllowOrigin::any()
     } else {
-        let origins: Vec<HeaderValue> =
-            raw.split(',').map(str::trim).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        let origins: Vec<HeaderValue> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
         AllowOrigin::list(origins)
     };
 
@@ -636,8 +904,8 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
             }
             // The token header must be a syntactically valid HTTP header name, or
             // it would silently never match → OIDC inert (fail-closed but invisible).
-            let header = env_opt("RESTACT_OIDC_JWT_HEADER")
-                .unwrap_or_else(oidc::OidcConfig::default_header);
+            let header =
+                env_opt("RESTACT_OIDC_JWT_HEADER").unwrap_or_else(oidc::OidcConfig::default_header);
             if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
                 eprintln!(
                     "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; \
@@ -717,6 +985,31 @@ async fn shutdown_signal() {
     eprintln!("shutdown signal received; draining in-flight requests");
 }
 
+/// Build the executor a worker subprocess runs the verb tree on, over the SAME durable
+/// backend the parent uses (ADR-0019 / ADR-0050 Phase 8). When `RESTACT_DATABASE_URL`
+/// is set and this binary was built with the `postgres` feature, the worker shares the
+/// parent's PostgreSQL database (a small migration-skipping pool — the parent already
+/// migrated; no prune loop / event transport, since the parent owns those); otherwise
+/// it opens an `FsStore` over `RESTACT_DATA_DIR`. The worker's quota ledger is always
+/// the ephemeral default — `RESTACT_QUOTA_*` is stripped by the parent, which owns the
+/// real ledger and debits the fuel the worker reports.
+fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
+        let quotas = Arc::new(Quotas::from_env());
+        return WasmtimeExecutor::with_backends(store, coordinator, quotas);
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
+        anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
+    })?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    WasmtimeExecutor::new(store)
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr).
@@ -731,10 +1024,7 @@ fn run_worker() -> anyhow::Result<()> {
     // thread: wasmtime-wasi's sync shims `block_on` internally (e.g. a guest
     // panic writing to WASI stderr), which panics inside a tokio runtime.
     let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
-        let dir = std::env::var("RESTACT_DATA_DIR")
-            .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR"))?;
-        let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-        let exec = WasmtimeExecutor::new(store)?;
+        let exec = build_worker_executor()?;
         // Capture events the verb publishes (guest event.publish or host
         // auto-publish during the invoke) so they can be forwarded to the parent's
         // SSE bus — the worker's own bus is ephemeral (ADR-0039).
@@ -805,7 +1095,10 @@ fn run_worker() -> anyhow::Result<()> {
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Principal, Response> {
+async fn authenticate_request(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
         return Ok(p);
     }
@@ -876,9 +1169,15 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<P
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
 /// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
-fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Method) -> Option<Response> {
-    let mutating =
-        matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
+fn deny_anonymous_mutation(
+    state: &AppState,
+    principal: &Principal,
+    method: &Method,
+) -> Option<Response> {
+    let mutating = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
     if mutating && principal.is_anonymous() && state.auth_configured() {
         return Some(problem(
             StatusCode::UNAUTHORIZED,
@@ -889,7 +1188,6 @@ fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Met
     }
     None
 }
-
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
@@ -909,7 +1207,10 @@ async fn list_objects_handler(
     let page_token = params.get("pageToken").cloned();
     // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0029).
     let filter = params.get("filter").cloned();
-    let read_mask = params.get("read_mask").or_else(|| params.get("readMask")).cloned();
+    let read_mask = params
+        .get("read_mask")
+        .or_else(|| params.get("readMask"))
+        .cloned();
     let who = principal.label().to_string();
     let st = state.clone();
     let resp = tokio::task::spawn_blocking(move || {
@@ -940,8 +1241,10 @@ async fn list_objects_handler(
 /// plane `PUT /v1/<obj>`). Parity with the data plane's `OPTIONS` (review F5).
 async fn options_object_collection() -> Response {
     let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut()
-        .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, OPTIONS"));
+    resp.headers_mut().insert(
+        axum::http::header::ALLOW,
+        HeaderValue::from_static("GET, OPTIONS"),
+    );
     resp
 }
 
@@ -950,7 +1253,9 @@ async fn options_object_collection() -> Response {
 fn access_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("RESTACT_ACCESS_LOG").map(|v| v == "1" || v == "true").unwrap_or(false)
+        std::env::var("RESTACT_ACCESS_LOG")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false)
     })
 }
 
@@ -960,7 +1265,10 @@ fn access_log_enabled() -> bool {
 /// *values*. Gated by `RESTACT_ACCESS_LOG` so it's opt-in.
 fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
-        eprintln!("access method={method} path={path} subject={subject} status={}", status.as_u16());
+        eprintln!(
+            "access method={method} path={path} subject={subject} status={}",
+            status.as_u16()
+        );
     }
 }
 
@@ -990,7 +1298,10 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 fn event_to_sse(
     ev: crate::events::Event,
 ) -> Result<axum::response::sse::Event, std::convert::Infallible> {
-    Ok(axum::response::sse::Event::default().id(ev.seq.to_string()).event(ev.name).data(ev.data))
+    Ok(axum::response::sse::Event::default()
+        .id(ev.seq.to_string())
+        .event(ev.name)
+        .data(ev.data))
 }
 
 /// Subscribe to a topic's events as an SSE stream (ADR-0039): replay the retained
@@ -1057,28 +1368,40 @@ fn sse_subscribe(
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-            Ok(axum::response::sse::Event::default().event("gap").data(n.to_string()))
+            Ok(axum::response::sse::Event::default()
+                .event("gap")
+                .data(n.to_string()))
         }
     });
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not
     // shadow the in-scope `tokio_stream::StreamExt` used for `chain`/`filter_map`/`map`).
-    let bounded =
-        futures_util::StreamExt::take_until(replay_stream.chain(live), Box::pin(tokio::time::sleep(max)));
+    let bounded = futures_util::StreamExt::take_until(
+        replay_stream.chain(live),
+        Box::pin(tokio::time::sleep(max)),
+    );
     let stream = bounded.map(move |ev| {
         // Hold the subscription permit for the stream's lifetime; dropped with the
         // stream, releasing the slot.
         let _keep = &permit;
         ev
     });
-    let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
     // The stream's content is principal-dependent (read-ACL gated above), so mark
     // it uncacheable-by-identity (spec §HTTP-semantics: `Cache-Control: private` +
     // `Vary: Authorization`) — an intermediary must never serve one subscriber's
     // authenticated stream to another. Browsers don't cache event streams in
     // practice; the headers make the contract explicit for any cache in the path.
     let h = resp.headers_mut();
-    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
-    h.insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Authorization"));
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Authorization"),
+    );
     resp
 }
 
@@ -1122,7 +1445,12 @@ async fn handle_v1(
             if method == Method::GET && wants_event_stream(&headers) && state.events_enabled {
                 let last_id = last_event_id(&headers, &params);
                 let resp = sse_subscribe(&state, &path, &principal, last_id);
-                access_log("GET-SSE", &format!("/v1/{path}"), principal.label(), resp.status());
+                access_log(
+                    "GET-SSE",
+                    &format!("/v1/{path}"),
+                    principal.label(),
+                    resp.status(),
+                );
                 return resp;
             }
             let who = principal.label().to_string();
@@ -1141,17 +1469,18 @@ async fn handle_v1(
                         .get("raw")
                         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                         .unwrap_or(false);
-                    let resp =
-                        tokio::task::spawn_blocking(move || meta_op(&st, &p2, &facet2, &principal, raw))
-                        .await
-                        .unwrap_or_else(|j| {
-                            problem(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "host-error",
-                                format!("meta task failed: {j}"),
-                                &path,
-                            )
-                        });
+                    let resp = tokio::task::spawn_blocking(move || {
+                        meta_op(&st, &p2, &facet2, &principal, raw)
+                    })
+                    .await
+                    .unwrap_or_else(|j| {
+                        problem(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "host-error",
+                            format!("meta task failed: {j}"),
+                            &path,
+                        )
+                    });
                     access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                     return resp;
                 }
@@ -1271,7 +1600,12 @@ async fn handle_v1(
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
             let st = state.clone();
-            let (r2, pr, h2, m2) = (route.clone(), principal.clone(), headers.clone(), method.clone());
+            let (r2, pr, h2, m2) = (
+                route.clone(),
+                principal.clone(),
+                headers.clone(),
+                method.clone(),
+            );
             tokio::task::spawn_blocking(move || property_op(&st, &r2, &prop, &m2, &pr, &h2, body))
                 .await
                 .unwrap_or_else(|j| {
@@ -1328,9 +1662,6 @@ async fn handle_v1(
     }
 }
 
-
-
-
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -1382,14 +1713,22 @@ mod cors_tests {
 
         // 2. Empty → still no layer.
         std::env::set_var(VAR, "  ");
-        assert!(cors_layer().is_none(), "empty/whitespace env var → CORS off");
+        assert!(
+            cors_layer().is_none(),
+            "empty/whitespace env var → CORS off"
+        );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         std::env::set_var(VAR, "http://localhost:8090");
         let layer = cors_layer().expect("set env var → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
@@ -1414,12 +1753,18 @@ mod cors_tests {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        assert_eq!(allow_origin.as_deref(), Some("http://localhost:8090"), "allow-origin reflects the configured origin");
+        assert_eq!(
+            allow_origin.as_deref(),
+            Some("http://localhost:8090"),
+            "allow-origin reflects the configured origin"
+        );
 
         // 4. `*` → wildcard allow-origin.
         std::env::set_var(VAR, "*");
         let layer = cors_layer().expect("`*` → CORS on");
-        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
@@ -1434,7 +1779,9 @@ mod cors_tests {
             .unwrap()
         });
         assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
             Some("*"),
             "`*` → wildcard allow-origin"
         );
@@ -1479,5 +1826,3 @@ mod sse_exemption_tests {
         assert!(!is_sse_subscribe(&req("GET", "/.well-known/restact", sse)));
     }
 }
-
-

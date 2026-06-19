@@ -111,6 +111,22 @@ pub trait Executor: Send + Sync {
     /// Remove a verb. Returns true if it existed.
     fn remove(&self, route: &str) -> bool;
 
+    /// Reload ONE route's in-memory registry entry from the durable store, for
+    /// cross-node control-plane sync (ADR-0050): re-index it if a deployment record
+    /// exists, drop it if a peer removed it. Called by the PostgreSQL deployment
+    /// LISTEN loop when a peer node deploys/removes/re-policies a verb. A no-op-cost
+    /// path on a single node (it is simply never signalled). Best-effort.
+    // Only the PostgreSQL deployment listener calls this; unused in a default build.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn reload_route(&self, route: &str);
+
+    /// Full registry reconcile from the durable store (ADR-0050): re-index every
+    /// stored deployment and drop any in-memory entry the store no longer has. Run by
+    /// the deployment listener on each (re)connect so a signal missed during a
+    /// disconnect cannot leave a route permanently stale.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn reload_all(&self);
+
     /// The operator clean-reset (ADR-0047): erase ALL tenant-accumulated state —
     /// deployments + blobs, object data, registrations, quota tallies, script
     /// runtimes and source caches — returning the backend to a fresh process

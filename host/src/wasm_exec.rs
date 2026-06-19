@@ -28,6 +28,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
+use crate::coordinator::Coordinator;
 use crate::policy::{parse_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
@@ -57,7 +58,9 @@ mod manage;
 
 pub use types::*;
 
-use frame::{frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS};
+use frame::{
+    frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
+};
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
 // The host binds the SUPERSET world (host + compose + object), so it can
@@ -101,9 +104,12 @@ struct ExecCtx {
     registry: Arc<Registry>,
     /// The durable store — reached on the hot path for per-object attribute state.
     store: Arc<dyn VerbStore>,
-    /// Per-storage-key write locks, so concurrent writers (e.g. a shared
-    /// counter) serialize their load→run→persist cycle (no lost updates).
-    locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Coordinates per-storage-key write critical sections so concurrent writers
+    /// (e.g. a shared counter) serialize their load→run→persist cycle (no lost
+    /// updates). Default `InProcessCoordinator` is today's per-process lock map;
+    /// the PostgreSQL backend (ADR-0050) makes it span nodes. Injected so the
+    /// engine is backend-agnostic.
+    coordinator: Arc<dyn Coordinator>,
     tick_ms: u64,
     /// Registered source-language runtimes (ADR-0024): media type → the shared
     /// interpreter component. Populated at bootstrap and rebuilt from the store
@@ -139,20 +145,20 @@ struct ExecCtx {
 }
 
 impl ExecCtx {
-    /// Get-or-create the lock guarding a storage key.
+    /// Get-or-create the lock guarding a storage key. Delegates to the injected
+    /// `Coordinator` (ADR-0050) — `InProcessCoordinator` by default, so this stays
+    /// the same per-process lock map every call site has always seen.
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock_safe()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        self.coordinator.lock_for(key)
     }
 
     /// Fetch a verb's wasm bytes from the content-addressed store by hash.
     fn load_blob(&self, sha256: &str) -> std::result::Result<Vec<u8>, InvokeError> {
         match self.store.get_blob(sha256) {
             Ok(Some(b)) => Ok(b),
-            Ok(None) => Err(InvokeError::Trap(format!("blob {sha256} missing from store"))),
+            Ok(None) => Err(InvokeError::Trap(format!(
+                "blob {sha256} missing from store"
+            ))),
             Err(e) => Err(InvokeError::Trap(format!("blob read failed: {e}"))),
         }
     }
@@ -196,7 +202,9 @@ impl ExecCtx {
             .linker
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let pre = Arc::new(PluginObjectComposeEventPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?);
+        let pre = Arc::new(
+            PluginObjectComposeEventPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
+        );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
     }
@@ -313,7 +321,10 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
     if owner == "anonymous" {
         Principal::anonymous()
     } else {
-        Principal { subject: Some(owner.to_string()), ..Default::default() }
+        Principal {
+            subject: Some(owner.to_string()),
+            ..Default::default()
+        }
     }
 }
 
@@ -334,7 +345,8 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     let kind = if created { "onCreate" } else { "onChange" };
     let payload = serde_json::json!({ "event": kind, "object": object_path, "subject": subject });
     if ctx.events_enabled {
-        ctx.event_bus.publish(object_path, kind, &payload.to_string());
+        ctx.event_bus
+            .publish(object_path, kind, &payload.to_string());
     }
     fire_hook(ctx, object_path, kind, payload);
 }
@@ -345,9 +357,11 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
 /// removed — so a hook bound to the deleted path was itself cascade-removed and
 /// won't fire, while an ancestor/`{id}` hook still resolves and runs.
 fn on_object_delete(ctx: &ExecCtx, object_path: &str, subject: Option<&str>) {
-    let payload = serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
+    let payload =
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
     if ctx.events_enabled {
-        ctx.event_bus.publish(object_path, "onDelete", &payload.to_string());
+        ctx.event_bus
+            .publish(object_path, "onDelete", &payload.to_string());
     }
     fire_hook(ctx, object_path, "onDelete", payload);
 }
@@ -449,37 +463,38 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     // log instead; a `put_attrs` failure after a successful invocation is logged
     // (stderr; worker-stdout is sacred) rather than silently dropped.
     let merge = |key: &str, written: &HashSet<String>, src: &BTreeMap<String, String>| {
-        let _g = ctx.lock_for(key);
-        let _held = _g.lock_safe();
-        let mut fresh = match ctx.store.get_attrs(key) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("warning: object-data persist skipped for '{key}' (reload failed: {e})");
-                return;
+        let _ = ctx.coordinator.with_locks(&[key], &mut || {
+            let mut fresh = match ctx.store.get_attrs(key) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "warning: object-data persist skipped for '{key}' (reload failed: {e})"
+                    );
+                    return Ok(());
+                }
+            };
+            for name in written {
+                if let Some(v) = src.get(name) {
+                    fresh.insert(name.clone(), v.clone());
+                }
             }
-        };
-        for name in written {
-            if let Some(v) = src.get(name) {
-                fresh.insert(name.clone(), v.clone());
+            if let Err(e) = ctx.store.put_attrs(key, &fresh) {
+                eprintln!("warning: object-data persist failed for '{key}': {e}");
             }
-        }
-        if let Err(e) = ctx.store.put_attrs(key, &fresh) {
-            eprintln!("warning: object-data persist failed for '{key}': {e}");
-        }
+            Ok(())
+        });
     };
     // The instance write captures whether this was a create (no prior stored data)
-    // for the lifecycle reaction below. The lock is released (the inner block ends)
+    // for the lifecycle reaction below. The lock is released (with_locks returns)
     // BEFORE firing, because a hook may write this same object via `object.set` and
     // re-acquire it.
-    let instance_change: Option<bool> = if d.wrote_instance.is_empty() {
-        None
-    } else {
-        let _g = ctx.lock_for(&d.object_path);
-        let _held = _g.lock_safe();
-        match ctx.store.get_attrs(&d.object_path) {
-            Ok(mut fresh) => {
-                let created = fresh.is_empty();
-                for name in &d.wrote_instance {
+    let mut instance_change: Option<bool> = None;
+    if !d.wrote_instance.is_empty() {
+        let _ = ctx.coordinator.with_locks(&[d.object_path.as_str()], &mut || {
+            match ctx.store.get_attrs(&d.object_path) {
+                Ok(mut fresh) => {
+                    let created = fresh.is_empty();
+                    for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
                         // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
@@ -523,9 +538,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 }
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
                     eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
-                    None
                 } else {
-                    Some(created)
+                    instance_change = Some(created);
                 }
             }
             Err(e) => {
@@ -533,10 +547,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     d.object_path
                 );
-                None
             }
         }
-    };
+        Ok(())
+        });
+    }
     if !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
         merge(&key, &d.wrote_shared, &d.shared_attrs);
@@ -609,77 +624,102 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         return;
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
-    let locks: Vec<_> = pending.iter().map(|p| ctx.lock_for(&p.key)).collect();
-    let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-    // Phase A — reload + re-validate every key; build the merged candidates.
+    let keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).collect();
+    // The whole write set commits under ALL its keys' write locks, held together in
+    // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
+    // PostgreSQL backend). `staged` is filled under the locks and read after for the
+    // hooks.
     let mut staged: Vec<(BTreeMap<String, String>, bool)> = Vec::with_capacity(pending.len());
-    for p in &pending {
-        let fresh = match ctx.store.get_attrs(&p.key) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!(
-                    "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
-                    p.key
-                );
-                return;
+    let committed = ctx.coordinator.with_locks(&keys, &mut || {
+        staged.clear();
+        // Phase A — reload + re-validate every key; build the merged candidates. ANY
+        // failure returns Err → the locks release and NOTHING is written (Phase B has
+        // not run yet): the whole set is discarded (all-or-nothing).
+        for p in &pending {
+            let fresh = match ctx.store.get_attrs(&p.key) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
+                        p.key
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation reload failed".into()));
+                }
+            };
+            let created = fresh.is_empty();
+            let mut merged = fresh;
+            let incoming: BTreeMap<String, String> = p
+                .written
+                .iter()
+                .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
+                .collect();
+            if let Some(op) = p.object_path {
+                if let Err(e) =
+                    data::check_object_write(&ctx.registry, op, principal, &merged, &incoming)
+                {
+                    eprintln!(
+                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+                        p.key
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                }
+                for (n, v) in incoming {
+                    merged.insert(n, v);
+                }
+                if p.stamp_owner {
+                    merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
+                }
+                if let Err(e) = data::check_object_size(&merged) {
+                    eprintln!(
+                        "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
+                        p.key
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
+                }
+            } else {
+                for (n, v) in incoming {
+                    merged.insert(n, v);
+                }
             }
-        };
-        let created = fresh.is_empty();
-        let mut merged = fresh;
-        let incoming: BTreeMap<String, String> = p
-            .written
+            staged.push((merged, created));
+        }
+        // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
+        // PostgreSQL this is a single transaction, so the multi-key commit is atomic
+        // (all-or-nothing on a crash) and isolated (a cross-node reader never sees a
+        // torn subset); on FsStore/MemStore it is the prior per-key best-effort. The
+        // keys' write locks are held for the whole body, so no other writer interleaves.
+        let batch: Vec<(String, BTreeMap<String, String>)> = pending
             .iter()
-            .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
+            .zip(&staged)
+            .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
             .collect();
-        if let Some(op) = p.object_path {
-            if let Err(e) =
-                data::check_object_write(&ctx.registry, op, principal, &merged, &incoming)
-            {
-                eprintln!(
-                    "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
-                    p.key
-                );
-                return;
-            }
-            for (n, v) in incoming {
-                merged.insert(n, v);
-            }
-            if p.stamp_owner {
-                merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
-            }
-            if let Err(e) = data::check_object_size(&merged) {
-                eprintln!(
-                    "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
-                    p.key
-                );
-                return;
-            }
-        } else {
-            for (n, v) in incoming {
-                merged.insert(n, v);
-            }
+        if let Err(e) = ctx.store.put_attrs_batch(&batch) {
+            // Propagate the failure so `committed` reflects REAL persistence: on PG the
+            // batch is one transaction, so a failure rolled the whole set back and the
+            // lifecycle hooks below must NOT fire for a write that isn't there.
+            eprintln!("warning: atomic-invocation persist failed: {e}");
+            return Err(InvokeError::Trap("atomic-invocation persist failed".into()));
         }
-        staged.push((merged, created));
-    }
-    // Phase B — apply all per-key writes (each individually atomic on FsStore).
-    for (p, (merged, _)) in pending.iter().zip(&staged) {
-        if let Err(e) = ctx.store.put_attrs(&p.key, merged) {
-            eprintln!("warning: atomic-invocation persist failed for '{}': {e}", p.key);
-        }
-    }
-    drop(guards);
-    // Phase C — lifecycle reactions per changed object, locks released (a hook
-    // may write via `object.set`/`set-at` and re-enter `lock_for`).
-    for (p, (_, created)) in pending.iter().zip(&staged) {
-        if let Some(op) = p.object_path {
-            on_object_write(ctx, op, *created, principal.subject.as_deref());
+        Ok(())
+    });
+    // Phase C — lifecycle reactions per changed object, locks released (a hook may
+    // write via `object.set`/`set-at` and re-enter the lock). Only when the whole set
+    // actually persisted (Phase A validation passed AND Phase B committed).
+    if committed.is_ok() {
+        for (p, (_, created)) in pending.iter().zip(&staged) {
+            if let Some(op) = p.object_path {
+                on_object_write(ctx, op, *created, principal.subject.as_deref());
+            }
         }
     }
 }
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
@@ -788,7 +828,10 @@ impl HostState {
         }
         // Fan-out cap for this instance (a composition bound → composition-cycle/508).
         if self.fan_out >= MAX_FANOUT {
-            return Err(ie("composition-cycle", format!("max fan-out {MAX_FANOUT} exceeded")));
+            return Err(ie(
+                "composition-cycle",
+                format!("max fan-out {MAX_FANOUT} exceeded"),
+            ));
         }
         self.fan_out += 1;
 
@@ -802,7 +845,10 @@ impl HostState {
             &self.pool,
             &self.call_stack,
             &self.principal,
-            CallerCtx { caps: self.effective, kind: Some(self.kind) },
+            CallerCtx {
+                caps: self.effective,
+                kind: Some(self.kind),
+            },
         ) {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
@@ -832,7 +878,10 @@ impl HostState {
             ));
         }
         if is_reserved_property(&name) {
-            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+            return Err(ie(
+                "forbidden",
+                format!("'{name}' is a reserved system field"),
+            ));
         }
         let ctx = self.ctx.clone();
         let d = match self.data.as_mut() {
@@ -856,7 +905,13 @@ impl HostState {
                     Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
                 }
             };
-            d.foreign.insert(path.clone(), ForeignBuf { attrs, wrote: HashSet::new() });
+            d.foreign.insert(
+                path.clone(),
+                ForeignBuf {
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
         }
         let buf = match d.foreign.get_mut(&path) {
             Some(b) => b,
@@ -864,7 +919,8 @@ impl HostState {
         };
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
-        if let Err(e) = data::check_object_write(&ctx.registry, &path, &self.principal, &buf.attrs, &incoming)
+        if let Err(e) =
+            data::check_object_write(&ctx.registry, &path, &self.principal, &buf.attrs, &incoming)
         {
             return Err(invoke_error_to_ie(e));
         }
@@ -911,7 +967,10 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return Err(ie(
                 "forbidden",
-                format!("verb '{}' is not granted the object-data capability", self.verb),
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
             ));
         }
         // Function purity (C2): a `function` verb may not mutate observable state,
@@ -971,7 +1030,9 @@ impl rest_act::plugin::object::Host for HostState {
         // the same gates over the buffered view.
         if self.ctx.atomic_invocation {
             if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
-                return self.ctx.object_get_at_in(&path, &name, &self.principal, &buf.attrs);
+                return self
+                    .ctx
+                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs);
             }
         }
         self.ctx.object_get_at(&path, &name, &self.principal)
@@ -987,7 +1048,10 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return Err(ie(
                 "forbidden",
-                format!("verb '{}' is not granted the object-data capability", self.verb),
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
             ));
         }
         // Function purity (C2): a `function` may not write any object's data. (The
@@ -1003,7 +1067,11 @@ impl rest_act::plugin::object::Host for HostState {
         // `set` (uniform read-your-writes via `get` + success-gated merge), so the
         // same key never has divergent in-invocation views; only writes to a
         // FOREIGN object commit synchronously (ADR-0033).
-        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+        let is_bound = self
+            .data
+            .as_ref()
+            .map(|d| d.object_path == path)
+            .unwrap_or(false);
         if is_bound {
             return self.set(name, value);
         }
@@ -1019,7 +1087,9 @@ impl rest_act::plugin::object::Host for HostState {
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
-        self.ctx.object_set_at(&path, &name, value, &self.principal).map_err(invoke_error_to_ie)
+        self.ctx
+            .object_set_at(&path, &name, value, &self.principal)
+            .map_err(invoke_error_to_ie)
     }
 
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
@@ -1078,7 +1148,10 @@ impl rest_act::plugin::event::Host for HostState {
         if !self.effective.event {
             return Err(ie(
                 "forbidden",
-                format!("verb '{}' is not granted the event-publish capability", self.verb),
+                format!(
+                    "verb '{}' is not granted the event-publish capability",
+                    self.verb
+                ),
             ));
         }
         // Function purity (C2): publishing an event is an observable side effect, so
@@ -1090,7 +1163,10 @@ impl rest_act::plugin::event::Host for HostState {
             ));
         }
         if !is_addressable_object_path(&topic) {
-            return Err(ie("invalid-input", format!("'{topic}' is not an addressable topic path")));
+            return Err(ie(
+                "invalid-input",
+                format!("'{topic}' is not an addressable topic path"),
+            ));
         }
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
@@ -1106,7 +1182,10 @@ impl rest_act::plugin::event::Host for HostState {
 }
 
 fn ie(code: &str, message: String) -> InvocationError {
-    InvocationError { code: code.to_string(), message }
+    InvocationError {
+        code: code.to_string(),
+        message,
+    }
 }
 
 fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
@@ -1114,16 +1193,20 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         InvokeError::Timeout => ie("timeout", "sub-verb wall-clock deadline exceeded".into()),
         InvokeError::OutOfMemory => ie("memory-limit", "sub-verb memory limit exceeded".into()),
         InvokeError::OutOfFuel => ie("cpu-budget", "sub-verb CPU budget exhausted".into()),
-        InvokeError::BudgetExhausted => {
-            ie("cpu-budget", "shared request compute budget exhausted".into())
-        }
+        InvokeError::BudgetExhausted => ie(
+            "cpu-budget",
+            "shared request compute budget exhausted".into(),
+        ),
         InvokeError::Composition(m) => ie("composition-cycle", m),
         InvokeError::NotFound => ie("not-found", "sub-verb not deployed".into()),
         InvokeError::Guest { code, message } => ie(&code, message),
         // Composition edges carry their own kind (call graph), not an HTTP
         // method, so a method mismatch cannot arise on a sub-invocation.
         InvokeError::MethodMismatch(k) => ie("method-not-allowed", format!("verb is a {k:?}")),
-        InvokeError::Unauthorized => ie("unauthorized", "caller not authenticated for sub-verb".into()),
+        InvokeError::Unauthorized => ie(
+            "unauthorized",
+            "caller not authenticated for sub-verb".into(),
+        ),
         InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
         InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
@@ -1246,10 +1329,15 @@ fn instantiate_and_call(
         return (Err(InvokeError::Trap(e.to_string())), store);
     }
     let r = (|| {
-        let plugin = pre.instantiate(&mut store).map_err(|e| classify_trap(&store, e))?;
+        let plugin = pre
+            .instantiate(&mut store)
+            .map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &payload) {
             Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(g)) => Err(InvokeError::Guest { code: g.code, message: g.message }),
+            Ok(Err(g)) => Err(InvokeError::Guest {
+                code: g.code,
+                message: g.message,
+            }),
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
@@ -1283,8 +1371,10 @@ fn invoke_core(
     let (object_path, verb) = split_route(route);
     // resolve_def also yields the DEFINITION path (the pattern, e.g. `counters/{id}`)
     // — the object a `shared` data property's single value is stored against.
-    let (dv, def_path) =
-        ctx.registry.resolve_def(object_path, verb).ok_or(InvokeError::NotFound)?;
+    let (dv, def_path) = ctx
+        .registry
+        .resolve_def(object_path, verb)
+        .ok_or(InvokeError::NotFound)?;
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -1402,8 +1492,10 @@ fn invoke_core(
                 // Only touch the `@shared/<def>` key when this verb actually
                 // declares a shared property — otherwise the second read +
                 // parse is pure waste (review M-perf2; e.g. render-html).
-                let needs_shared =
-                    dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+                let needs_shared = dv
+                    .data_properties
+                    .iter()
+                    .any(|p| p.scope == PropScope::Shared);
                 let shared_key = format!("@shared/{def_path}");
                 let mut keys = vec![instance_key.clone()];
                 if needs_shared && shared_key != instance_key {
@@ -1429,9 +1521,12 @@ fn invoke_core(
                         && p.scope != PropScope::Shared
                         && !instance_attrs.contains_key(&p.name)
                     {
-                        if let Some(v) =
-                            data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
-                        {
+                        if let Some(v) = data::inherited_value(
+                            ctx.store.as_ref(),
+                            &instance_key,
+                            &p.name,
+                            &p.default,
+                        ) {
                             instance_attrs.insert(p.name.clone(), v);
                         }
                     }
@@ -1465,8 +1560,7 @@ fn invoke_core(
                 fan_out: 0,
                 data,
             };
-            let (r, store) =
-                instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+            let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
             // Persist buffered object-data writes only on success. The lifecycle
             // reaction (ADR-0039) inside fires under registrant authority.
             if r.is_ok() {
@@ -1534,7 +1628,9 @@ impl WasmtimeExecutor {
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();
-        self.store.wipe_all().map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
+        self.store
+            .wipe_all()
+            .map_err(|e| InvokeError::Trap(format!("store wipe failed: {e}")))?;
         self.ctx.event_bus.reset();
         Ok(())
     }
@@ -1561,7 +1657,11 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let tenant = principal.label().to_string();
         let (object_path, verb) = split_route(route);
-        let dv = self.ctx.registry.resolve(object_path, verb).ok_or(InvokeError::NotFound)?;
+        let dv = self
+            .ctx
+            .registry
+            .resolve(object_path, verb)
+            .ok_or(InvokeError::NotFound)?;
         if let Some(req) = required {
             if dv.kind != req {
                 return Err(InvokeError::MethodMismatch(dv.kind));
@@ -1629,7 +1729,10 @@ fn run_tree(
         &pool,
         &call_stack,
         principal,
-        CallerCtx { caps: CapSet::all(), kind: None },
+        CallerCtx {
+            caps: CapSet::all(),
+            kind: None,
+        },
     );
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)

@@ -1,0 +1,377 @@
+//! `PgSharedState` + `PgQuotaStore`: the `SharedState` and `QuotaStore` traits over
+//! PostgreSQL (ADR-0050) — cross-node idempotency single-flight, async operations,
+//! and cumulative quota.
+//!
+//! The `SharedState` trait is infallible by design (it mirrors the in-memory
+//! contract, which cannot fail). The PostgreSQL impl can hit a DB error; it degrades
+//! gracefully — logged, then a SAFE default chosen per seam by its risk:
+//! `idem_claim` fails **closed** (`InProgress` → the HTTP layer 409s and the client
+//! retries; review SEC-H3 — a refusal beats letting a transient blip during a
+//! double-submit run BOTH side-effecting actions), `op_create` fails closed
+//! (`Saturated`), and reads (`op_get`/`op_list`) return empty. Quota
+//! ([`PgQuotaStore`]) fails **open** — the cumulative circuit breaker opens on a DB
+//! blip rather than blocking everyone (a soft cap, not a hard gate).
+
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::invoke::random_op_suffix;
+use crate::quota::QuotaStore;
+use crate::shared_state::{IdemOutcome, OpCreate, OperationView, SharedState, MAX_OPERATIONS};
+use crate::store::sha256_hex;
+
+use super::{to_io, PgBackend};
+
+/// An `operations` row as selected for the observable view (done, result, error).
+type OpRow = (bool, Option<Vec<u8>>, Option<serde_json::Value>);
+/// The same, prefixed with the id (the listing query).
+type OpListRow = (String, bool, Option<Vec<u8>>, Option<serde_json::Value>);
+
+pub struct PgSharedState {
+    backend: Arc<PgBackend>,
+    /// Node-local monotonic prefix for operation ids; the random suffix makes the id
+    /// globally unique across nodes even though the counter resets per process.
+    op_counter: AtomicU64,
+}
+
+impl PgSharedState {
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
+        Self { backend, op_counter: AtomicU64::new(0) }
+    }
+}
+
+/// The owner column of an idempotency row, derived from the ck ("principal\0route\0
+/// key") — informational; the ck itself is the dedup scope.
+fn ck_owner(ck: &str) -> &str {
+    ck.split('\u{0}').next().unwrap_or(ck)
+}
+
+/// The NUL-free storage key for an idempotency row. PostgreSQL `text` cannot hold the
+/// NUL bytes in the ck ("principal\0route\0key"), so the row is keyed by a content
+/// hash (the ck is an opaque dedup key, so the hash is an equivalent identity). One
+/// place so `idem_claim`/`idem_commit`/`idem_release` can't drift (review M-E).
+fn ck_key(ck: &str) -> String {
+    sha256_hex(ck.as_bytes())
+}
+
+impl SharedState for PgSharedState {
+    fn idem_claim(&self, ck: &str) -> IdemOutcome {
+        let pool = self.backend.pool();
+        let ck_s = ck_key(ck);
+        let owner = ck_owner(ck).to_string();
+        let now = crate::store::now_unix() as i64;
+        let outcome: io::Result<IdemOutcome> = self.backend.block(async move {
+            // ONE round-trip claim-or-read (review 4A-M4): the CTE atomically
+            // INSERTs … ON CONFLICT DO NOTHING; the outer SELECT reports whether we won
+            // (`inserted`) and the row's current state either way, so a conflict (the
+            // contended double-submit path) costs one statement, not two.
+            let row: Option<(bool, String, Option<Vec<u8>>)> = sqlx::query_as(
+                "WITH ins AS ( \
+                     INSERT INTO idempotency (ck, state, owner, created_at) \
+                     VALUES ($1, 'pending', $2, $3) ON CONFLICT (ck) DO NOTHING RETURNING 1 \
+                 ) \
+                 SELECT EXISTS (SELECT 1 FROM ins) AS inserted, i.state, i.result \
+                 FROM idempotency i WHERE i.ck = $1",
+            )
+            .bind(&ck_s)
+            .bind(&owner)
+            .bind(now)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(match row {
+                Some((true, _, _)) => IdemOutcome::Claimed,
+                Some((false, state, result)) if state == "done" => {
+                    IdemOutcome::Replay(result.unwrap_or_default())
+                }
+                Some((false, _, _)) => IdemOutcome::InProgress,
+                // The row vanished (a racing release in the same instant) — fresh claim.
+                None => IdemOutcome::Claimed,
+            })
+        });
+        outcome.unwrap_or_else(|e| {
+            // Fail CLOSED (review SEC-H3): a DB error must NOT silently grant the claim —
+            // on a transient blip during a double-submit that would let BOTH side-effecting
+            // actions run. Return InProgress → the HTTP layer 409s and the client retries,
+            // matching the fail-closed posture `claim_subscription_fire` takes for the same
+            // duplicate-side-effect risk (a refusal beats a double-execute).
+            eprintln!("restact.pg.idempotency claim_failed fail_closed=true err={e}");
+            IdemOutcome::InProgress
+        })
+    }
+
+    fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        let pool = self.backend.pool();
+        let ck_s = ck_key(ck);
+        let q = ck_s.clone();
+        let r = self.backend.block(async move {
+            sqlx::query("UPDATE idempotency SET state = 'done', result = $2 WHERE ck = $1")
+                .bind(&q)
+                .bind(&result)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            // Log the hash, not the raw ck (it embeds the principal + client key; SEC-L1).
+            eprintln!("restact.pg.idempotency commit_failed ck={ck_s} err={e}");
+        }
+    }
+
+    fn idem_release(&self, ck: &str) {
+        let pool = self.backend.pool();
+        let ck_s = ck_key(ck);
+        let q = ck_s.clone();
+        let r = self.backend.block(async move {
+            // Only a still-pending claim (a Done result a racing path committed stays).
+            sqlx::query("DELETE FROM idempotency WHERE ck = $1 AND state = 'pending'")
+                .bind(&q)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("restact.pg.idempotency release_failed ck={ck_s} err={e}");
+        }
+    }
+
+    fn op_create(&self, owner: &str) -> OpCreate {
+        let id = format!("op-{}-{}", self.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
+        let pool = self.backend.pool();
+        let owner_s = owner.to_string();
+        let id_s = id.clone();
+        let now = crate::store::now_unix() as i64;
+        let r: io::Result<bool> = self.backend.block(async move {
+            // Bound the in-flight set PER TENANT, atomically (review SEC-H4/P-H3): the
+            // count + insert are ONE statement (no TOCTOU overshoot), and the count is
+            // scoped to `owner` so one tenant flooding async ops cannot deny them to
+            // every OTHER tenant cluster-wide (the `operations_inflight` partial index
+            // keeps the per-owner count cheap). The table is otherwise pruned by a
+            // background job (ADR-0050). `rows_affected() == 0` → at the cap → Saturated.
+            let inserted = sqlx::query(
+                "INSERT INTO operations (id, owner, created_at) \
+                 SELECT $1, $2, $3 \
+                 WHERE (SELECT count(*) FROM operations WHERE owner = $2 AND NOT done) < $4",
+            )
+            .bind(&id_s)
+            .bind(&owner_s)
+            .bind(now)
+            .bind(MAX_OPERATIONS as i64)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?
+            .rows_affected();
+            Ok(inserted == 1)
+        });
+        match r {
+            Ok(true) => OpCreate::Created(id),
+            Ok(false) => OpCreate::Saturated,
+            Err(e) => {
+                eprintln!("warning: async-op create failed ({e})");
+                OpCreate::Saturated
+            }
+        }
+    }
+
+    fn op_get(&self, id: &str, owner: &str) -> Option<OperationView> {
+        let pool = self.backend.pool();
+        let id_s = id.to_string();
+        let owner_s = owner.to_string();
+        let r: io::Result<Option<OperationView>> = self.backend.block(async move {
+            let row: Option<OpRow> = sqlx::query_as(
+                "SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2",
+            )
+            .bind(&id_s)
+            .bind(&owner_s)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(row.map(|(done, result, error)| OperationView { done, result, error }))
+        });
+        r.unwrap_or_else(|e| {
+            eprintln!("warning: async-op get failed for '{id}': {e}");
+            None
+        })
+    }
+
+    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+        let pool = self.backend.pool();
+        let id_s = id.to_string();
+        let (result, error) = match outcome {
+            Ok(bytes) => (Some(bytes), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        let r = self.backend.block(async move {
+            // `AND NOT cancelled`: a cross-node cancel that arrived while the op ran
+            // wins — the late result is discarded (matches the in-process contract).
+            sqlx::query(
+                "UPDATE operations SET done = true, result = $2, error = $3 \
+                 WHERE id = $1 AND NOT cancelled",
+            )
+            .bind(&id_s)
+            .bind(&result)
+            .bind(&error)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("warning: async-op settle failed for '{id}': {e}");
+        }
+    }
+
+    fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView> {
+        let pool = self.backend.pool();
+        let id_s = id.to_string();
+        let owner_s = owner.to_string();
+        let err = serde_json::json!({
+            "restact_code": "cancelled",
+            "title": "operation cancellation requested",
+            "status": 200,
+        });
+        let r: io::Result<Option<OperationView>> = self.backend.block(async move {
+            // Cancel a not-yet-done op (owner-scoped), returning the post-cancel view.
+            let updated: Option<OpRow> = sqlx::query_as(
+                "UPDATE operations SET cancelled = true, done = true, error = $3 \
+                 WHERE id = $1 AND owner = $2 AND NOT done \
+                 RETURNING done, result, error",
+            )
+            .bind(&id_s)
+            .bind(&owner_s)
+            .bind(&err)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            if let Some((done, result, error)) = updated {
+                return Ok(Some(OperationView { done, result, error }));
+            }
+            // No row updated: either already done (return it as-is) or not owned/absent.
+            let existing: Option<OpRow> = sqlx::query_as(
+                "SELECT done, result, error FROM operations WHERE id = $1 AND owner = $2",
+            )
+            .bind(&id_s)
+            .bind(&owner_s)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(existing.map(|(done, result, error)| OperationView { done, result, error }))
+        });
+        r.unwrap_or_else(|e| {
+            eprintln!("warning: async-op cancel failed for '{id}': {e}");
+            None
+        })
+    }
+
+    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
+        let pool = self.backend.pool();
+        let owner_s = owner.to_string();
+        let r: io::Result<Vec<(String, OperationView)>> = self.backend.block(async move {
+            // Oldest-first (insertion order ≈ created_at, id as the tiebreaker). Bounded
+            // by MAX_OPERATIONS so a busy tenant's `GET /operations` stays in line with
+            // the in-process ≤1024 — settled rows linger between prune ticks, so without
+            // a LIMIT the list (and its scan + serialize cost) could grow far past it.
+            let rows: Vec<OpListRow> =
+                sqlx::query_as(
+                    "SELECT id, done, result, error FROM operations \
+                     WHERE owner = $1 ORDER BY created_at, id LIMIT $2",
+                )
+                .bind(&owner_s)
+                .bind(MAX_OPERATIONS as i64)
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, done, result, error)| (id, OperationView { done, result, error }))
+                .collect())
+        });
+        r.unwrap_or_else(|e| {
+            eprintln!("warning: async-op list failed: {e}");
+            Vec::new()
+        })
+    }
+
+    fn reset(&self) {
+        // The op counter deliberately survives (id uniqueness across reset).
+        let pool = self.backend.pool();
+        let r = self.backend.block(async move {
+            sqlx::query("TRUNCATE idempotency, operations").execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("warning: shared-state reset failed: {e}");
+        }
+    }
+}
+
+/// Cross-node cumulative quota over PostgreSQL (ADR-0050).
+pub struct PgQuotaStore {
+    backend: Arc<PgBackend>,
+}
+
+impl PgQuotaStore {
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl QuotaStore for PgQuotaStore {
+    fn usage(&self, tenant: &str) -> (u64, u64) {
+        let pool = self.backend.pool();
+        let tenant_s = tenant.to_string();
+        let r: io::Result<(u64, u64)> = self.backend.block(async move {
+            let row: Option<(i64, i64)> =
+                sqlx::query_as("SELECT fuel, calls FROM quota_usage WHERE tenant = $1")
+                    .bind(&tenant_s)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(row.map(|(f, c)| (f.max(0) as u64, c.max(0) as u64)).unwrap_or((0, 0)))
+        });
+        r.unwrap_or_else(|e| {
+            // Fail open: a DB blip opens the breaker rather than blocking everyone. A
+            // structured, greppable marker so an operator can alert on degraded quota
+            // enforcement (review 4B-M2): a sustained stream means the soft cap is off.
+            eprintln!("restact.pg.quota read_failed fail_open=true tenant={tenant} err={e}");
+            (0, 0)
+        })
+    }
+
+    fn debit(&self, tenant: &str, fuel: u64) {
+        let pool = self.backend.pool();
+        let tenant_s = tenant.to_string();
+        let fuel_i = fuel as i64;
+        let r = self.backend.block(async move {
+            // Atomic cumulative upsert: one round-trip, cluster-wide.
+            sqlx::query(
+                "INSERT INTO quota_usage (tenant, fuel, calls) VALUES ($1, $2, 1) \
+                 ON CONFLICT (tenant) DO UPDATE \
+                 SET fuel = quota_usage.fuel + EXCLUDED.fuel, calls = quota_usage.calls + 1",
+            )
+            .bind(&tenant_s)
+            .bind(fuel_i)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("warning: quota debit failed for '{tenant}': {e}");
+        }
+    }
+
+    fn reset(&self) {
+        let pool = self.backend.pool();
+        let r = self.backend.block(async move {
+            sqlx::query("TRUNCATE quota_usage").execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            eprintln!("warning: quota reset failed: {e}");
+        }
+    }
+}

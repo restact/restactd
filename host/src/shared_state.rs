@@ -1,0 +1,374 @@
+//! The `SharedState` seam: idempotency single-flight + async operations behind a
+//! trait (ADR-0050).
+//!
+//! These two tables are HTTP-layer state that today lives in `AppState` as
+//! process-local `BoundedMap`s. Under horizontal scaling they must be shared
+//! across nodes — an Idempotency-Key claimed on node A must block a double-submit
+//! on node B, and an async operation started on A must be pollable/cancellable on
+//! B. This trait is the injection point: [`InProcessSharedState`] reproduces
+//! today's single-node behavior **exactly** (the default, dep-free), and an
+//! optional PostgreSQL impl (behind the `postgres` Cargo feature) backs them with
+//! rows.
+//!
+//! Per-tenant **quota** is the third shared-state concern (ADR-0050) but is kept
+//! in [`crate::quota::Quotas`], which already has its own backend-pluggable shape
+//! and is threaded through both the executor and the HTTP layer; it gains a PG
+//! backend there rather than through this trait.
+//!
+//! [ADR-0050]: ../../spec/decisions/0050-postgres-active-active-backend.md
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use crate::app_state::BoundedMap;
+use crate::sync::LockExt;
+
+/// Caps on the idempotency cache and operations table. Both hold attacker-
+/// influenced entries (distinct Idempotency-Keys / async POSTs), so without a
+/// bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past the cap
+/// keeps them best-effort and ephemeral. (On the PostgreSQL backend the bound is
+/// re-established by background prune jobs — ADR-0050.)
+pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
+/// NOTE — this constant means two different things by backend (ADR-0050):
+/// in-process [`InProcessSharedState`] applies it to the WHOLE operations table
+/// (FIFO-evicting settled ops, refusing once full of in-flight ops); the
+/// PostgreSQL [`PgSharedState`] reuses it as a PER-TENANT in-flight cap (so one
+/// tenant flooding async ops can't starve the cluster, while a background prune
+/// bounds total growth). It also bounds the rows `op_list` returns on PG, keeping
+/// `GET /operations` responses in line with the in-process ≤1024.
+pub(crate) const MAX_OPERATIONS: usize = 1024;
+
+/// Result of claiming an Idempotency-Key for single-flight (M4).
+pub(crate) enum IdemOutcome {
+    /// The caller won the claim — proceed to execute the side effect, then
+    /// `idem_commit` the result (or let the claim be released on failure).
+    Claimed,
+    /// A completed result already exists under this key — replay these bytes
+    /// instead of re-executing.
+    Replay(Vec<u8>),
+    /// Another request holds the claim (still in flight) — refuse with `409`.
+    InProgress,
+}
+
+/// Result of registering a new async operation.
+pub(crate) enum OpCreate {
+    /// The newly allocated operation id.
+    Created(String),
+    /// The operations table is saturated with in-flight (non-evictable) entries —
+    /// refuse with `503` (the client retries). Bounds the table at `MAX_OPERATIONS`.
+    Saturated,
+}
+
+/// A snapshot of an async operation's **observable** state (AIP-151) — what the
+/// poll/list responses render. The internal `owner`/`cancelled` bookkeeping stays
+/// behind the seam.
+#[derive(Default)]
+pub(crate) struct OperationView {
+    pub(crate) done: bool,
+    pub(crate) result: Option<Vec<u8>>,
+    pub(crate) error: Option<serde_json::Value>,
+}
+
+/// Cross-node (or, by default, in-process) HTTP-layer shared state: idempotency
+/// single-flight + async operations. See ADR-0050.
+pub(crate) trait SharedState: Send + Sync {
+    // --- Idempotency single-flight (M4) ---
+
+    /// Atomically claim `ck` ("principal\0route\0key"): `Claimed` if this caller
+    /// reserved it (a `Pending` marker is recorded), `Replay` if a completed result
+    /// exists, `InProgress` if another request already holds it.
+    fn idem_claim(&self, ck: &str) -> IdemOutcome;
+    /// Record the successful `result` under `ck`, replacing the `Pending` claim with
+    /// a replayable `Done` entry.
+    fn idem_commit(&self, ck: &str, result: Vec<u8>);
+    /// Release a still-`Pending` claim under `ck` (the side effect failed or the
+    /// request future was dropped). A `Done` result a racing path already committed
+    /// is left untouched.
+    fn idem_release(&self, ck: &str);
+
+    // --- Async operations (AIP-151), owner-scoped ---
+
+    /// Register a new in-flight operation owned by `owner`, returning its id (or
+    /// `Saturated` when the table is full of in-flight ops).
+    fn op_create(&self, owner: &str) -> OpCreate;
+    /// The observable view of operation `id`, but only if owned by `owner` (else
+    /// `None`, so a sequential id is not a cross-tenant handle — absent and
+    /// not-owner are indistinguishable).
+    fn op_get(&self, id: &str, owner: &str) -> Option<OperationView>;
+    /// Settle a running operation with its `outcome` (`Ok(result)` / `Err(problem
+    /// JSON)`). A no-op if the operation was cancelled while running (the result is
+    /// discarded) or no longer present. Called by the background task that ran it,
+    /// so no owner check is needed.
+    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>);
+    /// Best-effort cancel of operation `id` owned by `owner`: marks it cancelled +
+    /// done (if not already done) and returns the post-cancel view; `None` if absent
+    /// or not owned.
+    fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView>;
+    /// The caller's operations, oldest-first (insertion order).
+    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)>;
+
+    /// The operator clean-reset (ADR-0047): drop the idempotency cache + operations
+    /// table, exactly as a restart would. Any monotonic id counter SURVIVES so
+    /// async-operation ids stay unique across the reset.
+    fn reset(&self);
+}
+
+/// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` before
+/// the side effect runs, then replaced with `Done` (the cached result) on success.
+enum IdemEntry {
+    Pending,
+    Done(Vec<u8>),
+}
+
+/// An asynchronous operation resource (AIP-151), with the internal bookkeeping the
+/// observable [`OperationView`] omits.
+#[derive(Default)]
+struct Operation {
+    done: bool,
+    result: Option<Vec<u8>>,
+    error: Option<serde_json::Value>,
+    cancelled: bool,
+    /// The principal that started it (its `label()`); poll/cancel are owner-scoped.
+    owner: String,
+}
+
+impl Operation {
+    fn view(&self) -> OperationView {
+        OperationView {
+            done: self.done,
+            result: self.result.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// The default single-node shared state: the process-local `BoundedMap`s that used
+/// to live directly on `AppState`. Selecting it keeps the host byte-identical to
+/// its pre-ADR-0050 self.
+pub(crate) struct InProcessSharedState {
+    idempotency: Mutex<BoundedMap<IdemEntry>>,
+    operations: Mutex<BoundedMap<Operation>>,
+    op_counter: AtomicU64,
+}
+
+impl Default for InProcessSharedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InProcessSharedState {
+    pub(crate) fn new() -> Self {
+        Self {
+            idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
+            operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
+            op_counter: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SharedState for InProcessSharedState {
+    fn idem_claim(&self, ck: &str) -> IdemOutcome {
+        // Single-flight under one lock: replay a completed result, refuse a
+        // concurrent in-flight one, or CLAIM the key (`Pending`) before dispatch.
+        let mut cache = self.idempotency.lock_safe();
+        match cache.get(ck) {
+            Some(IdemEntry::Done(bytes)) => IdemOutcome::Replay(bytes.clone()),
+            Some(IdemEntry::Pending) => IdemOutcome::InProgress,
+            None => {
+                cache.insert(ck.to_string(), IdemEntry::Pending);
+                IdemOutcome::Claimed
+            }
+        }
+    }
+
+    fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        self.idempotency
+            .lock_safe()
+            .insert(ck.to_string(), IdemEntry::Done(result));
+    }
+
+    fn idem_release(&self, ck: &str) {
+        let mut cache = self.idempotency.lock_safe();
+        // Only clear a still-`Pending` claim — never a `Done` result a racing path
+        // may have already committed under the same key.
+        if matches!(cache.get(ck), Some(IdemEntry::Pending)) {
+            cache.remove(ck);
+        }
+    }
+
+    fn op_create(&self, owner: &str) -> OpCreate {
+        // MOD-C5: evict only a SETTLED op at cap, never an in-flight one — so a
+        // long-running op's result is not silently lost. The table FIFO-evicts only
+        // settled ops, so check + insert under ONE lock and refuse (503) once it is
+        // already full of in-flight ops, keeping it bounded by MAX_OPERATIONS.
+        let mut ops = self.operations.lock_safe();
+        if ops.count_non_evictable(|op| op.done) >= MAX_OPERATIONS {
+            return OpCreate::Saturated;
+        }
+        // M3: an unguessable id — the monotonic counter keeps it unique, the random
+        // suffix keeps it unenumerable (owner-scoping alone is insufficient when
+        // every anonymous caller shares the owner label).
+        let id = format!(
+            "op-{}-{}",
+            self.op_counter.fetch_add(1, Ordering::Relaxed),
+            crate::invoke::random_op_suffix()
+        );
+        ops.insert_evicting(
+            id.clone(),
+            Operation {
+                owner: owner.to_string(),
+                ..Operation::default()
+            },
+            |op| op.done,
+        );
+        OpCreate::Created(id)
+    }
+
+    fn op_get(&self, id: &str, owner: &str) -> Option<OperationView> {
+        self.operations
+            .lock_safe()
+            .get(id)
+            .filter(|op| op.owner == owner)
+            .map(Operation::view)
+    }
+
+    fn op_settle(&self, id: &str, outcome: Result<Vec<u8>, serde_json::Value>) {
+        let mut ops = self.operations.lock_safe();
+        if let Some(op) = ops.get_mut(id) {
+            if op.cancelled {
+                return; // cancelled while running — discard the result
+            }
+            op.done = true;
+            match outcome {
+                Ok(bytes) => op.result = Some(bytes),
+                Err(problem) => op.error = Some(problem),
+            }
+        }
+    }
+
+    fn op_cancel(&self, id: &str, owner: &str) -> Option<OperationView> {
+        let mut ops = self.operations.lock_safe();
+        match ops.get_mut(id) {
+            Some(op) if op.owner == owner => {
+                if !op.done {
+                    op.cancelled = true;
+                    op.done = true;
+                    op.error = Some(crate::http_util::problem_value(
+                        axum::http::StatusCode::OK,
+                        "cancelled",
+                        "operation cancellation requested".into(),
+                        id,
+                    ));
+                }
+                Some(op.view())
+            }
+            _ => None,
+        }
+    }
+
+    fn op_list(&self, owner: &str) -> Vec<(String, OperationView)> {
+        self.operations
+            .lock_safe()
+            .entries()
+            .filter(|(_, op)| op.owner == owner)
+            .map(|(id, op)| (id.clone(), op.view()))
+            .collect()
+    }
+
+    fn reset(&self) {
+        // Fresh idempotency cache + operations table; the op COUNTER survives so
+        // async op ids stay unique (the admin-reset contract, ADR-0047).
+        *self.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
+        *self.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idem_claim_is_single_flight_then_replays_and_releases() {
+        let s = InProcessSharedState::new();
+        // First claim wins; a concurrent repeat is in-progress.
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Claimed));
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::InProgress));
+        // Commit → subsequent claims replay the result.
+        s.idem_commit("ck", b"result".to_vec());
+        match s.idem_claim("ck") {
+            IdemOutcome::Replay(b) => assert_eq!(b, b"result"),
+            _ => panic!("expected replay"),
+        }
+        // Releasing a Done entry must NOT erase it (only a Pending claim is cleared).
+        s.idem_release("ck");
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Replay(_)));
+        // Releasing a Pending claim frees it for a retry.
+        assert!(matches!(s.idem_claim("ck2"), IdemOutcome::Claimed));
+        s.idem_release("ck2");
+        assert!(matches!(s.idem_claim("ck2"), IdemOutcome::Claimed));
+    }
+
+    #[test]
+    fn op_lifecycle_is_owner_scoped() {
+        let s = InProcessSharedState::new();
+        let id = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("unexpected saturation"),
+        };
+        // Owner sees it (not done yet); a non-owner gets None (404 indistinguishable).
+        assert!(s.op_get(&id, "alice").is_some_and(|v| !v.done));
+        assert!(s.op_get(&id, "bob").is_none());
+        // Settle → owner sees the result.
+        s.op_settle(&id, Ok(b"out".to_vec()));
+        let v = s.op_get(&id, "alice").unwrap();
+        assert!(v.done && v.result.as_deref() == Some(&b"out"[..]));
+        // Listing is owner-scoped.
+        assert_eq!(s.op_list("alice").len(), 1);
+        assert_eq!(s.op_list("bob").len(), 0);
+    }
+
+    #[test]
+    fn cancel_discards_a_late_result() {
+        let s = InProcessSharedState::new();
+        let id = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!(),
+        };
+        // Cancel marks it done; a later settle from the still-running task is dropped.
+        let v = s.op_cancel(&id, "alice").unwrap();
+        assert!(v.done);
+        s.op_settle(&id, Ok(b"late".to_vec()));
+        let after = s.op_get(&id, "alice").unwrap();
+        assert!(
+            after.result.is_none(),
+            "a cancelled op must not record a late result"
+        );
+        // Non-owner cannot cancel.
+        let id2 = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!(),
+        };
+        assert!(s.op_cancel(&id2, "bob").is_none());
+    }
+
+    #[test]
+    fn reset_clears_tables_but_keeps_id_uniqueness() {
+        let s = InProcessSharedState::new();
+        let id1 = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!(),
+        };
+        s.idem_commit("ck", b"x".to_vec());
+        s.reset();
+        // Tables are clear.
+        assert!(s.op_get(&id1, "alice").is_none());
+        assert!(matches!(s.idem_claim("ck"), IdemOutcome::Claimed));
+        // The counter survived → a new id differs from the pre-reset one.
+        let id2 = match s.op_create("alice") {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!(),
+        };
+        assert_ne!(id1, id2, "op ids stay unique across a reset");
+    }
+}

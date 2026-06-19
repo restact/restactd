@@ -20,9 +20,25 @@
 //! quota with the global in-flight cap to bound the window.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::sync::LockExt;
+
+/// Pluggable cross-node quota ledger (ADR-0050). The default is in-process (the
+/// `Mutex<HashMap>` below); the PostgreSQL backend implements this so a tenant's
+/// cumulative usage aggregates across NODES — otherwise N nodes each track their own
+/// tally and the effective cap is N× the configured one. The caps themselves stay
+/// env-configured per node either way. Best-effort on a backend error (logged +
+/// treated as no usage / no-op): a transient DB blip degrades the circuit breaker to
+/// open rather than failing every request.
+pub trait QuotaStore: Send + Sync {
+    /// Current cumulative `(fuel, calls)` for `tenant` (`(0, 0)` if none / on error).
+    fn usage(&self, tenant: &str) -> (u64, u64);
+    /// Record one invocation's `fuel` + a call against `tenant`.
+    fn debit(&self, tenant: &str, fuel: u64);
+    /// Forget all accrued usage (the operator clean-reset).
+    fn reset(&self);
+}
 
 #[derive(Default, Clone, Copy)]
 struct Usage {
@@ -33,18 +49,31 @@ struct Usage {
 pub struct Quotas {
     max_fuel: Option<u64>,
     max_calls: Option<u64>,
+    /// In-process tally (the default backend). Unused when `backend` is `Some`.
     usage: Mutex<HashMap<String, Usage>>,
+    /// Cross-node ledger (ADR-0050): `Some` on the PostgreSQL backend, else `None`.
+    backend: Option<Arc<dyn QuotaStore>>,
 }
 
 impl Quotas {
-    /// Build from the environment (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`).
+    /// Build from the environment (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`),
+    /// in-process tally.
     pub fn from_env() -> Self {
         let parse = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         Self {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
             usage: Mutex::new(HashMap::new()),
+            backend: None,
         }
+    }
+
+    /// Env-configured caps, but a cross-node ledger (ADR-0050) — the PostgreSQL
+    /// backend, so the cumulative tally aggregates across nodes. Only the `postgres`
+    /// feature constructs a `QuotaStore` to pass here.
+    #[cfg(feature = "postgres")]
+    pub fn with_backend(backend: Arc<dyn QuotaStore>) -> Self {
+        Self { backend: Some(backend), ..Self::from_env() }
     }
 
     fn enabled(&self) -> bool {
@@ -56,15 +85,23 @@ impl Quotas {
         if !self.enabled() {
             return false;
         }
-        let u = self.usage.lock_safe();
-        let cur = u.get(principal).copied().unwrap_or_default();
-        self.max_fuel.is_some_and(|m| cur.fuel >= m)
-            || self.max_calls.is_some_and(|m| cur.calls >= m)
+        let (fuel, calls) = match &self.backend {
+            Some(b) => b.usage(principal),
+            None => {
+                let cur = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
+                (cur.fuel, cur.calls)
+            }
+        };
+        self.max_fuel.is_some_and(|m| fuel >= m) || self.max_calls.is_some_and(|m| calls >= m)
     }
 
     /// Record one invocation's compute against `principal`.
     pub fn debit(&self, principal: &str, fuel: u64) {
         if !self.enabled() {
+            return;
+        }
+        if let Some(b) = &self.backend {
+            b.debit(principal, fuel);
             return;
         }
         let mut u = self.usage.lock_safe();
@@ -76,6 +113,10 @@ impl Quotas {
     /// Forget all accrued usage (the operator clean-reset, ADR-0047). The
     /// configured caps stay — only the tallies reset, exactly as on a restart.
     pub fn reset(&self) {
+        if let Some(b) = &self.backend {
+            b.reset();
+            return;
+        }
         self.usage.lock_safe().clear();
     }
 }
@@ -85,7 +126,12 @@ mod tests {
     use super::*;
 
     fn quotas(max_fuel: Option<u64>, max_calls: Option<u64>) -> Quotas {
-        Quotas { max_fuel, max_calls, usage: Mutex::new(HashMap::new()) }
+        Quotas {
+            max_fuel,
+            max_calls,
+            usage: Mutex::new(HashMap::new()),
+            backend: None,
+        }
     }
 
     #[test]
@@ -108,7 +154,7 @@ mod tests {
         assert!(!q.is_exceeded("alice")); // 60 < 100
         q.debit("alice", 40);
         assert!(q.is_exceeded("alice")); // 100 >= 100 → fail-closed
-        // A different principal has independent accounting.
+                                         // A different principal has independent accounting.
         assert!(!q.is_exceeded("bob"));
     }
 

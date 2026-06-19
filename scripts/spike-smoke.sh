@@ -89,7 +89,13 @@ check_json() {
 }
 
 say "Building host + guests"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+# RESTACT_SKIP_BUILD lets a coverage harness pre-build ONE instrumented host binary and
+# have this suite reuse it (scripts/coverage-functional.sh) instead of rebuilding — a
+# rebuild here would replace the instrumented binary. The example/runner builds below are
+# left intact so the JS/Python checks still run.
+if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
+  cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+fi
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
@@ -113,7 +119,11 @@ say "Starting host"
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
 ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
-trap 'kill $HOST 2>/dev/null' EXIT
+# SIGTERM (graceful) on exit. Under RESTACT_TEST_GRACEFUL (the coverage harness) also WAIT
+# for the host to finish draining + writing its profraw, so an instrumented binary's
+# coverage counters are flushed before the report runs (a not-waited or SIGKILL'd host
+# leaves a 0-byte profraw).
+trap 'kill $HOST 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
 # binding — sub-second locally but minutes cold on a debug host. The poll breaks

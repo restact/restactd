@@ -13,6 +13,49 @@ every variable, explains the security posture, and gives a production checklist.
 | `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Cross-origin access for browser clients ([ADR-0041](../spec/decisions/0041-cors-for-browser-clients.md)). **Absent/empty → CORS off** (same-origin only — the bundled site/playground call same-origin and need nothing). Set to an exact origin (e.g. `http://localhost:8090`, or a comma-separated list) or `*` to emit `Access-Control-*` headers + answer preflight `OPTIONS`, so a browser client on another origin can call the API. Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`; exposes `etag`/`location`. **No credentials reflected** (bearer-token auth, not cookies) — so `*` is legal and CORS grants no new authority. |
 | `RESTACT_SITE_DIR` | `site` | Directory served as the static website + playground. |
 | `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart). |
+| `RESTACT_DATABASE_URL` | *(unset)* | Enables the optional **PostgreSQL active-active backend** ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md)) — N stateless nodes behind a load balancer sharing one Postgres. Takes precedence over `RESTACT_DATA_DIR`. **Requires the `postgres` Cargo feature** (else a warning + fallback to the filesystem/in-memory store). A bad URL is fatal. See [Clustering](#clustering--horizontal-scaling-postgresql) for the full `RESTACT_PG_*` knobs. |
+
+### Clustering / horizontal scaling (PostgreSQL)
+
+The default host is single-node — all shared state lives in-process. Setting
+`RESTACT_DATABASE_URL` (on a binary built with the `postgres` feature:
+`cargo build -p restact-host --features postgres`) points N equal nodes at one PostgreSQL
+so object writes (advisory-lock-serialized — no lost updates), schedules (fire once
+cluster-wide, with failover), idempotency + async operations, quota, and SSE/events all
+span the cluster ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md)).
+When unset, or built without the feature, behavior is **byte-identical to today** — this is
+a secondary backend, not a replacement. It is a storage/deployment choice and is **not**
+advertised in discovery.
+
+**Connection security is fail-safe (no silent plaintext).** The DB connection defaults to
+`sslmode=require`; the downgradeable modes (`disable`/`allow`/`prefer`) are **refused**
+unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev opt-out — a throwaway `postgres:16`
+has no TLS). Use `sslmode=verify-full` (with a CA) for MITM protection in production.
+
+Postgres has no analogue of the in-memory FIFO caps, so a background prune (leader-elected —
+one node per tick) bounds the idempotency / operations / event_log / subscription_fires
+tables; the `RESTACT_PG_*` knobs below tune it and the connection pools.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Set `1` to permit a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). The loopback/dev/CI opt-out; never set it for a DB reached over an untrusted network. |
+| `RESTACT_PG_POOL_SIZE` | `16` | Query connection pool size (per node). |
+| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock-holder pool size — the **per-node concurrent-object-write ceiling** (each write holds one lock connection for its critical section). Raise it for write-heavy clusters. |
+| `RESTACT_PG_RUNTIME_THREADS` | `4` | Worker threads on the backend's dedicated Tokio runtime. |
+| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server `statement_timeout` — bounds a stuck write body OR a hot-key advisory-lock wait. `0` disables the server-side bound (the `with_locks` calling thread is still bounded by `RESTACT_PG_OP_TIMEOUT_MS`, but a contended lock can then tie up a lock-pool connection until it drops — **not recommended**). |
+| `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout (the Nth concurrent writer past the lock pool fails fast instead of parking). |
+| `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt timeout + 5000)* | Hard ceiling on how long a sync store call parks the calling thread waiting on the dedicated runtime/DB. Also backstops the `with_locks` advisory-lock acquire (the one PG path that doesn't flow through the generic sync bridge). |
+| `RESTACT_PG_CONNECT_ATTEMPTS` | `5` | Bounded retry on a **transient** startup connect (a slow/restarting/failing-over DB), so a node doesn't crash-loop. A bad URL / disallowed TLS mode is still fatal immediately. |
+| `RESTACT_PG_CONNECT_TIMEOUT_SECS` | `180` | Overall connect budget across the retry schedule. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` | `300` | How often the leader node prunes the unbounded tables. |
+| `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. |
+| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most-recent-N (by seq) `event_log` rows kept for SSE replay — a **global** window across all topics (coarser than the in-memory per-topic ring: a high-volume topic can evict a quiet topic's `Last-Event-ID` backlog). The `subscription_fires` dedup window tracks it. |
+
+> **Process isolation composes with PostgreSQL.** `RESTACT_ISOLATION=process` no longer
+> needs a data dir under PG: the worker subprocess inherits `RESTACT_DATABASE_URL` and shares
+> the same database (a single lazy connection), so its `object.set`/`set-at` commits
+> serialize cluster-wide through the same advisory locks. Size `max_connections` accordingly
+> (see the checklist).
 
 ### Authentication & authorization
 
@@ -93,7 +136,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. **Requires `RESTACT_DATA_DIR`.** ([ADR-0019](../spec/decisions/0019-process-isolation-backend.md)) |
+| `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. **Requires `RESTACT_DATA_DIR` _or_ `RESTACT_DATABASE_URL`** (the worker re-opens whichever durable backend the parent uses; [ADR-0019](../spec/decisions/0019-process-isolation-backend.md) / [ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md) Phase 8). |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Kill deadline for a process-isolation worker. |
 
 ### Quotas & rate limiting
@@ -114,7 +157,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | *(off)* | Set `1`/`true` to turn eventing OFF — the complete kill-switch ([ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)): the discovery `event-subscriptions` token is omitted, host auto-publish + the guest `event.publish` capability go inert, and the SSE endpoint falls through to the data-plane representation. |
-| `RESTACT_DURABLE_EVENTS` | *(off)* | Set `1`/`true` to persist a bounded global event log to the durable store (needs `RESTACT_DATA_DIR`), so the SSE replay ring survives a restart; absent → in-memory only. |
+| `RESTACT_DURABLE_EVENTS` | *(off)* | Set `1`/`true` to persist a bounded global event log to the durable store (needs `RESTACT_DATA_DIR`), so the SSE replay ring survives a restart; absent → in-memory only. **Ignored under `RESTACT_DATABASE_URL`** — the PostgreSQL `event_log` is the cross-node transport, so durability is always-on. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation; [ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)/[ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)). |
@@ -127,7 +170,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset — endpoint OFF)* | Enables the operator clean-reset, `POST /admin/reset` ([ADR-0047](../spec/decisions/0047-admin-clean-reset.md)): a comma-separated OR-list of the canonical subject matchers (`role:admin`, `sub:ops-1`, `group:…`, `scope:…`, `claim:k=v`, `public`) admitted to trigger it. Unset → the route answers `404` and discovery omits `admin-reset`. `owner`/`prop:`/unparseable tokens disable the feature (fail-closed). `public` suits the intentionally-open localhost host; with ANY auth configured, anonymous is still denied (M3). A reset wipes ALL tenant state and re-runs the startup bootstrap — equivalent to a restart over a fresh data dir. |
-| `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables the durable checkpoint, `POST /admin/checkpoint` ([ADR-0048](../spec/decisions/0048-durable-checkpoints-and-host-events.md)): the same matcher vocabulary and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each checkpoint copies the durable store to a `checkpoint-<ts>-<seq>` snapshot directory and publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). |
+| `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables the durable checkpoint, `POST /admin/checkpoint` ([ADR-0048](../spec/decisions/0048-durable-checkpoints-and-host-events.md)): the same matcher vocabulary and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each checkpoint copies the durable store to a `checkpoint-<ts>-<seq>` snapshot directory and publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). **Not supported on the PostgreSQL backend** — use the database's own tooling (`pg_dump`, WAL archiving, managed snapshots); discovery omits `admin-checkpoint` under PG even if this is set. |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoint snapshots land. Snapshots of a filesystem store are themselves valid store roots (restore = point `RESTACT_DATA_DIR` at one). Survives `POST /admin/reset`. |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | Interval checkpoints (the LambdaMOO `$dump_interval` analogue), floored at 30 s. Runs even when `RESTACT_ADMIN_CHECKPOINT` is unset (operator config, not a caller-reachable mutation); configuring it advertises `admin-checkpoint` in discovery. |
 | `RESTACT_CHECKPOINT_KEEP` | `8` | Retention: keep the newest N `checkpoint-*` snapshots, pruning older ones after each run. `0` = keep everything. |
@@ -223,6 +266,13 @@ Before exposing a host beyond localhost:
       reviewed for your load.
 - [ ] **`RESTACT_BIND`** set deliberately, behind TLS termination.
 - [ ] The management plane is reachable only by trusted principals (policy review).
+- [ ] **If running active-active (`RESTACT_DATABASE_URL`):** the DB link is encrypted
+      (`sslmode=verify-full` with a CA, **not** `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` is wired
+      as the orchestrator **readiness** probe (it does a `SELECT 1`, so a node whose DB link is down
+      is drained) and the static `/healthz` as **liveness**; Postgres `max_connections` ≥ N ×
+      (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN conns), plus up to
+      `RESTACT_MAX_WASM_INFLIGHT` worker conns under process isolation; a large cluster is fronted by
+      PgBouncer in **session** mode (transaction mode breaks the session advisory locks).
 
 ## Examples
 
@@ -262,7 +312,20 @@ RESTACT_OIDC_JWKS_URL="https://your-tenant.example.com/.well-known/jwks.json" \
 RESTACT_OIDC_AUDIENCE="restact-api" \
 RESTACT_DATA_DIR=/var/lib/restact \
   cargo run -p restact-host --release
+
+# Active-active: N nodes behind a load balancer sharing one PostgreSQL (ADR-0050).
+# Needs a binary built with the `postgres` feature. Wire /readyz as the readiness probe.
+RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_JWT_SECRET="$SECRET" \
+RESTACT_DATABASE_URL="postgres://user:pass@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem" \
+RESTACT_ISOLATION=process \
+RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+  cargo run -p restact-host --release --features postgres
 ```
+
+A two-node local demo lives in [`docker-compose.postgres.yml`](../docker-compose.postgres.yml)
+(`docker compose -f docker-compose.postgres.yml up --build` → node A on `:8080`, node B on
+`:8081`, sharing one Postgres).
 
 ### Container
 

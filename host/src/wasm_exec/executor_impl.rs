@@ -105,6 +105,12 @@ impl Executor for WasmtimeExecutor {
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)
     }
+    fn reload_route(&self, route: &str) {
+        WasmtimeExecutor::reload_route(self, route)
+    }
+    fn reload_all(&self) {
+        WasmtimeExecutor::reload_all(self)
+    }
     fn reset(&self) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::reset(self)
     }

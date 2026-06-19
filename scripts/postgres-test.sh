@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# ADR-0050 — active-active PostgreSQL backend test.
+#
+# Runs TWO host instances (nodes A:8080 and B:8081) against ONE PostgreSQL, and
+# proves the cross-node guarantees the in-memory backend can't give: shared state,
+# no lost updates under concurrent writers, cross-node idempotency replay, async-op
+# visibility, cross-node SSE, and a cluster-wide (not per-node) quota.
+#
+# PostgreSQL: set RESTACT_DATABASE_URL to use an existing server (CI service
+# container); otherwise this `docker run`s a throwaway `postgres:16` and removes it.
+# Needs: cargo (build with --features postgres), curl, python3, and — unless
+# RESTACT_DATABASE_URL is set — docker.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(ls -d "$HOME"/.rustup/toolchains/stable-*/bin 2>/dev/null | head -1)"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
+LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
+PASS=0
+FAIL=0
+A=127.0.0.1:8080
+B=127.0.0.1:8081
+SECRET="restact-pg-test-secret"
+PG_CONTAINER=""
+# The throwaway postgres:16 offers no TLS; the host now refuses a plaintext/downgradeable
+# DB connection unless this loopback/dev opt-out is set (review SEC-H1). Inherited by every
+# host the start_* helpers spawn.
+export RESTACT_PG_ALLOW_PLAINTEXT=1
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+
+# Stop any running host(s). Under RESTACT_TEST_GRACEFUL (set by the coverage harness,
+# scripts/coverage-functional.sh) send SIGTERM and wait for the host to drain + exit, so an
+# INSTRUMENTED binary flushes its coverage counters — a SIGKILL'd process writes a 0-byte
+# profraw, which is why functional coverage of pg/*.rs would otherwise read 0%. Any host
+# that doesn't exit in the grace window is SIGKILLed anyway, so a wedged host can't stall
+# the suite. Normal/CI runs (flag unset) go straight to SIGKILL, unchanged.
+stop_hosts() {
+  if [ -n "${RESTACT_TEST_GRACEFUL:-}" ]; then
+    pkill -TERM -f "target/debug/restact-host" 2>/dev/null
+    for _ in $(seq 1 30); do
+      pgrep -f "target/debug/restact-host" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+  fi
+  pkill -9 -f "target/debug/restact-host" 2>/dev/null
+}
+
+cleanup() {
+  stop_hosts
+  [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+# --- PostgreSQL ----------------------------------------------------------------
+if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
+  command -v docker >/dev/null 2>&1 || { echo "docker not found and RESTACT_DATABASE_URL unset"; exit 2; }
+  PG_CONTAINER="restact-pg-test-$$"
+  say "Starting throwaway postgres:16 ($PG_CONTAINER)"
+  docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
+    -p 5433:5432 postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
+  for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+  export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:5433/restact"
+fi
+say "Database: $RESTACT_DATABASE_URL"
+
+# Per-process psql (only used to TRUNCATE between phases when we own the container).
+truncate_all() {
+  [ -n "$PG_CONTAINER" ] || return 0
+  docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
+    "TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, subscription_fires;" >/dev/null 2>&1
+}
+
+mint() { # $1 = subject -> HS256 JWT signed with $SECRET
+  python3 - "$1" "$SECRET" <<'PY'
+import hmac,hashlib,base64,json,sys
+b=lambda x: base64.urlsafe_b64encode(x).rstrip(b'=').decode()
+h=b(json.dumps({"alg":"HS256","typ":"JWT"},separators=(',',':')).encode())
+p=b(json.dumps({"sub":sys.argv[1]},separators=(',',':')).encode())
+s=b(hmac.new(sys.argv[2].encode(),(h+'.'+p).encode(),hashlib.sha256).digest())
+print(f"{h}.{p}.{s}")
+PY
+}
+
+start_two() { # $1... extra env for both hosts
+  # Stop prior hosts BY NAME (gracefully under coverage, see stop_hosts) and BY PORT — a
+  # wedged host can survive and hold :8080, so the new node A fails to bind and requests
+  # hit a stale binary.
+  stop_hosts
+  if command -v lsof >/dev/null 2>&1; then
+    for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
+  fi
+  sleep 1
+  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  local ha=$!
+  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
+  local hb=$!
+  # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
+  # replaced/cleaned (they're killed by name via pkill, not job control).
+  disown "$ha" "$hb" 2>/dev/null || true
+  for _ in $(seq 1 3000); do
+    curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "hosts did not start; logs:"; tail -20 "$LOGA" "$LOGB"; return 1
+}
+
+start_one() { # $1... extra env for the single node (A) — used for the isolation phase
+  stop_hosts
+  if command -v lsof >/dev/null 2>&1; then
+    for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
+  fi
+  sleep 1
+  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  local ha=$!
+  disown "$ha" 2>/dev/null || true
+  for _ in $(seq 1 3000); do
+    curl -sf "$A/healthz" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "host did not start; log:"; tail -20 "$LOGA"; return 1
+}
+
+say "Building host (--features postgres)"
+# RESTACT_SKIP_BUILD lets scripts/coverage-functional.sh pre-build ONE instrumented host
+# (with the postgres feature) and have this suite reuse it rather than rebuild.
+if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
+  cargo build -p restact-host --features postgres >/dev/null 2>&1 || { echo "build failed"; exit 2; }
+fi
+ALICE=$(mint alice); BOB=$(mint bob); CHARLIE=$(mint charlie)
+
+# ============================================================================
+say "Phase A: shared state / lost-update / idempotency / async / SSE (uncapped)"
+truncate_all
+start_two || exit 2
+sleep 1  # warm the pools + the LISTEN loop before the concurrent burst
+
+# 1. Shared state: write on A, read on B.
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"hello":"world"}' "$A/v1/shared/obj" >/dev/null
+got=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/shared/obj")
+case "$got" in *'"hello":"world"'*) ok "object written on A is readable on B ($got)";; *) bad "shared state: B got '$got'";; esac
+
+# 2. No lost update: 20 concurrent distinct-field PUTs split A/B to ONE object.
+# NB: this is a probabilistic concurrency STRESS check (curls are backgrounded with
+# no hard barrier, so true overlap isn't guaranteed) — the actual cross-node
+# lost-update guarantee is the advisory lock in `with_locks`, asserted here by the
+# final field count. NB: `wait` ONLY on the burst PIDs — a bare `wait` would also wait
+# on the two never-exiting host background jobs and block forever.
+burst_pids=""
+for i in $(seq 1 10); do
+  curl -sf -m 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"a$i\":\"$i\"}" "$A/v1/race/1" -o /dev/null &
+  burst_pids="$burst_pids $!"
+  curl -sf -m 15 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"b$i\":\"$i\"}" "$B/v1/race/1" -o /dev/null &
+  burst_pids="$burst_pids $!"
+done
+# shellcheck disable=SC2086
+wait $burst_pids
+n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/race/1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
+[ "$n" = "20" ] && ok "20 concurrent cross-node writes: all 20 fields present (no lost update)" || bad "lost update: $n/20 fields survived"
+
+# 3. Idempotency replay cross-node: key on A, repeat on B -> replay (side effect once).
+r1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/v1/counters/idem:increment")
+r2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$B/v1/counters/idem:increment")
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
+if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
+  ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
+else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
+
+# 4. Async op cross-node: start on A, poll on B (owner-scoped).
+acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/v1/counters/async:increment")
+opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)
+sleep 1
+pa=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
+pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
+{ [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
+
+# 5. Cross-node SSE: create the topic on A (so the bare-object SSE GET streams), then
+# subscribe on B and publish again on A — B sees the onCreate via shared-event_log
+# replay AND the live onChange via NOTIFY/LISTEN.
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/room/9" -o /dev/null
+sleep 1
+( curl -N -s -m 8 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "${TMPDIR:-/tmp}/restact-pg-sse.txt" ) &
+sse=$!
+sleep 2
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v2"}' "$A/v1/room/9" -o /dev/null
+sleep 3
+kill "$sse" 2>/dev/null; wait "$sse" 2>/dev/null
+SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"
+nev=$(grep -ac '^event:' "$SSEF")
+# Strengthened (review E): assert BOTH cross-node delivery paths by event NAME, not just
+# that *some* event arrived — onCreate proves the shared-event_log REPLAY (the first PUT,
+# published before B subscribed) and onChange proves LIVE NOTIFY/LISTEN delivery (the
+# second PUT, after B subscribed). A shallow "≥1 event line" check would pass even if the
+# live path were broken and only the replay arrived.
+if grep -aq "^event: onCreate" "$SSEF" && grep -aq "^event: onChange" "$SSEF"; then
+  ok "cross-node SSE on B: replayed onCreate + live onChange from A ($nev event line(s))"
+else bad "cross-node SSE: want both onCreate (replay) + onChange (live); got $nev line(s): $(grep -a '^event:' "$SSEF" | tr '\n' ' ')"; fi
+
+# 6. Async op LIST + CANCEL cross-node (review E): reuse the op started on A in test 4.
+# op_list on B is owner-scoped (alice sees the op, bob doesn't); op_cancel on B routes to
+# the shared row and is owner-scoped (bob 404, alice 200) — the cross-node analogue of the
+# in-process owner-scoping unit tests, which only the integration suite can exercise.
+if [ -n "$opid" ]; then
+  la=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/operations" | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('operations',[]) if o.get('name','').endswith('$opid')))" 2>/dev/null || echo 0)
+  lb=$(curl -sf -m 10 -H "Authorization: Bearer $BOB" "$B/operations" | python3 -c "import sys,json;print(len(json.load(sys.stdin).get('operations',[])))" 2>/dev/null || echo 0)
+  { [ "$la" = "1" ] && [ "$lb" = "0" ]; } && ok "op_list on B is owner-scoped (alice sees the A-started op, bob sees none)" || bad "op_list cross-node: alice=$la (want 1) bob=$lb (want 0)"
+  cb=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $BOB" "$B/operations/$opid")
+  ca=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
+  { [ "$cb" = "404" ] && [ "$ca" = "200" ]; } && ok "op_cancel on B is owner-scoped cross-node (bob 404, alice 200)" || bad "op_cancel cross-node: bob=$cb (want 404) alice=$ca (want 200)"
+else
+  bad "async op LIST/CANCEL: no op id captured in test 4"
+fi
+
+# ============================================================================
+say "Phase B: cluster-wide quota (cap=5; uses subject 'charlie')"
+truncate_all
+start_two RESTACT_QUOTA_CALLS=5 || exit 2
+sleep 1
+okc=0; den=0
+for _ in 1 2 3 4; do
+  [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
+  [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$B/v1/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
+done
+# Shared cap=5: ~5 succeed cluster-wide, the rest 429. Per-node would be all 8 ok.
+{ [ "$okc" -le 6 ] && [ "$den" -ge 2 ]; } && ok "quota is cluster-wide: $okc ok / $den denied of 8 (per-node would be 8/0)" || bad "quota not shared: $okc ok / $den denied of 8"
+
+# ============================================================================
+# Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
+# A SINGLE node with RESTACT_ISOLATION=process and NO data dir: every invocation runs
+# in a worker subprocess that reaches the verbs through the SHARED database (inheriting
+# RESTACT_DATABASE_URL), so a worker's object-capability write commits to PG (advisory-
+# lock serialized) and is visible to the parent — the FsStore worker's per-process locks
+# are replaced by the cluster-wide ones for free.
+say "Phase C: process isolation on the PG backend (single node, no data dir; ADR-0050 Phase 8)"
+truncate_all
+start_one RESTACT_ISOLATION=process || exit 2
+sleep 1
+
+# The startup line must announce the PG-backed worker path (not the old "not supported").
+if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
+  ok "host selected the postgresql-backed isolation worker path"
+else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; fi
+
+# A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
+# whoami:me is a function, so this also exercises the GET + identity-capability path.
+who=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
+printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
+
+# A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
+# subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
+# read-your-writes THROUGH Postgres (a fresh worker re-reads the prior count from PG).
+w1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+w2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+seen=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso")
+if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"count":2' && printf '%s' "$seen" | grep -q '"2"'; then
+  ok "worker object.set committed to PG and the parent reads it back ($w1 -> $w2, stored=$seen)"
+else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 / stored 2)"; fi
+
+# Worker-published events are captured and republished to the parent's SSE bus.
+SSEC="${TMPDIR:-/tmp}/restact-pg-iso-sse.txt"
+: > "$SSEC"
+( curl -N -s -m 8 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
+ssec=$!
+sleep 2
+curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
+sleep 3
+kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
+if grep -aq "^event:" "$SSEC"; then
+  ok "worker-published events reach the parent's SSE bus ($(grep -ac '^event:' "$SSEC") event line(s))"
+else bad "isolation SSE: parent received no worker events"; fi
+
+# ============================================================================
+# Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
+# in-memory registry once at startup; a runtime deploy/remove on one node must reach
+# the others. Node A deploys a brand-new verb → `NOTIFY restact_deployments` → node B's
+# deployment LISTEN loop reloads that route from the shared store, so the verb becomes
+# invokable on B without a restart; a remove on A propagates the same way.
+say "Phase D: cross-node verb-registry propagation (deploy on A, invoke on B; ADR-0050)"
+truncate_all
+start_two || exit 2
+sleep 1
+
+# Deploy a fresh JS verb on node A (a deploy NEITHER node had at startup).
+dep=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
+  -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "xn:"+i;}' \
+  "$A/v1/modules?verb=xnode:echo&kind=function&lang=text/javascript")
+[ "$dep" = "201" ] && ok "deployed xnode:echo on node A (HTTP $dep)" || bad "deploy on A returned $dep"
+
+# Give the NOTIFY → LISTEN → reload a moment, then invoke on node B.
+ok_b=""
+for _ in $(seq 1 50); do
+  body=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/xnode:echo" 2>/dev/null)
+  case "$body" in *"xn:"*) ok_b=1; break;; esac
+  sleep 0.2
+done
+[ -n "$ok_b" ] && ok "verb deployed on A is invokable on B after propagation ($body)" \
+  || bad "cross-node deploy: B never saw xnode:echo (last body='$body')"
+
+# Remove on A → the removal propagates → B no longer resolves it (405/404, not 200).
+curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/xnode:echo/code"
+gone=""
+for _ in $(seq 1 50); do
+  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/xnode:echo")
+  case "$c" in 404|405) gone=1; break;; esac
+  sleep 0.2
+done
+[ -n "$gone" ] && ok "verb removed on A becomes unresolvable on B after propagation (HTTP $c)" \
+  || bad "cross-node remove: B still resolved xnode:echo (HTTP $c)"
+
+# ============================================================================
+# Phase E: atomic-invocation over PG (review TEST-C1 — the C1 fix's only coverage).
+# Under RESTACT_CONSISTENCY=atomic-invocation a verb's whole write set (its bound object
+# + a foreign set-at) commits via PgStore::put_attrs_batch in ONE transaction. A trap
+# discards the WHOLE set; success commits it atomically — and a reader on the OTHER node
+# sees all-or-nothing, never a torn subset (the cross-node isolation the per-key
+# autocommit path lacked). Invocations on A; reads on B (shared object_attrs).
+say "Phase E: atomic-invocation over PG — whole write set commits/discards atomically (TEST-C1)"
+truncate_all
+start_two RESTACT_CONSISTENCY=atomic-invocation || exit 2
+sleep 1
+TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript"
+# Trap on A → NEITHER key exists on B (atomic discard of the whole set).
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
+bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/bank")
+vcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
+{ [ "$bcode" = "404" ] && [ "$vcode" = "404" ]; } \
+  && ok "atomic discard on trap: B sees neither key (bank=$bcode vault=$vcode)" \
+  || bad "atomic discard: bank=$bcode vault=$vcode (want 404/404)"
+# Success on A → BOTH keys visible TOGETHER on B (one transaction, no torn subset).
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/v1/bank:trade"
+bankb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/bank")
+vaultb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
+if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep -q '"holder":"alice"'; then
+  ok "atomic commit: both keys committed together, visible on B (bank=$bankb vault=$vaultb)"
+else bad "atomic commit: bank=$bankb vault=$vaultb (want gold:10 + holder:alice)"; fi
+
+# ============================================================================
+# Phase F: DB-aware readiness probe (review 4B-H3). /readyz pings the store (SELECT 1 on
+# PG), so an orchestrator drains a node whose DB link is down instead of fail-opening.
+say "Phase F: DB-aware readiness probe (4B-H3)"
+rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
+[ "$rc" = "200" ] && ok "/readyz returns 200 when the DB is reachable" || bad "/readyz returned $rc (want 200)"
+
+# ============================================================================
+# Phase G: a schedule fires ONCE cluster-wide, not once per node (review TEST-H3). The
+# due-based CAS in claim_schedule arbitrates; the registration reconcile loop makes the
+# schedule known on both nodes. ~once/interval over the window; per-node double-firing
+# would roughly double the count.
+say "Phase G: schedule fires once cluster-wide (TEST-H3)"
+truncate_all
+start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
+sleep 1
+TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript"
+sleep 1
+sreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules")
+sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+# Tightened (review E): an 8s window at interval=1 fires ~8× single cluster-wide; per-node
+# double-firing would be ~16×. The bound [4,12] = below 1.5× the window, so it cleanly
+# distinguishes single-fire (passes) from per-node doubling (~16, fails), while the lower
+# bound 4 also rejects a schedule that barely fired (the old [2,7] passed at just 2).
+sleep 8
+n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
+  | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+{ [ "$n" -ge 4 ] && [ "$n" -le 12 ]; } \
+  && ok "schedule fired ~once/interval cluster-wide over 8s (count=$n; per-node doubling ~16 would fail)" \
+  || bad "schedule fire count=$n (want 4..12 single-fire; per-node double-firing ~16 would exceed)"
+# Registration read plane (review E): the schedule is listable on A and fetchable by id on
+# B (list_schedules / schedule_item), and a DELETE on A removes it cluster-wide
+# (delete_registration + the registration NOTIFY reconcile).
+slist=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/schedules" \
+  | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('schedules',[]) if r.get('id')=='$sid'))" 2>/dev/null || echo 0)
+sitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid")
+{ [ "$slist" = "1" ] && [ "$sitem" = "200" ]; } \
+  && ok "schedule is listable on A + fetchable by id on B (list=$slist item=$sitem)" \
+  || bad "schedule list/item: list=$slist (want 1) item=$sitem (want 200)"
+sdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/schedules/$sid")
+sgone=""
+for _ in $(seq 1 50); do
+  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid")
+  [ "$c" = "404" ] && { sgone=1; break; }; sleep 0.2
+done
+{ [ "$sdel" = "204" ] && [ -n "$sgone" ]; } \
+  && ok "schedule DELETE on A removes it cluster-wide (delete=$sdel, B=404)" \
+  || bad "schedule delete: del=$sdel (want 204) gone=$sgone"
+
+# ============================================================================
+# Phase H: a subscription fires ONCE cluster-wide per event, not once per node (review E —
+# the claim_subscription_fire dedup, previously untested). Every node receives every event
+# via NOTIFY/LISTEN, so without the (sub,event) claim BOTH nodes would fire the target.
+# Deploy the target + register the subscription on A, wait until BOTH propagate to B, then
+# publish exactly ONE matching event and assert the target ran exactly ONCE cluster-wide.
+say "Phase H: subscription fires once cluster-wide per event (claim_subscription_fire dedup)"
+truncate_all
+start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
+sleep 1
+# A counter-increment action bound to object `subcount` — the subscription target.
+BUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subcount:bump&kind=action&lang=text/javascript"
+# Subscribe to the FIRST write (onCreate) of object `bell/1`.
+subreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"subcount:bump","topic":"bell/1","event":"onCreate"}' "$A/v1/subscriptions")
+subid=$(printf '%s' "$subreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+# Wait until BOTH the target verb AND the subscription have propagated to B, so the dedup
+# is genuinely exercised (both nodes hold the subscription and can run the target — either
+# could win the claim). Without this the test could pass trivially (only A ever fires).
+ready=""
+for _ in $(seq 1 50); do
+  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/subcount:bump/code")
+  sc=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subcount:bump'))" 2>/dev/null || echo 0)
+  { [ "$vc" = "200" ] && [ "$sc" -ge 1 ]; } && { ready=1; break; }
+  sleep 0.2
+done
+[ -n "$ready" ] || bad "subscription single-fire setup: verb/subscription did not propagate to B (verb=$vc sub=$sc)"
+# Publish exactly ONE matching event: create bell/1 (one onCreate on topic bell/1).
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"k":"v"}' "$A/v1/bell/1" -o /dev/null
+sleep 3  # cross-node fan-out + the single fire
+n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subcount" \
+  | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+[ "$n" = "1" ] && ok "one event fired the subscription exactly once cluster-wide (count=$n)" \
+  || bad "subscription single-fire: count=$n (want 1; 2 = both nodes fired = broken dedup; 0 = never fired)"
+# Subscription read plane (review E): fetchable by id on B (subscription_item) + DELETE on A.
+subitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/subscriptions/$subid")
+subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/subscriptions/$subid")
+{ [ "$subitem" = "200" ] && [ "$subdel" = "204" ]; } \
+  && ok "subscription fetchable by id on B + DELETE on A (item=$subitem del=$subdel)" \
+  || bad "subscription item/delete: item=$subitem (want 200) del=$subdel (want 204)"
+
+# ============================================================================
+# Phase I: object collection listing + DELETE + idempotency-claim RELEASE (review E) —
+# PgStore::list_objects / delete_attrs and PgSharedState::idem_release, none of which the
+# other phases exercise.
+say "Phase I: object listing + DELETE + idempotency release (list_objects/delete_attrs/idem_release)"
+truncate_all
+start_two || exit 2
+sleep 1
+# list_objects: an object written on A is enumerated by GET /v1 on B.
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"k":"v"}' "$A/v1/widgets/1" -o /dev/null
+lst=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1" \
+  | python3 -c "import sys,json;print(sum(1 for o in json.load(sys.stdin).get('objects',[]) if o.get('path')=='widgets/1'))" 2>/dev/null || echo 0)
+[ "$lst" = "1" ] && ok "object written on A is listed by GET /v1 on B (list_objects)" \
+  || bad "object listing: widgets/1 not in B's GET /v1 ($lst)"
+# delete_attrs: DELETE on A removes it cluster-wide.
+curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/widgets/1"
+wgone=""
+for _ in $(seq 1 50); do
+  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/widgets/1")
+  [ "$c" = "404" ] && { wgone=1; break; }; sleep 0.2
+done
+[ -n "$wgone" ] && ok "DELETE /v1/widgets/1 on A removes it cluster-wide (delete_attrs; B=404)" \
+  || bad "object delete: B still resolves widgets/1"
+# idem_release: a keyed action that TRAPS must RELEASE its claim, so a retry with the same
+# key runs again (not a 409 'in progress'). A trapping JS action gives a deterministic error.
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){ throw new Error("nope"); }' "$A/v1/modules?verb=boom:go&kind=action&lang=text/javascript"
+ir1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
+ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
+{ [ "$ir2" != "409" ] && [ "$ir2" = "$ir1" ]; } \
+  && ok "failed keyed action releases its idempotency claim; retry re-ran ($ir1 then $ir2, not 409=in-progress)" \
+  || bad "idem_release: first=$ir1 retry=$ir2 (retry must re-run, not 409)"
+
+# ============================================================================
+# Phase J: admin surfaces on PG (review E + B2) — the operator reset (wipe_all + the
+# SharedState/Quota/RegState resets) and the checkpoint-discovery suppression that proves
+# PgStore::supports_checkpoint() gates the advertised token.
+say "Phase J: admin reset + checkpoint suppression (wipe_all/reset, supports_checkpoint; B2)"
+truncate_all
+start_two RESTACT_ADMIN_RESET=public RESTACT_ADMIN_CHECKPOINT=public || exit 2
+sleep 1
+# B2: even with RESTACT_ADMIN_CHECKPOINT set, discovery must NOT advertise admin-checkpoint
+# on the PG backend (PgStore::supports_checkpoint() == false).
+hascp=$(curl -sf -m 10 "$A/.well-known/restact" \
+  | python3 -c "import sys,json;print('admin-checkpoint' in json.load(sys.stdin)['service']['features'])" 2>/dev/null)
+[ "$hascp" = "False" ] && ok "discovery omits admin-checkpoint on PG even when configured (B2; supports_checkpoint)" \
+  || bad "checkpoint discovery: admin-checkpoint present=$hascp (want False on PG)"
+# PgStore::checkpoint refuses → POST /admin/checkpoint is non-2xx.
+cpc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/checkpoint")
+case "$cpc" in 2*) bad "checkpoint on PG returned $cpc (want non-2xx — unsupported)";; *) ok "POST /admin/checkpoint refused on PG (HTTP $cpc; PgStore::checkpoint)";; esac
+# Reset: state written on A is wiped cluster-wide (wipe_all + SharedState/Quota/RegState reset).
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"k":"v"}' "$A/v1/gone/1" -o /dev/null
+rcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
+rgone=""
+for _ in $(seq 1 50); do
+  c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/gone/1")
+  [ "$c" = "404" ] && { rgone=1; break; }; sleep 0.2
+done
+{ [ "$rcode" = "200" ] && [ -n "$rgone" ]; } \
+  && ok "POST /admin/reset wipes tenant state cluster-wide (wipe_all; reset=$rcode, B=404)" \
+  || bad "admin reset: code=$rcode (want 200) gone=$rgone"
+
+# ============================================================================
+# Phase K: the background prune fires + bounds the unbounded tables (review E; pg::prune).
+# Default interval is 300s, so it never runs in a short suite. With a 1s interval + a tiny
+# event_log cap, a few writes overflow the cap and a prune tick trims event_log to the
+# most-recent N — observable as a SHORTER SSE replay backlog.
+say "Phase K: background prune bounds the event_log (pg::prune, EVENT_LOG_CAP)"
+truncate_all
+start_two RESTACT_PG_PRUNE_INTERVAL_SECS=1 RESTACT_PG_EVENT_LOG_CAP=3 RESTACT_PG_RETENTION_SECS=1 || exit 2
+sleep 1
+# 6 writes to one object → 6 events (1 onCreate + 5 onChange), over the cap of 3.
+for i in 1 2 3 4 5 6; do
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d "{\"n\":\"$i\"}" "$A/v1/pruned/1" -o /dev/null
+done
+sleep 3  # let a prune tick (interval 1s) trim event_log to the most-recent cap
+PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"; : > "$PF"
+( curl -N -s -m 4 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/pruned/1" > "$PF" ) &
+pp=$!; sleep 2; kill "$pp" 2>/dev/null; wait "$pp" 2>/dev/null
+pev=$(grep -ac '^event:' "$PF")
+{ [ "$pev" -ge 1 ] && [ "$pev" -le 4 ]; } \
+  && ok "prune bounded the event_log: B replays $pev event(s) (cap 3), not all 6 (pg::prune ran)" \
+  || bad "prune: replay returned $pev events (want 1..4; 6 = prune never ran)"
+
+# ============================================================================
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

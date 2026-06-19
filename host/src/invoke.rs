@@ -7,6 +7,8 @@
 
 use super::*;
 
+use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
+
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
 /// async-operation id (M3). `getrandom` reads the OS CSPRNG; on the (practically
 /// impossible) failure the bytes stay zero, but the monotonic counter prefix still
@@ -87,8 +89,10 @@ pub(crate) async fn invoke_op(
                     axum::http::header::CACHE_CONTROL,
                     HeaderValue::from_static("private, no-cache"),
                 );
-                resp.headers_mut()
-                    .insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+                resp.headers_mut().insert(
+                    axum::http::header::VARY,
+                    HeaderValue::from_static("Authorization"),
+                );
                 return resp;
             }
             produced_response(state, route, bytes)
@@ -120,12 +124,10 @@ impl Drop for IdemClaim {
         if self.committed {
             return;
         }
-        let mut cache = self.state.idempotency.lock_safe();
-        // Only clear a still-`Pending` claim — never a `Done` result a racing path
-        // may have already committed under the same key.
-        if matches!(cache.get(&self.ck), Some(IdemEntry::Pending)) {
-            cache.remove(&self.ck);
-        }
+        // Release a still-`Pending` claim so a retry can run. A `Done` result a
+        // racing path already committed under this key is left in place — that
+        // distinction lives inside the `SharedState` impl.
+        self.state.shared.idem_release(&self.ck);
     }
 }
 
@@ -150,38 +152,41 @@ pub(crate) async fn invoke_action(
     // replaying an unrelated verb's result (SEC-M1). A repeat on the same route
     // replays per the idempotency contract, regardless of body.
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    // M4 single-flight: under the lock, replay a completed result, refuse a
-    // concurrent in-flight one (409), or CLAIM the key (`Pending`) before dispatch —
-    // so two concurrent requests with the same key can't both execute the side
-    // effect (the double-submit the header exists to prevent).
-    {
-        let mut cache = state.idempotency.lock_safe();
-        match cache.get(&ck) {
-            Some(IdemEntry::Done(bytes)) => return produced_response(state, route, bytes.clone()),
-            Some(IdemEntry::Pending) => {
-                return problem(
-                    StatusCode::CONFLICT,
-                    "conflict",
-                    format!("a request with Idempotency-Key '{key}' is already in progress"),
-                    route,
-                )
-            }
-            None => cache.insert(ck.clone(), IdemEntry::Pending),
+    // M4 single-flight: replay a completed result, refuse a concurrent in-flight
+    // one (409), or CLAIM the key before dispatch — so two concurrent requests with
+    // the same key can't both execute the side effect (the double-submit the header
+    // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
+    // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
+    match state.shared.idem_claim(&ck) {
+        IdemOutcome::Replay(bytes) => return produced_response(state, route, bytes),
+        IdemOutcome::InProgress => {
+            return problem(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("a request with Idempotency-Key '{key}' is already in progress"),
+                route,
+            )
         }
+        IdemOutcome::Claimed => {}
     }
     // Hold the claim across the await so a dropped request future (timeout /
     // disconnect) releases it on Drop, not just the explicit error arms below (M4).
-    let mut claim = IdemClaim { state: state.clone(), ck: ck.clone(), committed: false };
+    let mut claim = IdemClaim {
+        state: state.clone(),
+        ck: ck.clone(),
+        committed: false,
+    };
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        st.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+        st.exec
+            .invoke(&route2, Some(VerbKind::Action), &principal, input)
     })
     .await;
     match result {
         Ok(Ok(bytes)) => {
-            state.idempotency.lock_safe().insert(ck, IdemEntry::Done(bytes.clone()));
+            state.shared.idem_commit(&ck, bytes.clone());
             claim.committed = true;
             produced_response(state, route, bytes)
         }
@@ -199,38 +204,33 @@ pub(crate) async fn invoke_action(
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
-pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Principal, body: Bytes) -> Response {
+pub(crate) fn start_async(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: Principal,
+    body: Bytes,
+) -> Response {
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.
     if state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(route, InvokeError::Quota);
     }
-    let owner = principal.label().to_string();
-    // M3: an unguessable id. The monotonic counter keeps it unique; the random
-    // suffix keeps it unguessable, so a sequential id can't be used to enumerate
-    // another (anonymous) caller's operations (owner-scoping alone is insufficient
-    // when every anonymous caller shares the owner label).
-    let id =
-        format!("op-{}-{}", state.op_counter.fetch_add(1, Ordering::Relaxed), random_op_suffix());
-    // MOD-C5: evict only a SETTLED (done) operation when at cap, never an in-flight
-    // one — otherwise a long-running op's result is silently lost when the worker
-    // later finds its entry gone. But the table FIFO-evicts only settled ops, so a
-    // flood of slow async actions could accumulate unbounded non-evictable entries.
-    // Check + insert under ONE lock: refuse (503) once the table is already full of
-    // in-flight ops, keeping it bounded by MAX_OPERATIONS (the client retries).
-    {
-        let mut ops = state.operations.lock_safe();
-        if ops.count_non_evictable(|op| op.done) >= crate::app_state::MAX_OPERATIONS {
+    // Register the operation behind the `SharedState` seam: id generation (an
+    // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and
+    // the saturation refusal (503 once the table is full of in-flight ops, keeping
+    // it bounded — the client retries) all live in the impl.
+    let id = match state.shared.op_create(principal.label()) {
+        OpCreate::Created(id) => id,
+        OpCreate::Saturated => {
             return problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "too many in-flight asynchronous operations; retry later".to_string(),
                 route,
-            );
+            )
         }
-        ops.insert_evicting(id.clone(), Operation { owner, ..Operation::default() }, |op| op.done);
-    }
+    };
 
     let st = state.clone();
     let route_s = route.to_string();
@@ -240,31 +240,27 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
         let st_inner = st.clone();
         let r = route_s.clone();
         let result = run_wasm_blocking(&st.wasm_limiter, move || {
-            st_inner.exec.invoke(&r, Some(VerbKind::Action), &principal, input)
+            st_inner
+                .exec
+                .invoke(&r, Some(VerbKind::Action), &principal, input)
         })
         .await;
-        let mut ops = st.operations.lock_safe();
-        if let Some(op) = ops.get_mut(&id2) {
-            if op.cancelled {
-                return; // cancelled while running — discard the result
+        let outcome = match result {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(e)) => {
+                let (s, c, d) = invoke_error_parts(e);
+                Err(problem_value(s, &c, d, &route_s))
             }
-            op.done = true;
-            match result {
-                Ok(Ok(bytes)) => op.result = Some(bytes),
-                Ok(Err(e)) => {
-                    let (s, c, d) = invoke_error_parts(e);
-                    op.error = Some(problem_value(s, &c, d, &route_s));
-                }
-                Err(join) => {
-                    op.error = Some(problem_value(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
-                        format!("execution task failed: {join}"),
-                        &route_s,
-                    ));
-                }
-            }
-        }
+            Err(join) => Err(problem_value(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                format!("execution task failed: {join}"),
+                &route_s,
+            )),
+        };
+        // A no-op if the op was cancelled while running (the result is discarded) or
+        // already evicted — the `SharedState` impl enforces both.
+        st.shared.op_settle(&id2, outcome);
     });
 
     let status_url = format!("/operations/{id}");
@@ -278,7 +274,7 @@ pub(crate) fn start_async(state: &Arc<AppState>, route: &str, principal: Princip
     resp
 }
 
-pub(crate) fn operation_json(id: &str, op: &Operation) -> serde_json::Value {
+pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value {
     let mut v = serde_json::json!({ "name": format!("operations/{id}"), "done": op.done });
     if let Some(bytes) = &op.result {
         v["result"] = serde_json::json!(String::from_utf8_lossy(bytes));
@@ -303,10 +299,10 @@ pub(crate) async fn list_operations(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let ops = state.operations.lock_safe();
-    let mine: Vec<serde_json::Value> = ops
-        .entries()
-        .filter(|(_, op)| op.owner == principal.label())
+    let mine: Vec<serde_json::Value> = state
+        .shared
+        .op_list(principal.label())
+        .iter()
         .map(|(id, op)| operation_json(id, op))
         .collect();
     json_response(StatusCode::OK, serde_json::json!({ "operations": mine }))
@@ -324,12 +320,17 @@ pub(crate) async fn get_operation(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let not_found = || problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id);
-    match state.operations.lock_safe().get(&id) {
-        Some(op) if op.owner == principal.label() => {
-            json_response(StatusCode::OK, operation_json(&id, op))
-        }
-        _ => not_found(),
+    let not_found = || {
+        problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no operation '{id}'"),
+            &id,
+        )
+    };
+    match state.shared.op_get(&id, principal.label()) {
+        Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
+        None => not_found(),
     }
 }
 
@@ -344,23 +345,15 @@ pub(crate) async fn cancel_operation(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let mut ops = state.operations.lock_safe();
-    match ops.get_mut(&id) {
-        Some(op) if op.owner == principal.label() => {
-            if !op.done {
-                op.cancelled = true;
-                op.done = true;
-                op.error = Some(problem_value(
-                    StatusCode::OK,
-                    "cancelled",
-                    "operation cancellation requested".into(),
-                    &id,
-                ));
-            }
-            json_response(StatusCode::OK, operation_json(&id, op))
-        }
+    match state.shared.op_cancel(&id, principal.label()) {
+        Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
-        _ => problem(StatusCode::NOT_FOUND, "not-found", format!("no operation '{id}'"), &id),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no operation '{id}'"),
+            &id,
+        ),
     }
 }
 
@@ -368,11 +361,18 @@ pub(crate) async fn cancel_operation(
 /// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
 fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Response {
-    let ct = match state.exec.resolve_produces(route).and_then(|c| HeaderValue::from_str(&c).ok()) {
+    let ct = match state
+        .exec
+        .resolve_produces(route)
+        .and_then(|c| HeaderValue::from_str(&c).ok())
+    {
         Some(hv) => hv,
         None => return octet_response(StatusCode::OK, bytes),
     };
-    let is_html = ct.to_str().map(|s| s.starts_with("text/html")).unwrap_or(false);
+    let is_html = ct
+        .to_str()
+        .map(|s| s.starts_with("text/html"))
+        .unwrap_or(false);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
@@ -381,7 +381,10 @@ fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Resp
     // data); never let a browser sniff it into a more dangerous type, and when
     // it is HTML lock it down so injected markup/links can't execute or escape
     // (review H-sec2 — defense in depth alongside the verb's own escaping).
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     if is_html {
         h.insert(
             "content-security-policy",
@@ -423,6 +426,10 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        assert_eq!(max_seen.load(Ordering::SeqCst), 1, "a 1-permit limiter must serialize wasm");
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "a 1-permit limiter must serialize wasm"
+        );
     }
 }

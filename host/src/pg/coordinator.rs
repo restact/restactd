@@ -1,0 +1,217 @@
+//! `PgCoordinator`: the `Coordinator` trait over PostgreSQL (ADR-0050) — cross-node
+//! object-write locking + single-fire schedule claims.
+//!
+//! * `lock_for` — the snapshot-read lock. A snapshot SELECT is atomic, so a per-node
+//!   mutex is sufficient here (the cross-node guarantee is in `with_locks`); reusing
+//!   the in-process lock map keeps reads cheap.
+//! * `with_locks` — holds a `pg_advisory_lock` per key on ONE connection across the
+//!   (synchronous) write body. The body's `PgStore` reads/writes go through the pool
+//!   on OTHER connections while the lock is held, so two nodes writing the same object
+//!   serialize cluster-wide. Session advisory locks persist on a pooled connection, so
+//!   the holder explicitly `pg_advisory_unlock_all()`s before returning it.
+//! * `claim_schedule` — a compare-and-swap on `last_fired_unix`, so exactly one node
+//!   fires each due schedule.
+//!
+//! The lock holder runs as a parked task on the dedicated runtime (it yields its
+//! worker while awaiting release), so many concurrent `with_locks` calls don't
+//! exhaust the runtime threads — they're bounded only by the connection pool.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use crate::coordinator::Coordinator;
+use crate::store::RegistrationRecord;
+use crate::sync::LockExt;
+use crate::wasm_exec::InvokeError;
+
+use super::{to_io, PgBackend};
+
+pub struct PgCoordinator {
+    backend: Arc<PgBackend>,
+    /// Per-node snapshot-read locks (the `lock_for` map), exactly as in-process —
+    /// the snapshot read needs no cross-node lock.
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl PgCoordinator {
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
+        Self { backend, locks: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl Coordinator for PgCoordinator {
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.locks
+            .lock_safe()
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        // Sorted + deduped: the deadlock-free acquisition order.
+        let mut sorted: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        // The DEDICATED lock pool (not the query pool): the holder parks on this
+        // connection while the body's writes use the query pool, so they never
+        // contend for the same connections (no pool-starvation deadlock).
+        let pool = self.backend.lock_pool();
+        // `locked` signals the locks are held (or an acquire error); `release` (a
+        // oneshot the body drops) tells the holder to unlock + return the connection.
+        // A 1-slot channel: the signal is sent + received exactly once (matches the
+        // `run_blocking` idiom; review 4A-M1).
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        self.backend.spawn(async move {
+            let mut conn = match pool.acquire().await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = locked_tx.send(Err(to_io(e)));
+                    return;
+                }
+            };
+            // Take a session advisory lock per key, in sorted order. `hashtextextended`
+            // maps the path text to the stable bigint the lock is keyed on.
+            for k in &sorted {
+                if let Err(e) = sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                    .bind(k)
+                    .execute(&mut *conn)
+                    .await
+                {
+                    // Release whatever we took before bailing.
+                    let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
+                    let _ = locked_tx.send(Err(to_io(e)));
+                    return;
+                }
+            }
+            let _ = locked_tx.send(Ok(()));
+            // Park until the body finishes. A dropped sender (body panicked) also
+            // wakes us — either way we then release.
+            let _ = release_rx.await;
+            // Pooled sessions persist advisory locks — unlock explicitly before the
+            // connection returns to the pool, else the lock leaks.
+            let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
+        });
+
+        // Block the calling (blocking-pool) thread until the locks are held, BOUNDED by
+        // op_timeout (review SEC-H2/P-H5): unlike every other PG call this acquire does
+        // not flow through `PgBackend::block`, so without this a contended advisory lock
+        // with `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` (no server-side bound) could pin a
+        // blocking-pool thread forever. On timeout we return + drop `release_tx`, so the
+        // holder task unlocks and returns its connection if/when its acquire completes.
+        match locked_rx.recv_timeout(self.backend.op_timeout()) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}")))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(InvokeError::Trap("advisory lock acquire timed out".into()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(InvokeError::Trap("advisory lock holder task died".into()))
+            }
+        }
+        // Run the write body under the held locks (its store I/O uses other pooled
+        // connections), then signal release.
+        let result = body();
+        let _ = release_tx.send(());
+        result
+    }
+
+    fn claim_schedule(&self, rec: &RegistrationRecord, _prev_fired: u64) -> io::Result<bool> {
+        let pool = self.backend.pool();
+        let id = rec.id.clone();
+        let now = rec.last_fired_unix as i64; // the caller advanced this to "now"
+        let interval = rec.interval_seconds.unwrap_or(0) as i64;
+        self.backend.block(async move {
+            // Due-based CAS against the DB ROW (review 1B-H1): the winner is whichever
+            // node whose UPDATE still finds the row due (`db.last_fired + interval <=
+            // now`), NOT a per-node `prev` that goes stale — so if the node that usually
+            // fires dies, ANY other node takes over at the next tick (HA failover), and
+            // divergent node-local copies can never stall it. Updates only the
+            // denormalized column (review P-M6: no full-jsonb rewrite per fire — a
+            // frequently-firing schedule changed one bigint); `registrations()` reads
+            // `last_fired_unix` from the column so a reload sees the authoritative value.
+            let won: Option<i64> = sqlx::query_scalar(
+                "UPDATE registrations SET last_fired_unix = $2 \
+                 WHERE id = $1 AND last_fired_unix + $3 <= $2 RETURNING last_fired_unix",
+            )
+            .bind(&id)
+            .bind(now)
+            .bind(interval)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(won.is_some())
+        })
+    }
+
+    fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+        let pool = self.backend.pool();
+        let sub = sub_id.to_string();
+        let seq = ev_seq as i64;
+        let now = crate::store::now_unix() as i64;
+        let r: io::Result<bool> = self.backend.block(async move {
+            // One node wins each (subscription, event): the inserting node fires.
+            let won: Option<String> = sqlx::query_scalar(
+                "INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (sub_id, ev_seq) DO NOTHING RETURNING sub_id",
+            )
+            .bind(&sub)
+            .bind(seq)
+            .bind(now)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(won.is_some())
+        });
+        r.unwrap_or_else(|e| {
+            // Fail CLOSED: on a DB blip, don't fire (a missed delivery is safer than a
+            // duplicated side-effecting action across nodes).
+            eprintln!("warning: subscription-fire claim failed for '{sub_id}': {e}");
+            false
+        })
+    }
+
+    fn notify_registry_change(&self, route: &str) {
+        let pool = self.backend.pool();
+        let route = route.to_string();
+        let payload = route.clone();
+        let r: io::Result<()> = self.backend.block(async move {
+            sqlx::query("SELECT pg_notify('restact_deployments', $1)")
+                .bind(&payload)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            // Best-effort: the deployment record is already committed, so peers still
+            // converge on their next (re)connect reconcile even if this NOTIFY is lost.
+            eprintln!("warning: deployment NOTIFY for '{route}' failed: {e}");
+        }
+    }
+
+    fn notify_registration_change(&self) {
+        let pool = self.backend.pool();
+        let r: io::Result<()> = self.backend.block(async move {
+            sqlx::query("SELECT pg_notify('restact_registrations', '')")
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        });
+        if let Err(e) = r {
+            // Best-effort: the registration row is already committed; peers converge on
+            // their next reconnect reconcile even if this NOTIFY is lost.
+            eprintln!("restact.pg.registrations notify_failed err={e}");
+        }
+    }
+}

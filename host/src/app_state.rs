@@ -1,25 +1,21 @@
 //! Shared application state and the bounded caches behind it.
 //!
 //! `AppState` is the axum shared state: the execution backend (behind the
-//! `Executor` seam), the optional JWT secret, and the size-bounded idempotency
-//! cache + async-operations table. `BoundedMap` is the FIFO-evicting map that
-//! keeps those two attacker-influenced tables from growing without bound
+//! `Executor` seam), the optional JWT secret, and the `SharedState` handle behind
+//! which the idempotency cache + async-operations table live (ADR-0050).
+//! `BoundedMap` is the FIFO-evicting map that backs the in-process `SharedState`,
+//! keeping those two attacker-influenced tables from growing without bound
 //! (SEC-M1). Fields/methods are `pub(crate)` so the sibling HTTP handler modules
 //! (`discovery`, `management`, `invoke`, `data_plane`) and the dispatcher can
 //! reach them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use crate::coordinator::Coordinator;
 use crate::executors::Executor;
-
-/// Caps on the in-memory idempotency cache and operations table. Both hold
-/// attacker-influenced entries (distinct Idempotency-Keys / async POSTs), so
-/// without a bound they are an unbounded-memory DoS (SEC-M1). FIFO eviction past
-/// the cap keeps them best-effort and ephemeral.
-pub(crate) const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
-pub(crate) const MAX_OPERATIONS: usize = 1024;
+use crate::shared_state::SharedState;
 
 /// A size-bounded map with FIFO eviction: inserting a new key past `cap` evicts
 /// the oldest. Keeps the idempotency cache and operations table from growing
@@ -32,7 +28,11 @@ pub(crate) struct BoundedMap<V> {
 
 impl<V> BoundedMap<V> {
     pub(crate) fn new(cap: usize) -> Self {
-        Self { cap, map: HashMap::new(), order: VecDeque::new() }
+        Self {
+            cap,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
     pub(crate) fn get(&self, k: &str) -> Option<&V> {
         self.map.get(k)
@@ -62,8 +62,10 @@ impl<V> BoundedMap<V> {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
             while self.order.len() > self.cap {
-                let victim =
-                    self.order.iter().position(|kk| self.map.get(kk).map(&can_evict).unwrap_or(true));
+                let victim = self
+                    .order
+                    .iter()
+                    .position(|kk| self.map.get(kk).map(&can_evict).unwrap_or(true));
                 match victim {
                     Some(pos) => {
                         if let Some(old) = self.order.remove(pos) {
@@ -94,17 +96,10 @@ impl<V> BoundedMap<V> {
     /// Insertion-ordered iteration (oldest first) — the operations listing
     /// (ADR-0049). Skips keys already evicted from the map.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.order.iter().filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+        self.order
+            .iter()
+            .filter_map(move |k| self.map.get(k).map(|v| (k, v)))
     }
-}
-
-/// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` under
-/// the lock before the side effect runs, then replaced with `Done` (the cached
-/// result) on success — so two concurrent requests with the same key can't both
-/// execute, and a repeat replays. A `Pending` claim is released if the action fails.
-pub(crate) enum IdemEntry {
-    Pending,
-    Done(Vec<u8>),
 }
 
 pub(crate) struct AppState {
@@ -121,14 +116,22 @@ pub(crate) struct AppState {
     /// Consulted between the trusted header and the HS256 path. `None` unless
     /// `RESTACT_OIDC_ISSUER`/`_JWKS_URL`/`_AUDIENCE` are all set.
     pub(crate) oidc: Option<std::sync::Arc<crate::oidc::OidcVerifier>>,
-    /// Idempotency-Key cache: "principal\0route\0key" → cached successful result
-    /// (F-3). Size-bounded, and scoped to the route so a key reused on a
-    /// different route re-executes rather than replaying an unrelated result
-    /// (SEC-M1).
-    pub(crate) idempotency: Mutex<BoundedMap<IdemEntry>>,
-    /// Asynchronous operation resources, by id (F-4, AIP-151).
-    pub(crate) operations: Mutex<BoundedMap<Operation>>,
-    pub(crate) op_counter: AtomicU64,
+    /// HTTP-layer shared state behind the `SharedState` seam (ADR-0050): the
+    /// Idempotency-Key cache (single-flight replay, scoped to
+    /// "principal\0route\0key" so a key reused on another route re-executes —
+    /// F-3/SEC-M1) and the async-operation resources (F-4, AIP-151).
+    /// `InProcessSharedState` by default; the PostgreSQL backend makes both
+    /// cross-node.
+    pub(crate) shared: Arc<dyn SharedState>,
+    /// The write-lock + schedule-claim coordinator (ADR-0050): the SAME `Arc` the
+    /// executor uses, so the schedule firing loop claims a due schedule through the
+    /// same backend (in-process by default; cross-node single-fire on PostgreSQL).
+    pub(crate) coordinator: Arc<dyn Coordinator>,
+    /// The durable store (the SAME `Arc` the executor + registrations use), held
+    /// directly so the readiness probe (`/readyz`, ADR-0050) and the discovery
+    /// `admin-checkpoint` gate (`supports_checkpoint`) can consult the backend
+    /// without reaching through another subsystem.
+    pub(crate) store: Arc<dyn crate::store::Store>,
     /// The event bus (ADR-0039): the same one the executor's verbs publish to and
     /// the host auto-publishes lifecycle events to; the SSE endpoint tails it.
     pub(crate) event_bus: Arc<crate::events::EventBus>,
@@ -217,19 +220,6 @@ impl AppState {
     }
 }
 
-/// An asynchronous operation resource (AIP-151).
-#[derive(Default)]
-pub(crate) struct Operation {
-    pub(crate) done: bool,
-    pub(crate) result: Option<Vec<u8>>,
-    pub(crate) error: Option<serde_json::Value>,
-    pub(crate) cancelled: bool,
-    /// The principal that started the operation (its `label()`). Poll/cancel are
-    /// owner-scoped: only this caller may observe or cancel it, so sequential
-    /// `op-N` ids are not a cross-tenant handle (ADR-0031 hardening).
-    pub(crate) owner: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,8 +258,15 @@ mod tests {
         m.insert_evicting("running".into(), false, |&done| done); // oldest, NOT evictable
         m.insert_evicting("done1".into(), true, |&done| done);
         m.insert_evicting("done2".into(), true, |&done| done); // over cap → evict done1, not running
-        assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
-        assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
+        assert_eq!(
+            m.get("running"),
+            Some(&false),
+            "a running entry is never evicted"
+        );
+        assert!(
+            m.get("done1").is_none(),
+            "the oldest settled entry was evicted"
+        );
         assert_eq!(m.get("done2"), Some(&true));
     }
 
@@ -282,7 +279,11 @@ mod tests {
         m.insert_evicting("a".into(), false, |&done| done); // in-flight
         m.insert_evicting("b".into(), false, |&done| done); // in-flight
         m.insert_evicting("c".into(), true, |&done| done); // settled
-        assert_eq!(m.count_non_evictable(|&done| done), 2, "two in-flight ops counted");
+        assert_eq!(
+            m.count_non_evictable(|&done| done),
+            2,
+            "two in-flight ops counted"
+        );
         // Settling an entry drops it from the non-evictable count.
         *m.get_mut("a").unwrap() = true;
         assert_eq!(m.count_non_evictable(|&done| done), 1);

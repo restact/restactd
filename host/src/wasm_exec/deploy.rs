@@ -224,6 +224,9 @@ impl WasmtimeExecutor {
                 runs_as_owner,
             },
         );
+        // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
+        // No-op on the single-node coordinator.
+        self.ctx.coordinator.notify_registry_change(route);
         Ok(DeployInfo { sha256, imports })
     }
 
@@ -388,6 +391,8 @@ impl WasmtimeExecutor {
                 runs_as_owner,
             },
         );
+        // Tell peer nodes to reload this route (ADR-0050); no-op single-node.
+        self.ctx.coordinator.notify_registry_change(route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
         Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })

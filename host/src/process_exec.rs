@@ -82,13 +82,17 @@ const WORKER_POLL_MS: u64 = 5;
 
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
-    data_dir: String,
+    /// The durable data dir handed to the worker as `RESTACT_DATA_DIR`. `None` when the
+    /// parent runs the PostgreSQL backend (ADR-0050 Phase 8): the worker reaches the
+    /// verbs through the shared database (inheriting `RESTACT_DATABASE_URL`), so it
+    /// needs no filesystem store.
+    data_dir: Option<String>,
     exe: PathBuf,
     worker_timeout_ms: u64,
 }
 
 impl ProcessExecutor {
-    pub fn new(inner: WasmtimeExecutor, data_dir: String) -> std::io::Result<Self> {
+    pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
         let worker_timeout_ms = std::env::var("RESTACT_WORKER_TIMEOUT_MS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -134,18 +138,22 @@ impl ProcessExecutor {
             Ok(j) => j,
             Err(e) => return (Err(host_err(e.to_string())), 0),
         };
-        let mut child = match Command::new(&self.exe)
-            .env("RESTACT_WORKER", "1")
-            .env("RESTACT_DATA_DIR", &self.data_dir)
+        let mut cmd = Command::new(&self.exe);
+        cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
             .env_remove("RESTACT_QUOTA_CALLS")
             .env_remove("RESTACT_JWT_SECRET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
+            .stderr(Stdio::inherit());
+        // The filesystem store dir, when there is one. On the PostgreSQL backend
+        // (ADR-0050 Phase 8) it is `None` and the worker INHERITS `RESTACT_DATABASE_URL`
+        // (deliberately not removed above), reaching the verbs through the shared DB.
+        if let Some(dir) = &self.data_dir {
+            cmd.env("RESTACT_DATA_DIR", dir);
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0),
         };
@@ -323,6 +331,14 @@ impl Executor for ProcessExecutor {
     fn remove(&self, route: &str) -> bool {
         self.inner.remove(route)
     }
+    fn reload_route(&self, route: &str) {
+        // The registry lives in the parent (the worker re-reads the store per
+        // invocation), so cross-node reload targets `inner` (ADR-0050).
+        self.inner.reload_route(route)
+    }
+    fn reload_all(&self) {
+        self.inner.reload_all()
+    }
     fn reset(&self) -> Result<(), InvokeError> {
         // Parent-side state only: workers are spawned per invocation and open a
         // fresh `FsStore` over the (now wiped + re-bootstrapped) data dir, so
@@ -488,8 +504,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe =
-            ProcessExecutor::new(inner, dir.path().to_str().unwrap().to_string()).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+            .unwrap();
         Some((pe, dir))
     }
 
@@ -582,7 +598,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
         let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe = ProcessExecutor::new(inner, dir.path().to_str().unwrap().to_string()).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
         Some((pe, dir))
     }

@@ -64,11 +64,19 @@ impl RegState {
     /// the store.
     pub(crate) fn from_env(store: Arc<dyn Store>) -> Self {
         let env_u64 = |k: &str, d: u64| {
-            std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d)
         };
         let disabled = |k: &str| {
             std::env::var(k)
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+                })
                 .unwrap_or(false)
         };
         Self::new(
@@ -112,7 +120,12 @@ impl RegState {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         // Monotonic counter for uniqueness + an unguessable suffix so ids can't
         // be enumerated (the async-operation id rule, M3).
-        format!("{}-{}-{}", if kind == "schedule" { "sch" } else { "sub" }, n, random_op_suffix())
+        format!(
+            "{}-{}-{}",
+            if kind == "schedule" { "sch" } else { "sub" },
+            n,
+            random_op_suffix()
+        )
     }
 }
 
@@ -204,6 +217,31 @@ impl RegState {
         self.live.write_safe().clear();
         self.sub_last_fired.lock_safe().clear();
     }
+
+    /// Reconcile the live registry from the shared store (ADR-0050 cross-node control
+    /// plane): a peer node that registered/deleted a schedule or subscription `pg_notify`s
+    /// `restact_registrations`; this node's registration LISTEN loop calls this so its
+    /// `live` set converges. Without it a schedule registered on a peer is invisible here
+    /// (it can't fail over to this node). Best-effort — a store error leaves `live`
+    /// unchanged and is logged. Drops the rate-limit memory of any subscription that no
+    /// longer exists.
+    // Driven by the PostgreSQL registration listener; unused in a default build.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn reload_from_store(&self) {
+        let recs = match self.store.registrations() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("restact.pg.registrations reload_failed err={e}");
+                return;
+            }
+        };
+        let fresh: HashMap<String, RegistrationRecord> =
+            recs.into_iter().map(|r| (r.id.clone(), r)).collect();
+        self.sub_last_fired
+            .lock_safe()
+            .retain(|id, _| fresh.contains_key(id));
+        *self.live.write_safe() = fresh;
+    }
 }
 
 fn count_owned(state: &AppState, kind: &str, owner: &str) -> usize {
@@ -224,7 +262,11 @@ async fn create_registration(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+    let noun = if kind == "schedule" {
+        "schedules"
+    } else {
+        "subscriptions"
+    };
     let principal = match crate::authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -251,7 +293,12 @@ async fn create_registration(
     let v: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), noun)
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("invalid JSON: {e}"),
+                noun,
+            )
         }
     };
     let target = match v.get("target").and_then(|t| t.as_str()) {
@@ -322,7 +369,11 @@ async fn create_registration(
     };
 
     // Per-tenant cap (the denial-of-wallet bound on standing registrations).
-    let cap = if kind == "schedule" { state.regs.max_schedules } else { state.regs.max_subscriptions };
+    let cap = if kind == "schedule" {
+        state.regs.max_schedules
+    } else {
+        state.regs.max_subscriptions
+    };
     if count_owned(&state, kind, &owner) >= cap {
         return problem(
             StatusCode::TOO_MANY_REQUESTS,
@@ -346,10 +397,27 @@ async fn create_registration(
         last_fired_unix: now_unix(),
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
-        return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("persist failed: {e}"), noun);
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("persist failed: {e}"),
+            noun,
+        );
     }
-    state.regs.live.write_safe().insert(rec.id.clone(), rec.clone());
-    crate::access_log("POST", &format!("/v1/{noun}"), &rec.owner, StatusCode::CREATED);
+    state
+        .regs
+        .live
+        .write_safe()
+        .insert(rec.id.clone(), rec.clone());
+    // Tell peer nodes to reload their live registry (ADR-0050); no-op single-node, so the
+    // schedule/subscription is known cluster-wide and can fail over (review 1B-H1).
+    state.coordinator.notify_registration_change();
+    crate::access_log(
+        "POST",
+        &format!("/v1/{noun}"),
+        &rec.owner,
+        StatusCode::CREATED,
+    );
     (
         StatusCode::CREATED,
         [(header::LOCATION, format!("/v1/{noun}/{}", rec.id))],
@@ -360,8 +428,16 @@ async fn create_registration(
 
 /// GET /v1/schedules | /v1/subscriptions — the CALLER's own registrations
 /// (owner-scoped, like async operations; no cross-tenant enumeration).
-async fn list_registrations(state: Arc<AppState>, kind: &'static str, headers: HeaderMap) -> Response {
-    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+async fn list_registrations(
+    state: Arc<AppState>,
+    kind: &'static str,
+    headers: HeaderMap,
+) -> Response {
+    let noun = if kind == "schedule" {
+        "schedules"
+    } else {
+        "subscriptions"
+    };
     let principal = match crate::authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -388,7 +464,11 @@ async fn registration_item(
     headers: HeaderMap,
     id: String,
 ) -> Response {
-    let noun = if kind == "schedule" { "schedules" } else { "subscriptions" };
+    let noun = if kind == "schedule" {
+        "schedules"
+    } else {
+        "subscriptions"
+    };
     let principal = match crate::authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -404,7 +484,12 @@ async fn registration_item(
         .filter(|r| r.kind == kind && r.owner == principal.label())
         .cloned();
     let Some(rec) = owned else {
-        return problem(StatusCode::NOT_FOUND, "not-found", format!("no such {kind}"), noun);
+        return problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no such {kind}"),
+            noun,
+        );
     };
     match method {
         Method::GET => axum::Json(record_json(&rec)).into_response(),
@@ -419,7 +504,14 @@ async fn registration_item(
             }
             state.regs.live.write_safe().remove(&rec.id);
             state.regs.sub_last_fired.lock_safe().remove(&rec.id);
-            crate::access_log("DELETE", &format!("/v1/{noun}/{id}"), principal.label(), StatusCode::NO_CONTENT);
+            // Propagate the removal to peer nodes (ADR-0050); no-op single-node.
+            state.coordinator.notify_registration_change();
+            crate::access_log(
+                "DELETE",
+                &format!("/v1/{noun}/{id}"),
+                principal.label(),
+                StatusCode::NO_CONTENT,
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -435,7 +527,10 @@ pub(crate) async fn create_schedule(
 ) -> Response {
     create_registration(state, "schedule", headers, body).await
 }
-pub(crate) async fn list_schedules(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn list_schedules(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     list_registrations(state, "schedule", headers).await
 }
 pub(crate) async fn schedule_item(
@@ -478,19 +573,24 @@ pub(crate) async fn subscription_item(
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner) {
-        eprintln!("[{} {}] not fired: registrant '{}' over quota", rec.kind, rec.id, rec.owner);
+        eprintln!(
+            "[{} {}] not fired: registrant '{}' over quota",
+            rec.kind, rec.id, rec.owner
+        );
         return;
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
-    let res =
-        run_wasm_blocking(&state.wasm_limiter, move || {
-            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
-        })
-        .await;
+    let res = run_wasm_blocking(&state.wasm_limiter, move || {
+        exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+    })
+    .await;
     match res {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => eprintln!("[{} {} -> {}] firing failed: {e}", rec.kind, rec.id, rec.target),
+        Ok(Err(e)) => eprintln!(
+            "[{} {} -> {}] firing failed: {e}",
+            rec.kind, rec.id, rec.target
+        ),
         Err(e) => eprintln!("[{} {}] firing task failed: {e}", rec.kind, rec.id),
     }
 }
@@ -516,19 +616,32 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     };
     let mut fired = 0;
     for mut rec in due {
+        let prev = rec.last_fired_unix;
         rec.last_fired_unix = now;
-        state.regs.live.write_safe().insert(rec.id.clone(), rec.clone());
-        if let Err(e) = state.regs.store.put_registration(&rec) {
-            eprintln!("[schedule {}] last-fired persist failed: {e}", rec.id);
+        // Atomic single-fire CLAIM (ADR-0050): the coordinator advances + persists
+        // `last_fired` — in-process this single node always wins; on PostgreSQL a
+        // compare-and-swap on `prev` means exactly ONE node fires each due row, so a
+        // schedule fires once cluster-wide rather than once per node.
+        match state.coordinator.claim_schedule(&rec, prev) {
+            Ok(true) => {
+                state
+                    .regs
+                    .live
+                    .write_safe()
+                    .insert(rec.id.clone(), rec.clone());
+                let payload = serde_json::json!({
+                    "event": "schedule",
+                    "schedule": rec.id,
+                    "target": rec.target,
+                    "firedAt": now,
+                });
+                fire(state, &rec, payload.to_string().into_bytes()).await;
+                fired += 1;
+            }
+            // Another node claimed this firing (advanced `last_fired` first).
+            Ok(false) => {}
+            Err(e) => eprintln!("[schedule {}] claim/persist failed: {e}", rec.id),
         }
-        let payload = serde_json::json!({
-            "event": "schedule",
-            "schedule": rec.id,
-            "target": rec.target,
-            "firedAt": now,
-        });
-        fire(state, &rec, payload.to_string().into_bytes()).await;
-        fired += 1;
     }
     fired
 }
@@ -554,11 +667,16 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     let mut fired = 0;
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
     for rec in matches {
+        // The node-local min-gap gate runs FIRST, before the cross-node claim
+        // (ADR-0050): a node inside its own min-gap window must NOT consume the
+        // (subscription, event) claim — otherwise it would win the claim, then drop
+        // the firing, and every peer (which already lost the `ON CONFLICT` claim)
+        // would skip too, silently dropping the event cluster-wide. Reading the gap
+        // here without recording leaves the claim for a peer that is not gap-blocked.
         {
-            let mut lf = state.regs.sub_last_fired.lock_safe();
-            let now = std::time::Instant::now();
+            let lf = state.regs.sub_last_fired.lock_safe();
             if let Some(prev) = lf.get(&rec.id) {
-                if now.duration_since(*prev) < gap {
+                if std::time::Instant::now().duration_since(*prev) < gap {
                     eprintln!(
                         "[subscription {}] dropped a firing inside the {}ms min gap",
                         rec.id, state.regs.sub_min_gap_ms
@@ -566,8 +684,21 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
                     continue;
                 }
             }
-            lf.insert(rec.id.clone(), now);
         }
+        // Cross-node single-fire (ADR-0050): every node receives every event via the
+        // LISTEN fan-out, so claim the (subscription, event) — exactly one node wins.
+        // In-process this always wins (no cross-node duplication). A loser records
+        // nothing (no phantom min-gap memory on a node that did not fire).
+        if !state.coordinator.claim_subscription_fire(&rec.id, ev.seq) {
+            continue;
+        }
+        // Won the claim and past the gap: record the fire instant for the next gap
+        // check, then deliver.
+        state
+            .regs
+            .sub_last_fired
+            .lock_safe()
+            .insert(rec.id.clone(), std::time::Instant::now());
         let payload = serde_json::json!({
             "event": ev.name,
             "topic": ev.topic,

@@ -1,0 +1,352 @@
+//! `PgStore`: the `Store` trait over PostgreSQL (ADR-0050).
+//!
+//! Every method bridges to the dedicated runtime via `PgBackend::block`. Records
+//! are stored as `jsonb` of their existing serde forms, so a `DeploymentRecord` /
+//! `RegistrationRecord` round-trips identically to the FsStore manifests (the
+//! backward-compat the serde derives provide is preserved). Result ordering matches
+//! the other stores (`ORDER BY` the key) so the rebuilt registry is deterministic.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::store::{sha256_hex, DeploymentRecord, RegistrationRecord, Store};
+
+use super::{to_io, PgBackend};
+
+/// Durable, shareable storage backed by PostgreSQL. Implements the same `Store`
+/// trait as `FsStore`/`MemStore`, so every existing call site works unchanged; a
+/// multi-node deployment points all nodes at one database.
+pub struct PgStore {
+    backend: Arc<PgBackend>,
+}
+
+impl PgStore {
+    /// Build over an already-connected backend, so the store + coordinator share one
+    /// runtime + pool (the `pg::connect` path).
+    pub(crate) fn from_backend(backend: Arc<PgBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl Store for PgStore {
+    fn put_blob(&self, sha256: &str, bytes: &[u8]) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let sha = sha256.to_string();
+        let bytes = bytes.to_vec();
+        self.backend.block(async move {
+            // Content-addressed: write-once. Identical bytes already present → no-op.
+            sqlx::query(
+                "INSERT INTO blobs (sha256, bytes) VALUES ($1, $2) ON CONFLICT (sha256) DO NOTHING",
+            )
+            .bind(&sha)
+            .bind(&bytes)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn get_blob(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        let pool = self.backend.pool();
+        let key = sha256.to_string();
+        self.backend.block(async move {
+            let row: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT bytes FROM blobs WHERE sha256 = $1")
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            // MIN-1: re-verify the content address on read — the blob is the
+            // untrusted-code TCB; a mismatch is corruption/tampering. Identical to
+            // FsStore's check.
+            if let Some(ref b) = row {
+                let actual = sha256_hex(b);
+                if actual != key {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "blob {key} failed content-address verification (db hash {actual})"
+                        ),
+                    ));
+                }
+            }
+            Ok(row)
+        })
+    }
+
+    fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let route = rec.route.clone();
+        let record = serde_json::to_value(rec).map_err(to_io)?;
+        self.backend.block(async move {
+            sqlx::query(
+                "INSERT INTO deployments (route, record) VALUES ($1, $2) \
+                 ON CONFLICT (route) DO UPDATE SET record = EXCLUDED.record",
+            )
+            .bind(&route)
+            .bind(&record)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // Sorted by route: a deterministic rebuild order (matches FsStore/MemStore).
+            let rows: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT record FROM deployments ORDER BY route")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for v in rows {
+                out.push(serde_json::from_value(v).map_err(to_io)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        // Indexed point lookup on the PK (review P-H1): the per-route cross-node reload
+        // fetches one row instead of scanning + deserializing the whole table per node.
+        let pool = self.backend.pool();
+        let route = route.to_string();
+        self.backend.block(async move {
+            let row: Option<serde_json::Value> =
+                sqlx::query_scalar("SELECT record FROM deployments WHERE route = $1")
+                    .bind(&route)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            match row {
+                Some(v) => Ok(Some(serde_json::from_value(v).map_err(to_io)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn delete_deployment(&self, route: &str) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let route = route.to_string();
+        self.backend.block(async move {
+            sqlx::query("DELETE FROM deployments WHERE route = $1")
+                .bind(&route)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn label(&self) -> &'static str {
+        "postgresql (durable, shared)"
+    }
+
+    fn ping(&self) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            sqlx::query("SELECT 1").execute(&pool).await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+        let pool = self.backend.pool();
+        let key = object_path.to_string();
+        self.backend.block(async move {
+            let row: Option<serde_json::Value> =
+                sqlx::query_scalar("SELECT attrs FROM object_attrs WHERE object_path = $1")
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            match row {
+                Some(v) => serde_json::from_value(v).map_err(to_io),
+                None => Ok(BTreeMap::new()),
+            }
+        })
+    }
+
+    fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let key = object_path.to_string();
+        let value = serde_json::to_value(attrs).map_err(to_io)?;
+        self.backend.block(async move {
+            sqlx::query(
+                "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
+                 ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
+            )
+            .bind(&key)
+            .bind(&value)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
+    /// crash, and a reader on another node sees either the pre- or post-commit state of
+    /// the entire set, never a torn subset. The caller (`persist_atomic`) holds every
+    /// key's cross-node advisory lock across this call, so two writers of the same set
+    /// still can't interleave — this adds the atomicity/isolation the per-key autocommit
+    /// path lacked.
+    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
+        let rows: Vec<(String, serde_json::Value)> = writes
+            .iter()
+            .map(|(k, a)| serde_json::to_value(a).map(|v| (k.clone(), v)).map_err(to_io))
+            .collect::<io::Result<_>>()?;
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            for (key, value) in &rows {
+                sqlx::query(
+                    "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
+                     ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
+                )
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            }
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let key = object_path.to_string();
+        self.backend.block(async move {
+            sqlx::query("DELETE FROM object_attrs WHERE object_path = $1")
+                .bind(&key)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // The path IS the key, so no separate index table is needed; sorted.
+            let rows: Vec<String> =
+                sqlx::query_scalar("SELECT object_path FROM object_attrs ORDER BY object_path")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(rows)
+        })
+    }
+
+    fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let id = rec.id.clone();
+        let kind = rec.kind.clone();
+        // Denormalized for the schedule single-fire claim; widened to i64 (unix
+        // seconds / intervals are small positive values).
+        let interval = rec.interval_seconds.map(|i| i as i64);
+        let last_fired = rec.last_fired_unix as i64;
+        let record = serde_json::to_value(rec).map_err(to_io)?;
+        self.backend.block(async move {
+            sqlx::query(
+                "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                   record = EXCLUDED.record, kind = EXCLUDED.kind, \
+                   interval_seconds = EXCLUDED.interval_seconds, \
+                   last_fired_unix = EXCLUDED.last_fired_unix",
+            )
+            .bind(&id)
+            .bind(&record)
+            .bind(&kind)
+            .bind(interval)
+            .bind(last_fired)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // Read the denormalized `last_fired_unix` column alongside the jsonb and let
+            // it OVERRIDE the value embedded in the record: `claim_schedule` advances only
+            // the column (review P-M6), so the column is authoritative on reload.
+            let rows: Vec<(serde_json::Value, i64)> =
+                sqlx::query_as("SELECT record, last_fired_unix FROM registrations ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (v, last_fired) in rows {
+                let mut rec: RegistrationRecord = serde_json::from_value(v).map_err(to_io)?;
+                rec.last_fired_unix = last_fired as u64;
+                out.push(rec);
+            }
+            Ok(out)
+        })
+    }
+
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let id = id.to_string();
+        self.backend.block(async move {
+            sqlx::query("DELETE FROM registrations WHERE id = $1")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn wipe_all(&self) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
+            // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
+            // sequences keep advancing across a wipe.
+            sqlx::query(
+                "TRUNCATE blobs, deployments, object_attrs, registrations, \
+                 idempotency, operations, quota_usage, event_log, subscription_fires",
+            )
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn checkpoint(&self, _dest: &Path) -> io::Result<()> {
+        // Postgres has its own point-in-time backup story (pg_dump, WAL archiving,
+        // managed snapshots) that is far better than copying state through the host.
+        // The file-copy checkpoint (ADR-0048) is an FsStore affordance; refuse here
+        // rather than silently producing an empty/partial snapshot.
+        Err(io::Error::other(
+            "checkpoint is not supported for the postgresql backend; use the database's own \
+             snapshot/backup tooling (pg_dump, WAL archiving, or a managed snapshot)",
+        ))
+    }
+
+    fn supports_checkpoint(&self) -> bool {
+        // Postgres has its own backup tooling (see `checkpoint`); the file-copy
+        // checkpoint does not apply, so discovery must NOT advertise `admin-checkpoint`
+        // on this backend (else the endpoint would 500 on a token a client trusted).
+        false
+    }
+}

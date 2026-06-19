@@ -21,9 +21,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 
-use crate::app_state::{AppState, BoundedMap, MAX_IDEMPOTENCY_ENTRIES, MAX_OPERATIONS};
+use crate::app_state::AppState;
 use crate::http_util::{json_response, options_response, problem};
-use crate::sync::LockExt;
 use crate::{authenticate_request, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reset";
@@ -123,11 +122,10 @@ pub(crate) async fn admin_reset(
             )
         }
     }
-    // Fresh idempotency cache + operations table (both attacker-influenced
-    // bounded maps; entries vanishing mid-flight is already tolerated by their
-    // consumers). The op COUNTER survives so async op ids stay unique.
-    *state.idempotency.lock_safe() = BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES);
-    *state.operations.lock_safe() = BoundedMap::new(MAX_OPERATIONS);
+    // Fresh idempotency cache + operations table behind the SharedState seam (both
+    // attacker-influenced; entries vanishing mid-flight is already tolerated by
+    // their consumers). The op COUNTER survives so async op ids stay unique.
+    state.shared.reset();
     // Reseed: the exact startup sequence (idempotent, best-effort).
     let st = state.clone();
     if let Err(join) =

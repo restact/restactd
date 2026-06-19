@@ -70,3 +70,34 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is built
+      # WITHOUT the `postgres` feature, so pointing it at RESTACT_DATABASE_URL silently
+      # falls back to a per-node store (split-brain). Publish a `-pg`-suffixed image
+      # (latest-pg, sha-<x>-pg, v1.2.3-pg, …) built with WITH_PG=true, and build it on
+      # pull_request too so a Dockerfile change that breaks the PG release build is gated.
+      - name: Docker metadata — PG variant
+        id: meta-pg
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: suffix=-pg
+          tags: |
+            type=ref,event=pr
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Build and push — PG variant
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: WITH_PG=true
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-pg.outputs.tags }}
+          labels: ${{ steps.meta-pg.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

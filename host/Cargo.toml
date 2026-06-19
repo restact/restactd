@@ -10,6 +10,13 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = []
+# Optional PostgreSQL backend for active-active horizontal scaling (ADR-0050).
+# Off by default: a plain `cargo build` gains zero new dependencies. Enable with
+# `cargo build --features postgres`; select it at runtime via `RESTACT_DATABASE_URL`.
+postgres = ["dep:sqlx"]
+
 [dependencies]
 # HTTP surface.
 axum = "0.8"
@@ -51,6 +58,22 @@ base64 = "0.22"
 getrandom = "0.2"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
+
+# Optional PostgreSQL backend (ADR-0050, `postgres` feature) — the async driver +
+# embedded migrations + connection pool. `tls-rustls` keeps the deployment free of
+# openssl/native-tls C (matching the auth TCB posture above); `migrate` + `macros`
+# provide the `sqlx::migrate!` macro that EMBEDS the schema in the binary at build
+# time (reads the .sql files; no DB needed). `json` maps `jsonb` columns to
+# `serde_json::Value`. We use the runtime `query()`/`query_scalar()` functions, NOT
+# the compile-time-checked `query!` macros, so a build never needs a live database.
+sqlx = { version = "0.8", optional = true, default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "migrate",
+    "macros",
+    "json",
+] }
 
 [dev-dependencies]
 # In-crate HTTP integration tests drive the axum router via `tower`'s
