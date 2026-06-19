@@ -1,0 +1,72 @@
+# Local active-active demo (ADR-0050): one PostgreSQL + TWO REST/ACT host nodes
+# sharing it, so object state, schedules, idempotency, async operations, quota, and
+# SSE all span both nodes.
+#
+#   docker compose -f docker-compose.postgres.yml up --build
+#
+# Then hit node A on http://localhost:8080 and node B on http://localhost:8081 — a
+# write/deploy/schedule/event on one is visible on the other. Stop with `down -v`.
+#
+# Both host images are built with `WITH_PG=true` (the optional `postgres` Cargo
+# feature). Each node binds 0.0.0.0:8080 INSIDE its container (so the image's
+# /healthz healthcheck works); the host port mapping is what differs.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: restact
+      POSTGRES_DB: restact
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  node-a:
+    build:
+      context: .
+      args:
+        WITH_PG: "true"
+    environment:
+      RESTACT_DATABASE_URL: postgres://postgres:restact@postgres:5432/restact
+      # This demo's postgres:16 has no TLS configured; opt in to a plaintext DB link on
+      # the trusted compose network (review SEC-H1). In production use sslmode=verify-full
+      # in RESTACT_DATABASE_URL and drop this.
+      RESTACT_PG_ALLOW_PLAINTEXT: "1"
+      RESTACT_BIND: 0.0.0.0:8080
+      # This demo runs anonymous-open (no RESTACT_JWT_SECRET), so a write on one node is
+      # readable on the other with no token — the simplest active-active illustration. To
+      # demo AUTHENTICATED cross-node sessions instead, set the SAME RESTACT_JWT_SECRET on
+      # BOTH nodes (a token minted against node A then validates on node B).
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  node-b:
+    build:
+      context: .
+      args:
+        WITH_PG: "true"
+    environment:
+      RESTACT_DATABASE_URL: postgres://postgres:restact@postgres:5432/restact
+      # This demo's postgres:16 has no TLS configured; opt in to a plaintext DB link on
+      # the trusted compose network (review SEC-H1). In production use sslmode=verify-full
+      # in RESTACT_DATABASE_URL and drop this.
+      RESTACT_PG_ALLOW_PLAINTEXT: "1"
+      RESTACT_BIND: 0.0.0.0:8080
+      # Anonymous-open like node A (see its note). For an authenticated demo, set the SAME
+      # RESTACT_JWT_SECRET here as on node A.
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

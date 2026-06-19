@@ -38,3 +38,8 @@ node_modules/
 # Runtime data dir (RESTACT_DATA_DIR) and full-review scratch
 /.data/
 /.full-review/
+/.full-review.archive-*/
+
+# Coverage instrumentation output (cargo-llvm-cov / -C instrument-coverage)
+*.profraw
+*.profdata
