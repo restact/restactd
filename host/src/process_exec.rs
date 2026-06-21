@@ -359,6 +359,15 @@ impl Executor for ProcessExecutor {
     ) -> Option<std::collections::BTreeMap<String, String>> {
         self.inner.object_get(object_path, principal)
     }
+    fn object_get_repr(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> crate::executors::ObjectRepr {
+        // Data plane runs in the parent (shared store) — delegate to the in-process
+        // executor for the single-read representation.
+        self.inner.object_get_repr(object_path, principal)
+    }
     fn object_put(
         &self,
         object_path: &str,
@@ -367,8 +376,39 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming)
     }
-    fn object_paths(&self) -> Vec<String> {
-        self.inner.object_paths()
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        // The data plane runs in the PARENT (shared store), so delegate directly to
+        // the in-process executor — no worker round-trip (ADR-0050 Phase 8).
+        self.inner
+            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+    }
+    fn object_put_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<bool, InvokeError> {
+        // Data plane runs in the parent (shared store), so delegate to the in-process
+        // executor — the blob lands in the shared content-addressed store.
+        self.inner.object_put_blob(object_path, principal, content_type, bytes)
+    }
+    fn object_get_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, Vec<u8>)> {
+        self.inner.object_get_blob(object_path, principal)
     }
     fn object_owner(&self, object_path: &str) -> Option<String> {
         self.inner.object_owner(object_path)
@@ -394,6 +434,13 @@ impl Executor for ProcessExecutor {
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
+    }
+    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> bool {
+        // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
+        self.inner.quota_storage_exceeded(tenant, additional)
+    }
+    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
+        self.inner.quota_debit_storage(tenant, bytes)
     }
 
     // Execution is delegated to an isolated worker process.

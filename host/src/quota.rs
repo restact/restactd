@@ -44,25 +44,35 @@ pub trait QuotaStore: Send + Sync {
 struct Usage {
     fuel: u64,
     calls: u64,
+    /// Cumulative stored binary-blob bytes (ADR-0053). Tracked in-process per node — so
+    /// on a PostgreSQL cluster the storage cap is per-node (N× the configured value),
+    /// like the documented best-effort fuel/calls degradation; cross-node-exact storage
+    /// accounting (a `QuotaStore` column) is a follow-up. Storage is a cost dimension
+    /// distinct from compute, so it is NOT folded into `fuel`.
+    storage: u64,
 }
 
 pub struct Quotas {
     max_fuel: Option<u64>,
     max_calls: Option<u64>,
-    /// In-process tally (the default backend). Unused when `backend` is `Some`.
+    /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0053.
+    max_storage: Option<u64>,
+    /// In-process tally (the default backend for fuel/calls; ALWAYS the backend for
+    /// `storage`). Unused for fuel/calls when `backend` is `Some`.
     usage: Mutex<HashMap<String, Usage>>,
     /// Cross-node ledger (ADR-0050): `Some` on the PostgreSQL backend, else `None`.
     backend: Option<Arc<dyn QuotaStore>>,
 }
 
 impl Quotas {
-    /// Build from the environment (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`),
-    /// in-process tally.
+    /// Build from the environment (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`,
+    /// `RESTACT_QUOTA_STORAGE_BYTES`), in-process tally.
     pub fn from_env() -> Self {
         let parse = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         Self {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
+            max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
             usage: Mutex::new(HashMap::new()),
             backend: None,
         }
@@ -110,13 +120,37 @@ impl Quotas {
         e.calls = e.calls.saturating_add(1);
     }
 
+    /// Would storing `additional` blob bytes push `principal` over the storage cap
+    /// (`RESTACT_QUOTA_STORAGE_BYTES`)? Checked BEFORE a blob `PUT` writes, so the write
+    /// is refused rather than rolled back. `false` when no storage cap is set. The
+    /// tally is in-process (per node) regardless of the fuel/calls backend.
+    pub fn is_storage_exceeded(&self, principal: &str, additional: u64) -> bool {
+        let Some(max) = self.max_storage else {
+            return false;
+        };
+        let cur = self.usage.lock_safe().get(principal).map(|u| u.storage).unwrap_or(0);
+        cur.saturating_add(additional) > max
+    }
+
+    /// Record `bytes` of stored blob against `principal` (ADR-0053). No-op when no
+    /// storage cap is configured (don't tally what isn't capped).
+    pub fn debit_storage(&self, principal: &str, bytes: u64) {
+        if self.max_storage.is_none() {
+            return;
+        }
+        let mut u = self.usage.lock_safe();
+        let e = u.entry(principal.to_string()).or_default();
+        e.storage = e.storage.saturating_add(bytes);
+    }
+
     /// Forget all accrued usage (the operator clean-reset, ADR-0047). The
     /// configured caps stay — only the tallies reset, exactly as on a restart.
     pub fn reset(&self) {
         if let Some(b) = &self.backend {
             b.reset();
-            return;
         }
+        // Always clear the in-process tally too — it holds the per-node `storage`
+        // counter even when a cross-node backend owns fuel/calls.
         self.usage.lock_safe().clear();
     }
 }
@@ -129,9 +163,46 @@ mod tests {
         Quotas {
             max_fuel,
             max_calls,
+            max_storage: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
         }
+    }
+
+    fn quotas_storage(max_storage: Option<u64>) -> Quotas {
+        Quotas {
+            max_fuel: None,
+            max_calls: None,
+            max_storage,
+            usage: Mutex::new(HashMap::new()),
+            backend: None,
+        }
+    }
+
+    #[test]
+    fn storage_quota_blocks_before_writing_over_the_cap() {
+        let q = quotas_storage(Some(100));
+        // Under the cap: 60 bytes is fine, then debit it.
+        assert!(!q.is_storage_exceeded("alice", 60));
+        q.debit_storage("alice", 60);
+        // 60 already stored: another 60 (→120) would exceed; 40 (→100) exactly fits.
+        assert!(q.is_storage_exceeded("alice", 60));
+        assert!(!q.is_storage_exceeded("alice", 40));
+        // A different tenant is independent.
+        assert!(!q.is_storage_exceeded("bob", 100));
+        // Storage is independent of fuel/calls (no fuel cap → never fuel-exceeded).
+        assert!(!q.is_exceeded("alice"));
+        // Reset clears the storage tally.
+        q.reset();
+        assert!(!q.is_storage_exceeded("alice", 100));
+    }
+
+    #[test]
+    fn no_storage_cap_never_enforces_or_tallies() {
+        let q = quotas_storage(None);
+        assert!(!q.is_storage_exceeded("alice", u64::MAX));
+        q.debit_storage("alice", 1_000_000); // no-op (nothing capped)
+        assert!(!q.is_storage_exceeded("alice", u64::MAX));
     }
 
     #[test]

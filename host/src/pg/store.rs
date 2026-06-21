@@ -11,9 +11,26 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::store::{sha256_hex, DeploymentRecord, RegistrationRecord, Store};
+use crate::store::{
+    page_from_sorted, sha256_hex, Cursor, DeploymentRecord, Query, QueryRow, RegistrationRecord,
+    Store,
+};
 
 use super::{to_io, PgBackend};
+
+/// Escape LIKE metacharacters (`\`, `%`, `_`) in a path prefix and append `%`, so a
+/// `Query.prefix` is matched as a literal prefix (Postgres' default `\` escape).
+fn like_prefix(prefix: &str) -> String {
+    let mut s = String::with_capacity(prefix.len() + 2);
+    for c in prefix.chars() {
+        if c == '\\' || c == '%' || c == '_' {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s.push('%');
+    s
+}
 
 /// Durable, shareable storage backed by PostgreSQL. Implements the same `Store`
 /// trait as `FsStore`/`MemStore`, so every existing call site works unchanged; a
@@ -248,6 +265,84 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             Ok(rows)
+        })
+    }
+
+    /// Indexed SQL query (the Collections query primitive): the prefix scope, equality
+    /// predicate, ordering, and keyset cursor all push down to Postgres; we fetch one
+    /// row beyond `limit` to detect a further page, then `page_from_sorted` trims +
+    /// emits the cursor — identical semantics to the in-memory `finish_query`. (For an
+    /// empty `order_by` the order value IS the path, so the keyset reduces to
+    /// `object_path </> $cursor`.)
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        let pool = self.backend.pool();
+        let q = q.clone();
+        self.backend.block(async move {
+            // Build the SQL with positional binds (string binds first, the i64 LIMIT
+            // last). `idx` tracks the next placeholder number, kept in lock-step with
+            // the `binds` push order.
+            let mut binds: Vec<String> = vec![like_prefix(&q.prefix)]; // $1
+            let mut idx = 1usize;
+            let order_expr = match &q.order_by {
+                Some(col) => {
+                    idx += 1;
+                    binds.push(col.clone());
+                    format!("coalesce(attrs->>${idx}, '')")
+                }
+                None => "object_path".to_string(),
+            };
+            let mut sql =
+                String::from("SELECT object_path, attrs FROM object_attrs WHERE object_path LIKE $1");
+            if let Some((k, v)) = &q.predicate {
+                idx += 1;
+                binds.push(k.clone());
+                let kp = format!("${idx}");
+                idx += 1;
+                binds.push(v.clone());
+                let vp = format!("${idx}");
+                sql.push_str(&format!(" AND attrs->>{kp} = {vp}"));
+            }
+            let cmp = if q.descending { "<" } else { ">" };
+            if let Some(cur) = &q.cursor {
+                if q.order_by.is_some() {
+                    idx += 1;
+                    binds.push(cur.order_value.clone());
+                    let cv = format!("${idx}");
+                    idx += 1;
+                    binds.push(cur.path.clone());
+                    let cp = format!("${idx}");
+                    sql.push_str(&format!(" AND ({order_expr}, object_path) {cmp} ({cv}, {cp})"));
+                } else {
+                    idx += 1;
+                    binds.push(cur.path.clone());
+                    let cp = format!("${idx}");
+                    sql.push_str(&format!(" AND object_path {cmp} {cp}"));
+                }
+            }
+            let dir = if q.descending { "DESC" } else { "ASC" };
+            sql.push_str(&format!(" ORDER BY {order_expr} {dir}, object_path {dir}"));
+            if q.limit > 0 {
+                idx += 1;
+                sql.push_str(&format!(" LIMIT ${idx}"));
+            }
+
+            let mut query = sqlx::query_as::<_, (String, serde_json::Value)>(&sql);
+            for b in &binds {
+                query = query.bind(b.clone());
+            }
+            if q.limit > 0 {
+                // Fetch one beyond the page so a continuation cursor is emitted iff more remain.
+                query = query.bind((q.limit as i64) + 1);
+            }
+            let raw: Vec<(String, serde_json::Value)> =
+                query.fetch_all(&pool).await.map_err(to_io)?;
+            let rows: Vec<QueryRow> = raw
+                .into_iter()
+                .map(|(path, v)| {
+                    serde_json::from_value(v).map(|attrs| QueryRow { path, attrs }).map_err(to_io)
+                })
+                .collect::<io::Result<_>>()?;
+            Ok(page_from_sorted(rows, &q))
         })
     }
 

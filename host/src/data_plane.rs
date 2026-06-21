@@ -7,6 +7,31 @@
 
 use super::*;
 
+/// The base media type (lowercased, parameters + whitespace stripped), e.g.
+/// `application/activity+json; charset=utf-8` → `application/activity+json`.
+fn media_base(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
+/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
+/// JSON noun (property-merge), not a binary blob.
+fn is_json_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    base == "application/json" || base == "text/json" || base.ends_with("+json")
+}
+
+/// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
+/// A served blob of such a type is forced to download rather than render inline, to
+/// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
+fn is_script_capable_media_type(ct: &str) -> bool {
+    let base = media_base(ct);
+    matches!(
+        base.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
+    ) || base.ends_with("+xml")
+}
+
 /// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
 /// returns the object's stored representation as a JSON object (the properties
 /// the caller may read); `PUT` merges a JSON object of string-valued properties,
@@ -42,6 +67,7 @@ fn if_match_satisfied(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn data_plane_op(
     state: &Arc<AppState>,
     object_path: &str,
@@ -50,6 +76,7 @@ pub(crate) fn data_plane_op(
     body: Bytes,
     if_match: Option<String>,
     if_none_match: Option<String>,
+    content_type: Option<String>,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
@@ -64,36 +91,118 @@ pub(crate) fn data_plane_op(
         );
     }
     match *method {
-        Method::GET => match state.exec.object_get(object_path, principal) {
-            Some(attrs) => {
-                // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
-                // representation; an `If-None-Match` hit is a 304 (cache revalidation).
-                let etag = object_etag(&attrs);
-                if if_none_match.as_deref() == Some(etag.as_str()) {
-                    let mut r = empty_response(StatusCode::NOT_MODIFIED);
-                    if let Ok(hv) = HeaderValue::from_str(&etag) {
-                        r.headers_mut().insert(axum::http::header::ETAG, hv);
+        Method::GET => {
+            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
+            // branches on `$blob` instead of `object_get_blob` (which re-read for every
+            // JSON object) followed by `object_get`. Same ACL gates as before.
+            use crate::executors::ObjectRepr;
+            match state.exec.object_get_repr(object_path, principal) {
+                ObjectRepr::Binary { content_type: ct, bytes } => {
+                    let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                    if if_none_match.as_deref() == Some(etag.as_str()) {
+                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            r.headers_mut().insert(axum::http::header::ETAG, hv);
+                        }
+                        return r;
                     }
-                    return r;
+                    let mut resp = octet_response(StatusCode::OK, bytes);
+                    if let Ok(hv) = HeaderValue::from_str(&ct) {
+                        resp.headers_mut().insert(CONTENT_TYPE, hv);
+                    }
+                    resp.headers_mut()
+                        .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+                    // SECURITY (stored-XSS, review): a blob's bytes + Content-Type are
+                    // CALLER-controlled and served on the host's own origin (default
+                    // object policy is public-read; the site + API are same-origin).
+                    // Harden EXACTLY like the verb output path (invoke.rs): a restrictive
+                    // CSP neutralizes inline script in an HTML/SVG blob, and a
+                    // script-capable type is forced to download (`Content-Disposition:
+                    // attachment`). Images still display inline.
+                    resp.headers_mut().insert(
+                        "content-security-policy",
+                        HeaderValue::from_static(
+                            "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'",
+                        ),
+                    );
+                    if is_script_capable_media_type(&ct) {
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_DISPOSITION,
+                            HeaderValue::from_static("attachment"),
+                        );
+                    }
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        resp.headers_mut().insert(axum::http::header::ETAG, hv);
+                    }
+                    resp
                 }
-                let map: serde_json::Map<String, serde_json::Value> = attrs
-                    .into_iter()
-                    .map(|(k, v)| (k, serde_json::Value::String(v)))
-                    .collect();
-                let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
-                if let Ok(hv) = HeaderValue::from_str(&etag) {
-                    resp.headers_mut().insert(axum::http::header::ETAG, hv);
+                ObjectRepr::Json(attrs) => {
+                    // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
+                    // representation; an `If-None-Match` hit is a 304 (cache revalidation).
+                    let etag = object_etag(&attrs);
+                    if if_none_match.as_deref() == Some(etag.as_str()) {
+                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            r.headers_mut().insert(axum::http::header::ETAG, hv);
+                        }
+                        return r;
+                    }
+                    let map: serde_json::Map<String, serde_json::Value> = attrs
+                        .into_iter()
+                        .map(|(k, v)| (k, serde_json::Value::String(v)))
+                        .collect();
+                    let mut resp = json_response(StatusCode::OK, serde_json::Value::Object(map));
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        resp.headers_mut().insert(axum::http::header::ETAG, hv);
+                    }
+                    resp
                 }
-                resp
+                ObjectRepr::Absent => problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no object data at /v1/{object_path}"),
+                    object_path,
+                ),
             }
-            None => problem(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                format!("no object data at /v1/{object_path}"),
-                object_path,
-            ),
-        },
+        }
         Method::PUT => {
+            // Binary PUT (ADR-0052 Phase 5): a non-JSON Content-Type stores the body as
+            // the object's binary representation (blob + `$blob` reference, object-write
+            // gated, size-capped). A JSON or absent Content-Type is the property-merge
+            // noun below. Metered against the per-tenant write quota like a JSON PUT.
+            // Binary iff a non-empty body carries a Content-Type that is NOT in the JSON
+            // family. The check matches the structured-suffix convention (RFC 6839) so a
+            // federation document like `application/activity+json` / `application/ld+json`
+            // is stored as a queryable JSON noun, not an opaque blob (review M6).
+            let is_binary = !body.is_empty()
+                && content_type
+                    .as_deref()
+                    .map(|c| !is_json_media_type(c))
+                    .unwrap_or(false);
+            if is_binary {
+                let tenant = principal.label();
+                let n = body.len() as u64;
+                // Two quota dimensions (review Sec-H2): the fuel/calls quota (as a JSON
+                // PUT) AND the dedicated per-tenant STORAGE-bytes quota
+                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). A blob lives off the
+                // size-capped attribute map, so without a storage dimension a loop of
+                // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
+                // BEFORE the write so an over-cap PUT is refused, not rolled back.
+                if state.exec.quota_exceeded(tenant)
+                    || state.exec.quota_storage_exceeded(tenant, n)
+                {
+                    return invoke_error_to_problem(object_path, InvokeError::Quota);
+                }
+                let ct = content_type.clone().unwrap_or_default();
+                return match state.exec.object_put_blob(object_path, principal, &ct, body.to_vec()) {
+                    Ok(_created) => {
+                        state.exec.quota_debit(tenant, 0); // one metered write (call count)
+                        state.exec.quota_debit_storage(tenant, n); // the stored bytes
+                        empty_response(StatusCode::NO_CONTENT)
+                    }
+                    Err(e) => invoke_error_to_problem(object_path, e),
+                };
+            }
             let parsed: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {

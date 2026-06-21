@@ -143,8 +143,9 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative fuel cap. Enforced on **both** backends — fuel is debited under process isolation too ([ADR-0022](../spec/decisions/0022-review-hardening-decisions.md)). |
+| `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative **compute** (fuel) cap. Enforced on **both** backends — fuel is debited under process isolation too ([ADR-0022](../spec/decisions/0022-review-hardening-decisions.md)). |
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
+| `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant cumulative **storage** cap for binary object values ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)). A separate dimension from fuel/calls — blobs live off the size-capped attribute map, so without this a loop of media `PUT`s is unmetered storage (denial-of-wallet). Checked **before** a blob `PUT` writes (an over-cap `PUT` → `429`, not a rollback); `RESTACT_MAX_BLOB_BYTES` separately bounds a *single* blob. **Note:** the tally is in-process **per node**, so on a PostgreSQL cluster the effective cap is N× the configured value (like the documented best-effort fuel/calls degradation under a DB error); cross-node-exact storage accounting is a follow-up. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
@@ -162,6 +163,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation; [ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)/[ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)). |
 | `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it), or `strict` (`409`). |
+| `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values** ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)): a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
 | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log data-plane + `GET /v1` access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). |
 
@@ -180,6 +182,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component to bootstrap on startup. |
+| `RESTACT_DEMO_NATIVE` | *(off)* | Set `1`/`true` to register a demo **native verb** `sys:objects` ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)) — a function listing the caller's readable object paths via the native `query` capability (run-as-caller), negotiating `application/activity+json` vs `application/json` on `Accept`. For exercising the native-verb path end-to-end (incl. under process isolation, which the worker inherits); the stock host registers no native verbs. |
 | `RESTACT_JS_RUNNER_WASM` | *(built `js-runner` path)* | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)). If absent, the host starts **without** the JavaScript tier (discovery omits it; a `text/javascript` upload returns `415`). Built by `scripts/build-js-runner.sh`. |
 | `RESTACT_JS_RUNNER_SHA` | *(unset)* | Optional sha256 **pin** for the JavaScript runner (the untrusted-JS TCB). If set, the runner's content hash must match or the host refuses to register it (JS tier stays off); unset → register whatever is at the path and print its sha to pin. |
 | `RESTACT_PY_RUNNER_WASM` | *(built `py-runner` path)* | The shared monty runner component for the `text/x-python` tier ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)). If absent, the host starts **without** the Python tier (discovery omits it; a `text/x-python` upload returns `415`). Built by `scripts/build-py-runner.sh`. |

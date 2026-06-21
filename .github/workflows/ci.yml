@@ -139,6 +139,19 @@ jobs:
       # scripting tier required). Mirror of `make suites`.
       - name: object policy + inheritance + accessors (ADR-0031)
         run: bash scripts/accessor-test.sh
+      # Native (host-implemented) verbs + register_route custom routes (ADR-0052):
+      # discovery, native dispatch + accessor dispatch, native object WRITES (incl.
+      # worker→shared-store persistence under isolation), the ordered sys:query verb,
+      # a custom WebFinger-style route (Executor access + wrong-method 405), and
+      # run-as-caller scoping under HS256 auth, on BOTH backends. Mirror of `make suites`.
+      - name: native verbs + custom routes (ADR-0052)
+        run: bash scripts/native-test.sh
+      # Binary/blob object values (ADR-0053): a non-JSON PUT stores a content-addressed
+      # blob, GET serves bytes + Content-Type + ETag (and the stored-XSS CSP hardening),
+      # conditional 304, overwrite, the RESTACT_MAX_BLOB_BYTES 413 cap, and the uploaded
+      # verb object.get-bytes/get-bytes-at path, on BOTH backends. Mirror of `make suites`.
+      - name: binary object values + get-bytes (ADR-0053)
+        run: bash scripts/binary-test.sh
       # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
       # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
       # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete

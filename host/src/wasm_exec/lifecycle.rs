@@ -314,6 +314,7 @@ impl WasmtimeExecutor {
                 produces: rec.produces.clone(),
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
+                native: None,
             },
         );
         Ok(())

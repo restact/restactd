@@ -183,13 +183,15 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/lifecycle/schedule/atomic/persistence/quota/isolation black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/native/binary/lifecycle/schedule/atomic/persistence/quota/isolation black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
 	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
+	./scripts/native-test.sh
+	./scripts/binary-test.sh
 	./scripts/lifecycle-test.sh
 	./scripts/schedule-test.sh
 	./scripts/atomic-test.sh
@@ -198,6 +200,14 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
+
+.PHONY: native-test
+native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)
+	./scripts/native-test.sh
+
+.PHONY: binary-test
+binary-test: build ## Binary/blob object values + object.get-bytes, both backends (ADR-0053)
+	./scripts/binary-test.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

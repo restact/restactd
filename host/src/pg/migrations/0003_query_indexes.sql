@@ -1,0 +1,38 @@
+-- 0003: indexes for the ADR-0053 Collections query primitive (PgStore::query).
+--
+-- The ordered/prefix-scoped query backs `GET /v1` + the native `query` capability:
+--   SELECT object_path, attrs FROM object_attrs
+--    WHERE object_path LIKE 'prefix%'  [AND attrs->>k = v]
+--    ORDER BY coalesce(attrs->>col,''), object_path  [keyset cursor]
+--
+-- Without an index the left-anchored LIKE cannot use the primary-key btree on
+-- `object_path` under a non-C collation (the default), forcing a sequential scan of
+-- object_attrs per page — which the host's over-fetch loop can repeat many times.
+-- A `text_pattern_ops` index makes the prefix scan index-usable regardless of the
+-- database/column collation, bounding the scan to one collection (a user's timeline,
+-- outbox, etc.) instead of the whole table.
+--
+-- ROLLOUT NOTE: this is a plain `CREATE INDEX` (sqlx runs each migration in a
+-- transaction, so `CONCURRENTLY` — which cannot run in one — is not usable here). On a
+-- FRESH or small `object_attrs` the build is instant. On a LARGE pre-existing table it
+-- takes a write-blocking SHARE lock for the build, which on an active-active cluster
+-- stalls object writes cluster-wide while the first upgraded node migrates. To avoid
+-- that, an operator may pre-create the index out-of-band BEFORE deploying the new
+-- version (the `IF NOT EXISTS` then makes this migration a no-op):
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS object_attrs_path_pattern
+--       ON object_attrs (object_path text_pattern_ops);
+CREATE INDEX IF NOT EXISTS object_attrs_path_pattern
+    ON object_attrs (object_path text_pattern_ops);
+
+-- The ORDER BY key (attrs->>col) and the equality predicate (attrs->>k) are DYNAMIC,
+-- so a general expression index is not possible here; the prefix index above narrows
+-- the row set the in-result sort runs over. An operator with a HOT, known ordering
+-- column should add a matching partial expression index, e.g. for a chronological
+-- "notes" timeline keyed on an ISO-8601 `published` property:
+--
+--   CREATE INDEX object_attrs_notes_published
+--       ON object_attrs ((attrs->>'published'), object_path)
+--       WHERE object_path LIKE 'notes/%';
+--
+-- That turns the ORDER BY + keyset cursor into an index-only range scan for that
+-- collection. (Documented, not created, because the queryable shape is app-defined.)

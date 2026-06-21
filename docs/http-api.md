@@ -116,6 +116,63 @@ Boundaries (ADR-0023):
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
+### Binary object values
+
+An object's value can be **binary** — an avatar, post media — not just JSON string properties
+(features `binary-values` + `object-binary`,
+[ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)). A bare-object
+`PUT` with a **non-JSON `Content-Type`** stores the body in the content-addressed blob store; the
+object's representation then *is* those bytes:
+
+```sh
+# store bytes (write-ACL/`final`/size checked like any property write)
+curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
+     localhost:8080/v1/users/alice/avatar
+# GET serves them back, byte-identical, with the stored Content-Type + a content-hash ETag
+curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
+```
+
+- A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
+  content-hash `ETag` so `If-None-Match` → `304`, and `nosniff`) — there is no JSON view of it.
+  Internally the bytes live in the dedup'd blob store and the object keeps a tiny
+  `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
+  media.
+- **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
+  and served on the host's own origin (default policy is public-read; the site + API are same-origin),
+  a served blob carries the same restrictive `Content-Security-Policy` as a verb's HTML output, and a
+  **script-capable** type (`text/html`, `image/svg+xml`, any `*+xml`) is additionally served
+  `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
+  HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
+  Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
+  `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
+  merge), not a blob.
+- The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
+  metered (bytes-written) against the per-tenant quota.
+- Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
+  (wasm/native) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) and
+  binary in the JS/Python tiers are deferred.
+
+### Object collection (`GET /v1`) and queries
+
+`GET /v1` lists the **client-addressable objects with stored data** the caller may read — the object
+collection (feature `object-listing`, [ADR-0028](../spec/decisions/0028-object-collection-listing.md)).
+Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path, and paginated:
+
+```sh
+GET /v1                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
+GET /v1?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
+GET /v1?filter=kind=note                 # only objects whose readable `kind` property == "note"
+GET /v1?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
+```
+
+The `filter=`/`read_mask=` refinement is the **`object-query`** feature (ADR-0029); `GET /v1` itself
+orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
+descending, keyset cursor) is a separate capability with **no wire feature token** — it is reached
+only by composing a **native query verb** the platform exposes (e.g. `feed:candidates`), so a
+timeline/outbox/search is one indexed query rather than a scan. On the PostgreSQL backend both the
+listing and that primitive are indexed SQL. See
+[Building Applications → the query primitive](building-applications.md#the-query-primitive-collections).
+
 ### Event streams (SSE)
 
 With eventing enabled (the `event-subscriptions` feature, ADR-0039), a bare-object `GET` content-

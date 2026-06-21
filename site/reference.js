@@ -21,16 +21,32 @@ const OPTIONAL_FEATURES = [
   ["object-data-access", "object data access"],
   ["data-plane", "data plane"],
   ["query-input", "query input"],
+  // Data-plane enablers for building applications (ADR-0028/0053).
+  ["object-listing", "object listing"],
+  ["object-query", "object query (filter/read_mask)"],
+  ["binary-values", "binary values"],
+  ["object-binary", "binary verb capability"],
+  // Object/verb coupling, policy, and accessor dispatch (ADR-0030/0031/0037).
+  ["object-binding", "object binding"],
+  ["object-policy", "object policy"],
+  ["active-properties", "accessor dispatch"],
+  // Identity, execution, and the scripting tiers (ADR-0027/0044/0024/0025).
+  ["caller-identity", "caller identity"],
+  ["runs-as-owner", "runs-as-owner"],
+  ["source-languages", "source languages (JS/Python)"],
+  // Eventing, lifecycle, scheduling (ADR-0039/0035/0045).
+  ["event-subscriptions", "event subscriptions"],
+  ["lifecycle-hooks", "lifecycle hooks"],
+  ["schedules", "schedules"],
 ];
 
-// Known optional surfaces the reference host does not advertise yet — the suite
-// SKIPs these here and exercises them against a server that does advertise them.
+// Known optional surfaces the reference host does not advertise by default — the
+// suite SKIPs these here and exercises them against a server that does advertise
+// them (atomic-invocation is opt-in via RESTACT_CONSISTENCY; transactional is
+// deferred).
 const NOT_YET = [
   "atomic-invocation",
   "transactional",
-  "collections",
-  "active-properties",
-  "events",
 ];
 
 function setDot(live) {

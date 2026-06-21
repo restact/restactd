@@ -14,6 +14,18 @@ use crate::registry::VerbInfo;
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
+/// A bare object's representation for one data-plane GET: its binary value, its
+/// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
+/// [`Executor::object_get_repr`] so the handler reads the attribute map once.
+pub enum ObjectRepr {
+    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)`.
+    Binary { content_type: String, bytes: Vec<u8> },
+    /// The caller-readable JSON properties (per-property ACL applied).
+    Json(std::collections::BTreeMap<String, String>),
+    /// No data (object absent) or the read was denied (absent-indistinguishable).
+    Absent,
+}
+
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
@@ -160,11 +172,60 @@ pub trait Executor: Send + Sync {
         incoming: std::collections::BTreeMap<String, String>,
     ) -> Result<bool, InvokeError>;
 
-    /// Every client-addressable object path that has stored data, sorted. Excludes
-    /// the internal `@shared/<def>` keys. Backs the object-listing endpoint
-    /// (`GET /v1`, ADR-0028); the handler further filters by per-property read ACL
-    /// (via `object_get`) so a listing never reveals a path GET would not.
-    fn object_paths(&self) -> Vec<String>;
+    /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
+    /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
+    /// readable object's FULL readable map (callers project `read_mask`) in order, plus
+    /// a continuation cursor when more remain. Backs `GET /v1` and the native `query`
+    /// capability (ADR-0052). ACL is enforced exactly as `object_get` — listing ⊆
+    /// readable.
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>);
+
+    /// Store binary `bytes` (with `content_type`) as object `path`'s representation —
+    /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
+    /// reference (ADR-0052 Phase 5). Gated by the object-level write policy. Returns
+    /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
+    fn object_put_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<bool, InvokeError>;
+
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
+    /// against `principal`. `None` if absent, not binary, or read-denied.
+    fn object_get_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, Vec<u8>)>;
+
+    /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
+    /// absent — so the handler reads the attribute map a single time and branches,
+    /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,
+    /// a flat 2× on every non-binary read). The default preserves the two-call behavior;
+    /// the in-process executor overrides it with a single read. The ACL semantics are
+    /// identical to the two methods it replaces (object-level `$policy` for a blob,
+    /// per-property ACL for JSON).
+    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> ObjectRepr {
+        if let Some((content_type, bytes)) = self.object_get_blob(object_path, principal) {
+            return ObjectRepr::Binary { content_type, bytes };
+        }
+        match self.object_get(object_path, principal) {
+            Some(attrs) => ObjectRepr::Json(attrs),
+            None => ObjectRepr::Absent,
+        }
+    }
 
     /// The object's owner (`$owner`), or `None` if unset / no data. Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
@@ -207,4 +268,15 @@ pub trait Executor: Send + Sync {
 
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
+
+    /// Would storing `additional` blob bytes push `tenant` over its storage quota
+    /// (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053)? Checked before a blob `PUT`. The
+    /// default is `false` (no storage cap); the in-process executor consults its quotas.
+    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> bool {
+        false
+    }
+
+    /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
+    /// no-op; the in-process executor tallies it.
+    fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 }

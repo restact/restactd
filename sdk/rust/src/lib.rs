@@ -189,6 +189,99 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
     bindings::rest_act::plugin::event::publish(topic, name, data)
 }
 
+/// Read-only access to the **runs-as-caller** identity (the ambient `identity`
+/// capability, ADR-0027). Available with the `object` feature (its world imports
+/// `identity`); a verb reveals no new authority by reading its own caller. Ergonomic
+/// wrappers over `restact_sdk::bindings` (ADR-0036 follow-up).
+///
+/// ```ignore
+/// if restact_sdk::caller::is_anonymous() { return Err(Error::forbidden("sign in")); }
+/// let me = restact_sdk::caller::subject().unwrap_or_default();
+/// ```
+#[cfg(feature = "object")]
+pub mod caller {
+    use super::bindings::rest_act::plugin::identity;
+
+    /// The caller's stable subject id, or `None` when anonymous.
+    pub fn subject() -> Option<String> {
+        identity::subject()
+    }
+    /// Whether the caller is unauthenticated.
+    pub fn is_anonymous() -> bool {
+        identity::is_anonymous()
+    }
+    /// The caller's roles.
+    pub fn roles() -> Vec<String> {
+        identity::roles()
+    }
+    /// The caller's scopes.
+    pub fn scopes() -> Vec<String> {
+        identity::scopes()
+    }
+    /// The caller's groups.
+    pub fn groups() -> Vec<String> {
+        identity::groups()
+    }
+    /// A single claim by name, if present.
+    pub fn claim(name: &str) -> Option<String> {
+        identity::claim(name)
+    }
+}
+
+/// Ergonomic access to the bound object's data (the gated `object` capability,
+/// ADR-0023/0033). Available with the `object` feature; the host enforces per-property
+/// scope/`final`/ACL against the runs-as-caller, so a verb reads/writes only what the
+/// caller could. A `set`/`set_at` is a side effect, so a `function` verb is refused
+/// (`forbidden-side-effect`). Ergonomic wrappers over `restact_sdk::bindings`.
+///
+/// ```ignore
+/// let title = restact_sdk::object::get("title").unwrap_or_default();
+/// restact_sdk::object::set("views", &(views + 1).to_string())?;
+/// ```
+#[cfg(feature = "object")]
+pub mod object {
+    use super::bindings::rest_act::plugin::object as raw;
+    use crate::Error;
+
+    /// The shape of an object as visible to this verb (ADR-0033).
+    pub use raw::ObjectShape;
+
+    /// Read a declared property of the bound object `this`.
+    pub fn get(name: &str) -> Option<String> {
+        raw::get(name)
+    }
+    /// Write a declared property of the bound object `this`.
+    pub fn set(name: &str, value: &str) -> Result<(), Error> {
+        raw::set(name, value)
+    }
+    /// Read a property of ANOTHER object by path (ACL-gated against the caller).
+    pub fn get_at(path: &str, name: &str) -> Option<String> {
+        raw::get_at(path, name)
+    }
+    /// Write a property on ANOTHER object by path (cross-object write-policy intersection).
+    pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), Error> {
+        raw::set_at(path, name, value)
+    }
+    /// The shape of the bound object `this` (readable properties + children + verbs).
+    pub fn shape() -> ObjectShape {
+        raw::shape()
+    }
+    /// The shape of ANOTHER object by path.
+    pub fn shape_at(path: &str) -> ObjectShape {
+        raw::shape_at(path)
+    }
+    /// Read the binary representation of the bound object `this` — `(content_type,
+    /// bytes)` of its stored `$blob`, or `None` (ADR-0053). The verb's output is
+    /// already binary, so a read-time media transform needs only this.
+    pub fn get_bytes() -> Option<(String, Vec<u8>)> {
+        raw::get_bytes()
+    }
+    /// Read the binary representation of ANOTHER object by path, ACL-gated.
+    pub fn get_bytes_at(path: &str) -> Option<(String, Vec<u8>)> {
+        raw::get_bytes_at(path)
+    }
+}
+
 /// The contract a verb implements: a single side-effecting-or-not entry point.
 /// The host supplies the input payload and maps `Ok`/`Err` to the HTTP response.
 pub trait Verb {

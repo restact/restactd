@@ -25,8 +25,80 @@ impl WasmtimeExecutor {
     }
 
     /// Every client-addressable object path that has stored data, sorted (ADR-0028).
+    /// Superseded for callers by `query_objects` (the ordered/ACL listing primitive);
+    /// retained for the addressability-filter unit tests, which drive the
+    /// `ExecCtx::object_paths` core through this thin wrapper.
+    #[cfg(test)]
     pub fn object_paths(&self) -> Vec<String> {
         self.ctx.object_paths()
+    }
+
+    /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
+    /// conventions; backs `GET /v1` and the native `query` capability). Delegates to
+    /// the [`ExecCtx::query_objects`] core.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        self.ctx
+            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+    }
+
+    /// Test-only: `query_objects` with an explicit candidate-scan cap, to exercise the
+    /// short-page-with-cursor DoS bound (review Perf-C1) without seeding 10k objects.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_objects_capped(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+        max_scan: usize,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        self.ctx.query_objects_capped(
+            prefix, order_by, descending, predicate, limit, cursor, principal, max_scan,
+        )
+    }
+
+    /// Store binary `bytes` (with `content_type`) as object `path`'s representation
+    /// (ADR-0052 Phase 5). Delegates to [`ExecCtx::object_put_blob`].
+    pub fn object_put_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_put_blob(path, principal, content_type, bytes)
+    }
+
+    /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
+    pub fn object_get_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Option<(String, Vec<u8>)> {
+        self.ctx.object_get_blob(path, principal)
+    }
+
+    /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
+    pub fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> crate::executors::ObjectRepr {
+        self.ctx.object_get_repr(path, principal)
     }
 
     /// Merge `incoming` into a bare object's instance-scoped data, honoring each
@@ -229,6 +301,164 @@ pub(crate) struct ObjShape {
 /// where the per-property ACL / object-`$policy` / `final` / scope / size-cap
 /// authorization actually lives — never duplicated.
 impl ExecCtx {
+    /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
+    /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
+    /// drop the unaddressable / unreadable, apply the optional equality predicate on
+    /// READABLE attrs (a denied property never matches — no info leak), and OVER-FETCH
+    /// batches until the page (`limit`) fills or the store is exhausted (so ACL drops
+    /// after the store's `LIMIT` never silently truncate a page). Returns each object's
+    /// FULL readable map (callers project `read_mask`) + the next cursor (`None` when
+    /// exhausted). Backs both `GET /v1` (`object_list.rs`) and the native `query`
+    /// capability (ADR-0052).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        // The per-request candidate-scan cap (review Perf-C1) — `MAX_QUERY_SCAN` >> any
+        // sane page, so a well-permissioned query is unaffected. It is a PARAMETER on the
+        // inner method below so a test can drive the short-page-with-cursor path without
+        // seeding 10k objects.
+        const MAX_QUERY_SCAN: usize = 10_000;
+        self.query_objects_capped(
+            prefix, order_by, descending, predicate, limit, cursor, principal, MAX_QUERY_SCAN,
+        )
+    }
+
+    /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
+    /// filtering happens AFTER the store's LIMIT, so a low-privilege caller in a large
+    /// store could otherwise drive an unbounded scan (O(all objects), O(N²/batch) file I/O
+    /// on FsStore) to fill one page. Cap candidate rows EXAMINED; on the cap, return a
+    /// SHORT page plus a continuation cursor at the last examined row so pagination still
+    /// progresses (the caller resumes the scan rather than re-running it).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_objects_capped(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+        max_scan: usize,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
+        // further page exists, so a continuation cursor is emitted ONLY when a further
+        // readable object really remains (matching `GET /v1`'s no-silent-token rule).
+        let want = if limit == 0 { usize::MAX } else { limit + 1 };
+        let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
+        let mut out: Vec<crate::store::QueryObject> = Vec::new();
+        let mut cur = cursor;
+        let mut scanned = 0usize;
+        // (order_value, path) of the last candidate examined — the resume point if capped.
+        let mut last_seen: Option<(String, String)> = None;
+        let mut capped = false;
+        'fetch: loop {
+            let q = crate::store::Query {
+                prefix: prefix.to_string(),
+                order_by: order_by.map(str::to_string),
+                descending,
+                predicate: None, // applied below on READABLE attrs (ACL-safe)
+                limit: batch,
+                cursor: cur.clone(),
+            };
+            let (rows, next) = match self.store.query(&q) {
+                Ok(r) => r,
+                Err(e) => {
+                    // A transient store error yields a short page (fail-closed), but is
+                    // logged rather than silently swallowed (review M2). Stdout is sacred
+                    // on the worker path, so diagnostics go to stderr.
+                    eprintln!("restact.query store_error prefix={prefix:?} err={e}");
+                    break 'fetch;
+                }
+            };
+            if rows.is_empty() {
+                break 'fetch;
+            }
+            for row in &rows {
+                if !is_addressable_object_path(&row.path) {
+                    continue;
+                }
+                if scanned >= max_scan {
+                    capped = true;
+                    break 'fetch;
+                }
+                scanned += 1;
+                // Order value from RAW attrs so ordering + cursor stay consistent
+                // even if `order_by` names a property this caller can't read.
+                let order_value = match order_by {
+                    Some(col) => row.attrs.get(col).cloned().unwrap_or_default(),
+                    None => row.path.clone(),
+                };
+                last_seen = Some((order_value.clone(), row.path.clone()));
+                let Some(readable) = self.read_object_from_attrs(&row.path, &row.attrs, principal)
+                else {
+                    continue;
+                };
+                // Owner-empty rule: an object with no readable property is listed only
+                // to its owner (matches `list_objects_op`'s invariant).
+                if readable.is_empty() {
+                    let owned =
+                        row.attrs.get("$owner").map(String::as_str) == Some(principal.label());
+                    if !owned {
+                        continue;
+                    }
+                }
+                if let Some((k, v)) = predicate {
+                    if readable.get(k).map(String::as_str) != Some(v) {
+                        continue;
+                    }
+                }
+                out.push(crate::store::QueryObject {
+                    path: row.path.clone(),
+                    readable,
+                    order_value,
+                });
+                if out.len() >= want {
+                    break 'fetch;
+                }
+            }
+            if next.is_none() {
+                break 'fetch;
+            }
+            cur = next;
+        }
+        // We fetched one beyond `limit` → there is a next page; trim and emit a cursor.
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+            // After `truncate(limit)` with `limit > 0`, `out` is non-empty, so `.last()`
+            // is `Some` — `.map` yields exactly the `Option<Cursor>` we want (no panic).
+            let next_cur = out.last().map(|last| crate::store::Cursor {
+                order_value: last.order_value.clone(),
+                path: last.path.clone(),
+            });
+            (out, next_cur)
+        } else if capped {
+            // Short page because the scan cap was hit, not because the data is exhausted:
+            // emit a cursor at the last examined row so the caller continues the scan.
+            // Logged (stderr — worker stdout is sacred) so a low-yield query that keeps
+            // hitting the cap is observable rather than a silent latency floor.
+            eprintln!(
+                "restact.query scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                out.len()
+            );
+            let next_cur = last_seen.map(|(order_value, path)| crate::store::Cursor {
+                order_value,
+                path,
+            });
+            (out, next_cur)
+        } else {
+            (out, None)
+        }
+    }
+
     /// Read a bare object's instance-scoped representation as a name→value map,
     /// filtered to what `principal` may read (object-level `$policy.read` gate +
     /// per-property read ACL + value inheritance, ADR-0023/ADR-0031). `None` when
@@ -249,6 +479,21 @@ impl ExecCtx {
             return None;
         }
         let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+        self.read_object_from_attrs(object_path, &attrs, principal)
+    }
+
+    /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
+    /// an ALREADY-LOADED attribute map — so a caller that has the attrs in hand (the
+    /// `query_objects` candidate rows) filters without a second `get_attrs`. The
+    /// caller must have confirmed `object_path` is addressable; the same
+    /// existence / `$policy.read` / per-property-ACL / value-inheritance logic as
+    /// `read_object` applies, so there is exactly ONE security implementation.
+    pub(crate) fn read_object_from_attrs(
+        &self,
+        object_path: &str,
+        attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> Option<BTreeMap<String, String>> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /v1` listing (`list_objects`, which only enumerates objects
@@ -270,10 +515,10 @@ impl ExecCtx {
             .get("$owner")
             .map(String::as_str)
             .unwrap_or("anonymous");
-        if !crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(
+        if !crate::store::object_policy_from_attrs(attrs).allows_read_ctx(
             principal,
             owner,
-            Some(&attrs),
+            Some(attrs),
         ) {
             return None;
         }
@@ -281,7 +526,7 @@ impl ExecCtx {
         // because a concrete object's stored keys may be declared by DIFFERENT
         // verbs, each with its own owner for the `owner` matcher.
         let mut readable: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in &attrs {
+        for (name, value) in attrs {
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
             // the representation (concepts §13 / ADR-0023 / ADR-0031).
             if is_reserved_property(name) {
@@ -290,7 +535,7 @@ impl ExecCtx {
             let permitted = match self.registry.resolve_property(object_path, name) {
                 Some((p, owner, _def)) => {
                     p.scope != PropScope::Shared
-                        && p.acl.allows_read_ctx(principal, &owner, Some(&attrs))
+                        && p.acl.allows_read_ctx(principal, &owner, Some(attrs))
                 }
                 None => true, // undeclared → instance-scoped, public read
             };
@@ -305,7 +550,7 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if !p.acl.allows_read_ctx(principal, &decl_owner, Some(&attrs)) {
+            if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
                 continue;
             }
             if let Some(v) = inherited_value(self.store.as_ref(), object_path, &p.name, &p.default)
@@ -408,6 +653,151 @@ impl ExecCtx {
         // subject rides in the payload for information only.
         on_object_write(self, object_path, was_created, principal.subject.as_deref());
         Ok(was_created)
+    }
+
+    /// Store `bytes` as the BINARY representation of object `path` (ADR-0052 Phase 5):
+    /// the bytes go to the content-addressed blob store (dedup'd), and the object's
+    /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
+    /// object size cap and whole-map rewrite apply only to the tiny reference, not the
+    /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
+    /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
+    /// whether the object was newly created.
+    pub(crate) fn object_put_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let cap = max_blob_bytes();
+        if bytes.len() > cap {
+            return Err(InvokeError::TooLarge(format!(
+                "blob is {} bytes; limit is {cap}",
+                bytes.len()
+            )));
+        }
+        let caller = principal.label().to_string();
+        let sha = crate::store::sha256_hex(&bytes);
+        let ct = if content_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            content_type.to_string()
+        };
+        let mut created = false;
+        self.coordinator.with_locks(&[path], &mut || {
+            let mut attrs = self
+                .store
+                .get_attrs(path)
+                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+            created = attrs.is_empty();
+            let owner = attrs.get("$owner").cloned().unwrap_or_else(|| caller.clone());
+            // Object-level write gate (same `$policy.write` the data-plane PUT applies).
+            if !crate::store::object_policy_from_attrs(&attrs).allows_write_ctx(
+                principal,
+                &owner,
+                Some(&attrs),
+            ) {
+                return Err(InvokeError::Forbidden(format!(
+                    "'{caller}' may not write '{path}'"
+                )));
+            }
+            self.store
+                .put_blob(&sha, &bytes)
+                .map_err(|e| InvokeError::Trap(e.to_string()))?;
+            attrs.insert("$blob".to_string(), sha.clone());
+            attrs.insert("$blob-type".to_string(), ct.clone());
+            attrs.insert("$blob-size".to_string(), bytes.len().to_string());
+            attrs.entry("$owner".to_string()).or_insert(owner);
+            self.store
+                .put_attrs(path, &attrs)
+                .map_err(|e| InvokeError::Trap(e.to_string()))
+        })?;
+        Ok(created)
+    }
+
+    /// Read object `path`'s BINARY representation — the `$blob` reference resolved to
+    /// `(content_type, bytes)` from the blob store — gated by the object-level read
+    /// policy against `principal`. `None` if the object is absent, not binary, or
+    /// read-denied (absent-indistinguishable). Backs the data-plane binary GET and the
+    /// native `get_bytes` (ADR-0052 Phase 5).
+    pub(crate) fn object_get_blob(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Option<(String, Vec<u8>)> {
+        if !is_addressable_object_path(path) {
+            return None;
+        }
+        let attrs = self.store.get_attrs(path).ok()?;
+        if attrs.is_empty() {
+            return None;
+        }
+        let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        if !crate::store::object_policy_from_attrs(&attrs).allows_read_ctx(principal, owner, Some(&attrs)) {
+            return None;
+        }
+        let sha = attrs.get("$blob")?;
+        let ct = attrs
+            .get("$blob-type")
+            .cloned()
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let bytes = self.store.get_blob(sha).ok()??;
+        Some((ct, bytes))
+    }
+
+    /// Read a bare object's representation in a SINGLE `get_attrs` (review Perf-M1): the
+    /// data plane previously called `object_get_blob` (a read that returns `None` for
+    /// every JSON object) then `object_get` (a second read). This reads attrs once,
+    /// branches on `$blob`, and applies the SAME gate each path applied — the
+    /// object-level `$policy.read` for a blob (as `object_get_blob`), the per-property
+    /// ACL for JSON (as `read_object_from_attrs`). One security implementation, one read.
+    pub(crate) fn object_get_repr(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> crate::executors::ObjectRepr {
+        use crate::executors::ObjectRepr;
+        if !is_addressable_object_path(path) {
+            return ObjectRepr::Absent;
+        }
+        let attrs = match self.store.get_attrs(path) {
+            Ok(a) => a,
+            Err(_) => return ObjectRepr::Absent,
+        };
+        if attrs.is_empty() {
+            return ObjectRepr::Absent;
+        }
+        if attrs.contains_key("$blob") {
+            // Binary: the object-level read gate, exactly as `object_get_blob`.
+            let owner = attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+            if !crate::store::object_policy_from_attrs(&attrs)
+                .allows_read_ctx(principal, owner, Some(&attrs))
+            {
+                return ObjectRepr::Absent;
+            }
+            let Some(sha) = attrs.get("$blob") else {
+                return ObjectRepr::Absent;
+            };
+            let content_type = attrs
+                .get("$blob-type")
+                .cloned()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            match self.store.get_blob(sha) {
+                Ok(Some(bytes)) => ObjectRepr::Binary { content_type, bytes },
+                _ => ObjectRepr::Absent,
+            }
+        } else {
+            // JSON: the per-property ACL filter on the attrs we already loaded.
+            match self.read_object_from_attrs(path, &attrs, principal) {
+                Some(readable) => ObjectRepr::Json(readable),
+                None => ObjectRepr::Absent,
+            }
+        }
     }
 
     /// The shape of `object_path` for the `object.shape`/`shape-at` capability
@@ -804,6 +1194,18 @@ pub(crate) fn check_object_write(
 
 /// The per-object size caps, applied to the candidate post-merge map (shared by
 /// `write_object_props` and the atomic-invocation buffered/commit paths).
+/// The per-blob size ceiling for binary object values (ADR-0052 Phase 5),
+/// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
+/// live in the content-addressed blob store, so this is independent of the per-object
+/// attribute-map cap (which only sees the tiny `$blob` reference).
+fn max_blob_bytes() -> usize {
+    std::env::var("RESTACT_MAX_BLOB_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8 * 1024 * 1024)
+}
+
 pub(crate) fn check_object_size(
     merged: &BTreeMap<String, String>,
 ) -> std::result::Result<(), InvokeError> {
@@ -924,6 +1326,7 @@ mod tests {
             produces: None,
             data_properties: vec![prop],
             runs_as_owner: false,
+            native: None,
         }
     }
 

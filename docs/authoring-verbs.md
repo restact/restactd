@@ -156,6 +156,13 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error> — write
   verbs }` — the readable property names, readable direct child object paths, and invokable verb
   names. `shape()` reflects committed state (a `set` earlier in the same invocation isn't visible
   until commit).
+- **`get-bytes()` / `get-bytes-at(path)`** read an object's **binary** value (ADR-0053) — the
+  `(content-type, bytes)` of its content-addressed `$blob`, or `None` (same object-level read gate as
+  `get`). Additive methods on the frozen `object` interface, advertised as the `object-binary`
+  feature; the SDK exposes `object::get_bytes()`. Because a verb's output is already binary, this is
+  the **read-time media transform** pattern — an `avatar:get` accessor reads the stored image,
+  transforms it, and returns the new bytes (no `set-bytes`, no second copy). *Binary read is available
+  to wasm verbs; the JavaScript/Python tiers don't bridge it yet.*
 
 Access is **ACL- and scope-aware** ([data properties](http-api.md), ADR-0020): a property may be
 `instance`-scoped (per concrete object — the default) or `shared` (one value on the definition
@@ -216,6 +223,13 @@ curl -X POST --data-binary @summarize.wasm \
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
 depth/fan-out limits, cycle detection (`508`), and capability attenuation. Functions may chain
 freely; actions chain only when declared. See [Architecture → Composition](architecture.md#composition).
+
+The verb you call may be **native** — a privileged primitive the platform exposes (an indexed
+cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how
+an uploaded feed-ranking or search verb reaches ordered queries: it calls a platform verb like
+`feed:candidates` (run as you, so it sees only what you could). It is indistinguishable from calling
+any other verb. If you are building the *platform* — registering those primitives, embedding the host
+— see [Building Applications](building-applications.md).
 
 ## JavaScript (server-side, no toolchain)
 

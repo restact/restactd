@@ -30,7 +30,6 @@
 //!
 //! [ADR-0050]: ../../spec/decisions/0050-postgres-active-active-backend.md
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -98,15 +97,22 @@ pub trait Coordinator: Send + Sync {
     fn notify_registration_change(&self);
 }
 
-/// The default single-node coordinator: a per-process map of per-key locks (exactly
-/// the map that used to live on `ExecCtx`) plus the durable store (to persist a
-/// schedule claim). Selecting it keeps the host byte-identical to its pre-ADR-0050
-/// self.
+/// Number of lock stripes. A storage key hashes to one stripe, so memory is a
+/// fixed `LOCK_STRIPES` mutexes regardless of how many distinct objects are
+/// touched (vs. the old unbounded per-key map — DEFERRED.md "object-data
+/// performance: ... lock map"). 4096 keeps false contention negligible for a
+/// reference impl while bounding memory.
+const LOCK_STRIPES: usize = 4096;
+
+/// The default single-node coordinator: a fixed array of striped per-key locks
+/// plus the durable store (to persist a schedule claim). Selecting it keeps the
+/// host behaviorally identical to its pre-ADR-0050 self (two distinct keys may now
+/// share a stripe and serialize — acceptable; the deadlock-free ordering is
+/// preserved by acquiring stripes in sorted, deduped order).
 pub struct InProcessCoordinator {
-    /// Get-or-create per storage key; never shrinks within a process (the
-    /// unbounded-lock-map cleanup is the same deferred item as before — see
-    /// DEFERRED.md "object-data performance: ... lock map").
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Fixed striped lock array; `stripe_index(key)` selects a stripe. Bounded
+    /// memory (no unbounded growth per distinct key).
+    stripes: Vec<Arc<Mutex<()>>>,
     /// The same durable store the executor uses, so `claim_schedule` persists the
     /// advanced `last_fired` to the one source of truth.
     store: Arc<dyn Store>,
@@ -115,19 +121,26 @@ pub struct InProcessCoordinator {
 impl InProcessCoordinator {
     pub fn new(store: Arc<dyn Store>) -> Self {
         Self {
-            locks: Mutex::new(HashMap::new()),
+            stripes: (0..LOCK_STRIPES).map(|_| Arc::new(Mutex::new(()))).collect(),
             store,
         }
+    }
+
+    /// Map a storage key to its stripe. Uses a fixed-seed hasher so the assignment
+    /// is stable within and across processes (an isolation worker maps the same key
+    /// to the same stripe as the parent — though stripes are per-process locks, the
+    /// stability keeps `with_locks` ordering deterministic).
+    fn stripe_index(key: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        (h.finish() as usize) % LOCK_STRIPES
     }
 }
 
 impl Coordinator for InProcessCoordinator {
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock_safe()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        self.stripes[Self::stripe_index(key)].clone()
     }
 
     fn with_locks(
@@ -135,13 +148,14 @@ impl Coordinator for InProcessCoordinator {
         keys: &[&str],
         body: &mut dyn FnMut() -> Result<(), InvokeError>,
     ) -> Result<(), InvokeError> {
-        // Sorted + deduped acquisition: the deadlock-free order the write paths rely
-        // on. Guards are held for the whole `body` and dropped on return.
-        let mut sorted: Vec<&str> = keys.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let locks: Vec<Arc<Mutex<()>>> = sorted.iter().map(|k| self.lock_for(k)).collect();
-        let _guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
+        // Acquire by sorted, deduped STRIPE INDEX (not key string): two keys that
+        // hash to the same stripe must take that stripe once, and the global sorted
+        // order keeps acquisition deadlock-free even when a write set's keys collide
+        // on a stripe (the `persist_atomic` pattern). Guards held across `body`.
+        let mut stripes: Vec<usize> = keys.iter().map(|k| Self::stripe_index(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        let _guards: Vec<_> = stripes.iter().map(|&i| self.stripes[i].lock_safe()).collect();
         body()
     }
 
@@ -176,15 +190,48 @@ mod tests {
     }
 
     #[test]
-    fn lock_for_returns_same_lock_per_key_and_distinct_across_keys() {
-        // One key → one shared lock (writers of the same object contend); distinct
-        // keys → independent locks (unrelated objects don't serialize).
+    fn lock_for_returns_same_stripe_per_key() {
+        // One key → the same stripe lock every time (writers of the same object
+        // contend). With striping, two DISTINCT keys may share a stripe (bounded
+        // memory) — so we no longer assert cross-key distinctness; we assert the
+        // stable same-key mapping and that the array is bounded.
         let c = coord();
         let a1 = c.lock_for("counters/1");
         let a2 = c.lock_for("counters/1");
+        assert!(Arc::ptr_eq(&a1, &a2), "same key yields the same stripe lock");
+        assert_eq!(c.stripes.len(), LOCK_STRIPES, "fixed, bounded stripe array");
+        // A different key resolves to some stripe in the same fixed array.
         let b = c.lock_for("counters/2");
-        assert!(Arc::ptr_eq(&a1, &a2), "same key yields the same lock");
-        assert!(!Arc::ptr_eq(&a1, &b), "distinct keys yield distinct locks");
+        assert!(c.stripes.iter().any(|s| Arc::ptr_eq(s, &b)));
+    }
+
+    #[test]
+    fn with_locks_is_deadlock_free_when_keys_collide_on_a_stripe() {
+        // Two keys in one write set that hash to the SAME stripe must not
+        // double-acquire and self-deadlock — the sorted+deduped-by-stripe order
+        // makes the set acquire that stripe exactly once.
+        let c = coord();
+        // Find two distinct keys sharing a stripe (guaranteed for enough keys by
+        // pigeonhole; search a small range).
+        let mut collide: Option<(String, String)> = None;
+        'outer: for i in 0..LOCK_STRIPES + 1 {
+            for j in (i + 1)..(i + 50) {
+                let (ki, kj) = (format!("k{i}"), format!("k{j}"));
+                if InProcessCoordinator::stripe_index(&ki)
+                    == InProcessCoordinator::stripe_index(&kj)
+                {
+                    collide = Some((ki, kj));
+                    break 'outer;
+                }
+            }
+        }
+        let (ki, kj) = collide.expect("two keys must collide on a stripe by pigeonhole");
+        let mut ran = false;
+        let r = c.with_locks(&[ki.as_str(), kj.as_str()], &mut || {
+            ran = true;
+            Ok(())
+        });
+        assert!(ran && r.is_ok(), "colliding keys acquire the shared stripe once");
     }
 
     #[test]

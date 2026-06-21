@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Native verbs (ADR-0052) end-to-end over HTTP, on BOTH executor backends.
+#
+# Starts the host with RESTACT_DEMO_NATIVE=1, which registers the demo native verb
+# `sys:objects` — a FUNCTION that lists the caller's readable object paths via the
+# native `query` capability (run-as-caller). Asserts the native verb is advertised in
+# discovery, dispatches over GET, returns the stored objects, and behaves identically
+# under process isolation (the worker re-registers it via `configure_host`). Builds +
+# starts its own host over a durable data dir (isolation needs one).
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+TC="$(ls -d "$HOME"/.rustup/toolchains/stable-*/bin 2>/dev/null | head -1)"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+B=localhost:8080
+JA='Content-Type: application/json'
+SECRET="native-secret-$$"
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-native.log"
+
+# HS256 JWT minting (same secret the host validates), for the run-as-caller scoping run.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
+hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+start_host() {  # start_host [extra KEY=VAL env...]
+  stop_host; [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-native.XXXXXX")"
+  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_NATIVE=1 "$@" \
+      ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+run_matrix() {  # run_matrix <label> [extra env...]
+  local label="$1"; shift
+  say "Native verbs — $label"
+  start_host "$@" || return
+  # The native verb is advertised in the discovery document like any verb.
+  body "[$label] discovery advertises sys:objects" '"route":"sys:objects"' -X GET "$B/.well-known/restact"
+  # Seed two objects via the data plane (anonymous-open: no auth configured). A
+  # successful bare-object PUT returns 204 No Content.
+  code "[$label] PUT rooms/1" 204 -X PUT -H "$JA" -d '{"name":"Hall"}' "$B/v1/rooms/1"
+  code "[$label] PUT rooms/2" 204 -X PUT -H "$JA" -d '{"name":"Den"}' "$B/v1/rooms/2"
+  # The native verb dispatches over GET and returns the stored object paths — proving
+  # native dispatch + the native `query` capability (ACL-filtered as the caller).
+  code "[$label] GET sys:objects" 200 -X GET "$B/v1/sys:objects"
+  body "[$label] sys:objects lists rooms/1" '"rooms/1"' -X GET "$B/v1/sys:objects"
+  body "[$label] sys:objects lists rooms/2" '"rooms/2"' -X GET "$B/v1/sys:objects"
+  # Native ACCESSOR dispatch: a bare GET /v1/notes/<id> resolves to the native
+  # `notes/{id}:get` accessor, which echoes its bound object_path().
+  body "[$label] native accessor dispatch (notes/{id}:get)" '"path":"notes/5"' -X GET "$B/v1/notes/5"
+  # The accessor sets no per-invocation Content-Type → falls back to deploy `produces`.
+  hdr  "[$label] accessor Content-Type falls back to produces" "application/json" -X GET "$B/v1/notes/5"
+  # A native ACTION WRITES object data; the write persists — and under isolation the
+  # worker writes to the SHARED store, which the parent's GET then reads back.
+  body "[$label] native action bumps counter"             '"count":1' -X POST "$B/v1/ctr/1:bump"
+  body "[$label] native action accumulates (shared store)" '"count":2' -X POST "$B/v1/ctr/1:bump"
+  body "[$label] native write is visible to the data plane" '"count":"2"' -X GET "$B/v1/ctr/1"
+  # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
+  # the request context does not cross to an isolation worker; there it falls back to
+  # the default JSON, which is still a valid Content-Type, so assert negotiation only
+  # for the in-process matrix.)
+  if [ "$label" = "in-process" ]; then
+    hdr "[$label] default Content-Type application/json" "application/json" -X GET "$B/v1/sys:objects"
+    hdr "[$label] Accept activity+json negotiated" "application/activity+json" \
+        -X GET -H 'Accept: application/activity+json' "$B/v1/sys:objects"
+  fi
+  # ADR-0052 Phase 2: the native `sys:query` FUNCTION exposes the ordered/predicate
+  # query primitive (the cross-backend SQL is rigorously checked in postgres-test.sh;
+  # here we confirm the verb is registered and returns ordered rows).
+  body "[$label] native sys:query returns ordered rows" '"path":"rooms/' \
+       -X GET -G --data-urlencode 'input={"prefix":"rooms/","orderBy":"name"}' "$B/v1/sys:query"
+  # ADR-0052 Phase 2: a CUSTOM ROUTE (non-/v1) mounted via HostBuilder::register_route —
+  # a WebFinger-style federation surface that reaches the Executor's data plane. Mounted
+  # only in the parent's router, so it answers identically under both backends.
+  code "[$label] custom route GET /.well-known/demo-webfinger" 200 \
+       -X GET "$B/.well-known/demo-webfinger?resource=acct:alice@x"
+  hdr  "[$label] custom route Content-Type (jrd+json)" "application/jrd+json" \
+       -X GET "$B/.well-known/demo-webfinger?resource=acct:alice@x"
+  body "[$label] custom route echoes resource + reads data plane" '"subject":"acct:alice@x"' \
+       -X GET "$B/.well-known/demo-webfinger?resource=acct:alice@x"
+  body "[$label] custom route reports object count via Executor" '"objectCount"' \
+       -X GET "$B/.well-known/demo-webfinger?resource=x"
+  code "[$label] custom route rejects the wrong method (405)" 405 \
+       -X POST "$B/.well-known/demo-webfinger?resource=x"
+}
+
+# A separate run WITH HS256 auth: the native `query` capability is ACL-scoped to the
+# AUTHENTICATED caller (run-as-caller) — the per-user property the platform depends on.
+run_auth_scoping() {
+  command -v openssl >/dev/null 2>&1 || { say "Run-as-caller scoping — SKIP (openssl unavailable)"; return; }
+  say "Native verbs — run-as-caller scoping (HS256 auth)"
+  start_host RESTACT_JWT_SECRET="$SECRET" || return
+  local ALICE BOB; ALICE="$(mint alice)"; BOB="$(mint bob)"
+  # alice (authenticated) creates a read-restricted object (only `sub:alice` may read).
+  code "[auth] alice PUTs a read-restricted object" 204 \
+       -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
+       -d '{"$policy":{"read":["sub:alice"]},"name":"secret"}' "$B/v1/items/alice"
+  # alice's query (run as alice) sees her object; bob's + anonymous's do NOT — the
+  # native verb scopes to the authenticated caller, end-to-end through the auth chain.
+  body "[auth] alice's native query sees her object" '"items/alice"' \
+       -H "Authorization: Bearer $ALICE" -X GET "$B/v1/sys:objects"
+  if curl -gs -H "Authorization: Bearer $BOB" "$B/v1/sys:objects" | grep -q '"items/alice"'; then
+    bad "[auth] bob's native query must NOT see alice's restricted object"
+  else
+    ok "[auth] bob's native query excludes alice's restricted object (run-as-caller)"
+  fi
+  if curl -gs "$B/v1/sys:objects" | grep -q '"items/alice"'; then
+    bad "[auth] anonymous native query must NOT see alice's restricted object"
+  else
+    ok "[auth] anonymous native query excludes alice's restricted object"
+  fi
+}
+
+cargo build -q -p restact-host || { echo "build failed"; exit 1; }
+run_matrix "in-process"
+run_matrix "process-isolation" RESTACT_ISOLATION=process
+run_auth_scoping
+
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

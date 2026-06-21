@@ -73,6 +73,8 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/oidc-test.sh          # generic OIDC/JWKS RS256/ES256 verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 ./scripts/object-binding-test.sh # object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 ./scripts/accessor-test.sh      # object policy ($policy) + property inheritance (inherit) + accessor-verb dispatch (:get/:list/:update/:set/:create/:delete), both backends (ADR-0031, ADR-0037)
+./scripts/native-test.sh        # native (host-implemented) verbs over HTTP (RESTACT_DEMO_NATIVE=1): discovery, GET dispatch, native query + accessor dispatch, native ACTION writes (incl. isolation worker→shared-store persistence), Accept negotiation, + run-as-caller scoping under HS256 auth (alice vs bob), both backends (ADR-0052/0053)
+./scripts/binary-test.sh        # binary/blob object values: a non-JSON PUT stores a content-addressed blob ($blob ref), GET serves bytes + Content-Type + ETag, conditional 304 + overwrite + RESTACT_MAX_BLOB_BYTES cap (413), both backends (ADR-0053)
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
 ./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/v1/schedules, /v1/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
@@ -144,6 +146,7 @@ mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls
 default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR` *or* `RESTACT_DATABASE_URL` — the worker
 re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo bootstrap path),
+`RESTACT_DEMO_NATIVE` (set `1` → register the demo native verb `sys:objects`, ADR-0052),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →
@@ -204,6 +207,8 @@ with `Last-Event-ID`, default 3600),
 `RESTACT_WORKER_TIMEOUT_MS` (process-isolation worker kill deadline, default 30000),
 `RESTACT_ACCESS_LOG` (set `1`/`true` to log data-plane + `GET /v1` access to stderr — method, path,
 subject, status; never object values; off by default, ADR-0028),
+`RESTACT_MAX_BLOB_BYTES` (binary object-value blob cap, default 8 MiB → 413; a non-JSON `PUT /v1/<obj>`
+stores the body as a content-addressed blob with a `$blob` reference — ADR-0053, feature `binary-values`),
 `RESTACT_OBJECT_BINDING` (object↔verb coupling, ADR-0030: `implicit` (default — verbs and object data
 are independent planes, today's behavior), `auto-create` (deploying a verb on a missing object creates
 an empty caller-owned object), or `strict` (refuses with 409); in the coupled modes deploying a verb on
@@ -238,8 +243,12 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
 
 ## Architecture (`host/src/`)
 
-- **`main.rs`** — binary entry + axum wiring: `main`/`run_worker`, the `build_router` route table,
-  and the `handle_v1` dispatcher. The HTTP handlers are split into per-concern sibling modules over
+- **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
+  (ADR-0052 Phase 3 — the embedding boundary: a downstream crate depends on `restact-host`, builds a
+  `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
+  and calls `restact_host::run(builder)`), `run_worker`, the `build_router` route table, the
+  `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
+  just calls `restact_host::run_default()` (the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
@@ -299,19 +308,32 @@ set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.life
   retired core-module `restact` byte ABI is gone). `wasm_exec.rs` itself retains the execution
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
-  `wasm_exec/{lifecycle,deploy,manage,data}.rs` with the `Executor` trait impl in
+  `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
   `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`.
+  **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
+  dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted
+  analogue of `HostState` reusing the object/compose/event/identity capability logic + an ordered
+  `query`, binary `get_bytes` (ADR-0053), and `Accept` negotiation via the `request.rs` root-frame
+  thread-local. Registered through `HostBuilder`/`configure_host` (the embedding seam, `main.rs`) in
+  both the parent and the isolation worker, so native verbs resolve identically everywhere.
 - **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
   `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
   `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
-  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants.
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants. A
+  `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
+  shadows (`most_specific` ranks `(specificity, is_uploaded)`; un-deploying re-exposes the native).
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`).
 - **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
   `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
-  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties).
+  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
+  `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds
+  the ACL filter) + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on
+  PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
+  the content-addressed bytes (`object_put_blob`/`object_get_blob`, ADR-0053). The per-key write lock
+  is a fixed striped array (`coordinator.rs`), not an unbounded map.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
   per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
@@ -344,7 +366,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0046); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0053); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

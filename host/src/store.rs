@@ -278,6 +278,127 @@ fn grant_true() -> bool {
     true
 }
 
+/// An ordered, prefix-scoped query over object state — the Collections query
+/// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). The store
+/// returns CANDIDATE rows; per-property read-ACL filtering is applied ABOVE the
+/// store (which has no principal). See `Executor::query_objects`.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
+    pub prefix: String,
+    /// Property name to order by; `None` orders by object path. Ordering is
+    /// lexicographic over the (string) value — callers store zero-padded / ISO-8601
+    /// values so lexicographic == chronological/numeric.
+    pub order_by: Option<String>,
+    /// Descending instead of ascending.
+    pub descending: bool,
+    /// Optional single `key == value` equality predicate (the `GET /v1?filter=` grammar).
+    pub predicate: Option<(String, String)>,
+    /// Max rows to return. `0` = unbounded (the caller bounds it).
+    pub limit: usize,
+    /// Keyset continuation: return rows strictly after this `(order_value, path)`.
+    pub cursor: Option<Cursor>,
+}
+
+/// One row of a [`Query`] result: the object path and its full attribute map.
+#[derive(Clone, Debug)]
+pub struct QueryRow {
+    pub path: String,
+    pub attrs: BTreeMap<String, String>,
+}
+
+/// One ACL-filtered result of a higher-level object query (`Executor::query_objects`):
+/// the path, the caller-**readable** property map (`read_mask` already applied), and
+/// the raw `order_by` value used for ordering/cursoring. (Lives here, in the public
+/// store module, so the `Executor` trait can name it.) `#[non_exhaustive]`: it is a
+/// read-only query *result* a downstream embedder consumes by field; new fields can be
+/// added without breaking them (ADR-0052's 0.x embedding surface).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct QueryObject {
+    pub path: String,
+    pub readable: BTreeMap<String, String>,
+    pub order_value: String,
+}
+
+/// An opaque keyset cursor: the `(order_value, path)` of the last row returned.
+/// `order_value` is the row's `order_by` property value (or its path when
+/// `order_by` is `None`); `path` is the stable tiebreaker. `#[non_exhaustive]` (it's
+/// part of the 0.x embedding surface) — an embedder reconstructing a cursor from a
+/// persisted page token uses [`Cursor::new`] rather than a struct literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cursor {
+    pub order_value: String,
+    pub path: String,
+}
+
+impl Cursor {
+    /// Build a keyset cursor from a persisted `(order_value, path)` (e.g. an embedder
+    /// decoding a page token); the `query` API otherwise threads the returned `next`.
+    pub fn new(order_value: impl Into<String>, path: impl Into<String>) -> Self {
+        Self { order_value: order_value.into(), path: path.into() }
+    }
+}
+
+impl Cursor {
+    /// The `(primary, path)` sort key of a row under `order_by`.
+    fn key_of(
+        order_by: Option<&str>,
+        path: &str,
+        attrs: &BTreeMap<String, String>,
+    ) -> (String, String) {
+        let primary = match order_by {
+            Some(col) => attrs.get(col).cloned().unwrap_or_default(),
+            None => path.to_string(),
+        };
+        (primary, path.to_string())
+    }
+}
+
+/// Sort + cursor-filter + limit a candidate row set per `q`, returning the page and
+/// the next cursor (present only when more rows remain). Shared by the default
+/// `Store::query` and any backend override that produces candidate rows another way,
+/// so cross-backend ordering/pagination is identical.
+pub(crate) fn finish_query(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<QueryRow>, Option<Cursor>) {
+    let ob = q.order_by.as_deref();
+    rows.sort_by(|a, b| {
+        Cursor::key_of(ob, &a.path, &a.attrs).cmp(&Cursor::key_of(ob, &b.path, &b.attrs))
+    });
+    if q.descending {
+        rows.reverse();
+    }
+    if let Some(cur) = &q.cursor {
+        let cur_key = (cur.order_value.clone(), cur.path.clone());
+        rows.retain(|r| {
+            let k = Cursor::key_of(ob, &r.path, &r.attrs);
+            if q.descending {
+                k < cur_key
+            } else {
+                k > cur_key
+            }
+        });
+    }
+    page_from_sorted(rows, q)
+}
+
+/// Trim an ALREADY-sorted, ALREADY-cursor-filtered row set to one page and emit the
+/// next cursor. Shared by `finish_query` (in-memory backends) and the PostgreSQL
+/// override (whose SQL does the ordering + keyset filter), so a continuation cursor is
+/// emitted iff more than `limit` rows remain — identical semantics across backends.
+pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<QueryRow>, Option<Cursor>) {
+    if q.limit > 0 && rows.len() > q.limit {
+        rows.truncate(q.limit);
+        let next = rows.last().map(|r| {
+            let (ov, p) = Cursor::key_of(q.order_by.as_deref(), &r.path, &r.attrs);
+            Cursor { order_value: ov, path: p }
+        });
+        (rows, next)
+    } else {
+        (rows, None)
+    }
+}
+
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
@@ -358,6 +479,31 @@ pub trait Store: Send + Sync {
     /// needs a stable order must sort — the executor's `object_paths` does, and is
     /// the single ordering guarantee, so do not drop that sort.
     fn list_objects(&self) -> io::Result<Vec<String>>;
+
+    /// Ordered, prefix-scoped query (the Collections query conventions). Returns
+    /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
+    /// applied above, in `Executor::query_objects`). The default is a full scan via
+    /// `list_objects` + `get_attrs` (used by `MemStore`); `FsStore` overrides it with a
+    /// prefix range scan over its sorted `objects.json` index, and PostgreSQL with an
+    /// indexed SQL query. Every backend returns identical rows/ordering
+    /// (`finish_query`/`page_from_sorted` are shared); the over-fetch above is bounded by
+    /// `query_objects`' scan cap.
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        let mut rows: Vec<QueryRow> = Vec::new();
+        for path in self.list_objects()? {
+            if !path.starts_with(&q.prefix) {
+                continue;
+            }
+            let attrs = self.get_attrs(&path)?;
+            if let Some((k, v)) = &q.predicate {
+                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+                    continue;
+                }
+            }
+            rows.push(QueryRow { path, attrs });
+        }
+        Ok(finish_query(rows, q))
+    }
 
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
@@ -824,6 +970,33 @@ impl Store for FsStore {
         // parent sees objects an isolation worker created. Sorted (BTreeSet).
         Ok(read_object_index(&self.objects_path).into_iter().collect())
     }
+
+    /// Ordered query over the sorted `objects.json` index: range from the prefix and
+    /// stop once paths leave its contiguous slice, so a prefixed query (a user's
+    /// timeline/outbox) touches only that collection's slice rather than scanning the
+    /// whole store (the default `Store::query` does). The index is read from disk —
+    /// authoritative under isolation — and attrs are still read per candidate (needed to
+    /// order/filter). `finish_query` gives identical rows/ordering to every backend.
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        use std::ops::Bound;
+        let index = read_object_index(&self.objects_path);
+        let mut rows: Vec<QueryRow> = Vec::new();
+        // Range from the prefix (`str` key over a `BTreeSet<String>`), stopping at the
+        // end of its contiguous sorted slice.
+        for path in index.range::<str, _>((Bound::Included(q.prefix.as_str()), Bound::Unbounded)) {
+            if !path.starts_with(q.prefix.as_str()) {
+                break; // sorted order: past the prefix's contiguous range → done
+            }
+            let attrs = self.get_attrs(path)?;
+            if let Some((k, v)) = &q.predicate {
+                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+                    continue;
+                }
+            }
+            rows.push(QueryRow { path: path.clone(), attrs });
+        }
+        Ok(finish_query(rows, q))
+    }
     fn wipe_all(&self) -> io::Result<()> {
         // Hold every cache lock across the disk wipe so a concurrent write can't
         // interleave a half-wiped view back into a cache (the residual race with a
@@ -1006,6 +1179,105 @@ mod tests {
         let mut got = s.list_objects().unwrap();
         got.sort();
         assert_eq!(got, vec!["@shared/counters/{id}", "counters/1", "counters/2"]);
+    }
+
+    // ---- Store::query (the Collections query primitive) ------------------
+
+    fn seed_feed(s: &dyn Store) {
+        let put = |path: &str, ts: &str, kind: &str| {
+            let mut a = BTreeMap::new();
+            a.insert("ts".to_string(), ts.to_string());
+            a.insert("kind".to_string(), kind.to_string());
+            s.put_attrs(path, &a).unwrap();
+        };
+        put("feed/alice/1", "2026-01-03", "note");
+        put("feed/alice/2", "2026-01-01", "note");
+        put("feed/alice/3", "2026-01-02", "boost");
+        put("feed/bob/1", "2026-01-09", "note");
+        put("other/x", "2026-01-05", "note");
+    }
+
+    fn qpaths(rows: &[QueryRow]) -> Vec<String> {
+        rows.iter().map(|r| r.path.clone()).collect()
+    }
+
+    #[test]
+    fn query_orders_by_property_within_prefix() {
+        let s = MemStore::new();
+        seed_feed(&s);
+        let q = Query {
+            prefix: "feed/alice/".to_string(),
+            order_by: Some("ts".to_string()),
+            limit: 10,
+            ..Default::default()
+        };
+        let (rows, next) = s.query(&q).unwrap();
+        assert!(next.is_none(), "all results fit one page");
+        // Ordered by `ts` ascending; bob + other excluded by the prefix.
+        assert_eq!(qpaths(&rows), vec!["feed/alice/2", "feed/alice/3", "feed/alice/1"]);
+
+        let q = Query { descending: true, ..q };
+        let (rows, _) = s.query(&q).unwrap();
+        assert_eq!(qpaths(&rows), vec!["feed/alice/1", "feed/alice/3", "feed/alice/2"]);
+    }
+
+    #[test]
+    fn query_predicate_and_keyset_pagination() {
+        let s = MemStore::new();
+        seed_feed(&s);
+        // Equality predicate: only notes (drops the `boost` feed/alice/3).
+        let q = Query {
+            prefix: "feed/alice/".to_string(),
+            order_by: Some("ts".to_string()),
+            predicate: Some(("kind".to_string(), "note".to_string())),
+            limit: 10,
+            ..Default::default()
+        };
+        let (rows, _) = s.query(&q).unwrap();
+        assert_eq!(qpaths(&rows), vec!["feed/alice/2", "feed/alice/1"]);
+
+        // Keyset pagination, one row per page, resuming on the cursor.
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor = None;
+        loop {
+            let q = Query {
+                prefix: "feed/alice/".to_string(),
+                order_by: Some("ts".to_string()),
+                limit: 1,
+                cursor: cursor.clone(),
+                ..Default::default()
+            };
+            let (rows, next) = s.query(&q).unwrap();
+            seen.extend(qpaths(&rows));
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec!["feed/alice/2", "feed/alice/3", "feed/alice/1"]);
+    }
+
+    #[test]
+    fn query_identical_across_mem_and_fs_backends() {
+        let mem = MemStore::new();
+        seed_feed(&mem);
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsStore::open(dir.path()).unwrap();
+        seed_feed(&fs);
+        let q = Query {
+            prefix: "feed/".to_string(),
+            order_by: Some("ts".to_string()),
+            limit: 10,
+            ..Default::default()
+        };
+        let (mrows, _) = mem.query(&q).unwrap();
+        let (frows, _) = fs.query(&q).unwrap();
+        // Both backends return identical rows + ordering (cross-prefix, ts-interleaved).
+        assert_eq!(qpaths(&mrows), qpaths(&frows));
+        assert_eq!(
+            qpaths(&mrows),
+            vec!["feed/alice/2", "feed/alice/3", "feed/alice/1", "feed/bob/1"]
+        );
     }
 
     #[test]

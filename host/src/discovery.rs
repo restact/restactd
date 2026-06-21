@@ -37,6 +37,14 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         "object-listing",
         // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
         "object-query",
+        // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
+        // body as a content-addressed blob (`$blob` reference); a `GET` serves the
+        // bytes with the stored Content-Type. Unconditional — Content-Type-driven.
+        "binary-values",
+        // The `object.get-bytes`/`get-bytes-at` verb capability (ADR-0053): an uploaded
+        // verb may READ a stored binary object value (e.g. a read-time media transform).
+        // A separate token because a component importing it can't link on an older host.
+        "object-binary",
         "object-binding",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated

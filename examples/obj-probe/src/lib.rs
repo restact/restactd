@@ -69,6 +69,17 @@ impl Guest for Component {
             "shape" => Ok(fmt_shape(&object::shape()).into_bytes()),
             // ADR-0033: another object's shape by path. `shapeat <path>`.
             "shapeat" => Ok(fmt_shape(&object::shape_at(rest.trim())).into_bytes()),
+            // ADR-0053: read the bound object's BINARY value via `object::get-bytes`.
+            // Renders a deterministic, test-assertable line `type=<ct> len=<n>`.
+            "bytes" => Ok(match object::get_bytes() {
+                Some((ct, b)) => format!("type={} len={}", ct, b.len()).into_bytes(),
+                None => b"<none>".to_vec(),
+            }),
+            // ADR-0053: another object's binary value by path. `bytesat <path>`.
+            "bytesat" => Ok(match object::get_bytes_at(rest.trim()) {
+                Some((ct, b)) => format!("type={} len={}", ct, b.len()).into_bytes(),
+                None => b"<none>".to_vec(),
+            }),
             "call" => {
                 let mut p = rest.splitn(2, ' ');
                 let route = p.next().unwrap_or("");
@@ -77,7 +88,10 @@ impl Guest for Component {
                     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
                 Ok(out)
             }
-            _ => Err(err("invalid-input", "commands: set|get|getat|setat|shape|shapeat|call")),
+            _ => Err(err(
+                "invalid-input",
+                "commands: set|get|getat|setat|shape|shapeat|bytes|bytesat|call",
+            )),
         }
     }
 }

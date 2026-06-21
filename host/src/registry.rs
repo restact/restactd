@@ -60,6 +60,12 @@ pub struct DeployedVerb {
     /// execute policy is still checked against the real caller, and billing
     /// stays the caller's. Default false = today's runs-as-caller.
     pub runs_as_owner: bool,
+    /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
+    /// to this host Rust function instead of compiling/instantiating wasm — but
+    /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
+    /// ordinary wasm/source verb. Native verbs are registered at startup (never
+    /// uploaded) and act as DEFAULTS an uploaded verb at the same key shadows.
+    pub native: Option<crate::wasm_exec::NativeHandler>,
 }
 
 /// What a verb binds to (draft addressing forms), derived from its definition
@@ -111,6 +117,11 @@ struct Entry {
     path: Vec<Seg>,
     verb: String,
     dv: Arc<DeployedVerb>,
+    /// Whether this entry is a native (host-registered) DEFAULT (ADR-0052). An
+    /// uploaded entry and a native default may COEXIST at the same `(path, verb)`
+    /// key; the uploaded one shadows the native default at resolution time (so
+    /// removing the upload re-exposes the default).
+    is_native: bool,
 }
 
 /// Thread-safe registry of verb definitions.
@@ -161,9 +172,13 @@ impl Registry {
     pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) {
         let path = parse_pattern(object_path);
         let verb = verb.to_string();
+        let is_native = dv.native.is_some();
         let mut w = self.inner.write_safe();
-        w.retain(|e| !(e.verb == verb && e.path == path));
-        w.push(Entry { path, verb, dv: Arc::new(dv) });
+        // Replace a prior entry of the SAME kind at this key (an upload replaces an
+        // upload, a native default replaces a native default), but let an upload and
+        // a native default COEXIST — resolution prefers the upload (ADR-0052).
+        w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
+        w.push(Entry { path, verb, dv: Arc::new(dv), is_native });
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -311,12 +326,14 @@ impl Registry {
 
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
-    /// literally (a concrete path becomes a literal pattern).
+    /// literally (a concrete path becomes a literal pattern). Removes only the
+    /// UPLOADED entry (management/data-plane DELETE never targets a native default,
+    /// ADR-0052), so un-deploying an upload re-exposes the native default beneath it.
     pub fn remove_exact(&self, object_path: &str, verb: &str) -> bool {
         let path = parse_pattern(object_path);
         let mut w = self.inner.write_safe();
         let before = w.len();
-        w.retain(|e| !(e.verb == verb && e.path == path));
+        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
         w.len() != before
     }
 
@@ -463,7 +480,11 @@ fn most_specific<'a>(
 ) -> Option<&'a Entry> {
     entries
         .filter(|e| pattern_matches(&e.path, concrete))
-        .max_by_key(|e| specificity(&e.path))
+        // Rank by (specificity, is-uploaded): a literal still beats a `{id}` wildcard
+        // (specificity dominates), and at the SAME pattern an UPLOADED verb outranks a
+        // native default (ADR-0052) — order-independent, since it depends only on the
+        // entries' properties, not insertion order.
+        .max_by_key(|e| (specificity(&e.path), usize::from(!e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -503,6 +524,7 @@ mod tests {
             produces: None,
             data_properties: vec![],
             runs_as_owner: false,
+            native: None,
         }
     }
 
@@ -713,5 +735,57 @@ mod tests {
         r.insert("docs", "ping", dv(VerbKind::Action)); // replace
         assert_eq!(r.resolve("docs", "ping").unwrap().kind, VerbKind::Action);
         assert_eq!(r.descriptors().len(), 1);
+    }
+
+    // ---- native verbs: default-vs-override precedence (ADR-0052) ----------
+
+    fn dv_native(kind: VerbKind) -> DeployedVerb {
+        // A native default carries a (no-op) handler; `kind` marks which entry won.
+        let handler: crate::wasm_exec::NativeHandler =
+            std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(Vec::new()));
+        DeployedVerb { native: Some(handler), ..dv(kind) }
+    }
+
+    #[test]
+    fn uploaded_verb_shadows_native_default_and_removal_re_exposes_it() {
+        for native_first in [true, false] {
+            let r = Registry::new();
+            // The native default is a Function; the uploaded shadow is an Action — so
+            // the resolved `kind` tells us which one won, order-independently.
+            if native_first {
+                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+                r.insert("feed/{id}", "list", dv(VerbKind::Action));
+            } else {
+                r.insert("feed/{id}", "list", dv(VerbKind::Action));
+                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+            }
+            // Both coexist; the UPLOADED verb shadows the native default.
+            assert!(r.resolve("feed/7", "list").unwrap().native.is_none(), "upload wins");
+            assert_eq!(r.resolve("feed/7", "list").unwrap().kind, VerbKind::Action);
+
+            // Un-deploying the upload re-exposes the native default.
+            assert!(r.remove_exact("feed/{id}", "list"));
+            let after = r.resolve("feed/7", "list").unwrap();
+            assert!(after.native.is_some(), "native default re-exposed");
+            assert_eq!(after.kind, VerbKind::Function);
+            // A second removal targets only uploads (none left) → no-op, native stays.
+            assert!(!r.remove_exact("feed/{id}", "list"));
+            assert!(r.resolve("feed/7", "list").unwrap().native.is_some());
+        }
+    }
+
+    #[test]
+    fn more_specific_upload_beats_native_and_native_beats_less_specific_upload() {
+        let r = Registry::new();
+        // A native default on the wildcard pattern, plus an uploaded verb on a
+        // concrete entity (more specific) and the root (less specific).
+        r.insert("feed/{id}", "list", dv_native(VerbKind::Function)); // native default
+        r.insert("feed/7", "list", dv(VerbKind::Action)); // more-specific upload
+        r.insert("", "list", dv(VerbKind::Action)); // less-specific (root) upload
+
+        // feed/7: the more-specific concrete upload beats the native pattern default.
+        assert!(r.resolve("feed/7", "list").unwrap().native.is_none());
+        // feed/9: no concrete upload → the native pattern default beats the root upload.
+        assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
     }
 }

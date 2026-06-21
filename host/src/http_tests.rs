@@ -169,7 +169,7 @@ fn with_checkpoint_policy(
 // ---- request/response helpers -------------------------------------------
 
 fn router(state: &Arc<AppState>) -> axum::Router {
-    crate::build_router(state.clone())
+    crate::build_router(state.clone(), Vec::new())
 }
 
 async fn send(state: &Arc<AppState>, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -1876,6 +1876,462 @@ fn object_paths_excludes_shared_namespace() {
     store.put_attrs("@shared/counters/{id}", &a).unwrap();
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     assert_eq!(exec.object_paths(), vec!["counters/1".to_string()]);
+}
+
+#[test]
+fn native_verb_dispatches_and_queries_as_caller() {
+    // ADR-0052: a native (host-implemented) verb resolves + invokes through the normal
+    // path, reads its caller via `identity`, and uses the ordered `query` capability
+    // ACL-filtered AS the caller — exactly like a wasm verb.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let put = |p: &str, ts: &str| {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("ts".to_string(), ts.to_string());
+        store.put_attrs(p, &a).unwrap();
+    };
+    put("feed/alice/2", "2026-01-02");
+    put("feed/alice/1", "2026-01-01");
+
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+
+    // A native FUNCTION: returns the caller's subject + the timeline paths under
+    // `feed/`, ordered by `ts` ascending (the `feed:candidates` shape in miniature).
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let subject = ctx.subject().unwrap_or_else(|| "anonymous".to_string());
+            let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None);
+            let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
+            let out = serde_json::json!({ "subject": subject, "paths": paths });
+            Ok(serde_json::to_vec(&out).unwrap_or_default())
+        });
+    exec.register_native_verb(
+        ":feed",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        handler,
+    );
+
+    // Resolves + appears in discovery.
+    assert!(exec.descriptors().iter().any(|d| d.route == ":feed"));
+
+    // Invoke as anonymous: public-read items, ordered chronologically by `ts`.
+    let out = exec
+        .invoke(
+            ":feed",
+            Some(crate::wasm_exec::VerbKind::Function),
+            &crate::auth::Principal::anonymous(),
+            Vec::new(),
+        )
+        .expect("native invoke ok");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["subject"], "anonymous");
+    assert_eq!(v["paths"], serde_json::json!(["feed/alice/1", "feed/alice/2"]));
+}
+
+#[test]
+fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
+    // ADR-0052 Phase 5: a binary object value stored as a content-addressed blob +
+    // `$blob` reference round-trips via the executor, and a native verb reads it back
+    // with `get_bytes` (run-as-caller).
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let anon = crate::auth::Principal::anonymous();
+
+    let png = b"\x89PNG\r\n\x1a\nbits".to_vec();
+    let created = exec
+        .object_put_blob("media/logo", &anon, "image/png", png.clone())
+        .expect("put blob");
+    assert!(created, "first write creates the object");
+    let (ct, back) = exec.object_get_blob("media/logo", &anon).expect("get blob");
+    assert_eq!(ct, "image/png");
+    assert_eq!(back, png);
+
+    // A native FUNCTION reads the blob via `get_bytes` and reports its type + size.
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let (ct, bytes) = ctx.get_bytes("media/logo").unwrap_or_default();
+            let out = serde_json::json!({ "type": ct, "size": bytes.len() });
+            Ok(serde_json::to_vec(&out).unwrap_or_default())
+        });
+    exec.register_native_verb(
+        "media:info",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        handler,
+    );
+    let out = exec
+        .invoke(
+            "media:info",
+            Some(crate::wasm_exec::VerbKind::Function),
+            &anon,
+            Vec::new(),
+        )
+        .expect("native invoke ok");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["type"], "image/png");
+    assert_eq!(v["size"], png.len());
+}
+
+// ---- native verbs + binary: security / capability coverage (ADR-0052/0053) -----
+
+fn subj(s: &str) -> crate::auth::Principal {
+    crate::auth::Principal {
+        subject: Some(s.to_string()),
+        scopes: vec![],
+        roles: vec![],
+        groups: vec![],
+        claims: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn native_query_excludes_objects_the_caller_cannot_read() {
+    // The run-as-caller scoping of the native `query` capability: an object whose
+    // `$policy.read` denies the caller is absent from the result (no info leak).
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let mut pub_o = std::collections::BTreeMap::new();
+    pub_o.insert("k".to_string(), "v".to_string());
+    store.put_attrs("pub/1", &pub_o).unwrap();
+    let mut sec = std::collections::BTreeMap::new();
+    sec.insert("$owner".to_string(), "alice".to_string());
+    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+    sec.insert("k".to_string(), "v".to_string());
+    store.put_attrs("sec/1", &sec).unwrap();
+
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let (rows, _) = ctx.query("", None, false, None, 100, None);
+            let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
+            Ok(serde_json::to_vec(&paths).unwrap_or_default())
+        });
+    exec.register_native_verb(
+        ":ls",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        handler,
+    );
+    let run = |p: &crate::auth::Principal| -> Vec<String> {
+        let out = exec
+            .invoke(":ls", Some(crate::wasm_exec::VerbKind::Function), p, Vec::new())
+            .expect("ok");
+        serde_json::from_slice(&out).unwrap()
+    };
+    assert_eq!(run(&subj("alice")), vec!["pub/1", "sec/1"]); // alice reads both
+    assert_eq!(run(&subj("bob")), vec!["pub/1"]); // bob: sec/1 is read-denied
+}
+
+#[test]
+fn native_function_may_not_write_object_data() {
+    // Function purity (C2) for native verbs: a native FUNCTION that calls `set` is
+    // refused `forbidden-side-effect`, exactly like a wasm function.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let code = ctx.set("x", "1").err().map(|e| e.code).unwrap_or_default();
+            Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
+        });
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Function,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.granted_data = true;
+    exec.register_native_verb("obj/{id}:peek", spec, handler);
+    let out = exec
+        .invoke(
+            "obj/1:peek",
+            Some(crate::wasm_exec::VerbKind::Function),
+            &crate::auth::Principal::anonymous(),
+            Vec::new(),
+        )
+        .expect("ok");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["code"], "forbidden-side-effect");
+}
+
+#[test]
+fn native_verb_composes_declared_verb_and_rejects_undeclared() {
+    // Native compose flows through `invoke_core` with the same deny-by-default
+    // `allowed_calls` gating + attenuation as a wasm verb.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let target: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(b"ran".to_vec()));
+    exec.register_native_verb(
+        "target:run",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        target,
+    );
+    // Declares the call → composes successfully.
+    let good: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| ctx.compose("target:run", Vec::new()));
+    let mut gspec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    gspec.granted_compose = true;
+    gspec.allowed_calls = ["target:run".to_string()].into_iter().collect();
+    exec.register_native_verb("caller:go", gspec, good);
+    // Does NOT declare the call → `not-declared`.
+    let bad: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let code = ctx.compose("target:run", Vec::new()).err().map(|e| e.code).unwrap_or_default();
+            Ok(serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap_or_default())
+        });
+    let mut bspec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    bspec.granted_compose = true;
+    exec.register_native_verb("bad:go", bspec, bad);
+
+    let anon = crate::auth::Principal::anonymous();
+    let ran = exec
+        .invoke("caller:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
+        .expect("ok");
+    assert_eq!(ran, b"ran");
+    let out = exec
+        .invoke("bad:go", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
+        .expect("ok");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["code"], "not-declared");
+}
+
+#[test]
+fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
+    // Review Perf-C1 (DoS): the candidate-scan cap bounds per-request work. With a small
+    // cap and a page limit larger than the data, each call returns a SHORT page plus a
+    // continuation cursor (not a silent "done"), and paginating to exhaustion still yields
+    // every object exactly once.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for i in 0..5 {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("n".to_string(), i.to_string()); // undeclared → public-read
+        store.put_attrs(&format!("scan/{i}"), &a).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let anon = crate::auth::Principal::anonymous();
+
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        // limit=100 (> the 5 objects), cap=2 candidates examined per call.
+        let (rows, next) =
+            exec.query_objects_capped("scan/", None, false, None, 100, cursor.clone(), &anon, 2);
+        pages += 1;
+        assert!(rows.len() <= 2, "the scan cap should bound each page to <= max_scan");
+        for r in &rows {
+            seen.push(r.path.clone());
+        }
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+        assert!(pages < 20, "pagination should terminate");
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 5, "every object returned exactly once across capped pages");
+    assert_eq!(seen[0], "scan/0");
+    assert!(pages >= 3, "a cap of 2 over 5 objects forces multiple short pages");
+}
+
+#[tokio::test]
+async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
+    // ADR-0052 Phase 2 register_route: a returned Err(RouteError) → an RFC 9457 problem;
+    // a panicking handler → 500 (not a poisoned process); a method axum can't dispatch
+    // (CONNECT) is skipped at registration, never silently mounted as GET (review B1).
+    let st = fresh_state();
+    let mut builder = crate::HostBuilder::new()
+        .register_route(
+            "GET",
+            "/probe/ok",
+            std::sync::Arc::new(|_rc: crate::RouteContext| {
+                Ok(crate::RouteResponse::json(b"{\"ok\":true}".to_vec()))
+            }),
+        )
+        .register_route(
+            "GET",
+            "/probe/err",
+            std::sync::Arc::new(|_rc: crate::RouteContext| {
+                Err(crate::RouteError::new(418, "teapot"))
+            }),
+        )
+        .register_route(
+            "GET",
+            "/probe/panic",
+            std::sync::Arc::new(|_rc: crate::RouteContext| panic!("boom in a handler")),
+        )
+        // PROPFIND is a valid HTTP method token but has NO axum MethodFilter, so it can't
+        // be dispatched — it must be skipped at registration, not downgraded to GET.
+        .register_route(
+            "PROPFIND",
+            "/probe/propfind",
+            std::sync::Arc::new(|_rc: crate::RouteContext| {
+                Ok(crate::RouteResponse::status(200, "unreachable"))
+            }),
+        );
+    let routes = builder.take_routes();
+    assert_eq!(routes.len(), 3, "the PROPFIND route must be skipped at registration");
+    let app = crate::build_router(st, routes);
+
+    async fn one(app: axum::Router, path: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder().method("GET").uri(path).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+        (status, body)
+    }
+
+    let (s, b) = one(app.clone(), "/probe/ok").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains("\"ok\":true"));
+
+    let (s, b) = one(app.clone(), "/probe/err").await;
+    assert_eq!(s, StatusCode::IM_A_TEAPOT);
+    assert!(String::from_utf8_lossy(&b).contains("teapot"), "Err maps to a problem body");
+
+    let (s, _) = one(app.clone(), "/probe/panic").await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a panicking handler → 500");
+
+    let (s, _) = one(app.clone(), "/probe/propfind").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the skipped PROPFIND route was never mounted");
+}
+
+#[test]
+fn native_action_writes_object_data_and_persists() {
+    // A native ACTION granted `object` writes via `set`; the buffered write merges on
+    // success and is visible to a subsequent data-plane read.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set("count", "7")?;
+            Ok(b"ok".to_vec())
+        });
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.granted_data = true;
+    exec.register_native_verb("ctr/{id}:bump", spec, handler);
+    let anon = crate::auth::Principal::anonymous();
+    exec.invoke("ctr/1:bump", Some(crate::wasm_exec::VerbKind::Action), &anon, Vec::new())
+        .expect("ok");
+    let attrs = exec.object_get("ctr/1", &anon).expect("object persisted");
+    assert_eq!(attrs.get("count").map(String::as_str), Some("7"));
+}
+
+#[test]
+fn binary_object_value_honors_read_and_write_policy() {
+    // The binary data plane is gated by the object-level `$policy` exactly as the JSON
+    // data plane: a non-owner is read-denied and write-denied.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("$owner".to_string(), "alice".to_string());
+    seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+    store.put_attrs("media/x", &seed).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("build");
+
+    let png = b"\x89PNGdata".to_vec();
+    exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone())
+        .expect("owner write ok");
+    assert!(exec.object_get_blob("media/x", &subj("alice")).is_some());
+    assert!(exec.object_get_blob("media/x", &subj("bob")).is_none(), "read-denied");
+    assert!(
+        matches!(
+            exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3]),
+            Err(crate::wasm_exec::InvokeError::Forbidden(_))
+        ),
+        "write-denied"
+    );
+}
+
+#[tokio::test]
+async fn binary_get_hardens_against_stored_xss() {
+    // Review Sec-H1 (stored XSS): a blob's bytes + Content-Type are CALLER-controlled and
+    // served on the host's own origin. A served HTML/SVG blob must carry the restrictive
+    // CSP (like the verb output path) AND be forced to download, so injected markup can't
+    // execute same-origin. An image still renders inline (CSP, but no attachment).
+    let st = fresh_state();
+
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/v1/pwn")
+        .header(header::CONTENT_TYPE, "text/html")
+        .body(Body::from("<script>steal()</script>"))
+        .unwrap();
+    let (s, _, _) = send(&st, put).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let req = Request::builder().method("GET").uri("/v1/pwn").body(Body::empty()).unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.contains_key("content-security-policy"), "an HTML blob GET must set a CSP");
+    assert_eq!(
+        h.get("content-disposition").and_then(|v| v.to_str().ok()),
+        Some("attachment"),
+        "an HTML blob must be forced to download, not rendered inline same-origin",
+    );
+
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/v1/avatar")
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(b"\x89PNGdata".to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, put).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let req = Request::builder().method("GET").uri("/v1/avatar").body(Body::empty()).unwrap();
+    let (s, h, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h.contains_key("content-security-policy"), "an image blob GET still sets a CSP");
+    assert!(
+        !h.contains_key("content-disposition"),
+        "an image must render inline (no forced download)",
+    );
+}
+
+#[tokio::test]
+async fn activity_json_put_is_a_json_noun_not_a_blob() {
+    // Review M6: a `+json` structured-suffix Content-Type (e.g. ActivityPub's
+    // application/activity+json) is the JSON family — it must store as a queryable JSON
+    // noun (property-merge), not as an opaque binary blob.
+    let st = fresh_state();
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/v1/actor")
+        .header(header::CONTENT_TYPE, "application/activity+json")
+        .body(Body::from(r#"{"type":"Person","name":"Alice"}"#))
+        .unwrap();
+    let (s, _, _) = send(&st, put).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // A plain GET returns the JSON representation (had it been stored as a blob, the GET
+    // would serve opaque bytes with the `application/activity+json` Content-Type instead
+    // of the merged JSON properties).
+    let (s, b) = get(&st, "/v1/actor").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        b.contains("\"type\"") && b.contains("Person"),
+        "activity+json should be stored as JSON properties, got: {b}",
+    );
 }
 
 #[tokio::test]

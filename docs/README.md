@@ -14,15 +14,16 @@ These docs are the *how*.
 | Doc | Read it when you want to… |
 |---|---|
 | [Getting Started](getting-started.md) | Install the toolchain, run the host, upload and invoke your first verb. |
+| [Building Applications](building-applications.md) | Build a *whole product* on the host: embed it as a library, expose your own native verbs + custom routes, and let untrusted users safely extend the experience (the embedding API, the query/binary/negotiation enablers, a worked ActivityPub example). |
 | [Architecture](architecture.md) | Understand the components — repo layout, host internals, the execution and capability model, request flow. |
-| [Authoring Verbs](authoring-verbs.md) | Write a verb: Rust with `cargo-component`, JavaScript (server-side, no toolchain), the WIT worlds, and composition. |
-| [HTTP API](http-api.md) | Use the wire surface: invocation plane, management plane, discovery, errors, conditional/idempotent/async requests. |
+| [Authoring Verbs](authoring-verbs.md) | Write a verb: Rust with `cargo-component`, JavaScript / Python (server-side, no toolchain), the WIT worlds, object data, and composition. |
+| [HTTP API](http-api.md) | Use the wire surface: invocation plane, management plane, the data plane (incl. binary values + object collections), discovery, errors, conditional/idempotent/async requests. |
 | [Configuration](configuration.md) | Configure and secure a host: every environment variable, the security posture, production checklist. |
 | [Development](development.md) | Build, run, and test the project; toolchain gotchas; conventions; how to extend it. |
 
 ## See also
 
-- [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0024).
+- [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0053).
 - [`DEFERRED.md`](../DEFERRED.md) — work intentionally postponed and why.
 - [`CLAUDE.md`](../CLAUDE.md) — the repo's working notes / agent guidance.
 - Component-local READMEs: [`host/`](../host/) · [`wit/`](../wit/) · [`sdk/`](../sdk/) ·

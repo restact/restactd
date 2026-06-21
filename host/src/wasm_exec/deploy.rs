@@ -222,6 +222,7 @@ impl WasmtimeExecutor {
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
+                native: None,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
@@ -265,6 +266,7 @@ impl WasmtimeExecutor {
             effective: CapSet { compose: false, data: false, event: false },
             fan_out: 0,
             data: None,
+            request: None,
         };
         instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload).0
     }
@@ -389,6 +391,7 @@ impl WasmtimeExecutor {
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
+                native: None,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050); no-op single-node.

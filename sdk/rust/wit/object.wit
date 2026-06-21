@@ -81,6 +81,19 @@ interface object {
     /// Enumerate the shape of ANOTHER object by path, ACL-gated against the
     /// runs-as-caller principal exactly as `shape` / `get-at` are.
     shape-at: func(path: string) -> object-shape;
+
+    /// Read the BINARY representation of the bound object `this` (ADR-0053): the
+    /// `(content-type, bytes)` of its content-addressed `$blob`, or `none` when the
+    /// object has no binary value or the caller may not read it (object-level read
+    /// policy, same gate as `get`). Lets a verb transform stored media at read time
+    /// (e.g. an `avatar:get` accessor) — the verb's OUTPUT is already binary, so no
+    /// write capability is needed. An ADDITIVE method on the frozen interface (the
+    /// `identity.groups` precedent); advertised as the `object-binary` feature.
+    get-bytes: func() -> option<tuple<string, list<u8>>>;
+
+    /// Read the binary representation of ANOTHER object by path, ACL-gated against the
+    /// runs-as-caller principal exactly as `get-at` / `shape-at` are.
+    get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
 }
 
 /// The minimal `plugin` world plus object-data access. A leaf verb that acts on

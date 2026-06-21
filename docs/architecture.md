@@ -30,7 +30,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 
 ```
                        ┌─────────────────────────────────────────────┐
-   HTTP request  ───▶  │  main.rs  (axum: routing, dispatch, errors)  │
+   HTTP request  ───▶  │  lib.rs   (axum: routing, dispatch, errors)  │
                        │   • /healthz, static site, in-repo docs      │
                        │   • /.well-known/restact  (discovery)        │
                        │   • /v1/modules           (upload/deploy)    │
@@ -58,10 +58,10 @@ The reference server has two planes — a **management plane** (deploy and confi
 
 | Module | Responsibility |
 |---|---|
-| **`main.rs`** | The axum HTTP layer: routing/dispatch (`handle_v1`), discovery (`/.well-known/restact`), the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, and verb bootstrap. |
-| **`wasm_exec.rs`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), and data-property enforcement (`prop_read`/`prop_write_check`). The **JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) registers a shared QuickJS **runner** component: a `text/javascript` verb's stored source is framed with the request input and *interpreted* under the same limits/capabilities (no per-upload compilation). |
-| **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (for a `text/javascript` verb, the shared runner + a `source_sha256` for the stored script), `imports`, `allowed_calls`, and the `PropertyDef` declarations. |
-| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/`; `@shared/<def-path>` keys hold `shared`-scoped properties). |
+| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md), [ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a 3-line binary that calls `restact_host::run_default()`. |
+| **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)) are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)/[ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)) register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
+| **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. A native verb is a **default** an uploaded verb at the same key shadows (`most_specific` ranks `(specificity, is_uploaded)`). |
+| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)) backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
 | **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`; ADR-0007/ADR-0032). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`; `public`/`owner` are the defaults. |
 | **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header (ADR-0026 Phase 1) + HS256 JWT. Absent secret → anonymous-only. |
 | **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT ([ADR-0026](../spec/decisions/0026-frontend-agnostic-identity-seam.md) Phase 2): alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
@@ -80,9 +80,17 @@ only reach capabilities its WIT world *imports*.
   reused per invocation under a pooling allocator.
 - **The worlds (capability manifest).** A verb targets `plugin` (host `log` only), `plugin-compose`
   (adds gated `compose.invoke`), `plugin-object` (adds gated `object` data access; ADR-0023), or
-  `plugin-object-compose` (both). The world *is* the declaration: the host links a gated interface
-  only for a verb that imports it, and Wasmtime wires only declared imports — so deny-by-default
-  falls out for free. See [`wit/`](../wit/) and [Authoring Verbs](authoring-verbs.md#the-two-worlds).
+  `plugin-object-compose` (both); the ambient `identity` (ADR-0027) and `event` (ADR-0039) imports
+  ride along, and the host binds the superset world. The world *is* the declaration: the host links a
+  gated interface only for a verb that imports it, and Wasmtime wires only declared imports — so
+  deny-by-default falls out for free. See [`wit/`](../wit/) and
+  [Authoring Verbs](authoring-verbs.md#the-worlds).
+- **Native verbs & embedding.** Beside uploaded components, a `DeployedVerb` may be backed by a
+  **host Rust function** ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)) — a
+  TCB verb the embedding application registers through `HostBuilder`, resolved/composed/run-as-caller
+  exactly like any verb (it consumes no fuel; it's trusted). This is how a platform exposes its own
+  privileged primitives (an indexed cross-user query, a media transform) as composable verbs that
+  untrusted uploads may call but not bypass. See [Building Applications](building-applications.md).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
   data properties) is the first member of the "world"/object-graph tier (`concepts.md` §6). It is
   ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
@@ -124,8 +132,11 @@ A verb runs with the **caller's** principal. The invariant:
 > A verb's effective authority = caller's permissions ∩ the verb's declared capabilities ∩ the
 > target's policy.
 
-Cost is charged to the caller. `runs-as-owner` is deliberately deferred (the confused-deputy
-footgun). See [ADR-0008](../spec/decisions/0008-execution-identity-runs-as-caller.md).
+Cost is charged to the caller. A verb may opt into running with its **owner's** subject-only
+authority instead (setuid-style, `?runs_as=owner`) — the execute check still runs against the real
+caller, billing stays the caller's, and it's the deliberate exception for a privileged primitive a
+platform exposes ([ADR-0044](../spec/decisions/0044-runs-as-owner.md)). See
+[ADR-0008](../spec/decisions/0008-execution-identity-runs-as-caller.md) for the default.
 
 ## Storage
 
@@ -137,10 +148,25 @@ without it the host uses the ephemeral `MemStore`.
   graph).
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
   `@shared/<def-path>` keys hold `shared`-scoped properties (see
-  [ADR-0020](../spec/decisions/0020-declared-data-properties.md)).
+  [ADR-0020](../spec/decisions/0020-declared-data-properties.md)). An `objects.json` path index backs
+  the ordered listing.
 
-Durability survives restart: an uploaded verb and its compiled module are re-loaded from the store
-(verified by `scripts/persistence-test.sh`).
+Two data-plane enablers ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md))
+sit on this store:
+
+- **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
+  predicate-filtered, keyset-paginated — backs `GET /v1` object listing and the native `query`
+  capability (ACL-filtered above the store, so listing ⊆ readable). A default scan on Mem/Fs; a real
+  indexed SQL query with a `(order, path)` keyset on PostgreSQL.
+- **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
+  in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
+  the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
+  back with the stored `Content-Type` + a content-hash `ETag`; read by verbs via `get-bytes`.
+
+The active-active **PostgreSQL backend** ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md),
+feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
+database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the
+store (verified by `scripts/persistence-test.sh`).
 
 ## Executor abstraction & portability
 

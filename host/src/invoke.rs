@@ -54,14 +54,23 @@ pub(crate) async fn invoke_op(
     principal: Principal,
     body: Bytes,
     if_none_match: Option<String>,
+    headers: Vec<(String, String)>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
+    // Request context (ADR-0052/0053): the verb (native) may read the method/headers
+    // (Accept, federation Signature, …) and set a per-invocation `Content-Type`.
+    let method = if required == VerbKind::Function { "GET" } else { "POST" };
+    let reqctx = std::sync::Arc::new(crate::request::RequestContext::new(method, headers));
+    let reqctx2 = reqctx.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        st.exec.invoke(&route2, Some(required), &principal, input)
+        crate::request::with_request(reqctx2, || {
+            st.exec.invoke(&route2, Some(required), &principal, input)
+        })
     })
     .await;
+    let override_ct = reqctx.response_content_type();
     match result {
         Ok(Ok(bytes)) => {
             // A function (GET) is safe + cacheable: emit a weak `ETag` over the
@@ -75,7 +84,7 @@ pub(crate) async fn invoke_op(
                     }
                     return r;
                 }
-                let mut resp = produced_response(state, route, bytes);
+                let mut resp = produced_response(state, route, bytes, override_ct.as_deref());
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert(ETAG, hv);
                 }
@@ -95,7 +104,7 @@ pub(crate) async fn invoke_op(
                 );
                 return resp;
             }
-            produced_response(state, route, bytes)
+            produced_response(state, route, bytes, override_ct.as_deref())
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
@@ -139,13 +148,14 @@ pub(crate) async fn invoke_action(
     principal: Principal,
     idem: Option<String>,
     body: Bytes,
+    headers: Vec<(String, String)>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, None).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
     // key): a key reused against a *different* route then re-executes instead of
@@ -158,7 +168,7 @@ pub(crate) async fn invoke_action(
     // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
     // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
     match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(bytes) => return produced_response(state, route, bytes),
+        IdemOutcome::Replay(bytes) => return produced_response(state, route, bytes, None),
         IdemOutcome::InProgress => {
             return problem(
                 StatusCode::CONFLICT,
@@ -179,16 +189,21 @@ pub(crate) async fn invoke_action(
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
+    let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
+    let reqctx2 = reqctx.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
-        st.exec
-            .invoke(&route2, Some(VerbKind::Action), &principal, input)
+        crate::request::with_request(reqctx2, || {
+            st.exec
+                .invoke(&route2, Some(VerbKind::Action), &principal, input)
+        })
     })
     .await;
+    let override_ct = reqctx.response_content_type();
     match result {
         Ok(Ok(bytes)) => {
             state.shared.idem_commit(&ck, bytes.clone());
             claim.committed = true;
-            produced_response(state, route, bytes)
+            produced_response(state, route, bytes, override_ct.as_deref())
         }
         // The side effect did not complete; the guard's Drop releases the claim so a
         // retry can run (the action is replayable since nothing was committed).
@@ -360,12 +375,16 @@ pub(crate) async fn cancel_operation(
 /// A successful invocation response carrying the resolved verb's declared output
 /// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
-fn produced_response(state: &Arc<AppState>, route: &str, bytes: Vec<u8>) -> Response {
-    let ct = match state
-        .exec
-        .resolve_produces(route)
-        .and_then(|c| HeaderValue::from_str(&c).ok())
-    {
+fn produced_response(
+    state: &Arc<AppState>,
+    route: &str,
+    bytes: Vec<u8>,
+    override_ct: Option<&str>,
+) -> Response {
+    // A per-invocation Content-Type the verb negotiated (ADR-0052 Phase 4) wins over
+    // the deploy-time `produces`.
+    let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
+    let ct = match chosen.and_then(|c| HeaderValue::from_str(&c).ok()) {
         Some(hv) => hv,
         None => return octet_response(StatusCode::OK, bytes),
     };

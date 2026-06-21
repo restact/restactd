@@ -10,6 +10,17 @@ publish = false
 [lints]
 workspace = true
 
+# The host is BOTH a library (the embedding surface — ADR-0052 Phase 3, so a
+# downstream crate can `restact_host::run(builder)` with its own native verbs +
+# custom routes) and the stock `restact-host` binary (a thin entry over it).
+[lib]
+name = "restact_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "restact-host"
+path = "src/main.rs"
+
 [features]
 default = []
 # Optional PostgreSQL backend for active-active horizontal scaling (ADR-0050).

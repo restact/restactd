@@ -526,5 +526,39 @@ pev=$(grep -ac '^event:' "$PF")
   || bad "prune: replay returned $pev events (want 1..4; 6 = prune never ran)"
 
 # ============================================================================
+say "Phase L: ordered/predicate/keyset query over PG (PgStore::query SQL override; ADR-0053)"
+# `GET /v1` only drives the prefix+path-ordered scan; the ordered-by-property, DESC,
+# equality-predicate, and keyset-cursor SQL is reached via the native `sys:query`
+# verb (RESTACT_DEMO_NATIVE), run AS the caller. Seed on A, query on B → the SQL
+# override answers over the shared DB cross-node.
+truncate_all
+start_two RESTACT_DEMO_NATIVE=1 || exit 2
+for kv in 'c 2026-03-03 note' 'a 2026-03-01 note' 'b 2026-03-02 reply'; do
+  set -- $kv
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d "{\"ts\":\"$2\",\"kind\":\"$3\"}" "$A/v1/qfeed/$1" -o /dev/null
+done
+# sys:query is a function → GET ?input=<json>; tails the leaf path segments in order.
+qB() { curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode "input=$1" "$B/v1/sys:query" \
+  | python3 -c "import sys,json;print(','.join(r['path'].split('/')[-1] for r in json.load(sys.stdin)['rows']))" 2>/dev/null; }
+
+asc=$(qB '{"prefix":"qfeed/","orderBy":"ts"}')
+[ "$asc" = "a,b,c" ] && ok "PG query orders ASC by a property (a,b,c)" || bad "PG ordered ASC wrong ($asc)"
+desc=$(qB '{"prefix":"qfeed/","orderBy":"ts","descending":true}')
+[ "$desc" = "c,b,a" ] && ok "PG query orders DESC by a property (c,b,a)" || bad "PG ordered DESC wrong ($desc)"
+pred=$(qB '{"prefix":"qfeed/","orderBy":"ts","key":"kind","val":"note"}')
+[ "$pred" = "a,c" ] && ok "PG query applies the equality predicate (a,c)" || bad "PG predicate wrong ($pred)"
+
+# Keyset pagination: page 1 (limit 1) → 'a' + a next cursor; page 2 with that cursor →
+# 'b' (the PG `(order,path) > (cursor)` keyset, not OFFSET).
+p1=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$B/v1/sys:query")
+p1path=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['rows'][0]['path'].split('/')[-1])" 2>/dev/null)
+cord=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['next']['order'])" 2>/dev/null)
+cpath=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['next']['path'])" 2>/dev/null)
+{ [ "$p1path" = "a" ] && [ -n "$cord" ]; } && ok "PG query page 1 (limit 1) → 'a' + keyset cursor" || bad "PG keyset page1 wrong (path=$p1path cursor=$cord)"
+p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder\":\"$cord\",\"cursorPath\":\"$cpath\"}")
+[ "$p2path" = "b" ] && ok "PG query keyset cursor advances to 'b' (not OFFSET)" || bad "PG keyset page2 wrong ($p2path)"
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

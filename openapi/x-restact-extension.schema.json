@@ -68,6 +68,8 @@
         "object-data-access",
         "object-listing",
         "object-query",
+        "binary-values",
+        "object-binary",
         "object-binding",
         "object-policy",
         "object-policy-read",

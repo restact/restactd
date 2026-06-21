@@ -268,4 +268,14 @@ impl WasmtimeExecutor {
     pub fn quota_debit(&self, principal: &str, fuel: u64) {
         self.ctx.quotas.debit(principal, fuel);
     }
+
+    /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
+    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> bool {
+        self.ctx.quotas.is_storage_exceeded(principal, additional)
+    }
+
+    /// Record `bytes` of stored blob against `principal`'s storage quota (ADR-0053).
+    pub fn quota_debit_storage(&self, principal: &str, bytes: u64) {
+        self.ctx.quotas.debit_storage(principal, bytes);
+    }
 }

@@ -1,0 +1,306 @@
+//! `NativeCtx` — the trusted host-side analogue of a wasm guest's capabilities,
+//! handed to a native (host-implemented) verb (ADR-0052).
+//!
+//! It wraps a [`HostState`] and exposes the SAME object / compose / event / identity
+//! behavior the wasm capability host impls provide — by delegating straight to them —
+//! so a native verb is capability-confined, ACL-gated, attenuated, and billed exactly
+//! like a wasm verb (there is ONE implementation of each behavior). It additionally
+//! exposes the ordered `query` primitive (the platform's queryable surface for
+//! composing verbs, e.g. `feed:candidates`).
+//!
+//! Native verbs are TRUSTED host code (registered at startup, never uploaded). The
+//! recommended pattern is to honor the run-as-caller `principal` + ACLs — which the
+//! delegated capability methods do by construction — so a user-facing native verb
+//! stays per-caller scoped.
+
+use super::rest_act::plugin::event::Host as _EventHost;
+use super::rest_act::plugin::object::Host as _ObjectHost;
+use super::*;
+
+/// Trusted execution context for a native verb. The verb body receives
+/// `&mut NativeCtx` and returns `Result<Vec<u8>, InvocationError>` — exactly the shape
+/// of the frozen `invoke(payload) -> result<payload, invocation-error>` export.
+pub struct NativeCtx {
+    inner: HostState,
+    input: Vec<u8>,
+}
+
+impl NativeCtx {
+    pub(super) fn new(inner: HostState, input: Vec<u8>) -> Self {
+        Self { inner, input }
+    }
+
+    /// The per-invocation object-data buffer (merged into the store on success).
+    pub(super) fn committed_data(&self) -> Option<&ObjData> {
+        self.inner.data.as_ref()
+    }
+
+    /// The request input payload (JSON by convention).
+    pub fn input(&self) -> &[u8] {
+        &self.input
+    }
+
+    /// The CONCRETE object path this verb was invoked on (e.g. `users/alice` for an
+    /// accessor `users/{id}:get` hit on `users/alice`) — what an accessor needs to know
+    /// WHICH object it is rendering. Empty for an unbound (`:verb`) route.
+    pub fn object_path(&self) -> &str {
+        super::split_route(&self.inner.verb).0
+    }
+
+    // ---- object capability (ADR-0023/0033), gated on the verb's grant ----------
+
+    /// Read a declared property of the bound object `this` (`object.get`).
+    pub fn get(&mut self, name: &str) -> Option<String> {
+        _ObjectHost::get(&mut self.inner, name.to_string())
+    }
+    /// Write a declared property of the bound object `this` (`object.set`).
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), InvocationError> {
+        _ObjectHost::set(&mut self.inner, name.to_string(), value.to_string())
+    }
+    /// Read a property of ANOTHER object by path (`object.get-at`), ACL-gated.
+    pub fn get_at(&mut self, path: &str, name: &str) -> Option<String> {
+        _ObjectHost::get_at(&mut self.inner, path.to_string(), name.to_string())
+    }
+    /// Write a property on ANOTHER object by path (`object.set-at`), ACL-gated.
+    pub fn set_at(&mut self, path: &str, name: &str, value: &str) -> Result<(), InvocationError> {
+        _ObjectHost::set_at(
+            &mut self.inner,
+            path.to_string(),
+            name.to_string(),
+            value.to_string(),
+        )
+    }
+
+    // ---- compose (ADR-0009/0022) -----------------------------------------------
+
+    /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
+    /// attenuated, budgeted, cycle/fan-out-bounded — through the same `invoke_core`.
+    pub fn compose(&mut self, verb: &str, input: Vec<u8>) -> Result<Vec<u8>, InvocationError> {
+        self.inner.compose_invoke_inner(verb.to_string(), input)
+    }
+
+    // ---- event publish (ADR-0039) ----------------------------------------------
+
+    /// Publish an event on a topic (`event.publish`); refused for a `function`.
+    pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        _EventHost::publish(
+            &mut self.inner,
+            topic.to_string(),
+            name.to_string(),
+            data.to_string(),
+        )
+    }
+
+    // ---- identity (ADR-0027), ambient ------------------------------------------
+
+    /// The runs-as-caller principal.
+    pub fn principal(&self) -> &Principal {
+        &self.inner.principal
+    }
+    pub fn subject(&self) -> Option<String> {
+        self.inner.principal.subject.clone()
+    }
+    pub fn is_anonymous(&self) -> bool {
+        self.inner.principal.is_anonymous()
+    }
+    pub fn roles(&self) -> &[String] {
+        &self.inner.principal.roles
+    }
+    pub fn scopes(&self) -> &[String] {
+        &self.inner.principal.scopes
+    }
+    pub fn groups(&self) -> &[String] {
+        &self.inner.principal.groups
+    }
+    pub fn claim(&self, name: &str) -> Option<String> {
+        self.inner.principal.claims.get(name).cloned()
+    }
+
+    // ---- representation negotiation (ADR-0052 Phase 4) -------------------------
+
+    /// The request `Accept` header value, if any (present on the ROOT frame only).
+    /// A native verb negotiates its representation on this (e.g. `application/activity+json`).
+    pub fn accept(&self) -> Option<&str> {
+        self.inner.request.as_ref().and_then(|r| r.accept())
+    }
+    /// A request header by name (case-insensitive) — e.g. `Signature`/`Digest`/`Date`
+    /// for a federation inbox verifying an HTTP Signature. Root frame only. Native
+    /// verbs are trusted, so full header access is granted (unlike an uploaded verb).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.inner.request.as_ref().and_then(|r| r.header(name))
+    }
+    /// The request method (`GET`/`POST`/…), or `""` if not the root frame.
+    pub fn method(&self) -> &str {
+        self.inner.request.as_ref().map(|r| r.method.as_str()).unwrap_or("")
+    }
+    /// Set the response `Content-Type` for THIS invocation, overriding the deploy-time
+    /// `produces` (the verb chose a representation by `accept`). No-op off the root frame.
+    pub fn set_content_type(&self, content_type: &str) {
+        if let Some(r) = self.inner.request.as_ref() {
+            r.set_content_type(content_type);
+        }
+    }
+
+    // ---- ordered object query (ADR-0052 / Collections conventions) -------------
+
+    /// Ordered, prefix-scoped, ACL-filtered object query, run AS the caller. The
+    /// platform's queryable surface for composing verbs (e.g. a native `feed:candidates`
+    /// an uploaded `timeline:list` composes). Returns each readable object + a keyset
+    /// cursor when more remain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        self.inner.ctx.query_objects(
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            limit,
+            cursor,
+            &self.inner.principal,
+        )
+    }
+
+    // ---- binary object values (ADR-0052 Phase 5) -------------------------------
+
+    /// Read a stored binary object's `(content_type, bytes)` by path, ACL-gated AS the
+    /// caller. The platform's binary-read surface for composing verbs — e.g. an
+    /// `avatar:get` accessor that reads the stored image, transforms it, and returns
+    /// the bytes (verb output is already binary). `None` if absent / not binary /
+    /// read-denied.
+    pub fn get_bytes(&self, path: &str) -> Option<(String, Vec<u8>)> {
+        self.inner.ctx.object_get_blob(path, &self.inner.principal)
+    }
+
+    // ---- async I/O bridge (ADR-0052) -------------------------------------------
+
+    /// Drive an `async` future to completion from inside the (synchronous) native verb
+    /// — e.g. an outbound HTTP call for ActivityPub federation delivery, or a signed
+    /// fetch of a remote actor's key. Spins a temporary current-thread runtime, so it
+    /// works both in-process (on the blocking pool) and inside an isolation worker
+    /// (a plain thread with no ambient runtime). `None` only if a runtime cannot be
+    /// created (resource exhaustion). The call BLOCKS the thread for the future's
+    /// duration — bounded by the request/wall-clock budget; for large fan-outs use the
+    /// schedule/async-operation path rather than blocking one request. (Untrusted
+    /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
+    ///
+    /// INVARIANT: must run on a thread with **no entered tokio runtime** — building a
+    /// runtime from inside one panics. Native verbs satisfy this because invocation is
+    /// always dispatched off-reactor (in-process via `spawn_blocking`; the isolation
+    /// worker on a plain OS thread) — the same discipline wasmtime-wasi's sync shims
+    /// require. Do not call native verbs inline from an async task.
+    pub fn block_on<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
+        run_off_reactor(fut)
+    }
+}
+
+/// Drive `fut` to completion on a temporary current-thread runtime. Returns `None` if a
+/// runtime cannot be created OR if called from a thread that **already has an entered
+/// tokio runtime** (building one inside another panics) — so the invariant is enforced,
+/// not merely documented: a misuse degrades to `None` instead of crashing the process.
+/// Native verbs always run off-reactor (`spawn_blocking` / the isolation worker), so the
+/// guard never fires in correct use.
+pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        eprintln!("restact: NativeCtx::block_on called from an async context; refusing (would panic)");
+        return None;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .map(|rt| rt.block_on(fut))
+}
+
+/// Metadata for registering a native verb — everything a `DeployedVerb` carries except
+/// the route + the handler. Fields are public; [`NativeVerbSpec::new`] gives safe
+/// defaults (no grants, default limits) to tweak. `#[non_exhaustive]` — construct it via
+/// `new(..)` then set fields, so the 0.x embedding surface can grow additively.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct NativeVerbSpec {
+    pub kind: VerbKind,
+    pub limits: Limits,
+    /// Interface ids surfaced in discovery as the verb's capability manifest.
+    pub imports: Vec<String>,
+    pub allowed_calls: std::collections::HashSet<String>,
+    pub policy: crate::policy::Policy,
+    pub granted_compose: bool,
+    pub granted_data: bool,
+    pub granted_event: bool,
+    pub produces: Option<String>,
+    pub data_properties: Vec<crate::policy::PropertyDef>,
+    pub runs_as_owner: bool,
+}
+
+impl NativeVerbSpec {
+    /// A spec with no capability grants and default limits, for `kind` under `policy`.
+    pub fn new(kind: VerbKind, policy: crate::policy::Policy) -> Self {
+        Self {
+            kind,
+            limits: Limits::default(),
+            imports: Vec::new(),
+            allowed_calls: std::collections::HashSet::new(),
+            policy,
+            granted_compose: false,
+            granted_data: false,
+            granted_event: false,
+            produces: None,
+            data_properties: Vec::new(),
+            runs_as_owner: false,
+        }
+    }
+}
+
+impl WasmtimeExecutor {
+    /// Register a native (host-implemented) verb (ADR-0052) at `route` — a DEFAULT an
+    /// uploaded verb at the same key shadows. The embedding platform exposes its own
+    /// functionality this way; the handler runs capability-confined, ACL-gated,
+    /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
+    pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
+        let (object_path, verb) = split_route(route);
+        let dv = DeployedVerb {
+            sha256: format!("native:{route}"),
+            kind: spec.kind,
+            limits: spec.limits,
+            imports: spec.imports,
+            allowed_calls: spec.allowed_calls,
+            policy: spec.policy,
+            granted_compose: spec.granted_compose,
+            granted_data: spec.granted_data,
+            granted_event: spec.granted_event,
+            source_media_type: "application/x-native".to_string(),
+            source_sha256: None,
+            produces: spec.produces,
+            data_properties: spec.data_properties,
+            runs_as_owner: spec.runs_as_owner,
+            native: Some(handler),
+        };
+        self.ctx.registry.insert(object_path, verb, dv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_off_reactor;
+
+    #[test]
+    fn run_off_reactor_runs_on_a_plain_thread() {
+        // No ambient runtime → builds a temporary one and drives the future.
+        assert_eq!(run_off_reactor(async { 21 + 21 }), Some(42));
+    }
+
+    #[tokio::test]
+    async fn run_off_reactor_refuses_inside_a_runtime() {
+        // Building a runtime inside an entered one would panic — the guard returns None
+        // instead, so a misuse degrades gracefully rather than crashing the process.
+        assert_eq!(run_off_reactor(async { 42 }), None);
+    }
+}

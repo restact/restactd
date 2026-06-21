@@ -978,6 +978,142 @@ pub mod rest_act {
                     result21
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Read the BINARY representation of the bound object `this` (ADR-0053): the
+            /// `(content-type, bytes)` of its content-addressed `$blob`, or `none` when the
+            /// object has no binary value or the caller may not read it (object-level read
+            /// policy, same gate as `get`). Lets a verb transform stored media at read time
+            /// (e.g. an `avatar:get` accessor) — the verb's OUTPUT is already binary, so no
+            /// write capability is needed. An ADDITIVE method on the frozen interface (the
+            /// `identity.groups` precedent); advertised as the `object-binary` feature.
+            pub fn get_bytes() -> Option<(_rt::String, _rt::Vec<u8>)> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "get-bytes"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result9 = match l2 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                let l6 = *ptr0
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr0
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                (
+                                    _rt::string_lift(bytes5),
+                                    _rt::Vec::from_raw_parts(l6.cast(), len8, len8),
+                                )
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result9
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Read the binary representation of ANOTHER object by path, ACL-gated against the
+            /// runs-as-caller principal exactly as `get-at` / `shape-at` are.
+            pub fn get_bytes_at(path: &str) -> Option<(_rt::String, _rt::Vec<u8>)> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "get-bytes-at"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                (
+                                    _rt::string_lift(bytes6),
+                                    _rt::Vec::from_raw_parts(l7.cast(), len9, len9),
+                                )
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
         }
         /// REST/ACT caller-identity capability (ADR-0027).
         ///
@@ -1542,34 +1678,35 @@ pub(crate) use __export_plugin_object_compose_event_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1169] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xff\x07\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1227] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xb9\x08\x01A\x02\x01\
 A\x14\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
 \0\0\x10invocation-error\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
-\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x02\x01B\x13\x02\x03\x02\x01\x01\x04\
+\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x02\x01B\x1a\x02\x03\x02\x01\x01\x04\
 \0\x10invocation-error\x03\0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05\
 verbs\x02\x04\0\x0cobject-shape\x03\0\x03\x01ks\x01@\x01\x04names\0\x05\x04\0\x03\
 get\x01\x06\x01j\0\x01\x01\x01@\x02\x04names\x05values\0\x07\x04\0\x03set\x01\x08\
 \x01@\x02\x04paths\x04names\0\x05\x04\0\x06get-at\x01\x09\x01@\x03\x04paths\x04n\
 ames\x05values\0\x07\x04\0\x06set-at\x01\x0a\x01@\0\0\x04\x04\0\x05shape\x01\x0b\
-\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x0c\x03\0\x1crest-act:plugin/obje\
-ct@0.1.0\x05\x03\x01B\x0c\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\
-\x04\0\x0cis-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06\
-scopes\x01\x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\
-\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x04\x02\x03\0\0\x07payload\x01B\x07\
-\x02\x03\x02\x01\x05\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invoc\
-ation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\
-\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x06\x03\0\x07pay\
-load\x03\0\x05\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\
-\x04\x02\x03\x02\x01\x09\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07mes\
-sages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0a\x01\
-j\x01\x07\x01\x08\x01@\x01\x05input\x07\0\x0b\x04\0\x06invoke\x01\x0c\x04\01rest\
--act:plugin/plugin-object-compose-event@0.1.0\x04\0\x0b!\x01\0\x1bplugin-object-\
-compose-event\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x07\
-0.227.1\x10wit-bindgen-rust\x060.41.0";
+\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x0c\x01p}\x01o\x02s\x0d\x01k\x0e\x01\
+@\0\0\x0f\x04\0\x09get-bytes\x01\x10\x01@\x01\x04paths\0\x0f\x04\0\x0cget-bytes-\
+at\x01\x11\x03\0\x1crest-act:plugin/object@0.1.0\x05\x03\x01B\x0c\x01ks\x01@\0\0\
+\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01\
+@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\
+\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-act:plugin/identity@\
+0.1.0\x05\x04\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x05\x04\0\x07paylo\
+ad\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\
+\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-\
+act:plugin/compose@0.1.0\x05\x06\x03\0\x07payload\x03\0\x05\x03\0\x10invocation-\
+error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x09\x04\0\x09l\
+og-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\
+\0\x1arest-act:plugin/host@0.1.0\x05\x0a\x01j\x01\x07\x01\x08\x01@\x01\x05input\x07\
+\0\x0b\x04\0\x06invoke\x01\x0c\x04\01rest-act:plugin/plugin-object-compose-event\
+@0.1.0\x04\0\x0b!\x01\0\x1bplugin-object-compose-event\x03\0\0\0G\x09producers\x01\
+\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

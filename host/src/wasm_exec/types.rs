@@ -109,7 +109,20 @@ impl VerbKind {
         }
     }
 
+    // Infallible token parse (anything but `"function"` is an action) — NOT the
+    // fallible `std::str::FromStr` contract, and `VerbKind` is now part of the public
+    // embedding surface (re-exported from the lib crate), so the lint wakes. Keeping
+    // the inherent name avoids churning every call site for a method that can't fail.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
+        Self::from(s)
+    }
+}
+
+/// Infallible token → `VerbKind` (anything but `"function"` is an action). The idiomatic
+/// conversion; the inherent `from_str` delegates here for its existing call sites.
+impl From<&str> for VerbKind {
+    fn from(s: &str) -> Self {
         if s == "function" {
             VerbKind::Function
         } else {

@@ -55,8 +55,28 @@ mod deploy;
 mod executor_impl;
 mod lifecycle;
 mod manage;
+// The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
+// the public embedding API (ADR-0052). In the standalone binary its methods look
+// unused; they become live API once the crate is consumed as a library (Phase 3) and
+// when an embedder registers native verbs — so the dead-code lint is allowed here.
+#[allow(dead_code)]
+mod native;
 
+pub use native::NativeCtx;
+// `NativeVerbSpec` is part of the embedding API (Phase 3 `HostBuilder`); the bin does
+// not construct one yet, so its re-export is allowed-unused until then.
+#[allow(unused_imports)]
+pub use native::NativeVerbSpec;
 pub use types::*;
+
+/// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
+/// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
+/// returns the verb's output payload or a structured `invocation-error` — exactly the
+/// shape of the frozen `invoke(payload) -> result<payload, invocation-error>` export,
+/// so a native verb is indistinguishable from a wasm one at the boundary.
+pub type NativeHandler = std::sync::Arc<
+    dyn Fn(&mut NativeCtx) -> std::result::Result<Vec<u8>, InvocationError> + Send + Sync,
+>;
 
 use frame::{
     frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
@@ -404,6 +424,10 @@ struct HostState {
     /// lock is held across `call_invoke` or a nested compose, so a
     /// composition-capable data verb cannot deadlock against its own tree.
     data: Option<ObjData>,
+    /// Representation-negotiation context (ADR-0052 Phase 4): the request's `Accept` +
+    /// method, plus a channel to set the response `Content-Type`. Present only on the
+    /// ROOT frame (a composed sub-verb does not negotiate); `None` otherwise.
+    request: Option<Arc<crate::request::RequestContext>>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -1112,6 +1136,25 @@ impl rest_act::plugin::object::Host for HostState {
         }
         object_shape_to_wit(self.ctx.object_shape(&path, &self.principal))
     }
+
+    fn get_bytes(&mut self) -> Option<(String, Vec<u8>)> {
+        // Binary read of the bound object `this` (ADR-0053). Gated on the `object`
+        // grant; the object-level read policy is applied in `object_get_blob`.
+        if !self.effective.data {
+            return None;
+        }
+        let path = self.data.as_ref()?.object_path.clone();
+        self.ctx.object_get_blob(&path, &self.principal)
+    }
+
+    fn get_bytes_at(&mut self, path: String) -> Option<(String, Vec<u8>)> {
+        // Parity with `shape_at`/`get_at`: gate on the grant + reject unaddressable paths
+        // up front. (`object_get_blob` re-checks addressability, so this is defensive.)
+        if !self.effective.data || !is_addressable_object_path(&path) {
+            return None;
+        }
+        self.ctx.object_get_blob(&path, &self.principal)
+    }
 }
 
 /// The empty object shape (no readable properties/children/verbs) — returned when
@@ -1376,6 +1419,15 @@ fn invoke_core(
         .resolve_def(object_path, verb)
         .ok_or(InvokeError::NotFound)?;
 
+    // Representation-negotiation context (ADR-0052 Phase 4): only the ROOT frame (the
+    // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
+    // representation; a composed sub-verb gets `None`.
+    let request = if call_stack.lock_safe().is_empty() {
+        crate::request::current()
+    } else {
+        None
+    };
+
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
     // a `GET` root can never reach a side-effecting action through the tree. The
@@ -1422,6 +1474,18 @@ fn invoke_core(
     } else {
         principal
     };
+
+    // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
+    // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
+    // switched `principal`, the `effective` caps, the cycle/depth bounds, the
+    // object-data snapshot, and the success-persist — but burns NO fuel (it is trusted
+    // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
+    if let Some(native_fn) = dv.native.clone() {
+        return invoke_native(
+            ctx, route, &dv, &def_path, input, pool, call_stack, principal, effective, native_fn,
+            request,
+        );
+    }
 
     // Script-backed verb (ADR-0024): the executable is the shared interpreter
     // component, so frame its stored source ahead of the request input — the
@@ -1488,59 +1552,7 @@ fn invoke_core(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                let instance_key = object_path.to_string();
-                // Only touch the `@shared/<def>` key when this verb actually
-                // declares a shared property — otherwise the second read +
-                // parse is pure waste (review M-perf2; e.g. render-html).
-                let needs_shared = dv
-                    .data_properties
-                    .iter()
-                    .any(|p| p.scope == PropScope::Shared);
-                let shared_key = format!("@shared/{def_path}");
-                let mut keys = vec![instance_key.clone()];
-                if needs_shared && shared_key != instance_key {
-                    keys.push(shared_key.clone());
-                }
-                keys.sort();
-                let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
-                let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-                let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
-                let shared_attrs = if needs_shared {
-                    ctx.store.get_attrs(&shared_key).unwrap_or_default()
-                } else {
-                    BTreeMap::new()
-                };
-                // Value inheritance (ADR-0031): seed each `inherit` property the verb
-                // declares that this concrete object lacks locally from the nearest
-                // ancestor's value (then the declared default), so `object.get`
-                // returns it exactly as the data plane would. The ancestor reads touch
-                // DIFFERENT keys and no lock is held across the guest run — the
-                // snapshot-phase load preserves the deadlock-safety rule (ADR-0023).
-                for p in &dv.data_properties {
-                    if p.inherit
-                        && p.scope != PropScope::Shared
-                        && !instance_attrs.contains_key(&p.name)
-                    {
-                        if let Some(v) = data::inherited_value(
-                            ctx.store.as_ref(),
-                            &instance_key,
-                            &p.name,
-                            &p.default,
-                        ) {
-                            instance_attrs.insert(p.name.clone(), v);
-                        }
-                    }
-                }
-                drop(guards);
-                Some(ObjData {
-                    object_path: instance_key,
-                    def_path: def_path.clone(),
-                    instance_attrs,
-                    shared_attrs,
-                    wrote_instance: HashSet::new(),
-                    wrote_shared: HashSet::new(),
-                    foreign: BTreeMap::new(),
-                })
+                Some(load_object_snapshot(ctx, object_path, &def_path, &dv))
             } else {
                 None
             };
@@ -1559,6 +1571,7 @@ fn invoke_core(
                 effective,
                 fan_out: 0,
                 data,
+                request,
             };
             let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
             // Persist buffered object-data writes only on success. The lifecycle
@@ -1581,6 +1594,137 @@ fn invoke_core(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// Load the per-invocation object-data snapshot for a verb granted `object`
+/// (ADR-0023): a brief-locked, consistent read of the bound instance + (if the verb
+/// declares a `shared` property) the `@shared/<def>` attrs, with value inheritance
+/// applied. No lock is held across the guest run / a nested compose (deadlock-safe).
+/// Shared by the wasm path (`HostState`) and native verbs (`NativeCtx`) so both
+/// observe identical data.
+fn load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+) -> ObjData {
+    let instance_key = object_path.to_string();
+    // Only touch the `@shared/<def>` key when this verb actually declares a shared
+    // property — otherwise the second read + parse is pure waste (review M-perf2).
+    let needs_shared = dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+    let shared_key = format!("@shared/{def_path}");
+    let mut keys = vec![instance_key.clone()];
+    if needs_shared && shared_key != instance_key {
+        keys.push(shared_key.clone());
+    }
+    keys.sort();
+    let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
+    let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
+    let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    let shared_attrs = if needs_shared {
+        ctx.store.get_attrs(&shared_key).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    // Value inheritance (ADR-0031): seed each `inherit` property the verb declares
+    // that this concrete object lacks locally from the nearest ancestor's value (then
+    // the declared default). Ancestor reads touch DIFFERENT keys; no lock is held
+    // across the guest run — the snapshot-phase load preserves deadlock-safety.
+    for p in &dv.data_properties {
+        if p.inherit && p.scope != PropScope::Shared && !instance_attrs.contains_key(&p.name) {
+            if let Some(v) =
+                data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
+            {
+                instance_attrs.insert(p.name.clone(), v);
+            }
+        }
+    }
+    drop(guards);
+    ObjData {
+        object_path: instance_key,
+        def_path: def_path.to_string(),
+        instance_attrs,
+        shared_attrs,
+        wrote_instance: HashSet::new(),
+        wrote_shared: HashSet::new(),
+        foreign: BTreeMap::new(),
+    }
+}
+
+/// Dispatch a native (host-implemented) verb (ADR-0052). Mirrors the wasm path's
+/// envelope — cycle/depth bounds, the object-data snapshot, success-persist — but
+/// runs a host Rust closure instead of a wasm component, and consumes no fuel.
+#[allow(clippy::too_many_arguments)]
+fn invoke_native(
+    ctx: &ExecCtx,
+    route: &str,
+    dv: &DeployedVerb,
+    def_path: &str,
+    input: Vec<u8>,
+    pool: &Arc<AtomicU64>,
+    call_stack: &Arc<Mutex<Vec<String>>>,
+    principal: &Principal,
+    effective: CapSet,
+    native_fn: NativeHandler,
+    request: Option<Arc<crate::request::RequestContext>>,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    let (object_path, _verb) = split_route(route);
+    // Cycle + depth — identical to the wasm path.
+    {
+        let stack = call_stack.lock_safe();
+        if stack.iter().any(|v| v == route) {
+            return Err(InvokeError::Composition(format!(
+                "cycle detected: '{route}' is already on the call stack"
+            )));
+        }
+        if stack.len() >= MAX_DEPTH {
+            return Err(InvokeError::Composition(format!(
+                "max composition depth {MAX_DEPTH} exceeded"
+            )));
+        }
+    }
+    // A drained shared pool means an ancestor wasm frame already spent the request's
+    // compute budget; a native frame burns none but shouldn't keep working a dead tree.
+    if pool.load(Ordering::Acquire) == 0 {
+        return Err(InvokeError::BudgetExhausted);
+    }
+    call_stack.lock_safe().push(route.to_string());
+    let data = if effective.data {
+        Some(load_object_snapshot(ctx, object_path, def_path, dv))
+    } else {
+        None
+    };
+    let state = HostState {
+        wasi: WasiCtxBuilder::new().build(),
+        table: ResourceTable::new(),
+        max_memory: dv.limits.memory_bytes,
+        oom: false,
+        ctx: ctx.clone(),
+        pool: pool.clone(),
+        call_stack: call_stack.clone(),
+        allowed_calls: dv.allowed_calls.clone(),
+        verb: route.to_string(),
+        kind: dv.kind,
+        principal: principal.clone(),
+        effective,
+        fan_out: 0,
+        data,
+        request,
+    };
+    let mut nctx = native::NativeCtx::new(state, input);
+    let result = native_fn(&mut nctx);
+    // Persist buffered object-data writes only on success (same as the wasm path); the
+    // lifecycle reaction fires under registrant authority inside `persist_object_data`.
+    if result.is_ok() {
+        if let Some(d) = nctx.committed_data() {
+            persist_object_data(ctx, d, principal);
+        }
+    }
+    call_stack.lock_safe().pop();
+    // Map a native verb's `invocation-error` onto the host error the same way the wasm
+    // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
+    // indistinguishable from a wasm one at the boundary.
+    result.map_err(|g| InvokeError::Guest { code: g.code, message: g.message })
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,

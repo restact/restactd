@@ -92,63 +92,41 @@ pub(crate) fn list_objects_op(
             .collect()
     });
 
-    let mut objects: Vec<serde_json::Value> = Vec::new();
-    let mut next_token: Option<String> = None;
-    for path in state.exec.object_paths() {
-        // Paths are sorted; resume strictly after the caller's continuation token.
-        if let Some(tok) = page_token {
-            if path.as_str() <= tok {
-                continue;
-            }
-        }
-        let Some(readable) = state.exec.object_get(&path, principal) else {
-            continue;
-        };
-        if readable.is_empty() {
-            // An object with no readable properties. List it only to its OWNER —
-            // this surfaces an auto-created (ADR-0030) or otherwise-empty object the
-            // caller owns, while never revealing an object whose every property is
-            // read-denied to a non-owner (preserving listing ⊆ readable). The owner
-            // can always read their own object, so the invariant holds.
-            let owned =
-                state.exec.object_owner(&path).map(|o| o == principal.label()).unwrap_or(false);
-            if !owned {
-                continue;
-            }
-        }
-        // AIP-160 filter: keep only objects whose READABLE filter-key value
-        // matches. A property the caller cannot read is absent from `readable`,
-        // so it never matches — the filter reveals nothing GET would not.
-        if let Some(f) = &eq {
-            if readable.get(&f.key).map(String::as_str) != Some(f.value.as_str()) {
-                continue;
-            }
-        }
-        if objects.len() == limit {
-            // A further matching readable object exists beyond this page → emit a
-            // continuation token (the last path we included) rather than silently
-            // dropping the rest (review: no silent caps).
-            next_token = objects.last().and_then(|o| o["path"].as_str()).map(String::from);
-            break;
-        }
-        let mut entry = serde_json::json!({ "path": path, "properties": readable.len() });
-        // AIP-161 read_mask: project the requested keys that are readable. Keys
-        // outside the readable map (denied or absent) are simply omitted, so the
-        // projection can never leak a value the data plane would withhold.
-        if let Some(names) = &mask {
-            let mut values = serde_json::Map::new();
-            for name in names {
-                if let Some(v) = readable.get(name) {
-                    values.insert(name.clone(), serde_json::Value::String(v.clone()));
+    // `GET /v1` orders by PATH (`order_by = None`), so the keyset cursor's
+    // `order_value` equals the path — keep the legacy bare-path `pageToken` (fully
+    // backward compatible). The ordered/prefix/filtered work is the shared
+    // `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there).
+    let cursor = page_token.map(|t| crate::store::Cursor {
+        order_value: t.to_string(),
+        path: t.to_string(),
+    });
+    let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
+    let (rows, next) =
+        state.exec.query_objects("", None, false, predicate, limit, cursor, principal);
+
+    let objects: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|o| {
+            let mut entry = serde_json::json!({ "path": o.path, "properties": o.readable.len() });
+            // AIP-161 read_mask: project the requested keys that are readable. Keys
+            // outside the readable map (denied or absent) are simply omitted.
+            if let Some(names) = &mask {
+                let mut values = serde_json::Map::new();
+                for name in names {
+                    if let Some(v) = o.readable.get(name) {
+                        values.insert(name.clone(), serde_json::Value::String(v.clone()));
+                    }
                 }
+                entry["values"] = serde_json::Value::Object(values);
             }
-            entry["values"] = serde_json::Value::Object(values);
-        }
-        objects.push(entry);
-    }
+            entry
+        })
+        .collect();
+
     let mut body = serde_json::json!({ "objects": objects });
-    if let Some(t) = next_token {
-        body["nextPageToken"] = serde_json::Value::String(t);
+    if let Some(c) = next {
+        // `order_by = None` → the token is the path (back-compat with the prior listing).
+        body["nextPageToken"] = serde_json::Value::String(c.path);
     }
     json_response(StatusCode::OK, body)
 }

@@ -124,6 +124,13 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<BTreeMap<String, String>> {
         WasmtimeExecutor::object_get(self, object_path, principal)
     }
+    fn object_get_repr(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> crate::executors::ObjectRepr {
+        WasmtimeExecutor::object_get_repr(self, object_path, principal)
+    }
     fn object_put(
         &self,
         object_path: &str,
@@ -132,8 +139,36 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming)
     }
-    fn object_paths(&self) -> Vec<String> {
-        WasmtimeExecutor::object_paths(self)
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        WasmtimeExecutor::query_objects(
+            self, prefix, order_by, descending, predicate, limit, cursor, principal,
+        )
+    }
+    fn object_put_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes)
+    }
+    fn object_get_blob(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<(String, Vec<u8>)> {
+        WasmtimeExecutor::object_get_blob(self, object_path, principal)
     }
     fn object_owner(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_owner(self, object_path)
@@ -159,5 +194,11 @@ impl Executor for WasmtimeExecutor {
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
+    }
+    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> bool {
+        WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
+    }
+    fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
+        WasmtimeExecutor::quota_debit_storage(self, tenant, bytes)
     }
 }
