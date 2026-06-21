@@ -256,7 +256,10 @@ jobs:
       # which the default workspace check does not exercise as compiled deps. `--all-features`
       # brings the sqlx/rustls graph into the advisory gate (review 4B-M5).
       - name: deny — host postgres feature (sqlx / rustls tree)
-        run: cargo deny check --all-features
+        # `--all-features` is a top-level cargo-deny flag, so it must precede the
+        # `check` subcommand (`cargo deny check --all-features` is rejected as an
+        # unexpected argument).
+        run: cargo deny --all-features check
       # The js-runner is workspace-excluded, so check its rquickjs/QuickJS tree
       # (the TCB) separately against the same config.
       - name: deny — js-runner TCB
