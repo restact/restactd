@@ -17,7 +17,7 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # TCB: the dep tree must be reproducible (the runner's content hash is its
 # identity — see the committed Cargo.lock) and the commit is SHA-pinnable by the
 # host via RESTACT_PY_RUNNER_SHA. Bumping the rev is a deliberate TCB change.
-monty = { git = "https://github.com/pydantic/monty", rev = "4cae0789864668b6b642a02c1b06d352f5a67313" }
+monty = { git = "https://github.com/pydantic/monty", rev = "03532a234198256bcd59ddfe7fa1017026d12f61" }
 # Renders a returned dict/list/number to JSON via monty's `JsonMontyObject`
 # serialize wrapper (monty has no built-in json.dumps over `MontyObject`).
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
