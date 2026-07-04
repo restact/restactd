@@ -78,7 +78,10 @@ fi
 for kv in ${CLAIMS[@]+"${CLAIMS[@]}"}; do
   k="${kv%%=*}"
   v="${kv#*=}"
-  [ -n "$k" ] && [ "$k" != "$kv" ] || { echo "error: --claim needs k=v: $kv" >&2; exit 2; }
+  if [ -z "$k" ] || [ "$k" = "$kv" ]; then
+    echo "error: --claim needs k=v: $kv" >&2
+    exit 2
+  fi
   check_plain "$k"; check_plain "$v"
   claims="$claims,\"$k\":\"$v\""
 done

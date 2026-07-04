@@ -47,12 +47,14 @@ cleanup() {
 }
 TMPPROJ=""
 trap cleanup EXIT
+# A cold DEBUG host compiles the JS runner component at startup — sub-second on
+# a warm local machine, minutes on a CI runner (same ceiling as spike-smoke.sh).
 started=""
-for _ in $(seq 1 150); do
+for _ in $(seq 1 3000); do
   curl -fsS "$B/healthz" >/dev/null 2>&1 && { started=1; break; }
   sleep 0.1
 done
-[ -n "$started" ] || { echo "host failed to start:"; cat "$DATA_DIR/host.log"; exit 1; }
+[ -n "$started" ] || { echo "host did not start within 300s; log follows:"; cat "$DATA_DIR/host.log"; exit 1; }
 ok "host up at $B"
 
 say "restact-http-basics: discover.sh"

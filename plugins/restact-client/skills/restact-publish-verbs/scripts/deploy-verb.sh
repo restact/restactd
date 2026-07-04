@@ -82,7 +82,7 @@ fi
 # Assemble the body: shared libs are concatenated BEFORE the source (script
 # tiers have no import/module system server-side).
 TMP=""
-# shellcheck disable=SC2329  # invoked via the EXIT trap
+# shellcheck disable=SC2317,SC2329  # invoked via the EXIT trap (2317 = pre-0.10 shellcheck)
 cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; }
 trap cleanup EXIT
 BODY_PATH="$SRC"
