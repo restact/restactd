@@ -1,0 +1,47 @@
+# Async operations (feature `async-operations`)
+
+A long-running invocation returns **`202 Accepted`** with
+`Location: /operations/{id}` instead of a body. The operation resource is
+AIP-151-shaped:
+
+```sh
+curl -gsS "$BASE/operations/$ID"
+# → {"name":"operations/…","done":false,"metadata":{…}}
+# → {"done":true,"result":…}            on success
+# → {"done":true,"error":{…}}           on failure
+```
+
+| Op | Request | Notes |
+|---|---|---|
+| Poll | `GET /operations/{id}` | until `done: true` — `scripts/watch-operation.sh` loops this with a timeout |
+| List own | `GET /operations` | feature `operations-listing`; oldest first, unpaginated (bounded + owner-filtered) |
+| Cancel | `DELETE /operations/{id}` | best-effort |
+
+**Owner-scoped**: another tenant's operations are invisible — `404` on the item
+route, absent from the listing. Poll with the SAME identity that made the
+original request; anonymous op ids carry an unguessable suffix and anonymous
+"ownership" is shared.
+
+## Idempotency (retry-safe actions)
+
+Send `Idempotency-Key: <your-key>` on any action you may retry:
+
+```sh
+curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
+  -H "Authorization: Bearer $TOKEN" "$BASE/v1/billing:charge"
+```
+
+- A replay with the same key returns the **original** result — safe against
+  network flakes and duplicated agents.
+- The same key with a *different* request → `409` (conflicting reuse).
+- Keys are honored **only for authenticated callers** (all anonymous callers
+  share one identity, so their keys are ignored).
+- Combine with async: the replay of a 202-producing action returns the same
+  operation.
+
+## Recommended retry pattern
+
+1. Generate a stable key per logical intent (not per attempt).
+2. `POST` with the key; on `202`, `watch-operation.sh <base> <Location>`.
+3. On timeout/disconnect: re-`POST` with the same key — you get the same
+   operation back, then resume polling.

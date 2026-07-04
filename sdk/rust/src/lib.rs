@@ -195,7 +195,7 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
 /// wrappers over `restact_sdk::bindings` (ADR-0036 follow-up).
 ///
 /// ```ignore
-/// if restact_sdk::caller::is_anonymous() { return Err(Error::forbidden("sign in")); }
+/// if restact_sdk::caller::is_anonymous() { return Err(Error::new("forbidden", "sign in")); }
 /// let me = restact_sdk::caller::subject().unwrap_or_default();
 /// ```
 #[cfg(feature = "object")]

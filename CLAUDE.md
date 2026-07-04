@@ -78,6 +78,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
 ./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/v1/schedules, /v1/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
+./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
@@ -374,3 +375,11 @@ features and runs against any compliant server.
   feature and the host returns `501` if unsupported. Keep new features optional + advertised.
 - Tests are the source of truth: extend `scripts/spike-smoke.sh` (fast, local) and the conformance
   suite when you change observable behavior; both must stay green on **both** executor backends.
+- **`plugins/` ships the AI-agent skills** (Claude Code marketplace at `.claude-plugin/marketplace.json`
+  + Codex/Cursor via `plugins/install-skills.sh`). Skills are self-contained per plugin (Claude caches a
+  plugin dir wholesale), so schema/template copies are VENDORED — never hand-edit them; edit the
+  canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
+  fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
+  `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
+  client-plugin scripts against a live local host. If you change the HTTP surface, update the affected
+  `plugins/**/references/*.md` cheat-sheets in the same PR.

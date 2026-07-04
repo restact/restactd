@@ -1,0 +1,71 @@
+---
+name: restact-schedules-events
+description: Automate a REST/ACT (restact) server — async operations, timers, and event-driven verbs. Use for 202 Accepted responses and /operations/{id} polling, Idempotency-Key retry-safe actions, registering schedules (POST /v1/schedules with intervalSeconds), or event subscriptions (POST /v1/subscriptions) that fire a verb when an object publishes.
+---
+
+# Async, schedules & subscriptions
+
+> **Iron rule: discover first.** `GET <base>/.well-known/restact` — gate on
+> `async-operations` / `operations-listing` (operations), `schedules`
+> (timers), `verb-subscriptions` (event-driven verbs), `event-subscriptions`
+> (SSE streams). A host may omit any; registration against a disabled feature
+> is `501`.
+
+## Async operations (a `202` came back)
+
+The `Location` header is your handle:
+
+```sh
+scripts/watch-operation.sh <base-url> /operations/<id> --token "$TOKEN"
+```
+
+Polls until `done: true`, prints the final `{result}` or `{error}`, exits
+nonzero on error/timeout. **Operations are owner-scoped** — poll with the same
+identity that invoked, or you'll see `404`. For actions you might retry, always
+send an `Idempotency-Key` (same key → same result, no double execution).
+Full semantics + the retry pattern: `references/async-operations.md`.
+
+## Schedules (periodic server-side work)
+
+```sh
+curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+  --data-binary '{"target":"npc:tick","intervalSeconds":60}' "$BASE/v1/schedules"
+```
+
+The target must be a deployed **action** you may execute; it fires under
+*your* authority and quota. Servers enforce an interval floor and per-tenant
+registration caps. List/read/delete under `/v1/schedules[/{id}]` (you see only
+yours). Details: `references/schedules-subscriptions.md`.
+
+## Subscriptions (react to object events)
+
+```sh
+curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+  --data-binary '{"topic":"rooms/lobby","target":"npc:react"}' "$BASE/v1/subscriptions"
+```
+
+Fires your action with the event as input whenever `rooms/lobby` publishes
+(optionally filtered by `"event"`). Anti-loop: a minimum gap between firings of
+one subscription. Details: `references/schedules-subscriptions.md`.
+
+## Picking the right reactive mechanism
+
+| You want | Reach for |
+|---|---|
+| a client UI updating live | SSE stream — `restact-data-plane` skill |
+| a verb to run when an object changes | subscription (`topic` + `target`) |
+| a verb to run every N seconds | schedule (`target` + `intervalSeconds`) |
+| synchronous logic on data-plane writes | lifecycle hook verb (`onCreate`/`onChange`/`onDelete`) — deploy via `restact-publish-verbs` |
+
+## Cleanup discipline
+
+Registrations persist and keep firing (and consuming your quota) until
+deleted. When an experiment ends: `GET /v1/schedules` + `GET /v1/subscriptions`
+with your token, `DELETE` each id you registered.
+
+## Related skills
+
+- `restact-http-basics` — invocation basics, the `202` contract, error triage
+- `restact-auth-tokens` — registrations are mutations: token required under auth
+- `restact-publish-verbs` — deploying the target actions these mechanisms fire
+- `restact-data-plane` — the SSE client-side alternative

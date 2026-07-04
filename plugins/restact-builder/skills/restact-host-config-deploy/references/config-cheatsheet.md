@@ -1,0 +1,125 @@
+# RESTACT_* configuration cheatsheet
+
+Every environment variable, grouped by concern, with its default and one-line effect. Compressed
+faithfully from `docs/configuration.md`. All config is via env vars; an embedded host reads the
+same set.
+
+## Core / storage
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. |
+| `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). |
+| `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (else warns + falls back). Bad URL is fatal. |
+| `RESTACT_SITE_DIR` | `site` | Static site + playground directory. |
+| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Unset/empty → CORS off (same-origin). An exact origin / comma list / `*` → emit `Access-Control-*` + answer preflight. No credentials reflected (bearer auth, not cookies), so `*` is legal. |
+
+## Authentication (ordered chain: trusted header → OIDC → HS256 → anonymous)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open).** |
+| `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that sets it and strips client copies.** |
+| `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. |
+| `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together**. JWKS must be HTTPS; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
+| `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Header carrying the JWT (`Bearer ` stripped). |
+| `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Claim → `Principal.subject`. |
+| `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | JWKS cache TTL. Keep below the issuer's key-rotation cadence. |
+
+**M3 posture:** once ANY auth is configured, an anonymous caller may not MUTATE (deploy,
+management writes, data-plane PUT/PATCH/DELETE → `401`); reads + public action invocation stay open.
+OIDC requires **outbound HTTPS to the JWKS host on 443** (a blocked fetch fails closed → all OIDC
+tokens `401`).
+
+## Isolation
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`.** |
+| `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Worker kill deadline. |
+
+## Quotas & limits (denial-of-wallet / DoS defense)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative compute (fuel) / invocation caps. Enforced on both backends. |
+| `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
+| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. SSE subscribe is exempt. |
+| `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
+| `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
+| `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to; overflow → `400`. |
+| `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real per-frame CPU bound. |
+| `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; over → `413`. |
+
+## Eventing, lifecycle & object features
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_DISABLE_EVENTS` | off | `1`/`true` = complete eventing kill-switch (SSE + `event.publish` + subscriptions inert). |
+| `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
+| `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
+| `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
+| `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
+| `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for `intervalSeconds`. |
+| `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps. |
+| `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
+| `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. |
+| `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object) / `strict` (`409`). |
+| `RESTACT_ACCESSOR_DISPATCH` | on | `off`/`0`/`false` → bare-object CRUD always serves stored data (no accessor dispatch). |
+| `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
+| `RESTACT_ACCESS_LOG` | off | `1`/`true` → log data-plane + `GET /v1` access to stderr (never object values). |
+
+## Admin
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
+| `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. |
+| `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root). |
+| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |
+| `RESTACT_CHECKPOINT_KEEP` | `8` | Retain newest N snapshots (`0` = all). |
+
+## Bootstrap / scripting tiers / examples
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
+| `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
+| `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
+| `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
+| `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register (tier off). |
+| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data at startup. |
+| `RESTACT_RENDER_WASM` | *(built path)* | Markdown renderer for `docs:renderHTML`; absent → docs bootstrap skipped. |
+
+## PostgreSQL cluster tunables (`--features postgres`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Permit a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |
+| `RESTACT_PG_POOL_SIZE` | `16` | Query pool size per node. |
+| `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node concurrent-object-write ceiling. |
+| `RESTACT_PG_RUNTIME_THREADS` | `4` | Backend Tokio runtime threads. |
+| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server statement timeout (stuck write / hot-key lock wait). `0` disables (not recommended). |
+| `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |
+| `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
+| `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
+| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
+
+## Production checklist
+
+- [ ] `RESTACT_JWT_SECRET` (or OIDC / trusted-header) set — auth on.
+- [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy strips client copies. Prefer OIDC.
+- [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
+- [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.
+- [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
+- [ ] `RESTACT_ISOLATION=process`.
+- [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.
+- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_BIND` deliberate, behind TLS termination.
+- [ ] Management plane reachable only by trusted principals.
+- [ ] Postgres: `sslmode=verify-full` (not `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` readiness +
+      `/healthz` liveness; `max_connections` ≥ N × (`PG_POOL_SIZE` + `PG_LOCK_POOL_SIZE` + a few
+      LISTEN) + up to `RESTACT_MAX_WASM_INFLIGHT` worker conns under isolation; PgBouncer in
+      **session** mode for a large cluster.

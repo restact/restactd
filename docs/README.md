@@ -26,6 +26,9 @@ These docs are the *how*.
 - [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0053).
 - [`DEFERRED.md`](../DEFERRED.md) — work intentionally postponed and why.
 - [`CLAUDE.md`](../CLAUDE.md) — the repo's working notes / agent guidance.
+- [`plugins/`](../plugins/README.md) — AI-agent skills distilled from these docs (Claude Code
+  plugin marketplace + Codex/Cursor `.agents/skills`); if you change a doc above, run
+  `make plugins-check` to see whether a derived cheat-sheet needs a review.
 - Component-local READMEs: [`host/`](../host/) · [`wit/`](../wit/) · [`sdk/`](../sdk/) ·
   [`examples/`](../examples/) · [`openapi/`](../openapi/) · [`conformance/`](../conformance/) ·
   [`scripts/`](../scripts/).

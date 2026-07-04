@@ -1,0 +1,62 @@
+# Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
+
+Both are **registered resources**: you register a target action once, the
+server fires it — on a timer (schedule) or on an event (subscription). The
+target runs under **your** (the registrant's) authority and quota, through the
+normal invoke path, exactly as if you had POSTed it.
+
+## Schedules — `POST /v1/schedules`
+
+```sh
+curl -gsS -X POST -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-binary '{"target":"npc:tick","intervalSeconds":60}' \
+  "$BASE/v1/schedules"
+# → 201 {"id":"…","target":"npc:tick","intervalSeconds":60,…}
+```
+
+- `target` (required): a deployed **action** route — the registration is
+  validated against the live registry and your execute rights
+  (`400 invalid-input` if it doesn't resolve).
+- `intervalSeconds` (required): positive integer; servers enforce a floor
+  (`400` below it) and per-tenant caps on live registrations.
+- Firing survives restarts (no burst catch-up). Fires once cluster-wide on
+  multi-node servers.
+
+## Subscriptions — `POST /v1/subscriptions`
+
+```sh
+curl -gsS -X POST -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-binary '{"topic":"rooms/lobby","target":"npc:react","event":"change"}' \
+  "$BASE/v1/subscriptions"
+```
+
+- `topic` (required): an object path (the same streams SSE taps), or a
+  reserved host topic like `@host/checkpoint` (consume-only).
+- `target` (required): a deployed action, run with the event delivered as its
+  input payload (JSON: topic, event name, subject, …).
+- `event` (optional): filter to one event name; omit for all.
+- Servers enforce a minimum gap between two firings of one subscription — a
+  publish→fire→publish loop won't spin.
+
+## Managing registrations (both kinds)
+
+```sh
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules"        # list MINE
+curl -gsS -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"    # read
+curl -gsS -X DELETE -H "Authorization: Bearer $TOKEN" "$BASE/v1/schedules/$ID"
+# same shapes under /v1/subscriptions
+```
+
+Owner-scoped: you list/read/delete only your own. Registration with the
+feature disabled server-side → `501`.
+
+## Choosing the mechanism
+
+| Need | Use |
+|---|---|
+| a client watching an object live | SSE stream (`restact-data-plane` skill) |
+| server-side reaction to an object change | subscription → action |
+| periodic server-side work (NPC tick, digest, cleanup) | schedule → action |
+| react to a data-plane write on the SAME object, synchronously | lifecycle hook (`onCreate`/`onChange`/`onDelete` verb — deployed like any verb, `restact-publish-verbs` skill) |

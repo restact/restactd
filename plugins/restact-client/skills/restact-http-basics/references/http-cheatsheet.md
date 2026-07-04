@@ -1,0 +1,111 @@
+# REST/ACT wire-surface cheat-sheet
+
+Distilled from the reference host's `docs/http-api.md`. Everything here is
+feature-gated: confirm the relevant token in `service.features` (see
+`discovery.md`) before relying on an endpoint.
+
+All API routes live under `/v1`. Always pass `curl -g` (globoff) when a route
+contains literal `{id}` braces, or percent-encode them (`%7Bid%7D`).
+
+## Addressing (the whole grammar)
+
+```
+/v1/<obj>                     the object's DATA (the "noun")
+/v1/<obj>:<verb>              the verb (bare form = invoke)
+/v1/<obj>:<verb>/<property>   a property of the verb (code, policy, meta, props)
+```
+
+Verb bindings: **entity** (`docs/{id}:wordCount` matches `docs/42:wordCount`),
+**collection** (`docs:bulkImport`), **unbound** (`/v1/:bulkImport`). Invocation
+resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
+`docs`, then the root, and runs the first match — bound to the original target.
+
+## Invocation plane
+
+| What | Request | Notes |
+|---|---|---|
+| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=` (body wins) |
+| Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
+| Wrong method | → `405` | functions are GET-only, actions POST-only |
+| Long-running | → `202` + `Location: /operations/{id}` | see async below |
+
+Output `Content-Type` is the verb's declared `produces` (default
+`application/octet-stream`).
+
+## Data plane (feature `data-plane`)
+
+| What | Request | Notes |
+|---|---|---|
+| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties; per-property write ACL + `final` honored |
+| Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
+| Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to bound verbs |
+| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
+| List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered |
+| Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
+| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | gated on the object's write policy |
+| SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
+
+Rules that bite:
+- **First-writer-owns**: the first writer becomes `$owner`; undeclared
+  properties are then owner-writable, public-readable.
+- Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
+  matcher lists) and `$owner` (ownership TRANSFER, owner-only, irreversible).
+  Any other `$`/`@` field → `400`.
+- `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
+- Per-object caps: ~1024 properties / 1 MiB (`413` beyond).
+
+## Management plane (feature `code-management`)
+
+Deploy a new verb:
+
+```
+POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
+     [&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
+     [&object=deny][&compose=deny][&event=deny]
+Content-Type: application/wasm | text/javascript | text/x-python
+<bytes / source>                                          → 201 Created
+```
+
+Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
+
+| Property | GET | PUT | DELETE |
+|---|---|---|---|
+| `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
+| `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers → `204`; bad matcher → `400` | — |
+| `…:<verb>/meta` | owner, kind, limits, caps, call graph | — | — |
+| `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
+
+Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
+`role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>`. Defaults:
+`read`/`execute` = `public`, `write` = `owner`.
+
+## Async operations, idempotency, conditional requests
+
+| What | Request |
+|---|---|
+| Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
+| List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
+| Cancel | `DELETE /operations/{id}` |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
+| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`) |
+
+## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
+
+| What | Request |
+|---|---|
+| Create schedule | `POST /v1/schedules` |
+| List / read / delete | `GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` |
+| Create subscription | `POST /v1/subscriptions` |
+| List / read / delete | `GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` |
+
+Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501`.
+
+## Discovery & health
+
+| What | Request |
+|---|---|
+| Service manifest | `GET /.well-known/restact` |
+| Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
+| Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
+| Liveness | `GET /healthz` |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it) |

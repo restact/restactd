@@ -1,0 +1,76 @@
+# The script-verb contract (JavaScript & Python tiers)
+
+A script verb is ONE file defining a single entry point. It is stored as source
+and *interpreted* server-side (QuickJS for `text/javascript`, monty for
+`text/x-python`) inside the same sandbox, limits, and capability gates as any
+wasm verb. No build step, no imports.
+
+```js
+// JavaScript: function invoke(input)
+function invoke(input) {
+  const n = Number(obj.get("views") ?? "0") + 1;
+  obj.set("views", String(n));
+  return { views: n };            // objects/arrays are JSON-stringified
+}
+```
+
+```python
+# Python: def invoke(input)
+def invoke(input):
+    n = int(obj.get("count") or 0) + 1
+    obj.set("count", str(n))
+    return {"count": n}           # dict/list/number are JSON-serialized
+```
+
+## Text in, text out — the #1 authoring trap
+
+- `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
+  If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
+  a manual parse in Python).
+- The return value is coerced to a **text body**: a string passes through;
+  object/array/dict/number are JSON-serialized; `null`/`None` → empty body.
+- **Object property values are strings.** `obj.get("count")` returns `"3"`,
+  not `3`; a boolean you stored is the string `"true"` — compare with
+  `=== "true"`, never truthiness. Convert explicitly on every read/write.
+- Binary payloads are NOT preserved (lossy UTF-8 decode). For binary, author
+  the verb in Rust/wasm.
+
+## Capability globals
+
+Authority is still gated per-verb (declared calls, ACLs, grants, policy) and
+evaluated as the **runs-as-caller** principal — a script can never exceed the
+invoker's rights.
+
+| JavaScript | Python | Bridges to | Notes |
+|---|---|---|---|
+| `log(msg)` / `console.log` | `log(msg)` | `host.log` | structured log |
+| `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=` |
+| `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied |
+| `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises on ACL denial or a set `final` property |
+| `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
+| `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
+| `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous |
+| `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |
+| `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
+| `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
+| `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None` |
+
+## No module system → concatenate
+
+There is no `import`/`require`. Shared helpers live in a lib file that you
+**concatenate ahead of each verb's source at deploy time** —
+`deploy-verb.sh --lib _lib.js verbs/look.js` does exactly this (the pattern
+scales to dozens of verbs sharing one helper file).
+
+## Errors
+
+- **Deploy time**: the source is parse-checked; a syntax error is rejected
+  `422` (`restact_code: invalid-source`) with the engine's message + line —
+  you never get a `201` that fails at first invoke.
+- **Invoke time**: an uncaught exception surfaces as `script-error`, with the
+  exception message (and source location) in the problem `detail`. That text is
+  **caller-visible** — never put secrets in error messages; do use it as your
+  debugging channel.
+- The source is re-parsed on **every invocation** (no bytecode cache) — keep
+  hot verbs small.

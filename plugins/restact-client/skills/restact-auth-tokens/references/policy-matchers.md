@@ -1,0 +1,59 @@
+# Policy matchers — one vocabulary everywhere
+
+Verb policies, per-property ACLs, and object `$policy` all use the same
+**canonical subject matchers**. Each policy action is an OR-list (any match
+grants); a single matcher may be written as a bare string.
+
+| Matcher | Grants when… | Token claim it reads |
+|---|---|---|
+| `public` | always (including anonymous) | — |
+| `owner` | caller is the resource's owner | `sub` vs the stored `$owner`/verb owner |
+| `sub:<id>` | exact subject match | `sub` |
+| `role:<r>` | caller holds the role | `roles` (array) |
+| `group:<g>` | caller is in the group (feature `caller-groups`) | `groups` (array) |
+| `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
+| `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
+| `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data |
+
+## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)
+
+```json
+{ "read": "public", "execute": ["role:editor", "role:admin"], "write": "owner" }
+```
+
+- Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
+  code/policy/props). `owner` is set at deploy and readable in `…/meta`.
+- Defaults: `read`/`execute` = `public`, `write` = `owner`.
+- `PUT` replaces what you send → `204`; an unrecognized matcher or empty list →
+  `400` (fail-closed validation).
+
+## Object `$policy` (data plane, feature `object-policy`)
+
+```sh
+curl -gsS -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
+```
+
+- Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
+  owner-delete. Writing a dimension **replaces** its list — include `owner`
+  again if you still want it.
+- Gated by the object's *current* `write` policy; read back with
+  `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
+- `$owner` is separate: ownership **transfer**, owner-only, irreversible, and
+  the new subject is not validated (a typo strands the object).
+
+## Per-property ACLs (feature `data-properties`)
+
+Declared through a verb's `props` profile; each property may carry `acl`
+(read/write matcher lists), `scope` (`instance` default vs `shared`), and
+`final` (write-once). Undeclared properties: public-read, owner-write.
+
+## runs-as — whose authority does a verb use?
+
+- Default **runs-as-caller**: a verb executes with the *invoker's* authority.
+  It can never read/write/compose anything the caller couldn't. Your token's
+  claims are what the verb's `caller.*` sees.
+- `?runs_as=owner` at deploy (feature `runs-as-owner`): setuid-style — the verb
+  executes with its OWNER's subject-only authority (no roles/scopes), while
+  billing stays with the caller. The execute policy is still checked against
+  the real caller first.

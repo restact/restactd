@@ -115,7 +115,7 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
 .PHONY: ci
-ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny ## Run the full CI gate set (lint-test + supply-chain) locally
+ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -208,6 +208,21 @@ native-test: build ## Native (host-implemented) verbs + register_route custom ro
 .PHONY: binary-test
 binary-test: build ## Binary/blob object values + object.get-bytes, both backends (ADR-0053)
 	./scripts/binary-test.sh
+
+##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
+.PHONY: plugins-sync
+plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
+	./plugins/tools/sync-vendored.sh
+
+.PHONY: plugins-check
+plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck + vendored-copy & sources.lock drift
+	./plugins/tools/sync-vendored.sh
+	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
+	./plugins/tools/lint-skills.sh
+
+.PHONY: plugins-e2e
+plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
+	./scripts/plugins-e2e.sh
 
 ##@ Docs / spec
 .PHONY: seed-docs

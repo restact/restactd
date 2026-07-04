@@ -1,0 +1,48 @@
+# Publish options — `POST /v1/modules` query parameters
+
+```
+POST /v1/modules?verb=<route>[&…]
+Content-Type: application/wasm | text/javascript | text/x-python
+<component bytes / script source>                → 201 Created
+```
+
+| Param | Values | Effect |
+|---|---|---|
+| `verb` | route id, e.g. `docs:wordCount`, `rooms/{id}:look` (**required**; percent-encode `{`/`}` as `%7B`/`%7D`) | where the verb binds: entity pattern / collection / unbound |
+| `kind` | `function` \| `action` (default `action`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
+| `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
+| `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`. `text/html` output is hardened (nosniff + CSP) but the verb must still escape HTML itself |
+| `lang` | source media type | declares a non-wasm source language; must appear in `service.acceptedSourceLanguages` or the upload is `415` |
+| `fuel` | integer | requested per-invocation compute; **clamped** to the server ceiling |
+| `mem_mb` | integer MiB | requested memory; clamped; an overflowing value is `400` |
+| `wall_ms` | integer ms | requested wall-clock; clamped (this is the real CPU-time bound) |
+| `runs_as` | `caller` (default) \| `owner` | `owner` = setuid-style (feature `runs-as-owner`): executes with the owner's subject-only authority; execute policy still checked against the real caller; billing stays the caller's |
+| `object` / `compose` / `event` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add |
+
+Success is `201 Created`. Deploying over an existing route you own replaces it.
+
+## Failure modes
+
+| Status | Cause |
+|---|---|
+| `400` | bad param (unknown `kind`/`runs_as`, `mem_mb` overflow, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `401` | anonymous mutation on an authed server — send a bearer token |
+| `403` | not the owner of the existing route/object; or a wasm import outside the allow-list (`disallowed-import` — no `wasi:filesystem`/`wasi:sockets` in any world) |
+| `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |
+| `413` | module/source over the size cap |
+| `415` | `unsupported-language` — no runner registered for that `Content-Type` |
+| `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
+
+## Coupled binding modes (check `service.objectBinding`)
+
+- `implicit` (default): verbs and object data are independent planes.
+- `auto-create`: deploying onto a missing object creates an empty, caller-owned one.
+- `strict`: deploy requires the object to exist AND be owned by the deployer
+  (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to the
+  object's bound verbs.
+
+## Requesting limits sensibly
+
+The server clamps every request to its own ceilings, so ask for what the verb
+needs and let the clamp protect the host. Read back the *effective* limits from
+`GET /v1/<obj>:<verb>/meta` after deploying.

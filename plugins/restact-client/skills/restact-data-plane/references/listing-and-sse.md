@@ -1,0 +1,53 @@
+# Listing objects and live event streams
+
+## The object collection — `GET /v1` (feature `object-listing`)
+
+```sh
+curl -gsS "$BASE/v1"                                   # first page
+curl -gsS "$BASE/v1?pageSize=50&pageToken=$NEXT"       # keyset pagination
+curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
+curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
+```
+
+- Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
+  only objects **with stored data** that the caller may read (listing ⊆
+  readable), ordered by path.
+- `filter=<prop>=<value>` matches a readable property; `read_mask=a,b` adds a
+  `values` map of just those properties per entry.
+- Different tokens see different lists — an "empty" listing may just mean your
+  identity can't read anything.
+
+## SSE event streams (feature `event-subscriptions`)
+
+A bare-object `GET` content-negotiated to SSE returns a live stream of the
+object's events instead of its representation:
+
+```sh
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
+```
+
+- **Read-gated** exactly like a data-plane `GET`.
+- Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
+  (or `?after=<id>`) to replay what you missed; a `gap` event means you fell
+  behind the replay window — reconcile with a full `GET`, then resume.
+- Streams are capped in number (`503` past the cap) and in lifetime (the server
+  ends them periodically; clients are expected to auto-reconnect —
+  `EventSource` does).
+- With eventing disabled server-side, the same request just returns the normal
+  representation — handle both.
+
+### Browser caveat: same-origin or bust
+
+`EventSource` cannot send an `Authorization` header cross-origin. Browser apps
+against a REST/ACT API on another origin either (a) reverse-proxy `/v1`,
+`/operations`, and `/.well-known` through the app's own origin — the pattern
+proven by the moo-code demo — or (b) rely on the server's CORS config
+(`RESTACT_CORS_ALLOW_ORIGIN` on the reference host) for non-SSE calls and keep
+SSE same-origin. curl/server-side clients are unaffected.
+
+## Events from verbs
+
+Verbs publish to their object's stream via the gated `event` capability; the
+host also auto-publishes data-plane changes. If you need a *verb invoked* on an
+event instead of a client stream, that's a subscription — see the
+`restact-schedules-events` skill.

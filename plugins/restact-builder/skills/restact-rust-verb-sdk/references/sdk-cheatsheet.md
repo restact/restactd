@@ -1,0 +1,116 @@
+# restact-sdk cheatsheet
+
+Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-count-sdk`,
+`examples/summarize-sdk`. Crate version 0.1.0, edition 2021, `rust-version = "1.85"`.
+
+## Cargo features → worlds
+
+```toml
+restact-sdk = { path = "…/sdk/rust", features = ["compose"] }   # pick the minimum
+```
+
+| features | world | capabilities |
+|---|---|---|
+| *(none)* | `plugin` | `log` |
+| `compose` | `plugin-compose` | `log`, `compose` |
+| `object` | `plugin-object` | `log`, `object`, `identity` |
+| `compose,object` | `plugin-object-compose` | + `compose` |
+| `event` | `plugin-object-event` | `log`, `object`, `identity`, `event` (`event` implies `object`) |
+| `compose,event` | `plugin-object-compose-event` | all |
+
+World selection is exact only when the verb crate is a **leaf** in its feature graph. Cargo
+unifies features across a build, so a transitive dep that enables `compose` widens this
+crate's world. That is not an escalation (the host re-derives capabilities from the binary's
+real imports and grant-gates them), but keep verb crates lean.
+
+## The contract
+
+```rust
+pub trait Verb { fn invoke(input: Payload) -> Result<Payload, Error>; }
+export_verb!(MyVerb);   // exactly once, at the crate root
+```
+
+- `Payload = Vec<u8>` — opaque bytes in and out.
+- `Error = InvocationError { code: String, message: String }`.
+
+## Error constructors (`ErrorExt`)
+
+```rust
+use restact_sdk::ErrorExt;
+Error::invalid_input(msg)   // code "invalid-input"  -> HTTP 422 (verb-returned)
+Error::not_found(msg)       // code "not-found"      -> HTTP 404
+Error::new(code, msg)       // arbitrary; unrecognized code -> 422
+```
+
+There is **no** `Error::forbidden` / `Error::final_property` helper. For any other code use
+`Error::new("forbidden", "…")`, `Error::new("property-final", "…")`, etc.
+
+## Helpers by feature
+
+Always available:
+```rust
+use restact_sdk::{log, LogLevel};
+log(LogLevel::Debug, "msg");           // also Info / Warn / Error / Trace
+```
+
+`compose` feature:
+```rust
+use restact_sdk::compose;
+let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Payload out
+```
+
+`event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
+```rust
+use restact_sdk::publish;
+publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string
+```
+
+`object` feature — bound-object data (`this`) and other objects:
+```rust
+use restact_sdk::object;
+object::get("title")               -> Option<String>          // None if absent OR read-denied
+object::set("views", "42")         -> Result<(), Error>       // side effect; action-only
+object::get_at("docs/intro", "n")  -> Option<String>          // another object, ACL-gated
+object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
+object::shape()                    -> ObjectShape             // { properties, children, verbs }
+object::shape_at("docs/intro")     -> ObjectShape
+object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
+object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
+```
+
+`object` feature — the run-as-caller identity (ambient; reveals no new authority):
+```rust
+use restact_sdk::caller;
+caller::subject()      -> Option<String>   // None when anonymous
+caller::is_anonymous() -> bool
+caller::roles()        -> Vec<String>
+caller::scopes()       -> Vec<String>
+caller::groups()       -> Vec<String>
+caller::claim("dept")  -> Option<String>
+```
+
+The gated `object` + ambient `identity` bindings are also reachable raw under the `object`
+feature via `restact_sdk::bindings::rest_act::plugin::{object, identity}` — the `object` /
+`caller` modules above are the ergonomic wrappers.
+
+## Build + artifact
+
+```sh
+rustup target add wasm32-wasip2                    # once
+cargo build --release --target wasm32-wasip2
+# -> target/wasm32-wasip2/release/<crate>.wasm     (crate name '-' becomes '_')
+```
+
+Plain cargo — no `cargo-component`. The SDK's `bindings` module wraps `wit_bindgen::generate!`
+(pinned to 0.44) and carries the `export_verb!`-driven export macro, so the wasip2 target
+componentizes the cdylib directly.
+
+## Gotchas
+
+- **Pinned wit-bindgen 0.44 + `default-features = false`.** The SDK's Cargo.toml pins these
+  deliberately (the `pub_export_macro` cabi double-emit fix; `realloc` dropped because wasip2
+  provides `cabi_realloc`). Don't change them in your verb crate — you only depend on the SDK.
+- **`[workspace]` in the verb Cargo.toml** — an empty `[workspace]` table detaches the crate
+  from any parent workspace (verbs build for a different target with a different profile).
+- A `function` may compose only functions; declaring a call to an action fails deploy with
+  `400 invalid-call-graph`.

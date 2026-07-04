@@ -1,0 +1,119 @@
+---
+name: restact-embed-host
+description: Embed the REST/ACT restact-host as a Rust library to build a trusted platform on top of it. Use when the task is to embed restact-host, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+---
+
+# Embedding restact-host as a Rust library
+
+> If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
+
+Embed the host when your platform must do something an *uploaded* verb can't be handed
+directly: talk to another server (federation, outbound HTTP), serve a non-`/v1` URL
+(WebFinger, an ActivityPub actor document), or expose a privileged primitive (a cross-user
+indexed query) that users may **compose but not bypass**. If everything fits into uploaded
+verbs over object data, do **not** embed — run the stock `restact-host` binary and deploy
+verbs to it (see the `restact-publish-verbs` skill in the restact-client plugin, if
+installed).
+
+## The two-tier model
+
+| | Trusted platform | Untrusted experience layer |
+|---|---|---|
+| Who writes it | You (the operator) | Your users / third parties |
+| What it is | Native Rust verbs + custom routes, compiled into your binary | Sandboxed verbs uploaded over HTTP (wasm / JS / Python) |
+| Trust | TCB — full authority of the process | Confined — only what its world imports + what the caller could do |
+
+The platform exposes **primitives**; users **compose** them. A native `feed:candidates`
+does the privileged work (an indexed query over everyone's posts, run as the caller); an
+uploaded `timeline:rank` calls it and re-orders however the user likes — bounded by fuel,
+run as the user, never touching another user's private data. This is what makes REST/ACT a
+substrate for *user-programmable products*.
+
+## Setup
+
+`restact-host` and `restact-sdk` are **not on crates.io** — depend on the repo:
+
+```toml
+[dependencies]
+restact-host = { path = "../rest_act/host" }   # or a git dep (rev-pinned)
+anyhow = "1"
+```
+
+Your binary is a thin entry, exactly like the stock one. The stock binary is literally
+`fn main() -> anyhow::Result<()> { restact_host::run_default() }`.
+
+See `references/embedding-example.rs` for a minimal `main.rs` (one native verb + one custom
+route) and `references/hostbuilder.md` for the full distilled API.
+
+## The workflow
+
+1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`
+   and `.register_route(...)`. Both are chainable and return `Self`.
+2. **Serve** with `restact_host::run(builder)` — it opens the configured backends (the same
+   `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
+   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
+
+```rust
+use std::sync::Arc;
+use restact_host::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
+
+fn main() -> anyhow::Result<()> {
+    let builder = HostBuilder::new()
+        .register_native_verb(
+            "feed:candidates",
+            NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+            Arc::new(|ctx: &mut NativeCtx| Ok(b"[]".to_vec())),
+        );
+    restact_host::run(builder)
+}
+```
+
+## Native verbs — the trusted analogue of an upload
+
+A native verb is resolved, composed, accessor-dispatched, run-as-caller, policy-checked,
+and quota'd **exactly like any verb** — just backed by a Rust `Fn(&mut NativeCtx) ->
+Result<Vec<u8>, InvocationError>` instead of a wasm component. It is protocol-invisible (a
+client cannot tell), consumes **no fuel** (it's TCB code), and is bounded by wall-time + the
+per-tenant quota.
+
+- **Grants are deny-by-default.** `NativeVerbSpec::new(kind, policy)` grants nothing; opt in
+  with `spec.granted_data = true` (the `object` capability), `granted_compose`,
+  `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
+- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`,
+  `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
+  `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity),
+  `accept`/`header`/`method`/`set_content_type` (representation negotiation),
+  `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
+- **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
+  `(object, verb)` key **shadows** — deploy an upload and it wins; un-deploy and the native
+  re-appears. This is how you ship a sensible built-in a user may replace.
+
+## Custom routes — URLs the protocol doesn't define
+
+`register_route(method, path, handler)` mounts a plain HTTP route (WebFinger, an
+ActivityPub actor/inbox, an OAuth callback) beside `/v1`. The handler is a synchronous
+`Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the blocking pool (so it may
+`block_on` outbound I/O). `RouteContext.exec` is a **narrowed** read/query/invoke handle —
+it deliberately omits the control plane, so a route can't reach `reset`/`remove`/`set_policy`.
+**Auth is the handler's concern** (verify HTTP signatures, or use `Principal::anonymous`).
+
+## Non-negotiable rules
+
+- **Build the `HostBuilder` deterministically.** Under `RESTACT_ISOLATION=process` the
+  per-request worker **re-execs your binary**, re-runs `main`, and rebuilds the same builder.
+  Native verbs must resolve identically in parent and worker. Reading env vars to decide what
+  to register is fine (the worker inherits them); registering on a random seed or wall-clock
+  is **not** — it would make the worker diverge.
+- **A colliding custom-route path panics at startup** (an operator error, surfaced loudly).
+  Custom routes are mounted only in the parent's router; native verbs, in both.
+- **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
+  demo native verb (`sys:objects`), a native query verb, and a demo route
+  (`/.well-known/demo-webfinger`) — exercise it before writing your own.
+
+## Related skills
+
+- **restact-rust-verb-sdk** (this plugin) — authoring the *uploaded* verbs your users deploy.
+- **restact-host-config-deploy** (this plugin) — the `RESTACT_*` knobs your embedded host
+  inherits; see also `../restact-host-config-deploy/references/config-cheatsheet.md`.
+- **restact-build-application** (this plugin) — seeding an application onto the host you built.
+- **restact-publish-verbs** (restact-client plugin, if installed) — deploying verbs over raw HTTP.
