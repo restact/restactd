@@ -1,0 +1,119 @@
+---
+name: restact-host-config-deploy
+description: Configure and deploy a REST/ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/cognitivegears/restact image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
+---
+
+# Configuring and deploying a REST/ACT host
+
+> If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
+
+The reference host is configured **entirely through environment variables**. Embedding a host
+(restact-embed-host) changes nothing here — an embedded host *is* the stock host plus your
+registrations, so every knob below applies unchanged.
+
+## The one warning that matters first
+
+> **The default configuration is OPEN — no access control.** With no `RESTACT_JWT_SECRET` set,
+> every request is the `anonymous` principal, every uploaded verb is owned by `anonymous`, and any
+> caller is therefore its owner. **Anyone can upload, replace the code of, re-policy, or delete any
+> verb**, and treat undeclared object data as world-writable. This is intentional for the local
+> `127.0.0.1` demo. **Never expose a host beyond localhost without `RESTACT_JWT_SECRET`.**
+
+## The config decision tree
+
+Six worked profiles, each a superset of the last. Pick the row that matches your exposure.
+
+**1. Local demo** — open, ephemeral, localhost only. What you get out of the box.
+```sh
+cargo run -p restact-host
+```
+
+**2. Durable + authenticated** (still localhost) — survives restart; auth on.
+```sh
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restact-host
+```
+
+**3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
+```sh
+RESTACT_BIND=0.0.0.0:8080 RESTACT_JWT_SECRET="$SECRET" \
+RESTACT_DATA_DIR=/var/lib/restact RESTACT_ISOLATION=process \
+RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+  cargo run -p restact-host --release
+```
+
+**4. Behind an authenticating reverse proxy** — trust the identity the proxy forwards. **Only
+safe when restact is reachable *solely* through that proxy and the proxy strips client-supplied
+copies of the header** (no signature check — a direct client could otherwise spoof any identity).
+```sh
+RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
+RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
+RESTACT_DATA_DIR=/var/lib/restact cargo run -p restact-host --release
+```
+
+**5. Cryptographically verified OIDC/JWKS tokens** — vendor-neutral, no reachability assumption
+(the production-grade successor to profile 4). All three vars required together; audience
+validation is mandatory; the JWKS URL must be HTTPS; allow egress to the issuer on 443.
+```sh
+RESTACT_OIDC_ISSUER="https://tenant.example.com/" \
+RESTACT_OIDC_JWKS_URL="https://tenant.example.com/.well-known/jwks.json" \
+RESTACT_OIDC_AUDIENCE="restact-api" \
+RESTACT_DATA_DIR=/var/lib/restact cargo run -p restact-host --release
+```
+
+**6. Active-active PostgreSQL cluster** — N stateless nodes behind a load balancer sharing one
+Postgres. Needs the `postgres` Cargo feature; use `sslmode=verify-full`; wire `/readyz`.
+```sh
+RESTACT_DATABASE_URL="postgres://u:p@db:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem" \
+RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process \
+  cargo run -p restact-host --release --features postgres
+```
+
+## The knobs, by concern
+
+Full table with defaults + effects in `references/config-cheatsheet.md`. The essentials:
+
+- **Storage:** `RESTACT_DATA_DIR` (durable FsStore; absent → in-memory, lost on restart) ·
+  `RESTACT_DATABASE_URL` (PostgreSQL, takes precedence, needs `--features postgres`).
+- **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
+- **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
+- **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
+  per-verb ceilings `RESTACT_MAX_VERB_FUEL` / `_MEMORY_MB` / `_WALL_MS`.
+- **Exposure:** `RESTACT_BIND` (default `127.0.0.1:8080`; `0.0.0.0:8080` to expose) ·
+  `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
+  no credentials reflected, so `*` grants no new authority).
+- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict) ·
+  `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
+  `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET`.
+- **Scripting tiers:** `RESTACT_JS_RUNNER_WASM` / `RESTACT_PY_RUNNER_WASM` (absent → that tier off,
+  its MIME → `415`); optional `_SHA` pins for the untrusted-script TCB.
+
+## Production checklist (before exposing beyond localhost)
+
+- [ ] `RESTACT_JWT_SECRET` set (or OIDC/trusted-header configured) — auth on.
+- [ ] Object-data ACLs declared on anything not meant to be world-readable/writable.
+- [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
+- [ ] `RESTACT_ISOLATION=process` for cross-tenant memory isolation.
+- [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.
+- [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
+- [ ] Management plane reachable only by trusted principals (policy review).
+- [ ] If OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
+- [ ] If Postgres: `sslmode=verify-full`, `/readyz` as readiness + `/healthz` as liveness,
+      `max_connections` sized (see `references/docker-postgres.md`).
+
+## Non-negotiable rules
+
+- **Anonymous-open is localhost-only.** Setting `RESTACT_BIND=0.0.0.0` without auth publishes a
+  wide-open control plane. The two go together.
+- **Trusted-header mode has a hard precondition** — restact reachable *only* via the proxy, which
+  strips client copies of the header. Prefer OIDC where you can (no such assumption).
+- **`RESTACT_ADMIN_RESET=public` on an exposed host is a wipe-the-world button** — gate it on a
+  role/subject in any multi-tenant deployment.
+
+## Related skills
+
+- **restact-embed-host** (this plugin) — an embedded host inherits every knob here.
+- **restact-build-application** (this plugin) — `RESTACT_OBJECT_BINDING` / `RESTACT_ADMIN_RESET`
+  shape how a seed script behaves.
+- **restact-conformance-validation** (this plugin) — a feature must be advertised (i.e. enabled
+  here) to be tested.

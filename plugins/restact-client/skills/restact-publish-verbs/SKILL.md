@@ -1,0 +1,84 @@
+---
+name: restact-publish-verbs
+description: Publish, update, and manage verbs on a REST/ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Includes a deploy script and JS/Python verb templates.
+---
+
+# Publishing verbs to a REST/ACT server
+
+> **Iron rule: discover first.** `GET <base>/.well-known/restact` →
+> `service.acceptedSourceLanguages` is the list of upload `Content-Type`s that
+> won't `415`. No `text/javascript` there = this host has no JS tier; no
+> `text/x-python` = no Python tier. `application/wasm` is always accepted.
+
+## Workflow
+
+1. **Check the language** (above) and `service.objectBinding` — under `strict`,
+   create the object first (`PUT /v1/<obj>`), then deploy, or you get `409`.
+2. **Write the verb** — one file, one entry point: `function invoke(input)` /
+   `def invoke(input)`. Start from a template in `references/templates/`
+   (`hello`, `counter`, `whoami` in both JS and Python). The contract and
+   capability globals (`obj`, `caller`, `compose`, `log`): 
+   `references/script-verb-contract.md`. **Traps:** input is a string (parse
+   JSON yourself); stored property values are strings (`"true"`, not `true`).
+3. **Deploy**:
+
+   ```sh
+   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function
+   scripts/deploy-verb.sh <base-url> rooms/{id}:look ./look.js --kind function \
+       --lib ./_lib.js --token "$TOKEN"
+   scripts/deploy-verb.sh <base-url> docs:summarize ./sum.js \
+       --calls docs:wordCount --produces application/json
+   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc2.js --update   # replace code
+   ```
+
+   Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
+   `mem_mb`, `wall_ms`, `runs_as`, `object/compose/event=deny`):
+   `references/publish-options.md`.
+4. **Test immediately** — invoke it (`restact-http-basics` skill,
+   `../restact-http-basics/scripts/invoke.sh`). A `422` at deploy names the
+   syntax error; a runtime exception surfaces as `script-error` with the
+   message in the problem `detail` (your debugging channel).
+5. **Set policy if needed** — default is public-read/public-execute/owner-write:
+
+   ```sh
+   curl -gsS -X PUT -H 'Content-Type: application/json' \
+     --data-binary '{"execute":["role:member"]}' "$BASE/v1/docs:summarize/policy"
+   ```
+
+6. **Iterate / manage** via the `:verb/{code,policy,meta,props}` properties —
+   read-back, replace, delete, effective limits: `references/management-plane.md`.
+
+## Choosing kind and declaring calls
+
+- `--kind function` = pure, GET-invoked, cacheable, composable freely — and
+  **enforced**: a function that writes (`obj.set`) gets `403
+  forbidden-side-effect` at runtime. Default is `action` (POST, side effects).
+- Composition edges must be declared at deploy (`--calls a,b`); an undeclared
+  `compose()` call is `403` at runtime. A function may only declare calls to
+  functions (`400 invalid-call-graph` otherwise).
+
+## Deploy failures at a glance
+
+| Status | Fix |
+|---|---|
+| `401` | mutations need a token once auth is on — `restact-auth-tokens` skill |
+| `403` | not the route owner / wasm `disallowed-import` |
+| `409` | strict binding: `PUT /v1/<obj>` first (own the object) |
+| `415` | language not in `acceptedSourceLanguages` |
+| `422` | syntax error — read `detail`, fix, redeploy |
+
+`deploy-verb.sh` prints these hints automatically.
+
+## Bulk publishing (seeding an app's verbs)
+
+Redeploys are idempotent (`POST` on a route you own replaces it), so loop
+`deploy-verb.sh` over your verb files. For whole-application seeding — object
+ordering, shared libs, policies, reset loops — use the
+`restact-build-application` skill (restact-builder plugin, if installed).
+
+## Related skills
+
+- `restact-http-basics` — discovery, invoking what you deployed, error triage
+- `restact-auth-tokens` — tokens for deploys, verb policy matchers
+- `restact-data-plane` — the object data your verbs read/write via `obj.*`
+- `restact-rust-verb-sdk` (restact-builder plugin, if installed) — authoring wasm verbs in Rust

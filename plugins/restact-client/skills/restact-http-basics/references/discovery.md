@@ -1,0 +1,81 @@
+# The discovery document (`GET /.well-known/restact`)
+
+The single source of truth for what a REST/ACT server supports. Fetch it FIRST;
+gate every optional behavior on it. Never assume the reference host — any
+compliant server may implement only the small core plus whatever features it
+advertises.
+
+## Shape
+
+```json
+{
+  "service": {
+    "version": "0.1.0",
+    "consistency": "conditional | atomic-invocation",
+    "objectBinding": "implicit | auto-create | strict",
+    "accessorDispatch": true,
+    "lifecycleHooks": true,
+    "features": ["data-plane", "code-management", "…"],
+    "acceptedSourceLanguages": ["application/wasm", "text/javascript", "…"],
+    "defaultCapabilities": { "world": "…", "interfaces": ["…"], "networkAccess": "none", "…": "…" }
+  },
+  "verbs": [
+    { "route": "docs:wordCount", "verb": { "name": "wordCount", "kind": "function",
+        "binding": "collection", "capabilities": {"…": "…"}, "callGraph": [], "…": "…" } }
+  ]
+}
+```
+
+Unauthenticated requests get a redacted view (per-property `default`/`acl`
+stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor.
+
+## Service fields that change client behavior
+
+| Field | Acting on it |
+|---|---|
+| `consistency` | `atomic-invocation` = a verb's whole write set commits/discards together; `conditional` = per-key last-writer-wins |
+| `objectBinding` | `strict`: a verb deploys only onto an EXISTING object the deployer owns — `PUT /v1/<obj>` first, then deploy, else `409`. `auto-create`: deploy creates the object. `implicit`: independent planes |
+| `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
+| `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
+| `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
+
+## Feature tokens (gate before use)
+
+| Token | Unlocks |
+|---|---|
+| `data-plane` | bare-object `GET`/`PUT`/`DELETE /v1/<obj>` |
+| `code-management` | `POST /v1/modules` + `:verb/code` management |
+| `composition` | verbs calling verbs (`?calls=` declarations) |
+| `source-languages` | non-wasm source uploads (with `acceptedSourceLanguages`) |
+| `conditional-requests` | `ETag` / `If-Match` / `If-None-Match` |
+| `async-operations` | `202` + `/operations/{id}` |
+| `operations-listing` | `GET /operations` |
+| `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
+| `object-data-access` | verbs reading/writing object data (the `object` capability) |
+| `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
+| `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
+| `object-binding` | coupled verb↔object modes (see `objectBinding`) |
+| `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
+| `property-inheritance` | per-property `inherit` up the object ancestry |
+| `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
+| `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
+| `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
+| `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
+| `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
+| `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
+| `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /v1/subscriptions` |
+| `schedules` | `POST /v1/schedules` timers |
+| `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
+| `query-input` | function input via `?input=` |
+
+A host may omit any of these. An optional feature that is not advertised is not
+a bug — calling it anyway typically yields `501`, `415`, or `404`.
+
+## Validating a discovery document
+
+`scripts/verify-discovery.sh <base-url>` validates the live document against the
+vendored x-restact extension schema (`references/x-restact-extension.schema.json`)
+— useful to confirm a server is well-formed before debugging your own requests.
+
+Per-resource discovery: `OPTIONS /v1/<obj>:<verb>` lists allowed methods and
+accepted source languages; `OPTIONS /v1/<obj>:<verb>/<prop>` lists the Allow set.

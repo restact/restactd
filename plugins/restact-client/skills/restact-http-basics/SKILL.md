@@ -1,0 +1,92 @@
+---
+name: restact-http-basics
+description: Interact with any live REST/ACT (restact) server over HTTP. Use whenever the user gives a REST/ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), sigilverse-style servers, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
+---
+
+# REST/ACT over HTTP — the basics
+
+> **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` before
+> anything else, and gate every action on `service.features` and
+> `service.acceptedSourceLanguages`. Never assume the reference host — servers
+> legally implement a small core plus only the features they advertise.
+
+REST/ACT extends REST: an object (`/v1/<obj>`) holds data (the noun), and
+**verbs** (`/v1/<obj>:<verb>`) are sandboxed programs deployed onto it. A
+**function** is pure → invoked with `GET` (safe, cacheable). An **action** has
+side effects → invoked with `POST`. The host enforces the method (`405` on a
+mismatch).
+
+## Workflow
+
+1. **Discover**: `scripts/discover.sh <base-url>` — prints version, consistency,
+   objectBinding, features, accepted source languages, and deployed verbs.
+   Structure and every feature token: `references/discovery.md`.
+2. **Authenticate if needed**: anonymous reads usually work; once a server has
+   auth configured, anonymous *mutations* are `401`. Use the
+   `restact-auth-tokens` skill (script at
+   `../restact-auth-tokens/scripts/mint-hs256-token.sh`).
+3. **Act**: invoke verbs (below), manage object data (`restact-data-plane`
+   skill), publish verbs (`restact-publish-verbs` skill), automate
+   (`restact-schedules-events` skill).
+4. **On any 4xx/5xx**: read the RFC 9457 `problem+json` body — `title`,
+   `detail`, and `restact_code` usually name the exact cause. Triage table:
+   `references/error-codes.md`.
+
+## Invoking verbs
+
+Prefer the wrapper — it handles the sharp edges (brace encoding, method-by-kind,
+input placement, problem+json decoding):
+
+```sh
+scripts/invoke.sh <base-url> docs:wordCount --input 'some text'          # function (GET)
+scripts/invoke.sh <base-url> demo:run --post --input 'echo hi'          # action (POST)
+scripts/invoke.sh <base-url> notes:publish --post --idempotency-key k1  # retry-safe
+```
+
+Raw curl equivalents (when you need something the wrapper doesn't cover):
+
+```sh
+curl -gsS -X GET  --data-binary 'input' "$BASE/v1/docs:wordCount"    # body input
+curl -gsS 'http://host/v1/docs:wordCount?input=urlencoded%20input'   # query input
+curl -gsS -X POST --data-binary 'input' "$BASE/v1/demo:run" \
+     -H "Authorization: Bearer $TOKEN"
+```
+
+Non-negotiables:
+
+- **Always `curl -g`** — routes with `{id}` patterns (e.g. `profiles/{id}:view`)
+  are otherwise mangled by curl's glob expansion. Or percent-encode: `%7Bid%7D`.
+- Invocation **resolves up the path**: invoking `docs/42:ping` searches
+  `docs/42`, then `docs`, then the root — first match runs, bound to `docs/42`.
+- A `202` response is an async operation: poll the `Location` header
+  (`/operations/{id}`) — `../restact-schedules-events/scripts/watch-operation.sh`
+  does this.
+- Verb output `Content-Type` is whatever the verb declared as `produces`.
+
+The full endpoint map (invocation, data plane, management plane, operations,
+schedules): `references/http-cheatsheet.md`.
+
+## Quick triage (details in references/error-codes.md)
+
+| Symptom | Likely cause |
+|---|---|
+| `401` on a write, reads fine | server has auth on; anonymous can't mutate — get a token |
+| `405` | wrong method for the verb kind (or POST/DELETE on a plain data object) |
+| `415` on upload | no runner for that language — check `acceptedSourceLanguages` |
+| `422 invalid-source` | your JS/Python didn't parse — `detail` names the line |
+| `409` on deploy | strict object binding — `PUT /v1/<obj>` first, then deploy |
+| curl error about `{}` | you forgot `-g` |
+
+## Sanity-checking a server
+
+`scripts/verify-discovery.sh <base-url>` validates the live discovery document
+against the vendored x-restact schema (needs python3 + `jsonschema`). Useful
+before concluding a misbehaving server is *your* fault.
+
+## Related skills
+
+- `restact-auth-tokens` — mint HS256 bearer tokens, 401/403 triage, policy matchers
+- `restact-publish-verbs` — deploy/update/manage verbs (JS, Python, wasm)
+- `restact-data-plane` — object data CRUD, `$policy`/`$owner`, listing, SSE
+- `restact-schedules-events` — async operations, schedules, subscriptions
+- `restact-builder` plugin (if installed) — building/embedding/validating REST/ACT systems

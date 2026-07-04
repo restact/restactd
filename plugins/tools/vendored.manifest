@@ -1,0 +1,26 @@
+# Vendored-content manifest — consumed by tools/sync-vendored.sh.
+#
+# Each non-comment line is:   <src> -> <dest> [!transform]
+# Paths are relative to the repo root. Files listed here are BYTE-COPIES of a
+# canonical source (plugins are self-contained: a Claude Code install caches the
+# plugin dir alone, and the Codex/Cursor installer copies skill dirs alone — so
+# each plugin must carry its own copy). Never hand-edit a dest; edit the src and
+# run `make plugins-sync`.
+#
+# Transforms:
+#   !fix-schema-path  rewrite `parents[1]` -> `parents[0]` after copy:
+#                     check_discovery.py resolves the x-restact schema relative to
+#                     its own location, and inside a skill's references/ dir the
+#                     schema is a SIBLING, not in the parent directory.
+
+openapi/x-restact-extension.schema.json -> plugins/restact-client/skills/restact-http-basics/references/x-restact-extension.schema.json
+openapi/scripts/check_discovery.py -> plugins/restact-client/skills/restact-http-basics/references/check_discovery.py !fix-schema-path
+openapi/x-restact-extension.schema.json -> plugins/restact-builder/skills/restact-conformance-validation/references/x-restact-extension.schema.json
+openapi/scripts/check_discovery.py -> plugins/restact-builder/skills/restact-conformance-validation/references/check_discovery.py !fix-schema-path
+site/examples/hello.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js
+site/examples/hello.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.py
+site/examples/counter.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.js
+site/examples/counter.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.py
+site/examples/whoami.js -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.js
+site/examples/whoami.py -> plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.py
+plugins/restact-client/skills/restact-http-basics/scripts/verify-discovery.sh -> plugins/restact-builder/skills/restact-conformance-validation/scripts/verify-discovery.sh

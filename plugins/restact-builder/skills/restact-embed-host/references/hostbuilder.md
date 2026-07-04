@@ -1,0 +1,120 @@
+# HostBuilder — distilled API reference
+
+Verified against `docs/building-applications.md` and `host/src/lib.rs` /
+`host/src/wasm_exec/native.rs`. This is the embedding surface (ADR-0052 Phase 3). It is a
+0.x API: `NativeVerbSpec`, `RouteContext`, `RouteResponse`, `RouteError` are all
+`#[non_exhaustive]` — construct with the provided constructor, then set fields.
+
+## Crate + entry points
+
+`restact-host` is a library crate as well as the stock binary. Depend on it by `path` or a
+rev-pinned `git` dep (it is **not** published to crates.io).
+
+```rust
+restact_host::run(builder: HostBuilder) -> anyhow::Result<()>   // embed: your builder
+restact_host::run_default()             -> anyhow::Result<()>   // stock extension set
+```
+
+`run(builder)` opens the configured backends (same `RESTACT_DATA_DIR` /
+`RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies the builder,
+bootstraps, and serves. `run_default()` is `run(configure_host())`.
+
+Public items re-exported from `restact_host`:
+`HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
+`VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `Cursor`, `QueryObject`, plus
+`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `lib.rs`).
+(`InvocationError` is a recent addition — on an older checkout without it, write handlers
+as closures so the error type is inferred from the `NativeHandler` alias.)
+
+## HostBuilder
+
+```rust
+HostBuilder::new() -> Self                        // Default; cheap to Clone (handlers are Arc)
+  .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
+  .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
+```
+
+- `route` is a REST/ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
+- `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
+  an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
+  skipped**, never silently downgraded. `path` is an axum route pattern
+  (`/.well-known/webfinger`, `/users/{id}`).
+- **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
+  rebuilds the builder — registrations must be identical to the parent's. Reading inherited
+  env vars is fine; random/wall-clock decisions are not.
+
+## Native verbs
+
+```rust
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits
+// then set any of the public fields:
+//   kind, limits, imports, allowed_calls, policy,
+//   granted_compose, granted_data, granted_event,
+//   produces, data_properties, runs_as_owner
+
+VerbKind::Function   // GET, pure/cacheable
+VerbKind::Action     // POST, side-effecting
+
+Policy::default_for(owner: &str) -> Policy   // read=public, execute=public, write=owner
+```
+
+`NativeHandler` is `Arc<dyn Fn(&mut NativeCtx) -> Result<Vec<u8>, InvocationError> + Send + Sync>`.
+Return the response bytes; an `Err(InvocationError { code, message })` maps to an HTTP status +
+RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
+
+### NativeCtx methods
+
+| Method | What it does |
+|---|---|
+| `input() -> &[u8]` | the request payload bytes |
+| `object_path() -> &str` | the bound object's path (for accessor verbs) |
+| `get(name) -> Option<String>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success |
+| `get_at(path, name)` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller) |
+| `get_bytes(path) -> Option<(String, Vec<u8>)>` | read a binary object value `(content_type, bytes)` |
+| `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<Cursor>) -> (Vec<QueryObject>, Option<Cursor>)` | ordered, prefix-scoped, ACL-filtered collection query |
+| `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
+| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`) |
+| `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity |
+| `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
+| `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
+
+**The query cursor is authoritative — always paginate via it.** A `next` of `Some(cursor)`
+means "call again from here" even when fewer than `limit` rows came back (the query caps the
+candidates it scans per call); only `next == None` means the collection is exhausted.
+
+**Default-vs-override:** a native verb is a *default* an uploaded verb at the same
+`(object, verb)` key shadows; a more-specific upload also outranks a native at a less
+specific pattern. Un-deploy the upload and the native re-appears.
+
+## Custom routes
+
+```rust
+RouteContext {              // #[non_exhaustive]
+    exec: RouteExecutor,    // narrowed: read/query/invoke, NOT the control plane
+    method: String, path: String, query: String,
+    headers: Vec<(String, String)>,   // names lowercased; use rc.header("user-agent")
+    body: Vec<u8>,
+}
+RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
+             .with_header(name, value)                          // builder style
+RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json
+```
+
+`RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
+`object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
+`&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
+public default; a federation route verifies its own signatures and picks the principal.
+
+## Enablers (mostly ADR-0053)
+
+- **Query primitive** — the foundation of any collection (timeline, outbox, leaderboard).
+  Native-only by design (no wire feature token); uploaded verbs reach it by composing a
+  native query verb you expose. Indexed SQL on PostgreSQL, scan on Mem/Fs.
+- **Binary / media values** — a property value can be a content-addressed blob; the
+  canonical pattern is a read-time transform (`avatar:get` reads bytes, transforms, returns
+  new bytes — no second stored copy, no write capability).
+- **Representation negotiation** — one object, many representations; inspect `accept()` and
+  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API).
+- **Run-as-caller** — every capability is evaluated against the caller's principal; a
+  platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
+  (setuid-style, ADR-0044).

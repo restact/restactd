@@ -189,6 +189,46 @@ jobs:
       - name: process-isolation worker fuel debiting
         run: bash scripts/isolation-test.sh
 
+  # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
+  # Two gates: a fast static lint (frontmatter, path references, shellcheck,
+  # vendored-copy + sources.lock drift sentinels), and an end-to-end job that
+  # drives ONLY the shipped plugin scripts (discover/verify/mint/deploy/invoke/
+  # preflight + the installer's lock semantics) against a locally built host —
+  # so a wire-surface change breaks CI before it breaks a user's agent.
+  plugins-static:
+    name: agent plugins — skill lint + vendored drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install shellcheck
+        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+      - name: plugins-check
+        run: make plugins-check
+
+  plugins-e2e:
+    name: agent plugins — e2e vs local host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      # The deploy tests upload text/javascript, so the JS runner TCB is required.
+      - name: Install cargo-component
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component
+      - name: Python deps (live discovery schema check)
+        run: python -m pip install --quiet jsonschema
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      - name: plugins e2e (client scripts + installer semantics)
+        run: make plugins-e2e
+
   postgres:
     name: postgres backend — active-active (ADR-0050)
     runs-on: ubuntu-latest

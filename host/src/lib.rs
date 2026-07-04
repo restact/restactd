@@ -32,7 +32,7 @@ pub use auth::Principal;
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use store::{Cursor, QueryObject};
-pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
 mod admin;
 mod app_state;

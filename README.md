@@ -96,6 +96,12 @@ Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md
 wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
 decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
 
+**Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
+`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs) and
+`restact-builder` (embed the host, build verb-based apps, validate conformance) — installable in
+Claude Code (`/plugin marketplace add cognitivegears/rest_act`), Codex CLI, and Cursor
+([`plugins/README.md`](plugins/README.md)).
+
 ## Repository layout
 
 | Path | What |
@@ -109,6 +115,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
 | [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
+| [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |
 | [`Makefile`](Makefile) | Consolidated commands (`make help`) - build, run, test, CI gates, Docker. |
 | [`Dockerfile`](Dockerfile) | Multi-stage build of a slim, non-root container image of the host. |
 

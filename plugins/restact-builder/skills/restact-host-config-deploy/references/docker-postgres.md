@@ -1,0 +1,93 @@
+# Docker & PostgreSQL deployment
+
+Verified against `Dockerfile`, `docker-compose.postgres.yml`, and `docs/configuration.md`.
+
+## The image
+
+Published to the private GHCR package `ghcr.io/cognitivegears/restact` (built on every PR,
+published on `main` / `v*` tags, `linux/amd64`). It is a self-contained multi-stage build: the
+native host + example verbs + both scripting runners, in a slim non-root (uid 10001) image.
+
+**Presets baked in** (override with `-e`):
+
+| Setting | Value | Note |
+|---|---|---|
+| `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. |
+| `RESTACT_DATA_DIR` | `/data` | A `VOLUME`; persist it. |
+| workdir | `/app` | So the relative default `RESTACT_*_WASM` paths + repo docs resolve. |
+| healthcheck | `curl -fsS /healthz` | Liveness. |
+
+The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=false` /
+`WITH_PY=false` build a lighter image whose host simply starts without that tier. A `-pg` image
+variant (built `--build-arg WITH_PG=true`) compiles the PostgreSQL backend.
+
+### Run
+
+```sh
+docker run -d -p 8080:8080 \
+  -e RESTACT_JWT_SECRET="$SECRET" \
+  -e RESTACT_ISOLATION=process \
+  -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 \
+  -v restact-data:/data \
+  ghcr.io/cognitivegears/restact:latest
+```
+
+### The volume-ownership gotcha
+
+> A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
+> (**uid 10001**), or the durable store **silently falls back to in-memory** (you lose persistence
+> without an error). A **named volume** (`-v restact-data:/data`, as above) inherits the right
+> ownership automatically — prefer it.
+
+## PostgreSQL active-active
+
+Setting `RESTACT_DATABASE_URL` (on a `postgres`-feature binary) points N equal nodes at one
+Postgres so object writes (advisory-lock-serialized — no lost updates), schedules (fire once
+cluster-wide + fail over), idempotency, async ops, quota, and SSE/events all span the cluster.
+Unset (or built without the feature) → byte-identical single-node behavior. It is a
+storage/deployment choice, **not advertised in discovery**.
+
+### Connection security is fail-safe
+
+The DB link defaults to `sslmode=require`; the downgradeable modes (`disable`/`allow`/`prefer`) are
+**refused** unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (loopback/dev opt-out — a throwaway `postgres:16`
+has no TLS). Use `sslmode=verify-full` (with a CA) in production.
+
+### The two-node local demo
+
+`docker-compose.postgres.yml` brings up one Postgres + two host nodes (both built `WITH_PG=true`)
+sharing it:
+
+```sh
+docker compose -f docker-compose.postgres.yml up --build
+# node A -> http://localhost:8080, node B -> http://localhost:8081, sharing one Postgres
+# a write/deploy/schedule/event on one is visible on the other. Stop with: down -v
+```
+
+The demo runs anonymous-open (no `RESTACT_JWT_SECRET`) so a write on one node reads on the other
+with no token — the simplest illustration. It sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because that
+`postgres:16` has no TLS (fine on the trusted compose network; **drop it in production** and use
+`sslmode=verify-full`). For an authenticated cross-node demo, set the **same** `RESTACT_JWT_SECRET`
+on both nodes (a token minted against node A validates on node B). Each node binds `0.0.0.0:8080`
+*inside* its container (so the image healthcheck works); only the host port mapping differs.
+
+### Health probes — wire the right one to the right check
+
+- **`/healthz`** — static liveness (the process is up). Use as the k8s **liveness** probe.
+- **`/readyz`** — does a `SELECT 1` against the DB. Use as the k8s **readiness** probe, so a node
+  whose DB link is down is **drained** from the load balancer instead of taking traffic it can't serve.
+
+### Sizing & ops
+
+- **`max_connections`** ≥ N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN
+  conns), plus up to `RESTACT_MAX_WASM_INFLIGHT` worker conns under `RESTACT_ISOLATION=process`.
+- **`RESTACT_PG_LOCK_POOL_SIZE`** is the per-node concurrent-object-write ceiling (each write holds
+  one lock connection for its critical section) — raise it for write-heavy clusters.
+- **Front a large cluster with PgBouncer in *session* mode** — transaction mode breaks the session
+  advisory locks the write serialization relies on.
+- **Degradation is deliberate:** the idempotency claim **fails closed** (→ `409`) and the cross-node
+  quota read **fails open** on a DB error; the prune loop is leader-elected (one node/tick).
+- **Process isolation composes with PG:** the worker inherits `RESTACT_DATABASE_URL` and shares the
+  DB via one lazy connection (no data dir needed).
+- **Backups on PG:** use the database's own tooling (`pg_dump`, WAL archiving, managed snapshots) —
+  `POST /admin/checkpoint` is filesystem-store only and is not advertised under PG.

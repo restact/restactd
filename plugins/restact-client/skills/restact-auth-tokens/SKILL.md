@@ -1,0 +1,74 @@
+---
+name: restact-auth-tokens
+description: Authenticate to a REST/ACT (restact) server. Use when a restact request returns 401/403, when you need a bearer token, when minting HS256 JWTs with roles/groups/scope claims (openssl, no dependencies), or when reasoning about restact policy matchers (public, owner, sub:, role:, group:, scope:, claim:) and OIDC-verified servers.
+---
+
+# REST/ACT auth & tokens
+
+> **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
+> on `service.features` (e.g. `caller-groups`, `prop-matchers`). Auth *mode* is
+> deployment config and is NOT in discovery — probe for it
+> (`references/auth-modes.md`).
+
+## When you need a token
+
+- A server with **no auth configured** (typical local dev) is anonymous-open:
+  everything works untokened.
+- Once auth is configured, **reads and public action invokes stay open**, but
+  any *mutation* (deploying verbs, `:verb/code|policy|props` writes, data-plane
+  `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
+- Pass tokens as `Authorization: Bearer <jwt>`. The companion scripts all take
+  `--token` or the `RESTACT_TOKEN` env var.
+
+## Minting an HS256 token (dev / self-hosted servers)
+
+Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`):
+
+```sh
+scripts/mint-hs256-token.sh --sub alice --secret dev-secret                 # plain user
+scripts/mint-hs256-token.sh --sub wizard --role admin --secret dev-secret  # role:admin
+scripts/mint-hs256-token.sh --sub b1 --group builders --scope write:docs \
+    --claim dept=eng --ttl 86400                                           # uses $RESTACT_JWT_SECRET
+```
+
+Claim → matcher mapping (details in `references/policy-matchers.md`):
+
+| You mint | The server matches |
+|---|---|
+| `--sub alice` | `sub:alice`, `owner` (of things alice created) |
+| `--role admin` | `role:admin` |
+| `--group builders` | `group:builders` (feature `caller-groups`) |
+| `--scope write:docs` | `scope:write:docs` |
+| `--claim dept=eng` | `claim:dept=eng` |
+
+The secret must match the server's **exactly** — a mismatch is a silent `401`,
+not a distinct error. For OIDC or proxy-fronted servers you cannot mint:
+`references/auth-modes.md` covers getting real credentials and detecting which
+mode a server runs.
+
+## 401 vs 403 decision tree
+
+1. **`401`, no token sent** → the server has auth; get/mint a token.
+2. **`401` with your token** → the token itself is rejected: wrong secret,
+   expired (`exp`), wrong audience/issuer (OIDC), or the server only trusts a
+   proxy header. Re-mint; verify you're talking to the right server.
+3. **`403` with your token** → authenticated but denied by policy: you're not
+   the `owner`, or lack the role/group/scope the matcher demands. Inspect
+   `GET /v1/<obj>:<verb>/policy` and `…/meta` (owner), or
+   `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
+   identity, or having the owner widen the policy.
+4. `403` with `restact_code: disallowed-import` or an undeclared-call message
+   is not an auth problem — see the `restact-publish-verbs` skill.
+
+## Setting policies
+
+Verb: `PUT /v1/<obj>:<verb>/policy` with `{"execute":["role:editor"]}` → `204`.
+Object data: `PUT /v1/<obj>` with `{"$policy":{"write":["owner","group:x"]}}`.
+Full semantics, defaults, `prop:` matchers, and `runs_as=owner` implications:
+`references/policy-matchers.md`.
+
+## Related skills
+
+- `restact-http-basics` — discovery, invocation, error triage (start there)
+- `restact-publish-verbs` — deploys are mutations: token required once auth is on
+- `restact-data-plane` — `$policy`/`$owner` on objects, first-writer-owns

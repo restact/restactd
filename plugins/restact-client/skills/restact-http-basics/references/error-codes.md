@@ -1,0 +1,42 @@
+# REST/ACT error triage
+
+Errors are RFC 9457 Problem Details (`application/problem+json`) with extension
+members `restact_code` (stable machine code) and `restact_verb`. Read `title`/
+`detail`/`restact_code` before retrying anything — the body usually names the
+exact cause (a JS/Python deploy `422` carries the engine's parse error and line).
+
+## Status → meaning → what to do
+
+| Status | Typical `restact_code` | Meaning | Do this |
+|---|---|---|---|
+| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb` | fix the request; don't retry as-is |
+| `401` | — | unauthenticated. Once ANY auth is configured, anonymous callers may not MUTATE (deploy, `:verb` writes, data-plane PUT/PATCH/DELETE) | obtain/pass a bearer token (restact-auth-tokens skill) |
+| `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch, not the owner, a wasm upload importing outside the allow-list, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
+| `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped) | verify the route via `discover.sh`; check whose token you're using |
+| `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, or POST/DELETE on a plain data object | switch method; functions=GET, actions=POST |
+| `408` | — | wall-clock limit hit mid-invocation | optimize the verb or raise `?wall_ms=` (server-clamped) |
+| `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
+| `412` | — | `If-Match` precondition failed (someone else wrote) | re-GET, re-apply, retry with the fresh ETag |
+| `413` | — | module/input/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
+| `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
+| `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
+| `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
+| `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
+| `503` | — | at capacity (e.g. SSE stream cap) | retry with backoff |
+| `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
+| `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
+
+## Script-tier runtime errors
+
+A deployed JS/Python verb that throws/raises at invoke returns `script-error`
+with the exception message in `detail` (source location included). That text is
+caller-visible by design — treat it as the debugging channel.
+
+## Decoding quickly
+
+`scripts/invoke.sh` already prints `title`/`detail`/`restact_code` on failure.
+Raw curl equivalent:
+
+```sh
+curl -gsS -X POST --data-binary 'in' "$BASE/v1/obj:action" | python3 -m json.tool
+```

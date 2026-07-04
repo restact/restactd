@@ -1,0 +1,80 @@
+# Object data semantics (`/v1/<obj>` — the noun)
+
+## JSON writes are merges
+
+```sh
+curl -gsS -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"title":"Hello","body":"…"}' "$BASE/v1/docs/page"     # → 200/204
+curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
+```
+
+- `PUT` **merges** the string-valued fields you send into the object (it does
+  not replace the whole object). Values are **strings** — booleans/numbers you
+  store come back as `"true"` / `"3"`.
+- `GET` returns the properties the caller may read; an object with no stored
+  data is `404`.
+- Per-property write ACLs and `final` (write-once) are honored per field.
+- Caps: ~1024 properties / ~1 MiB per object (`413` beyond); writes are metered
+  against the per-tenant quota.
+
+## Ownership: first-writer-owns
+
+The first writer of an object becomes its `$owner`. From then on, *undeclared*
+properties are writable only by the owner (and readable by anyone) — so on a
+multi-user server, **create your objects under your own identity** before
+anything else races you to it.
+
+## `$policy` and `$owner` (the only client-writable `$` fields)
+
+```sh
+# widen writes to a group; note a dimension write REPLACES its list — keep owner:
+curl -gsS -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
+# read the effective policy back (gated on manage authority):
+curl -gsS "$BASE/v1/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
+# ownership TRANSFER (owner-only, irreversible, subject not validated):
+curl -gsS -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"$owner":"bob"}' "$BASE/v1/rooms/lobby"
+```
+
+Any other `$`/`@` field in a `PUT` → `400` (reserved). `shared`-scoped
+properties are not writable through the data plane (`403`) — they change via a
+verb's `object.set`.
+
+## Conditional requests
+
+`GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
+`If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
+
+## Binary values (features `binary-values` / `object-binary`)
+
+A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes; the object's
+representation *is* those bytes:
+
+```sh
+curl -gsS -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
+  "$BASE/v1/users/alice/avatar"
+curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ETag
+```
+
+- Over the server's blob cap → `413`.
+- Script-capable types (`text/html`, `image/svg+xml`, `*+xml`) are served
+  `Content-Disposition: attachment` (they download, not render) — a stored HTML
+  value can't run same-origin script.
+- `application/json` / `*+json` bodies are never blobs — they're the normal
+  property merge.
+
+## DELETE
+
+`DELETE /v1/<obj>` removes the object (`$policy.delete` gated, default
+owner-only). In coupled binding modes (`service.objectBinding` = `auto-create`
+or `strict`) the delete **cascades to the object's bound verbs**.
+
+## Accessor dispatch (check `service.accessorDispatch`)
+
+When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
+`:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
+to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
+If a data read returns something computed rather than what you `PUT`, an
+accessor is in play: read the raw stored data via the verb-free channels
+(`?meta=policy` for policy; check discovery for the object's deployed verbs).
