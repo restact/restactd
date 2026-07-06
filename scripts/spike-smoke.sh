@@ -664,6 +664,15 @@ fi
 say "Discovery & OPTIONS"
 check_body "discovery advertises composition" "composition" "$B/.well-known/restact"
 check_body "discovery advertises data-properties" "data-properties" "$B/.well-known/restact"
+# Discovery-advertised OpenAPI (ADR-0054): the location + feature token, the
+# generated document, a deployed verb's route under `paths`, and a 304.
+check_body "discovery advertises service.openapi"    '"openapi":"/openapi.json"' "$B/.well-known/restact"
+check_body "discovery advertises openapi-document"   '"openapi-document"'        "$B/.well-known/restact"
+check_body "GET /openapi.json is OpenAPI 3.1"        '"openapi":"3.1.0"'         "$B/openapi.json"
+check_body "openapi paths list a deployed verb"      '"/v1/text:wc2"'            "$B/openapi.json"
+check_body "openapi operation carries x-restact-verb" '"x-restact-verb"'         "$B/openapi.json"
+OAPI_ETAG="$(curl -gs -o /dev/null -D - "$B/openapi.json" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+check_code "openapi.json If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $OAPI_ETAG" "$B/openapi.json"
 # The discovery document must validate against the companion x-restact schema
 # (serviceConfig + per-verb descriptors).
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import jsonschema, referencing' >/dev/null 2>&1; then

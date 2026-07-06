@@ -72,7 +72,9 @@ macro_rules! require {
 // ---- state construction -------------------------------------------------
 
 /// A fresh ephemeral app state (in-memory store, anonymous-only auth).
-fn fresh_state() -> Arc<AppState> {
+/// `pub(crate)` so sibling modules' unit tests (e.g. `discovery`, `openapi_doc`)
+/// can build a real `AppState` without duplicating the wiring.
+pub(crate) fn fresh_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     mk_state(Arc::new(exec), None, Default::default())
@@ -447,6 +449,54 @@ async fn discovery_lists_deployed_verb_descriptor() {
     // The declared call graph is surfaced with each callee's resolved kind.
     let cg = entry["verb"]["callGraph"].as_array().unwrap();
     assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
+}
+
+// The generated OpenAPI document (ADR-0054): served at the discovery-advertised
+// `service.openapi` (`/openapi.json`), it lists one path per deployed verb built
+// from the SAME descriptor source + redaction as discovery, maps a function to
+// `get` and an action to `post`, and honors `If-None-Match` (304).
+#[tokio::test]
+async fn openapi_document_lists_verbs_and_conditional_304() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=api:run", &demo).await; // action
+    deploy_demo(&st, "verb=api:wc&kind=function", &wc).await; // function
+
+    // Discovery advertises the location + token.
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    assert_eq!(dv["service"]["openapi"], "/openapi.json");
+    assert!(dv["service"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "openapi-document"));
+
+    // The document itself.
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, h, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["info"]["x-restact"]["openapi"], "/openapi.json");
+    // A function is a GET, an action a POST, each carrying an x-restact-verb.
+    let func = &doc["paths"]["/v1/api:wc"]["get"];
+    assert_eq!(func["x-restact-verb"]["kind"], "function");
+    assert!(func["operationId"].is_string());
+    let action = &doc["paths"]["/v1/api:run"]["post"];
+    assert_eq!(action["x-restact-verb"]["kind"], "action");
+
+    // Conditional GET: the returned ETag → 304 Not Modified.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
 }
 
 // =========================================================================
