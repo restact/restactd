@@ -24,8 +24,8 @@ use crate::openapi::LoadedDoc;
 /// Bind `listen` and serve the bridge over Streamable HTTP at `http://{listen}/mcp`
 /// until the process exits (mirrors stdio's `running.waiting()` — this future only
 /// resolves on a listener/serve failure). `hosts`/`host_names`/`multi_host`/
-/// `allow_deploy`/`page_size`/`docs` are exactly `VerbsmithServer::new`'s own
-/// parameters, captured by the session factory below.
+/// `allow_deploy`/`page_size`/`docs`/`openapi_env_configured` are exactly
+/// `VerbsmithServer::new`'s own parameters, captured by the session factory below.
 ///
 /// One fresh `VerbsmithServer` per MCP session (the factory closure), NOT a single
 /// shared instance reused across sessions: `VerbsmithServer` itself already documents
@@ -36,7 +36,14 @@ use crate::openapi::LoadedDoc;
 /// wiring sketch. `HostClient` is cheap to clone (an `Arc`-backed `reqwest::Client`
 /// plus two `String`s), so cloning the whole host list per session is not a real cost;
 /// `docs` (M5, extended M5-R2) is `LoadedDoc`'s own `Clone` (an `Arc`-backed schema map
-/// per route, plus the raw doc text/format), same story.
+/// per route, plus the raw doc text/format), same story; `openapi_env_configured` is a
+/// plain `Vec<bool>`. Note the consequence for M3's lazy re-resolution: each new
+/// session's `VerbsmithServer` starts from THIS closure's captured `docs` snapshot
+/// again, not from whatever a previous session's `refresh_catalog` may have lazily
+/// resolved — "resolve once, cache for the server's lifetime" (see `bridge.rs`'s
+/// `docs` field) means once per SESSION under Streamable HTTP, same as the tool
+/// catalog itself already behaves per session, not once globally for the process.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listen: SocketAddr,
     hosts: Vec<HostClient>,
@@ -45,6 +52,7 @@ pub async fn serve(
     allow_deploy: bool,
     page_size: Option<u32>,
     docs: Vec<Option<LoadedDoc>>,
+    openapi_env_configured: Vec<bool>,
 ) -> anyhow::Result<()> {
     let service = StreamableHttpService::new(
         move || {
@@ -55,6 +63,7 @@ pub async fn serve(
                 allow_deploy,
                 page_size,
                 docs.clone(),
+                openapi_env_configured.clone(),
             ))
         },
         Arc::new(LocalSessionManager::default()),

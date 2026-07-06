@@ -50,26 +50,32 @@ configured, the spec resource below; every tool advertises the read-only/idempot
 hints an MCP client can act on without a trial call; a `verbsmith:guide/authoring` markdown
 resource covers the `invoke(input)` entry point, the JS runtime's `obj.*` surface, and the
 verb-name grammar; and a `restact-object` resource template gives the URL shape for the data plane
-without first listing every object. Point `VERBSMITH_OPENAPI` at an operator-supplied OpenAPI
-description of the host's verbs and discovered tools gain real `inputSchema`/`outputSchema` shapes
-wherever the doc describes a route, instead of the permissive fallback — and that same document is
-now also exposed back to the agent verbatim as a `verbsmith:spec/openapi` MCP resource (listed
-alongside the guide whenever a doc is configured), so the object/verb landscape it describes
-doesn't sit invisibly in bridge config while an agent brute-forces its way to the same information
-(see SPEC-GAPS.md (a)/(c)/(g)/(h)/(i) and DESIGN.md's M5 and M5-R2 sections for the full design).
+without first listing every object. Discovered tools gain real `inputSchema`/`outputSchema` shapes
+wherever an OpenAPI document describes a route, instead of the permissive fallback — and the bridge
+now finds that document on its own (ADR-0054): a REST/ACT host's own discovery-advertised
+`service.openapi` (or a conventional `<base>/openapi.json`/`.yaml` probe) is resolved automatically,
+no operator configuration required, with `VERBSMITH_OPENAPI` remaining as an explicit override for
+a host that doesn't advertise one itself, or to pin a specific document. A host that's down when
+the bridge starts is retried lazily on the next `tools/list`, so a bridge started before its host
+comes up still becomes enriched once it does. Whichever document actually got used is exposed back
+to the agent verbatim as a `verbsmith:spec/openapi` MCP resource (listed alongside the guide
+whenever one resolved), so the object/verb landscape it describes doesn't sit invisibly in bridge
+config while an agent brute-forces its way to the same information (see SPEC-GAPS.md
+(a)/(c)/(g)/(h)/(i) and DESIGN.md's M5, M5-R2, and M6 sections for the full design).
 
 ## Status
 
 All milestones landed — the bridge core, the object data plane, the forge (`deploy_verb` /
 `delete_verb` + `tools/list_changed`), the scripted end-to-end demo, Streamable HTTP transport +
-per-request bearer passthrough + multi-host, and cold-start agent affordances (OpenAPI-enriched
+per-request bearer passthrough + multi-host, cold-start agent affordances (OpenAPI-enriched
 schemas, tool annotations, an embedded authoring guide, resource templates, and — per the M5-R2
-field-run follow-up — the operator's OpenAPI doc exposed as its own `verbsmith:spec/openapi`
-resource) all work against the reference host (211 unit tests; black-box: 19 assertions in
-`scripts/m0-bridge.sh`, 12 in `scripts/m1-resources.sh`, 15 in `scripts/m2-forge.sh`, 11 in
-`scripts/m3-demo.sh`, 30 in `scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`).
-Milestones (black-box suites `scripts/m<N>-*.sh`, one per milestone, mirroring the
-sigilverse/REST/ACT convention):
+field-run follow-up — the resolved OpenAPI doc exposed as its own `verbsmith:spec/openapi`
+resource), and self-discovered OpenAPI resolution (ADR-0054) all work against the reference host
+(225 unit tests; black-box: 19 assertions in `scripts/m0-bridge.sh`, 12 in
+`scripts/m1-resources.sh`, 15 in `scripts/m2-forge.sh`, 11 in `scripts/m3-demo.sh`, 30 in
+`scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`, 9 in
+`scripts/m6-advertised-openapi.sh`). Milestones (black-box suites `scripts/m<N>-*.sh`, one per
+milestone, mirroring the sigilverse/REST/ACT convention):
 
 | Milestone | What |
 |---|---|
@@ -79,6 +85,7 @@ sigilverse/REST/ACT convention):
 | ✅ M3 — the demo | scripted end-to-end forge loop (`scripts/m3-demo.sh`) against a local reference host (the human-runnable walkthrough that once accompanied it, `DEMO.md`, lives in the archived standalone verbsmith repo's git history — this repo folds the crate into the restact workspace at `mcp/` and drops the demo-only artifacts) |
 | ✅ M4 — transport & multi-host | Streamable HTTP transport (`VERBSMITH_LISTEN`), per-request bearer passthrough, multi-host (`VERBSMITH_HOSTS`) |
 | ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`VERBSMITH_OPENAPI`), MCP tool annotations, an embedded `verbsmith:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `verbsmith:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
+| ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `VERBSMITH_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
 
 ## Build & test
 
@@ -169,13 +176,17 @@ one-time local setup cost, not a per-push one.
   instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
   truth for what verbs exist (discovery still decides that). A file path that doesn't exist or
   doesn't parse is a **startup error**; a URL that fails to fetch only warns and the bridge runs
-  unenriched. Loaded once at startup — editing the doc needs a bridge restart to take effect.
-  Unsetting it restores the permissive schemas exactly, everywhere. Single-host only; ignored (in
-  favor of the per-host form below) once `VERBSMITH_HOSTS` is set.
+  unenriched (from this source — see below). Loaded once at startup — editing the doc needs a
+  bridge restart to take effect. Single-host only; ignored (in favor of the per-host form below)
+  once `VERBSMITH_HOSTS` is set. **This is now an explicit override, not the only way to get
+  enrichment** (ADR-0054, see M6 above): when unset, the bridge instead tries the host's own
+  discovery-advertised `service.openapi`, then a conventional `<base>/openapi.json`/`.yaml` probe,
+  before finally falling back to the permissive schema — `openapi::resolve` (`src/openapi.rs`).
+  Setting this var skips that chain entirely and decides the outcome by itself, exactly as before.
 - `VERBSMITH_OPENAPI_<NAME>` — the multi-host form of the above (`<NAME>` matches a
   `VERBSMITH_HOSTS` entry, uppercased, e.g. `VERBSMITH_OPENAPI_ALPHA` for host `alpha`). There is
-  no global fallback — one document describes one service, so a host with no `_<NAME>` entry is
-  simply unenriched.
+  no global fallback — one document describes one service, so a host with no `_<NAME>` entry falls
+  through to the same discovery-advertised/probe chain as the single-host form.
 
 Host-side knobs keep their `RESTACT_*` names — verbsmith adds no server configuration.
 
@@ -188,7 +199,7 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 |---|---|
 | `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
-| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m5-affordances.sh`) + `fixtures/` |
+| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m6-advertised-openapi.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |
 | `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
 | `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |

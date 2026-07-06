@@ -36,21 +36,29 @@ async fn main() -> anyhow::Result<()> {
         host_names.push(host_config.name.clone());
     }
 
-    // M5, extended M5-R2: one loaded OpenAPI document per configured host, parallel to
-    // `hosts`/`host_names` (`None` for a host with no `VERBSMITH_OPENAPI[_<NAME>]`
-    // configured, or whose URL fetch failed at startup — see `openapi::load`'s doc
-    // comment for why that's a warn-and-continue, not a startup error, unlike a broken
-    // file path). Each `LoadedDoc` carries both the derived `SchemaIndex` (M5's
+    // M5, extended M5-R2 and M3 (this milestone, ADR-0054): one loaded OpenAPI document
+    // per configured host, parallel to `hosts`/`host_names` — resolved via
+    // `openapi::resolve`'s per-host chain (env override > discovery-advertised >
+    // conventional probe > none; see that function's doc comment). `None` for a host
+    // nothing in the chain found — including one that was unreachable at startup,
+    // which `bridge.rs`'s lazy re-resolution then retries on the first successful
+    // `tools/list`. Each `LoadedDoc` carries both the derived `SchemaIndex` (M5's
     // `tools/list` enrichment) and the raw text + sniffed format (M5-R2's
     // `verbsmith:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
-    for host_config in &config.hosts {
-        let doc = match &host_config.openapi {
-            Some(value) => openapi::load(value).await?,
-            None => None,
-        };
+    for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
+        let doc = openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
         docs.push(doc);
     }
+    // Parallel to `hosts`/`docs`: whether each host had an env override configured at
+    // startup — gates `bridge.rs`'s lazy re-resolution (a host WITH one never retries;
+    // its env semantics are decided once here and stay exactly as they were before this
+    // milestone, per the M3 brief's binding constraint).
+    let openapi_env_configured: Vec<bool> = config
+        .hosts
+        .iter()
+        .map(|host_config| host_config.openapi.is_some())
+        .collect();
 
     // stderr only — on stdio, stdout is the MCP JSON-RPC wire and must never carry
     // anything else; kept the same posture on Streamable HTTP too, for one consistent
@@ -95,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
                 config.allow_deploy,
                 config.page_size,
                 docs,
+                openapi_env_configured,
             );
             let running = server
                 .serve(rmcp::transport::stdio())
@@ -112,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
                 config.allow_deploy,
                 config.page_size,
                 docs,
+                openapi_env_configured,
             )
             .await?;
         }

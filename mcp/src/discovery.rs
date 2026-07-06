@@ -43,6 +43,13 @@ pub struct ServiceInfo {
     pub object_binding: Option<String>,
     pub accessor_dispatch: Option<bool>,
     pub lifecycle_hooks: Option<bool>,
+    // ADR-0054: a server MAY advertise the location of its live, generated OpenAPI
+    // document here — a URI reference resolved against the discovery document's OWN
+    // URL (so it survives reverse proxies), e.g. `/openapi.json`. Read by
+    // `openapi::resolve`/`resolve_from_discovery` (the M3 bridge resolution chain's
+    // step 2, "discovery-advertised") — absent when the host doesn't publish one, in
+    // which case the chain falls through to conventional probing.
+    pub openapi: Option<String>,
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]
@@ -124,7 +131,8 @@ mod tests {
             "objectBinding": "implicit",
             "accessorDispatch": true,
             "lifecycleHooks": true,
-            "features": ["data-plane", "events"],
+            "openapi": "/openapi.json",
+            "features": ["data-plane", "events", "openapi-document"],
             "acceptedSourceLanguages": ["application/wasm", "text/javascript"],
             "defaultCapabilities": {"world": "plugin", "networkAccess": "none"},
             "discovery": "/.well-known/restact",
@@ -171,6 +179,8 @@ mod tests {
         assert_eq!(doc.service.object_binding.as_deref(), Some("implicit"));
         assert_eq!(doc.service.accessor_dispatch, Some(true));
         assert_eq!(doc.service.lifecycle_hooks, Some(true));
+        assert_eq!(doc.service.openapi.as_deref(), Some("/openapi.json"));
+        assert!(doc.service.has_feature("openapi-document"));
         assert_eq!(
             doc.service.accepted_source_languages,
             vec![
@@ -202,6 +212,7 @@ mod tests {
         let doc: DiscoveryDoc = serde_json::from_str(MINIMAL_FIXTURE).unwrap();
         assert!(doc.verbs.is_empty());
         assert!(doc.service.version.is_none());
+        assert!(doc.service.openapi.is_none());
         assert!(doc.service.features.is_empty());
         assert!(doc.service.accepted_source_languages.is_empty());
         assert!(doc.service.default_capabilities.is_none());

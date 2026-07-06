@@ -20,14 +20,17 @@ use crate::openapi::LoadedDoc;
 use crate::resources;
 use crate::tools::{self, Catalog, HostDiscovery};
 
-/// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix): the
-/// operator-supplied OpenAPI doc a host was configured with (`VERBSMITH_OPENAPI[_
-/// <NAME>]`), served back to an agent verbatim so it doesn't have to brute-force the
-/// object/verb landscape while the doc already sits in the bridge's own config (the
-/// gap the second clean-room field run's retrospective surfaced — see SPEC-GAPS.md
-/// (c)'s extended interim). Pinned literal — the black-box suite greps for it
-/// verbatim (see the M5-R2 brief's surface contract): `verbsmith:spec/openapi` alone
-/// in single-host mode, `verbsmith:spec/openapi/<name>` per host in multi-host mode.
+/// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
+/// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
+/// host — env-configured, discovery-advertised, or conventionally probed (see
+/// `bridge.rs`'s `docs` field and `openapi.rs`'s module doc) — served back to an agent
+/// verbatim so it doesn't have to brute-force the object/verb landscape while the doc
+/// the bridge is ALREADY using for `tools/list` enrichment sits otherwise unexposed
+/// (the gap the second clean-room field run's retrospective surfaced — see
+/// SPEC-GAPS.md (c)'s M5-R2 interim, now resolved upstream). Pinned literal — the
+/// black-box suites grep for it verbatim (see the M5-R2 brief's surface contract):
+/// `verbsmith:spec/openapi` alone in single-host mode, `verbsmith:spec/openapi/<name>`
+/// per host in multi-host mode.
 const SPEC_URI_BASE: &str = "verbsmith:spec/openapi";
 
 /// The spec resource URI for `host_name` under the given `multi_host` mode — see
@@ -40,10 +43,14 @@ fn spec_uri(multi_host: bool, host_name: &str) -> String {
     }
 }
 
-/// The MCP `Resource` entry for one host's operator-supplied OpenAPI doc — `name`
+/// The MCP `Resource` entry for one host's resolved OpenAPI doc — `name`
 /// `service-openapi` single-host, `service-openapi (<name>)` multi-host (pinned), and
 /// `mimeType` the doc's own sniffed format (`application/yaml`/`application/json`),
-/// never a fixed choice — see `openapi::DocFormat::mime_type`.
+/// never a fixed choice — see `openapi::DocFormat::mime_type`. The description is
+/// deliberately source-agnostic (M3: this doc may be env-configured, discovery-
+/// advertised, or conventionally probed — `openapi::resolve`'s chain) rather than
+/// naming `VERBSMITH_OPENAPI` specifically, since M5-R2 first wrote this text before
+/// any source but an operator-supplied env var existed.
 fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::model::Resource {
     let uri = spec_uri(multi_host, host_name);
     let name = if multi_host {
@@ -54,15 +61,16 @@ fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::mo
     rmcp::model::Resource::new(uri, name)
         .with_mime_type(doc.format.mime_type())
         .with_description(format!(
-            "The operator-supplied OpenAPI document configured for host '{host_name}' \
-             (VERBSMITH_OPENAPI[_<NAME>]) — served back verbatim, to learn the object/\
-             verb landscape before writing a verb."
+            "The OpenAPI document this bridge resolved for host '{host_name}' (env override, \
+             discovery-advertised, or a conventional probe — see openapi::resolve) — served \
+             back verbatim, to learn the object/verb landscape before writing a verb."
         ))
 }
 
 /// Render a spec resource's contents: the doc's raw text, verbatim, with its sniffed
-/// format as the `mimeType` — no re-parsing, no re-serialization, exactly what the
-/// operator handed the bridge at startup (DESIGN.md D1: loaded once, never re-fetched).
+/// format as the `mimeType` — no re-parsing, no re-serialization, exactly what was
+/// resolved (env-loaded once at startup, or discovery-advertised/probed and cached —
+/// see `openapi::resolve`/`resolve_from_discovery` and the `docs` field's doc comment).
 fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
     let contents =
         ResourceContents::text(doc.raw.clone(), uri).with_mime_type(doc.format.mime_type());
@@ -89,17 +97,30 @@ pub struct VerbsmithServer {
     // call; `None` means "let the host use its own default". Single-host mode only
     // (see `list_resources_impl`'s multi-host branch).
     page_size: Option<u32>,
-    // M5: one OpenAPI-derived document per configured host, parallel to `hosts`/
-    // `host_names` (`None` for a host with no document configured or whose fetch
-    // failed — see `openapi::load`). Consulted by `refresh_catalog` (via `.schemas`)
-    // for `tools/list` enrichment, and by `spec_resources`/`read_spec_impl` (M5-R2,
-    // via `.raw`/`.format`) for the `verbsmith:spec/openapi[/name]` resource; never
-    // mutated after construction (unlike `catalog`, there's no notion of "refreshing"
-    // an operator-supplied document at runtime).
-    docs: Vec<Option<LoadedDoc>>,
+    // M5, extended M3 (this milestone): one OpenAPI-derived document per configured
+    // host, parallel to `hosts`/`host_names` (`None` for a host `openapi::resolve`
+    // found nothing for at startup — see that function's doc comment for the
+    // env/discovery-advertised/probe chain). Consulted by `refresh_catalog` (via
+    // `.schemas`) for `tools/list` enrichment, and by `spec_resources`/`read_spec_impl`
+    // (M5-R2, via `.raw`/`.format`) for the `verbsmith:spec/openapi[/name]` resource.
+    // An `RwLock`, unlike M5-R2's original plain `Vec`: M3's lazy re-resolution
+    // (`refresh_catalog`) can turn a `None` entry into `Some` on a later `tools/list`
+    // once a host that was down or undocumented at startup comes up — but ONCE an
+    // entry is `Some` it is never re-fetched or replaced for this `VerbsmithServer`'s
+    // lifetime, the same "resolve once" posture M5-R2 already had for an
+    // operator-supplied document.
+    docs: tokio::sync::RwLock<Vec<Option<LoadedDoc>>>,
+    // M3: parallel to `hosts`/`docs` — whether each host had `VERBSMITH_OPENAPI[_
+    // <NAME>]` configured at startup. Gates lazy re-resolution in `refresh_catalog`: a
+    // host WITH an env override never gets a discovery-advertised/probe retry (env
+    // semantics are an explicit, one-time operator choice — see `openapi::resolve`'s
+    // doc comment); a host WITHOUT one keeps getting another chance on every
+    // `tools/list` until something resolves.
+    openapi_env_configured: Vec<bool>,
 }
 
 impl VerbsmithServer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hosts: Vec<HostClient>,
         host_names: Vec<String>,
@@ -107,6 +128,7 @@ impl VerbsmithServer {
         allow_deploy: bool,
         page_size: Option<u32>,
         docs: Vec<Option<LoadedDoc>>,
+        openapi_env_configured: Vec<bool>,
     ) -> VerbsmithServer {
         VerbsmithServer {
             hosts,
@@ -115,18 +137,20 @@ impl VerbsmithServer {
             catalog: tokio::sync::RwLock::new(None),
             allow_deploy,
             page_size,
-            docs,
+            docs: tokio::sync::RwLock::new(docs),
+            openapi_env_configured,
         }
     }
 
     /// Every `verbsmith:spec/openapi[/name]` resource this server currently has a doc
-    /// for (M5-R2) — one per configured host WITH a `VERBSMITH_OPENAPI[_<NAME>]`
-    /// document, empty for a bridge with none configured at all. Shared by
-    /// `list_resources_impl` (which prepends the result, same gating as the guide) and
-    /// the bridge's own tests.
-    fn spec_resources(&self) -> Vec<rmcp::model::Resource> {
-        self.docs
-            .iter()
+    /// for (M5-R2, now possibly lazily resolved by M3 — see the `docs` field) — one per
+    /// configured host WITH a document, empty for a bridge with none resolved anywhere
+    /// yet. Shared by `list_resources_impl` (which prepends the result, same gating as
+    /// the guide) and the bridge's own tests. Async because `docs` is now an `RwLock`
+    /// (M3's lazy re-resolution) rather than a plain `Vec`.
+    async fn spec_resources(&self) -> Vec<rmcp::model::Resource> {
+        let docs = self.docs.read().await;
+        docs.iter()
             .enumerate()
             .filter_map(|(idx, doc)| {
                 doc.as_ref()
@@ -142,7 +166,7 @@ impl VerbsmithServer {
     /// only ever valid in multi-host mode naming one of `host_names` — either form used
     /// the wrong way, or naming a host with no document configured, is a clean
     /// `invalid_params`, never a panic or silent fallback.
-    fn read_spec_impl(&self, uri: &str) -> Option<Result<ReadResourceResult, McpError>> {
+    async fn read_spec_impl(&self, uri: &str) -> Option<Result<ReadResourceResult, McpError>> {
         let host_idx = if uri == SPEC_URI_BASE {
             if self.multi_host() {
                 return Some(Err(McpError::invalid_params(
@@ -183,7 +207,8 @@ impl VerbsmithServer {
             return None;
         };
 
-        Some(match self.docs.get(host_idx).and_then(Option::as_ref) {
+        let docs = self.docs.read().await;
+        Some(match docs.get(host_idx).and_then(Option::as_ref) {
             Some(doc) => Ok(spec_read_result(uri, doc)),
             None => Err(McpError::invalid_params(
                 format!("no OpenAPI document configured for this resource: {uri}"),
@@ -203,21 +228,50 @@ impl VerbsmithServer {
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
     /// the per-request HTTP override, if any (see `host::bearer_override`) — the same
     /// value every host call in the SAME MCP request should use.
+    ///
+    /// M3: also where OpenAPI lazy re-resolution happens (see the `docs` field's doc
+    /// comment) — a host with no env override (`openapi_env_configured`) whose document
+    /// hasn't resolved yet gets one more discovery-advertised/conventional-probe
+    /// attempt, reusing the `DiscoveryDoc` this method already fetched for the catalog
+    /// itself rather than fetching discovery twice. This runs BEFORE `docs` is read for
+    /// `host_discoveries` below, so a document that resolves on this very call already
+    /// enriches the catalog `refresh_catalog` is about to build.
     async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<(), McpError> {
-        let mut docs = Vec::with_capacity(self.hosts.len());
+        let mut fetched = Vec::with_capacity(self.hosts.len());
         for (idx, host) in self.hosts.iter().enumerate() {
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
                 McpError::internal_error(format!("discovery failed for host {idx}: {err}"), None)
             })?;
-            docs.push((idx, doc));
+            fetched.push((idx, doc));
         }
-        let host_discoveries: Vec<HostDiscovery> = docs
+
+        for (idx, discovery_doc) in &fetched {
+            if self.openapi_env_configured[*idx] {
+                continue;
+            }
+            let already_resolved = self.docs.read().await[*idx].is_some();
+            if already_resolved {
+                continue;
+            }
+            if let Some(doc) = crate::openapi::resolve_from_discovery(
+                self.host_names[*idx].as_str(),
+                self.hosts[*idx].base_url(),
+                discovery_doc,
+            )
+            .await
+            {
+                self.docs.write().await[*idx] = Some(doc);
+            }
+        }
+
+        let docs = self.docs.read().await;
+        let host_discoveries: Vec<HostDiscovery> = fetched
             .iter()
             .map(|(idx, doc)| HostDiscovery {
                 host: *idx,
                 name: self.host_names[*idx].as_str(),
                 doc,
-                schemas: self.docs[*idx].as_ref().map(|d| &d.schemas),
+                schemas: docs[*idx].as_ref().map(|d| &d.schemas),
             })
             .collect();
         let catalog = tools::build_catalog(&host_discoveries, self.multi_host(), self.allow_deploy);
@@ -302,7 +356,7 @@ impl VerbsmithServer {
         let mut leading_resources = Vec::new();
         if self.multi_host() || cursor.is_none() {
             leading_resources.push(guide::resource());
-            leading_resources.extend(self.spec_resources());
+            leading_resources.extend(self.spec_resources().await);
         }
 
         if !self.multi_host() {
@@ -494,7 +548,7 @@ impl VerbsmithServer {
             if uri == guide::GUIDE_URI {
                 return Ok(self.read_guide_impl(bearer).await);
             }
-            if let Some(result) = self.read_spec_impl(uri) {
+            if let Some(result) = self.read_spec_impl(uri).await {
                 return result;
             }
             return Err(McpError::invalid_params(
@@ -824,7 +878,12 @@ mod tests {
     /// A single-host, non-multi-host `VerbsmithServer` named "default" — the shape
     /// most tests in this module want (`allow_deploy`/`page_size` are the two knobs
     /// individual tests vary; everything else matches `Config::from_vars`'s own
-    /// single-host default).
+    /// single-host default). `openapi_env_configured: true` even though there's no doc
+    /// at all: none of these tests are about OpenAPI resolution, and the mock hosts
+    /// they use only ever answer ONE request (`host::mock::mock_once`) — M3's lazy
+    /// re-resolution would otherwise fire extra (harmlessly failing, since the mock
+    /// listener is already gone by then, but noisy) probe requests against the same
+    /// mock on every `tools/list`/`resources/list` these tests make.
     fn single_host_server(
         host: HostClient,
         allow_deploy: bool,
@@ -837,12 +896,14 @@ mod tests {
             allow_deploy,
             page_size,
             vec![None],
+            vec![true],
         )
     }
 
     /// A two-host, multi-host-mode `VerbsmithServer` named "alpha"/"beta" — the shape
     /// every M4 multi-host test below wants (`allow_deploy: true`, `page_size: None`;
-    /// none of them varies those two knobs).
+    /// none of them varies those two knobs). See `single_host_server` for why
+    /// `openapi_env_configured` is `true` on both hosts.
     fn multi_host_server(host_a: HostClient, host_b: HostClient) -> VerbsmithServer {
         VerbsmithServer::new(
             vec![host_a, host_b],
@@ -851,6 +912,7 @@ mod tests {
             true,
             None,
             vec![None, None],
+            vec![true, true],
         )
     }
 
@@ -875,6 +937,7 @@ mod tests {
             true,
             None,
             vec![Some(doc)],
+            vec![true],
         )
     }
 
@@ -893,6 +956,7 @@ mod tests {
             true,
             None,
             docs,
+            vec![true, true],
         )
     }
 

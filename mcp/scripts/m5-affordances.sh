@@ -25,6 +25,12 @@
 # guide's `shapeAt` aggregate example (which had children wrong — see SPEC-GAPS (i)) now says
 # "full object paths" explicitly. The no-VERBSMITH_OPENAPI regression round additionally checks
 # the spec resource is NOT listed at all.
+#
+# M3 update (ADR-0054, mcp/scripts/m6-advertised-openapi.sh): "no VERBSMITH_OPENAPI" is no longer
+# a full regression to the fully-permissive schema — the reference host unconditionally serves
+# its own generated /openapi.json, which `openapi::resolve`'s chain now finds even with no env
+# override. Round 2 below was updated accordingly (outputSchema present, spec resource listed);
+# see m6-advertised-openapi.sh for the suite dedicated to the resolution chain itself.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -409,29 +415,41 @@ run_suite() {
   assert_openapi_startup_fails_fast "$garbage_file" "$garbage_file (unparseable file)"
   rm -f "$garbage_file"
 
-  ### Round 2 — regression: no VERBSMITH_OPENAPI, same host, same route -> permissive again ###
+  ### Round 2 — no VERBSMITH_OPENAPI, same host, same route: NOT a regression to fully
+  ### permissive anymore (M3/ADR-0054 — see mcp/scripts/m6-advertised-openapi.sh for the
+  ### suite dedicated to this): the reference host unconditionally advertises + serves its
+  ### own generated /openapi.json, so `openapi::resolve`'s chain finds THAT even with no
+  ### env override configured. demo__greet's inputSchema stays permissive-SHAPED (the
+  ### host's own generated document uses a permissive schema for every verb — ADR-0054's
+  ### own known, separately-tracked gap, SPEC-GAPS (a)), but outputSchema is now PRESENT
+  ### (the reliable enriched/unenriched signal — see m6's own module doc) where it used to
+  ### be absent pre-M3. ###################################################################
 
   mcp_start VERBSMITH_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
-      | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema == null)
+      | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema != null)
     ' >/dev/null 2>&1; then
-    ok "regression (no VERBSMITH_OPENAPI): demo__greet back to the permissive schema, no outputSchema"
+    ok "no VERBSMITH_OPENAPI: demo__greet keeps a permissive-SHAPED schema, but outputSchema is now present (enriched from the host's own advertised /openapi.json, M3)"
   else
-    bad "regression schema check failed ($BODY)"
+    bad "no-VERBSMITH_OPENAPI schema check failed ($BODY)"
   fi
 
-  # (M5-R2) regression: with no VERBSMITH_OPENAPI configured at all, the spec resource is
-  # NOT listed — it's only ever present for a host WITH a configured doc (the guide, by
-  # contrast, is always there; only the spec resource is conditional).
+  # (M5-R2, superseded by M3) with no VERBSMITH_OPENAPI configured, the spec resource IS
+  # now listed too — it's backed by whichever document `openapi::resolve` landed on for
+  # this host (env, advertised, or probed; see bridge.rs's `docs` field), not only an
+  # operator-supplied one. Its mimeType is application/json here (the host's generated
+  # document, not the YAML fixture Round 1 configured via VERBSMITH_OPENAPI).
   mcp_req resources/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      [.result.resources[]? | select(.uri | startswith("verbsmith:spec/"))] | length == 0
+      ([.result.resources[]? | select(.uri=="verbsmith:spec/openapi")]) as $s
+      | ($s | length) == 1
+      and ($s[0].mimeType == "application/json")
     ' >/dev/null 2>&1; then
-    ok "regression (no VERBSMITH_OPENAPI): spec resource not listed"
+    ok "no VERBSMITH_OPENAPI: spec resource IS listed anyway (application/json, sourced from the host's own advertised doc, M3)"
   else
-    bad "regression: spec resource should not be listed with no VERBSMITH_OPENAPI configured ($BODY)"
+    bad "no-VERBSMITH_OPENAPI spec resource check failed ($BODY)"
   fi
 
   mcp_stop
