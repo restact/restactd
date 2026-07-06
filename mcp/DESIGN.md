@@ -426,8 +426,10 @@ scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
 forge) rather than introducing a third mapping. (A human-runnable walkthrough of the same scenario,
-`DEMO.md`, accompanied this crate before its move into the restact workspace at `mcp/`; it lives on
-in the archived standalone verbsmith repo's git history.)
+`DEMO.md`, accompanied this crate before its move into the restact workspace at `mcp/`; that
+original walkthrough lives on in the archived standalone verbsmith repo's git history, but the demo
+itself is back — adapted for a real book-library corpus rather than the 8-book toy seed below — as
+the workspace root's [`DEMO.md`](../DEMO.md), M7.)
 
 ### The seed data and the gap
 
