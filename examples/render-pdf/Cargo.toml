@@ -27,3 +27,5 @@ world = "plugin-object"
 opt-level = "s"
 lto = true
 strip = true
+
+[workspace]

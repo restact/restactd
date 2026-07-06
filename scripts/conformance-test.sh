@@ -90,6 +90,11 @@ RC=0
 run_against() {
   local label="$1"; shift
   say "Backend: $label"
+  # Defensive: a leftover foreign host on :8080 (from an interrupted prior run) would
+  # taint this run's assertions. Bracket trick (hos[t]) so the pattern doesn't
+  # self-match this invocation's own command line.
+  pkill -f 'target/debug/restact-hos[t]' 2>/dev/null || true
+  sleep 0.2
   ( "$@" ) >"$LOG" 2>&1 &
   HOST=$!
   # Generous window for a cold CI runner: the host AOT-compiles the JS runner +

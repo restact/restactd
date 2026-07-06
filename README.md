@@ -94,7 +94,7 @@ Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
 
 Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md), the normative
 wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
-decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
+decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 
 **Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
 `restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs — and on Claude
@@ -128,8 +128,10 @@ reference host (addressing/resolution, RFC 9457 errors, discovery, durable conte
 storage, OIDC/JWKS bearer-token verification (RS256/ES256, plus HS256 + trusted-header) with a MOO
 policy + runs-as-caller, per-call capability
 attenuation, per-tenant quotas, the `:verb/{code,policy,meta}` management plane, conditional
-requests, idempotency, async operations, and a pluggable `Executor` seam with a process-isolation
-backend), a black-box conformance suite that passes on **both** executor backends, a server-side
+requests, idempotency, async operations, a generated OpenAPI 3.1 document of the live surface at
+`GET /openapi.json` ([ADR-0054](spec/decisions/0054-discovery-advertised-openapi.md)), and a
+pluggable `Executor` seam with a process-isolation backend), a black-box conformance suite that
+passes on **both** executor backends, a server-side
 **JavaScript verb tier** interpreted by an embedded QuickJS runner
 ([ADR-0024](spec/decisions/0024-js-scripting-embed-interpret.md)), and an interactive website. The
 gated **object-data capability**

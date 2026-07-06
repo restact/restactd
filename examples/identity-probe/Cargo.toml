@@ -20,3 +20,5 @@ path = "../../wit"
 # The ambient caller-identity capability only — no object data, no composition
 # (ADR-0027). Demonstrates that a leaf verb reads its caller with no grant.
 world = "plugin-identity"
+
+[workspace]

@@ -244,6 +244,12 @@ denial-of-wallet under-count, not a DoS). **On by default**,
 set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
 `lifecycle-hooks` feature)).
 
+The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
+document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
+source discovery redacts from, so it never reveals more than unauthenticated discovery does;
+advertised as `service.openapi` + feature `openapi-document` (ADR-0054; `openapi_doc.rs`) — the one
+surface with no on/off env var.
+
 ## Architecture (`host/src/`)
 
 - **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
@@ -369,7 +375,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0053); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0054); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
@@ -383,5 +389,10 @@ features and runs against any compliant server.
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
   fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
-  client-plugin scripts against a live local host. If you change the HTTP surface, update the affected
-  `plugins/**/references/*.md` cheat-sheets in the same PR.
+  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `verbsmith` and
+  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/verbsmith-bootstrap.sh`) as an
+  MCP client over stdio. That bootstrap script `exec`s a resolved `verbsmith` binary (a
+  `VERBSMITH_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
+  fallback); the pinned release tag/shas live in `verbsmith-pins.env`, updated per the release ritual
+  in `plugins/README.md` via `plugins/tools/update-mcp-pins.sh <tag>`. If you change the HTTP surface,
+  update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
