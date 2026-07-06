@@ -70,13 +70,15 @@ render_pins() {
   cat <<HEADER
 # Pinned verbsmith release for the restact-client plugin's MCP bootstrap.
 #
-# Contract (consumed by the future bootstrap script, and by
+# Contract (consumed by verbsmith-bootstrap.sh, this file's sibling, and by
 # plugins/tools/update-mcp-pins.sh which writes this file — do not hand-edit
 # the values below):
 #
 #   - VERBSMITH_RELEASE_TAG empty ⇒ no release published yet ⇒ the bootstrap
-#     MUST fall back to \`cargo build --release -p verbsmith\` (there is nothing
-#     to download or verify).
+#     MUST fall back to \`cargo install --git https://github.com/<owner>/<repo>
+#     verbsmith\` (HEAD of the default branch — there is no tag to pin to yet).
+#     A non-empty tag but a download/verify failure at runtime falls back the
+#     same way, except pinned via \`--tag <VERBSMITH_RELEASE_TAG>\`.
 #   - Each SHA256_<TARGET> variable name is a deterministic function of the
 #     Rust target triple: uppercase the triple and replace every \`-\` with \`_\`
 #     (e.g. \`x86_64-unknown-linux-gnu\` -> \`SHA256_X86_64_UNKNOWN_LINUX_GNU\`).
@@ -136,10 +138,20 @@ parse_checksums() {
 }
 
 fetch_checksums() {
-  local tag="$1" repo="$2" dest="$3"
+  local tag="$1" repo="$2" dest="$3" dest_dir downloaded
+  dest_dir="$(dirname "$dest")"
   if command -v gh >/dev/null 2>&1 \
-    && gh release download "$tag" --repo "$repo" --pattern 'checksums.txt' --dir "$(dirname "$dest")" --clobber 2>/dev/null; then
-    mv "$(dirname "$dest")/checksums.txt" "$dest"
+    && gh release download "$tag" --repo "$repo" --pattern 'checksums.txt' --dir "$dest_dir" --clobber 2>/dev/null; then
+    # `gh release download --pattern checksums.txt --dir "$dest_dir"` already
+    # writes exactly `$dest_dir/checksums.txt`. Every caller today passes
+    # `dest="$dest_dir/checksums.txt"`, making this a same-file no-op — but a
+    # same-file `mv` errors out (exit 1, which `set -e` turns into a hard
+    # failure of an otherwise-successful download), so only move when the
+    # download actually landed somewhere other than `dest`.
+    downloaded="$dest_dir/checksums.txt"
+    if [ "$downloaded" != "$dest" ]; then
+      mv "$downloaded" "$dest"
+    fi
     return 0
   fi
   echo "info: gh unavailable/failed — falling back to curl" >&2
@@ -167,7 +179,15 @@ main() {
   if [ -z "$checksums_file" ]; then
     [ -n "$repo" ] || repo="$(default_repo)" || exit 1
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    # Double-quoted (not '...') so "$tmp" expands NOW, at trap-registration
+    # time, baking the literal path into the trap command. `tmp` is `local` to
+    # this function, and an EXIT trap set here still fires after `main`
+    # returns (once the whole script is exiting) — by then `tmp`'s local
+    # binding is out of scope, so a single-quoted `trap '... "$tmp" ...'`
+    # would defer expansion to that point and hit `nounset` ("tmp: unbound
+    # variable"), turning even a fully successful run into a nonzero exit.
+    # shellcheck disable=SC2064 # deliberate: see comment above.
+    trap "rm -rf '$tmp'" EXIT
     checksums_file="$tmp/checksums.txt"
     fetch_checksums "$tag" "$repo" "$checksums_file"
   fi

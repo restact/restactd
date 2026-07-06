@@ -91,6 +91,46 @@ else
   pass "write mode: fails loudly on a malformed line"
 fi
 
+# --- 6. gh PATH-shim: exercises the `gh` happy path end-to-end -------------
+# (regression test for the `fetch_checksums` same-file `mv` bug: `gh release
+# download --dir "$dest_dir"` already writes `$dest_dir/checksums.txt`, which
+# IS `dest` for every real caller — the old code's unconditional `mv` of a
+# file onto itself failed and, under `set -e`, killed the whole script after
+# a successful download.) Faked via a PATH shim (following
+# test-verbsmith-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
+# the real PATH that "downloads" by copying the fixture checksums.txt into
+# whatever `--dir` it's told, so no network call happens and `command -v gh`
+# still resolves to something.
+GHBIN="$TMP/ghbin"
+mkdir -p "$GHBIN"
+cat >"$GHBIN/gh" <<STUB
+#!/usr/bin/env bash
+# Simulates: gh release download <tag> --repo <repo> --pattern checksums.txt --dir <dir> --clobber
+dir=""
+prev=""
+for a in "\$@"; do
+  [ "\$prev" = "--dir" ] && dir="\$a"
+  prev="\$a"
+done
+[ -n "\$dir" ] || { echo "gh stub: no --dir given: \$*" >&2; exit 1; }
+mkdir -p "\$dir"
+cp "$FIXTURE" "\$dir/checksums.txt"
+exit 0
+STUB
+chmod +x "$GHBIN/gh"
+
+GH_PINS="$TMP/gh-pins.env"
+if out="$(PATH="$GHBIN:$PATH" "$UPDATER" "$TAG" --repo example/example --pins-file "$GH_PINS" 2>"$TMP/gh.err")"; then
+  if grep -qF "VERBSMITH_RELEASE_TAG=\"$TAG\"" "$GH_PINS" \
+    && grep -qF 'SHA256_X86_64_UNKNOWN_LINUX_GNU="8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8"' "$GH_PINS"; then
+    pass "gh PATH-shim: happy path fetches via gh and writes the pins file"
+  else
+    fail "gh PATH-shim: pins file missing expected content: $(cat "$GH_PINS" 2>/dev/null)"
+  fi
+else
+  fail "gh PATH-shim: expected exit 0 (gh path succeeds, no same-file mv failure); stdout: $out; stderr: $(cat "$TMP/gh.err")"
+fi
+
 if [ "$FAILURES" -gt 0 ]; then
   echo "test-update-mcp-pins: $FAILURES failure(s)" >&2
   exit 1
