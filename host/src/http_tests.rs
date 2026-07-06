@@ -499,6 +499,63 @@ async fn openapi_document_lists_verbs_and_conditional_304() {
     assert_eq!(s, StatusCode::NOT_MODIFIED);
 }
 
+// An entity-bound (`{id}`) verb's OpenAPI operation must declare a matching
+// `parameters` entry — OpenAPI 3.1 requires one for every `{...}` path
+// template variable, and a bare unparameterized `{id}` is invalid.
+#[tokio::test]
+async fn openapi_document_declares_path_parameters_for_entity_bound_verbs() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=docs/{id}:probe&kind=action", &demo).await;
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    let op = &doc["paths"]["/v1/docs/{id}:probe"]["post"];
+    assert!(!op.is_null(), "expected /v1/docs/{{id}}:probe in paths, got: {doc}");
+    let params = op["parameters"].as_array().expect("parameters array present");
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0]["name"], "id");
+    assert_eq!(params[0]["in"], "path");
+    assert_eq!(params[0]["required"], true);
+    assert_eq!(params[0]["schema"]["type"], "string");
+}
+
+// A multi-wildcard route (two `{id}` segments in the same object-path
+// pattern) must not render the same path-parameter name twice in one path —
+// OpenAPI 3.1 forbids that outright. The generator disambiguates the PATH KEY
+// (`{id}`, `{id2}`, …) while leaving the canonical route string in
+// `x-restact-verb` untouched.
+#[tokio::test]
+async fn openapi_document_disambiguates_multi_wildcard_routes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=a/{id}/b/{id}:probe&kind=action", &demo).await;
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    // The path key's two wildcard segments are uniquely named…
+    let op = &doc["paths"]["/v1/a/{id}/b/{id2}:probe"]["post"];
+    assert!(!op.is_null(), "expected /v1/a/{{id}}/b/{{id2}}:probe in paths, got: {doc}");
+    // …and the declared parameters list matches those renamed segments exactly.
+    let params = op["parameters"].as_array().expect("parameters array present");
+    let names: Vec<&str> = params.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["id", "id2"]);
+    for p in params {
+        assert_eq!(p["in"], "path");
+        assert_eq!(p["required"], true);
+    }
+    // The canonical route string feeding the operation's summary/operationId
+    // is untouched — still the registry's own `{id}`-for-every-wildcard
+    // rendering, only the PATH KEY got disambiguated.
+    assert_eq!(op["summary"], "Invoke the action verb a/{id}/b/{id}:probe");
+}
+
 // =========================================================================
 // Core invocation (the demo multiplexer)
 // =========================================================================
