@@ -19,6 +19,14 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 > won't `415`. No `text/javascript` there = this host has no JS tier; no
 > `text/x-python` = no Python tier. `application/wasm` is always accepted.
 
+> **Then read the OpenAPI document before writing a new verb.**
+> `service.openapi` → `GET /openapi.json` (over MCP, a resource) — an already-
+> deployed verb turns up there with its `x-restact-verb` descriptor (call
+> graph, capabilities, properties), and when the operator supplies a base spec
+> (ADR-0055) the data plane you're about to read/write shows up too, with real
+> field schemas instead of guessing at property names. Curl/probe only for
+> what neither document answers.
+
 ## Workflow
 
 1. **Check the language** (above) and `service.objectBinding` — under `strict`,
