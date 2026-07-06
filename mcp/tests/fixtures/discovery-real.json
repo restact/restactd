@@ -1,0 +1,150 @@
+{
+    "service": {
+        "acceptedSourceLanguages": [
+            "application/wasm",
+            "text/javascript"
+        ],
+        "accessorDispatch": true,
+        "consistency": "conditional",
+        "defaultCapabilities": {
+            "interfaces": [
+                "rest-act:plugin/host"
+            ],
+            "maxComputeUnits": 200000000,
+            "maxDurationSeconds": 2.0,
+            "maxMemoryBytes": 33554432,
+            "networkAccess": "none",
+            "world": "plugin"
+        },
+        "features": [
+            "data-plane",
+            "composition",
+            "code-management",
+            "conditional-requests",
+            "async-operations",
+            "data-properties",
+            "object-data-access",
+            "object-listing",
+            "object-query",
+            "binary-values",
+            "object-binary",
+            "object-binding",
+            "object-policy",
+            "object-policy-read",
+            "property-inheritance",
+            "caller-identity",
+            "caller-groups",
+            "prop-matchers",
+            "compose-patterns",
+            "runs-as-owner",
+            "query-input",
+            "operations-listing",
+            "source-languages",
+            "active-properties",
+            "bare-path-accessor-dispatch",
+            "set-list-accessors",
+            "lifecycle-hooks",
+            "event-subscriptions",
+            "verb-subscriptions",
+            "schedules"
+        ],
+        "lifecycleHooks": true,
+        "objectBinding": "implicit",
+        "version": "0.1.0"
+    },
+    "verbs": [
+        {
+            "route": "counters/{id}:increment",
+            "verb": {
+                "binding": "entity",
+                "callGraph": [],
+                "capabilities": {
+                    "interfaces": [
+                        "rest-act:plugin/host",
+                        "rest-act:plugin/object",
+                        "rest-act:plugin/event",
+                        "rest-act:plugin/identity"
+                    ],
+                    "maxComputeUnits": 200000000,
+                    "maxDurationSeconds": 2.0,
+                    "maxMemoryBytes": 33554432,
+                    "networkAccess": "none",
+                    "world": "plugin-object-event"
+                },
+                "kind": "action",
+                "name": "increment",
+                "sourceMediaType": "text/javascript"
+            }
+        },
+        {
+            "route": "demo:greet",
+            "verb": {
+                "binding": "collection",
+                "callGraph": [],
+                "capabilities": {
+                    "interfaces": [
+                        "rest-act:plugin/host",
+                        "rest-act:plugin/compose",
+                        "rest-act:plugin/object",
+                        "rest-act:plugin/event",
+                        "rest-act:plugin/identity"
+                    ],
+                    "maxComputeUnits": 200000000,
+                    "maxDurationSeconds": 2.0,
+                    "maxMemoryBytes": 33554432,
+                    "networkAccess": "none",
+                    "world": "plugin-object-compose-event"
+                },
+                "kind": "function",
+                "name": "greet",
+                "sourceMediaType": "text/javascript"
+            }
+        },
+        {
+            "route": "hello:greet",
+            "verb": {
+                "binding": "collection",
+                "callGraph": [],
+                "capabilities": {
+                    "interfaces": [
+                        "rest-act:plugin/host",
+                        "rest-act:plugin/object",
+                        "rest-act:plugin/event",
+                        "rest-act:plugin/identity"
+                    ],
+                    "maxComputeUnits": 200000000,
+                    "maxDurationSeconds": 2.0,
+                    "maxMemoryBytes": 33554432,
+                    "networkAccess": "none",
+                    "world": "plugin-object-event"
+                },
+                "kind": "function",
+                "name": "greet",
+                "sourceMediaType": "text/javascript"
+            }
+        },
+        {
+            "route": "whoami:me",
+            "verb": {
+                "binding": "collection",
+                "callGraph": [],
+                "capabilities": {
+                    "interfaces": [
+                        "rest-act:plugin/host",
+                        "rest-act:plugin/object",
+                        "rest-act:plugin/event",
+                        "rest-act:plugin/identity"
+                    ],
+                    "maxComputeUnits": 200000000,
+                    "maxDurationSeconds": 2.0,
+                    "maxMemoryBytes": 33554432,
+                    "networkAccess": "none",
+                    "world": "plugin-object-event"
+                },
+                "kind": "function",
+                "name": "me",
+                "sourceMediaType": "text/javascript"
+            }
+        }
+    ]
+}

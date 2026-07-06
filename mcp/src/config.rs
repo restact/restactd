@@ -1,0 +1,500 @@
+//! Bridge configuration — env-only (see CLAUDE.md "Configuration surface"). No
+//! server-side config lives here: host knobs keep their `RESTACT_*` names and live in
+//! the host, not in verbsmith.
+
+/// One REST/ACT host the bridge talks to. Single-host (`VERBSMITH_HOST_URL`, one entry
+/// named `"default"`) is the M0–M3 shape; M4's `VERBSMITH_HOSTS` populates real
+/// multiple named entries — the field was already `Vec` so `tools::build_catalog`
+/// didn't need to change shape when M4 landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostConfig {
+    pub name: String,
+    pub url: String,
+    // This host's env-resolved bearer at startup: `VERBSMITH_BEARER_<NAME>` if set,
+    // else the global `VERBSMITH_BEARER` fallback, else anonymous. This is the
+    // "default" `HostClient::new` is built with — the per-request HTTP
+    // `Authorization` override (see `host::HostClient::with_bearer`) still wins over
+    // this at call time; this field only matters when that override is absent
+    // (always true on stdio, sometimes true on Streamable HTTP).
+    pub bearer: Option<String>,
+    // M5: this host's OpenAPI document location, if configured — `VERBSMITH_OPENAPI`
+    // in single-host mode, `VERBSMITH_OPENAPI_<NAME>` per host in multi-host mode.
+    // Deliberately NO global fallback the way `bearer` has one: one OpenAPI document
+    // describes one service, so a multi-host `VERBSMITH_OPENAPI` set globally would
+    // wrongly attribute one host's schemas to every other host — every named host
+    // must name its own document or go without. Interpretation (file path vs. URL,
+    // JSON vs. YAML, schema extraction) all happens in `openapi.rs`; this field is
+    // just the resolved string.
+    pub openapi: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub hosts: Vec<HostConfig>,
+    pub bearer: Option<String>,
+    pub allow_deploy: bool,
+    // MCP's `resources/list` request carries no page-size parameter (only an opaque
+    // `cursor`), yet the reference host defaults `GET /v1`'s own page size to 1000 —
+    // without a bridge-side knob, cursor paging (`nextPageToken`/`next_cursor`
+    // passthrough) would be untestable end-to-end with any reasonably small fixture.
+    // Also lets operators bound how many resources a single `resources/list` returns.
+    pub page_size: Option<u32>,
+    // `Some` => serve Streamable HTTP at `/mcp` on this address (M4); `None` => stdio,
+    // exactly the M0–M3 default. See `transport.rs`.
+    pub listen: Option<std::net::SocketAddr>,
+    // True iff `VERBSMITH_HOSTS` supplied at least one named host — even a single
+    // named entry turns on multi-host naming (tool name prefixing, resource name
+    // prefixing, the built-ins' `host` argument). Kept as an explicit flag rather than
+    // derived from `hosts.len() > 1`: a single `VERBSMITH_HOSTS` entry is deliberately
+    // still "multi-host mode" per the M4 brief, even though there's only one host.
+    pub multi_host: bool,
+}
+
+const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
+
+/// `VERBSMITH_HOSTS` host names must match this alphabet/length (hand-rolled rather
+/// than pulling in the `regex` crate for one check — same posture as `tools.rs`'s MCP
+/// tool-name alphabet check).
+fn is_valid_host_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+impl Config {
+    /// Read configuration from the real process environment.
+    pub fn from_env() -> anyhow::Result<Config> {
+        Self::from_vars(&|key| std::env::var(key).ok())
+    }
+
+    /// Read configuration from an injectable lookup function, so unit tests can supply
+    /// fake env vars without mutating (and racing on) real process env.
+    pub fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
+        let bearer = get("VERBSMITH_BEARER");
+
+        let (hosts, multi_host) = match get("VERBSMITH_HOSTS") {
+            // `VERBSMITH_HOSTS` REPLACES `VERBSMITH_HOST_URL` entirely when set to a
+            // non-empty value — single-host configs (the common case) never even look
+            // at this branch, so their behavior can't drift from M0–M3.
+            Some(raw) if !raw.trim().is_empty() => (parse_hosts(&raw, get, &bearer)?, true),
+            _ => {
+                let url = get("VERBSMITH_HOST_URL").unwrap_or_else(|| DEFAULT_HOST_URL.to_string());
+                (
+                    vec![HostConfig {
+                        name: "default".to_string(),
+                        url,
+                        bearer: bearer.clone(),
+                        openapi: get("VERBSMITH_OPENAPI"),
+                    }],
+                    false,
+                )
+            }
+        };
+
+        // Only "false"/"0" (case-insensitive) turn deploy off; anything else — including
+        // unset, "true", "TRUE", or garbage — leaves the default (allowed) in place. This
+        // matches the host's own boolean-env convention (permissive parse, not strict).
+        let allow_deploy = match get("VERBSMITH_ALLOW_DEPLOY") {
+            None => true,
+            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
+        };
+        // Unset or empty => host default (None). Anything else must be a positive
+        // integer; garbage or 0 fails startup rather than silently falling back — a
+        // config error here is a startup error, matching the rest of this module.
+        let page_size = match get("VERBSMITH_PAGE_SIZE") {
+            None => None,
+            Some(raw) if raw.is_empty() => None,
+            Some(raw) => {
+                let size: u32 = raw.parse().map_err(|_| {
+                    anyhow::anyhow!("VERBSMITH_PAGE_SIZE must be a positive integer, got '{raw}'")
+                })?;
+                if size == 0 {
+                    anyhow::bail!("VERBSMITH_PAGE_SIZE must be a positive integer, got '0'");
+                }
+                Some(size)
+            }
+        };
+        let listen = match get("VERBSMITH_LISTEN") {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => None,
+            Some(raw) => {
+                let addr: std::net::SocketAddr = raw.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "VERBSMITH_LISTEN must be a host:port socket address, got '{raw}'"
+                    )
+                })?;
+                Some(addr)
+            }
+        };
+
+        Ok(Config {
+            hosts,
+            bearer,
+            allow_deploy,
+            page_size,
+            listen,
+            multi_host,
+        })
+    }
+}
+
+/// Parse `VERBSMITH_HOSTS=alpha=http://a:8080,beta=http://b:8080` into ordered,
+/// validated `HostConfig`s. `global_bearer` is the already-read `VERBSMITH_BEARER`
+/// fallback for hosts with no `VERBSMITH_BEARER_<NAME>` override of their own.
+fn parse_hosts(
+    raw: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+    global_bearer: &Option<String>,
+) -> anyhow::Result<Vec<HostConfig>> {
+    let mut hosts = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        let (name, url) = entry.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!("VERBSMITH_HOSTS entry '{entry}' must be in 'name=url' form")
+        })?;
+        let name = name.trim();
+        let url = url.trim();
+
+        if name.is_empty() {
+            anyhow::bail!("VERBSMITH_HOSTS entry '{entry}' has an empty host name");
+        }
+        if !is_valid_host_name(name) {
+            anyhow::bail!("VERBSMITH_HOSTS host name '{name}' must match ^[a-zA-Z0-9_-]{{1,32}}$");
+        }
+        if url.is_empty() {
+            anyhow::bail!("VERBSMITH_HOSTS host '{name}' has an empty url");
+        }
+        // Case-insensitive: names feed `VERBSMITH_BEARER_<NAME>` via `to_ascii_uppercase`
+        // below, so "alpha" and "Alpha" would silently share one `VERBSMITH_BEARER_ALPHA`
+        // override — a clash worth failing startup over even though the two names are
+        // technically distinct strings.
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            anyhow::bail!("VERBSMITH_HOSTS has a duplicate host name (case-insensitive): '{name}'");
+        }
+
+        let bearer_key = format!("VERBSMITH_BEARER_{}", name.to_ascii_uppercase());
+        let bearer = get(&bearer_key).or_else(|| global_bearer.clone());
+        // Deliberately NOT `.or_else(|| get("VERBSMITH_OPENAPI"))` — see `HostConfig::
+        // openapi`'s doc comment: no global fallback, one doc describes one service.
+        let openapi_key = format!("VERBSMITH_OPENAPI_{}", name.to_ascii_uppercase());
+        let openapi = get(&openapi_key);
+        hosts.push(HostConfig {
+            name: name.to_string(),
+            url: url.to_string(),
+            bearer,
+            openapi,
+        });
+    }
+
+    if hosts.is_empty() {
+        anyhow::bail!("VERBSMITH_HOSTS must contain at least one 'name=url' entry");
+    }
+    Ok(hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    /// Like `vars`, but for values computed at test time (e.g. a generated long host
+    /// name) that can't be `'static` string literals.
+    fn vars_owned(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn defaults_with_no_vars_set() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.hosts.len(), 1);
+        assert_eq!(config.hosts[0].name, "default");
+        assert_eq!(config.hosts[0].url, DEFAULT_HOST_URL);
+        assert_eq!(config.bearer, None);
+        assert!(config.allow_deploy);
+    }
+
+    #[test]
+    fn custom_host_url() {
+        let config = Config::from_vars(&vars(&[(
+            "VERBSMITH_HOST_URL",
+            "https://host.example:9090",
+        )]))
+        .unwrap();
+        assert_eq!(config.hosts[0].url, "https://host.example:9090");
+    }
+
+    #[test]
+    fn bearer_set_when_present() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_BEARER", "secret-token")])).unwrap();
+        assert_eq!(config.bearer, Some("secret-token".to_string()));
+    }
+
+    #[test]
+    fn allow_deploy_false_disables() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "false")])).unwrap();
+        assert!(!config.allow_deploy);
+    }
+
+    #[test]
+    fn allow_deploy_zero_disables() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "0")])).unwrap();
+        assert!(!config.allow_deploy);
+    }
+
+    #[test]
+    fn allow_deploy_unset_stays_true() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(config.allow_deploy);
+    }
+
+    #[test]
+    fn allow_deploy_true_stays_true() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "true")])).unwrap();
+        assert!(config.allow_deploy);
+    }
+
+    #[test]
+    fn allow_deploy_uppercase_true_stays_true() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "TRUE")])).unwrap();
+        assert!(config.allow_deploy);
+    }
+
+    #[test]
+    fn page_size_unset_is_none() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.page_size, None);
+    }
+
+    #[test]
+    fn page_size_empty_is_none() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "")])).unwrap();
+        assert_eq!(config.page_size, None);
+    }
+
+    #[test]
+    fn page_size_valid_positive_integer() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "2")])).unwrap();
+        assert_eq!(config.page_size, Some(2));
+    }
+
+    #[test]
+    fn page_size_zero_is_a_startup_error() {
+        let err = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "0")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_PAGE_SIZE"));
+    }
+
+    #[test]
+    fn page_size_non_numeric_is_a_startup_error() {
+        let err = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "x")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_PAGE_SIZE"));
+    }
+
+    // --- M4: VERBSMITH_HOSTS / multi-host --------------------------------------------
+
+    #[test]
+    fn hosts_env_parses_two_hosts_in_declaration_order() {
+        let config = Config::from_vars(&vars(&[(
+            "VERBSMITH_HOSTS",
+            "alpha=http://a:8080,beta=http://b:8080",
+        )]))
+        .unwrap();
+        assert_eq!(config.hosts.len(), 2);
+        assert_eq!(config.hosts[0].name, "alpha");
+        assert_eq!(config.hosts[0].url, "http://a:8080");
+        assert_eq!(config.hosts[1].name, "beta");
+        assert_eq!(config.hosts[1].url, "http://b:8080");
+        assert!(config.multi_host);
+    }
+
+    #[test]
+    fn hosts_env_replaces_host_url_entirely() {
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_HOST_URL", "http://ignored:1"),
+            ("VERBSMITH_HOSTS", "alpha=http://a:8080"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts.len(), 1);
+        assert_eq!(config.hosts[0].name, "alpha");
+        assert_eq!(config.hosts[0].url, "http://a:8080");
+    }
+
+    #[test]
+    fn single_named_host_still_enables_multi_host_naming() {
+        let config =
+            Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "alpha=http://a:8080")])).unwrap();
+        assert_eq!(config.hosts.len(), 1);
+        assert!(config.multi_host);
+    }
+
+    #[test]
+    fn no_hosts_env_stays_single_unnamed_host() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(!config.multi_host);
+        assert_eq!(config.hosts[0].name, "default");
+    }
+
+    #[test]
+    fn hosts_env_invalid_name_chars_is_a_startup_error() {
+        let err =
+            Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "al pha=http://a:8080")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+    }
+
+    #[test]
+    fn hosts_env_name_over_32_chars_is_a_startup_error() {
+        let long_name = "a".repeat(33);
+        let raw = format!("{long_name}=http://a:8080");
+        let err =
+            Config::from_vars(&vars_owned(vec![("VERBSMITH_HOSTS".to_string(), raw)])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+    }
+
+    #[test]
+    fn hosts_env_duplicate_name_is_a_startup_error() {
+        let err = Config::from_vars(&vars(&[(
+            "VERBSMITH_HOSTS",
+            "alpha=http://a:8080,alpha=http://b:8080",
+        )]))
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn hosts_env_duplicate_name_differing_only_in_case_is_a_startup_error() {
+        // "alpha" and "Alpha" would otherwise silently share one
+        // VERBSMITH_BEARER_ALPHA override (both upper-case to the same env key) — the
+        // duplicate check must catch this, not just byte-for-byte-identical names.
+        let err = Config::from_vars(&vars(&[(
+            "VERBSMITH_HOSTS",
+            "alpha=http://a:8080,Alpha=http://b:8080",
+        )]))
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate"));
+        assert!(err.to_string().contains("case-insensitive"));
+    }
+
+    #[test]
+    fn hosts_env_empty_url_is_a_startup_error() {
+        let err = Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "alpha=")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+    }
+
+    #[test]
+    fn hosts_env_empty_name_is_a_startup_error() {
+        let err = Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "=http://a:8080")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+    }
+
+    #[test]
+    fn bearer_per_host_override_beats_global_and_falls_back_when_absent() {
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("VERBSMITH_BEARER_ALPHA", "alpha-token"),
+            ("VERBSMITH_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
+        assert_eq!(config.hosts[1].bearer.as_deref(), Some("global-token"));
+    }
+
+    #[test]
+    fn single_host_bearer_still_uses_global_fallback() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_BEARER", "global-token")])).unwrap();
+        assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
+    }
+
+    // --- M4: VERBSMITH_LISTEN ---------------------------------------------------------
+
+    #[test]
+    fn listen_unset_is_none() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.listen, None);
+    }
+
+    #[test]
+    fn listen_valid_socket_addr_parses() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_LISTEN", "127.0.0.1:9310")])).unwrap();
+        assert_eq!(config.listen, Some("127.0.0.1:9310".parse().unwrap()));
+    }
+
+    #[test]
+    fn listen_invalid_socket_addr_is_a_startup_error() {
+        let err =
+            Config::from_vars(&vars(&[("VERBSMITH_LISTEN", "not-a-socket-addr")])).unwrap_err();
+        assert!(err.to_string().contains("VERBSMITH_LISTEN"));
+    }
+
+    // --- M5: VERBSMITH_OPENAPI / VERBSMITH_OPENAPI_<NAME> ----------------------------
+
+    #[test]
+    fn openapi_unset_is_none_single_host() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.hosts[0].openapi, None);
+    }
+
+    #[test]
+    fn openapi_single_host_reads_the_global_var() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_OPENAPI", "./openapi.yaml")])).unwrap();
+        assert_eq!(config.hosts[0].openapi.as_deref(), Some("./openapi.yaml"));
+    }
+
+    #[test]
+    fn openapi_multi_host_reads_the_per_name_var() {
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("VERBSMITH_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.hosts[0].openapi.as_deref(),
+            Some("./alpha.openapi.yaml")
+        );
+        // beta has no VERBSMITH_OPENAPI_BETA of its own — stays None (see the
+        // no-fallback proof below for why it must NOT pick up a global value either).
+        assert_eq!(config.hosts[1].openapi, None);
+    }
+
+    #[test]
+    fn openapi_multi_host_two_named_hosts_each_with_their_own_doc() {
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("VERBSMITH_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
+            ("VERBSMITH_OPENAPI_BETA", "./beta.openapi.json"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.hosts[0].openapi.as_deref(),
+            Some("./alpha.openapi.yaml")
+        );
+        assert_eq!(
+            config.hosts[1].openapi.as_deref(),
+            Some("./beta.openapi.json")
+        );
+    }
+
+    #[test]
+    fn openapi_multi_host_has_no_global_fallback() {
+        // Unlike `VERBSMITH_BEARER`, a global `VERBSMITH_OPENAPI` must NOT leak into a
+        // named host's resolved value in multi-host mode — one OpenAPI document
+        // describes one service, so falling back here would silently attribute one
+        // host's schemas to every other host that didn't name its own document.
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_HOSTS", "alpha=http://a:8080"),
+            ("VERBSMITH_OPENAPI", "./global.openapi.yaml"),
+        ]))
+        .unwrap();
+        assert_eq!(config.hosts[0].openapi, None);
+    }
+}

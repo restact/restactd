@@ -1,0 +1,220 @@
+# Spec gaps — what the MCP bridge wants from REST/ACT
+
+Gaps in the REST/ACT standard surfaced while building verbsmith: things the bridge needs that
+the draft doesn't specify, ambiguities, or places where MCP semantics and REST/ACT semantics
+don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
+needed, the recommended spec/host change and why, and the interim workaround the bridge uses;
+entries are updated in place when the spec or host resolves them (cite the ADR/commit).
+
+Entry template:
+
+```markdown
+## (letter) Short title — OPEN | SHIPPED (restact ADR-NNNN)
+
+**Wanted:** what the bridge needs and the MCP surface that needs it.
+
+**Recommended:** the spec/host change and why (prefer optional, discovery-advertised features
+over additions to the mandatory core — see spec/README.md).
+
+**Interim:** how verbsmith works around it today, and where in the code.
+```
+
+## (a) Verb input schemas for tool descriptors — OPEN
+
+**Wanted:** MCP `tools/list` requires a JSON Schema `inputSchema` per tool; REST/ACT verb
+descriptors (`x-restact-verb`) declare kind/capabilities/callGraph but nothing about the input
+payload shape, so the bridge can only advertise a permissive object schema and agents lose
+parameter guidance/validation.
+
+**Recommended:** an OPTIONAL `inputSchema` (JSON Schema, media-type-scoped to the JSON input
+case) field on the verb descriptor, carried in `:meta` and discovery, registered in
+`spec/registries` (verb property or descriptor field) — optional and
+discovery-advertised, per the small-core model (`spec/README.md`).
+
+**Interim:** verbsmith advertises `{"type":"object","additionalProperties":true}` and packs the
+verb description/kind/route/produces into the tool description (`src/tools.rs`). M5 extends the
+workaround (see (c) below) with an operator-supplied OpenAPI document, which is enrichment, not a
+fix — it's still per-deployment operator config, not something the host or discovery document
+itself knows. **M5 extension:** the *deploy* side of this gap is just as real as the *discovery*
+side — `POST /v1/modules`'s `UploadParams` (`host/src/management.rs`) has no
+`description`/`inputSchema` fields at all, so even an agent that authors a verb with perfect
+knowledge of its own input shape has no channel to hand that shape to the host at deploy time for
+a later `tools/list` to pick up. verbsmith's `deploy_verb` can't paper over this itself: the bridge
+is stateless (no per-verb storage of its own, CLAUDE.md's "pure HTTP client" posture), so it has
+nowhere to remember an author-supplied schema between one agent's `deploy_verb` call and a later
+`tools/list` — recorded here, not worked around, because there is no interim short of the host
+gaining the field.
+
+## (b) `defaultCapabilities` vs. `limits` naming mismatch — OPEN
+
+**Wanted:** a single authoritative name for the discovery document's per-service capability/limit
+summary, so the bridge's parser and the draft's own prose agree on what to call the thing they're
+both describing.
+
+**Recommended:** reconcile the two names in the spec sources themselves — either update the
+draft's prose to say `defaultCapabilities` (matching the OpenAPI schema, which is generated and
+harder to informally drift) or update the OpenAPI schema to `limits` (matching the draft's
+narrative section) — whichever the REST/ACT maintainers consider the "real" name going forward,
+recorded via an ADR the way other naming decisions are (`spec/decisions/`).
+
+**Interim:** `openapi/x-restact-extension.schema.json` (`$defs.serviceConfig`) is
+authoritative for the wire shape, so `discovery.rs`'s `ServiceInfo` models the field as
+`default_capabilities` (camelCase `defaultCapabilities` on the wire); the draft's prose calls the
+equivalent concept `limits`. The bridge only ever summarizes this value in a tool description,
+never interprets it, so it stays opaque `serde_json::Value` rather than a typed struct — see
+`src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
+
+## (c) Discovery should advertise the service's own OpenAPI document location — OPEN
+
+**Wanted:** runtime-discoverable per-verb schemas for `tools/list`, without an operator having to
+hand the bridge a document out of band. Complements (a): (a) is about the verb descriptor itself
+carrying no input shape; this is about there being no *pointer* from the one document a host does
+serve (`/.well-known/restact`) to a fuller OpenAPI description, even when a host maintainer has
+already written one (as the reference host's own `openapi/examples/` shows is common
+practice).
+
+**Recommended:** an optional `serviceConfig` field (or a `features` token, e.g. `openapi-doc`)
+naming the doc's URL, in the same `info.x-restact` shape `x-restact-extension.schema.json` already
+defines — discovery-advertised and optional, per the small-core model, so a host with no such
+document simply omits the field rather than a client having to guess a well-known path.
+
+**Interim:** `VERBSMITH_OPENAPI` / `VERBSMITH_OPENAPI_<NAME>` (M5) — an operator points the bridge
+at the document directly, by file path or URL, at bridge-startup time (`src/openapi.rs`). This
+works today but means every operator running verbsmith against a host that already has a perfectly
+good OpenAPI doc has to separately tell the bridge where it is; a discovery-advertised pointer
+would let the bridge find it on its own, the same way it already finds everything else.
+
+## (d) No standardized runtime authoring/binding documentation — OPEN
+
+**Wanted:** a REST/ACT-standard, host-agnostic reference for *how* to author a verb against the
+frozen `rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
+grammar, the accepted source languages, the `obj`/`caller`/`compose`/`event` interfaces a
+component may import — so an agent (or a human) doesn't have to reverse-engineer it from a
+particular host's error messages, one 400/422 at a time (exactly the gap M5's own guide resource
+exists to paper over — see DESIGN.md's M5 section, D6).
+
+**Recommended:** a normative "authoring guide" section (or a separate, versioned companion
+document) in the `spec/` tree itself, covering the entry-point contract and verb-name
+grammar formally rather than only being derivable from `draft-byrd-restact-protocol-00.md`'s
+addressing rules plus trial and error against a live host.
+
+**Interim:** an embedded static markdown resource, `verbsmith:guide/authoring`
+(`src/guide.rs`/`src/guide/*.md`), covering the JS reference tier specifically. This is
+necessarily bridge-authored and JS-tier-specific rather than a REST/ACT-standard, host-agnostic
+reference — a Python-tier host, or a future third source language, would need its own section
+added by hand, not derived from anything the spec itself declares.
+
+## (e) No host-side deploy-time entry-point validation — OPEN
+
+**Wanted:** a script missing the required `invoke(input)` entry point to fail at **deploy** time
+(`POST /v1/modules` / `PUT .../code`), the same way syntactically broken source already does
+(`422 invalid-source`) — so an agent finds out its verb is unusable before it's live in the
+catalog, not on the first real call against it.
+
+**Verified** (curl against the reference host, M5): a JS module with no `invoke` function at all
+deploys successfully (`201`), and only fails on the first invocation, with `422`,
+`restact_code: invalid-input`, `detail: "script must define a function \`invoke(input)\`"` — a
+distinct failure shape and a later point in the lifecycle than the broken-source case.
+
+**Recommended:** extend the host's existing compile-time parse-and-reject step (the one that
+already catches syntactically invalid source at deploy time) to also confirm the required entry
+point is exported, for the source languages where that's statically checkable — closing the gap
+between "deploy succeeded" and "this verb is actually callable."
+
+**Interim:** none possible bridge-side — verbsmith deliberately does not pre-validate verb source
+(an explicit non-goal recorded in the M5 plan: the host is authoritative on what it accepts, and a
+bridge-side shadow-check of entry points risks drifting from the host's own rules). The M5 guide
+resource's what-fails-when table (DESIGN.md D6) at least tells an agent to expect this specific
+failure to surface at call time, not deploy time.
+
+## (f) No ephemeral one-shot eval endpoint — OPEN
+
+**Wanted:** a way to execute a snippet of verb source exactly once — evaluate, return the result,
+discard — without the deploy/call/delete round trip `deploy_verb` → `tools/call` → `delete_verb`
+currently requires for a single "just try this" invocation. Useful for an agent iterating on a
+verb body before committing to a real route.
+
+**Recommended:** a host-level ephemeral evaluation endpoint (e.g. `POST /v1/eval` taking source +
+kind + input, running once under the same capability/metering envelope a deployed verb would get,
+with no route ever created) — a host-side feature request, since only the host can run code at all.
+
+**Interim:** none — verbsmith deliberately ships no deploy+call+delete composite tool standing in
+for this. A bridge-side composite would still pay the full deploy/delete cost against the host
+(creating and then removing a real route) while *pretending* to be ephemeral, which is worse than
+just being honest that the round trip is real; and folding three host calls into one MCP tool
+call would also break the M2 "problems become tool errors" posture for whichever of the three
+steps failed. An agent that wants this today does the three calls itself.
+
+**Field evidence (2026-07-05/06):** the second clean-room field run's own retrospective (eleven
+round-trips total, ~seven wasted) attributed three of those eleven directly to probe-verb
+deploy/delete overhead — a verb forged, called once, and deleted again purely to answer a one-off
+question, exactly the overhead a one-shot eval endpoint would collapse to a single call.
+
+## (g) Reserved verb names (`get`/`list`/...) are reserved but unimplemented — OPEN
+
+**Wanted:** the draft's verb-name grammar reserves `get`, `list`, `create`, `update`, `set`,
+`delete`, and any `on*` name (§Addressing) for built-in/lifecycle semantics — but the reference
+host only ENFORCES the reservation (rejecting a user deploy under one of those names); it never
+actually implements a generic `:get`/`:list` (etc.) built-in that answers for an arbitrary object.
+An agent that wants "give me everything at this object, uniformly" has no verb to call for it —
+it either brute-forces the data plane (`GET /v1/<path>` one object at a time) or forges its own
+introspection verb, which is exactly the overhead reserving the names was supposed to make
+unnecessary.
+
+**Recommended:** ship the reserved built-ins host-side, so any object answers `:list`/`:get`
+(etc.) uniformly without a user ever having to author them — optional-but-uniform, the same
+posture the draft already gives the reservation itself.
+
+**Interim:** verbsmith does nothing here itself (a pure HTTP client has no way to conjure a verb
+the host doesn't serve) — an agent using the bridge today forges a one-off introspection verb per
+object shape it needs, or falls back to the data plane (`resources/list`/`resources/read`,
+`obj.shapeAt`). Evidence: the second clean-room field run (2026-07-05/06) hit this directly —
+part of its eleven round-trips were spent probing object shapes by hand because no `:list` existed
+to ask for them uniformly.
+
+## (h) A generic host-side query/aggregation verb — OPEN
+
+**Wanted:** a way to fold a spec (e.g. `{path, op, property}` — sum/count/average some property
+across an object's children) over the data plane WITHOUT an agent having to author and deploy a
+bespoke verb per aggregation. The draft's capability model implies the concept of a native query
+verb, but the reference host ships none.
+
+**Recommended:** a host-provided, generically-invokable aggregation verb (or a small family of
+them) covering the common fold-over-children shapes, so an agent's very first aggregate need
+("what's the total `pages` across `library/book`") doesn't require a forge round-trip at all.
+
+**Interim:** verbsmith has no bridge-side way to fabricate this either (same "pure HTTP client, no
+authority beyond the caller's own" posture as (g)) — an agent forges a custom verb per aggregation
+today, exactly the `library:totalPages` shape `scripts/m3-demo.sh`'s forge-loop demo and the
+authoring guide's own worked example (`src/guide/authoring-js.md`) both use. Evidence: the same
+second clean-room field run.
+
+## (i) Normative clarification needed: are `shape`/`shape-at` children bare segments or full
+object paths? — OPEN
+
+**Wanted:** the draft doesn't say, in so many words, whether an entry in `shape`/`shape-at`'s
+`children` array is a bare final path segment (`"1"`, relative to the queried object) or the full
+object path (`"library/book/1"`). This is exactly the reading verbsmith's OWN authoring guide got
+wrong (M5-R2 field-run problem 1): `src/guide/authoring-js.md`'s aggregate example concatenated
+the parent path onto each child (``${parent}/${child}``) as though children were bare segments,
+when the host actually returns full paths — confirmed by reading `host/src/
+wasm_exec/data.rs`'s `object_shape` (~line 830): `children` is built by filtering
+`self.object_paths()` (every FULL path already in the store) by `strip_prefix(&prefix)`, then
+collecting the surviving `p` — the untruncated original path — not the stripped suffix. The
+working demo verb (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly,
+correctly; the guide's OWN worked example disagreed with the guide's OWN working demo, and cost
+the field agent a deploy-call-redeploy round trip.
+
+**Recommended:** the draft (or `spec/concepts.md`) states explicitly that `shape`/
+`shape-at` children are full object paths, one segment below the queried path — not bare
+segments — closing an ambiguity a reference implementation's source is currently the only way to
+resolve. Separately (related, not identical): typed/advisory data properties (so a `pages`
+property could advertise "this is numeric" rather than every value being an opaque string) would
+remove the string-coercion trap `src/guide/authoring-core.md`'s "Finding your data" section now has
+to spell out by hand.
+
+**Interim:** verbsmith's guide (`src/guide/authoring-js.md`) now states the full-path reading
+explicitly and cites the host source read that confirms it; `src/guide/authoring-core.md` states
+the string-coercion trap explicitly too. Both are documentation fixes on verbsmith's own side of
+the fence — nothing here changes the bridge's code, since the bridge itself never reads
+shape/shapeAt results (only forged verb source, running host-side, ever does).

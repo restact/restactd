@@ -26,7 +26,8 @@ one.
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; `pkill -f target/debug/restact-host`
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
-  **excluded from the Cargo workspace** (the workspace is just `host` + `conformance`).
+  **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
+  vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -84,6 +85,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
+make mcp-black-box              # verbsmith MCP bridge's six milestone black-box suites (mcp/scripts/m0..m5); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both

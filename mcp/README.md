@@ -1,0 +1,205 @@
+# verbsmith
+
+> Every REST/ACT verb is an MCP tool — and an agent that's missing a tool can forge one.
+
+**verbsmith** is the MCP bridge for [REST/ACT](https://github.com/cognitivegears/restact) hosts,
+plus the demo that motivates it: an agent that, mid-task, notices the tool it needs doesn't
+exist, **writes it as a verb, deploys it, and uses it** — capability-confined, metered, and
+policy-gated the whole way by the host.
+
+MCP standardizes how an agent *discovers and calls* the functionality a service chose to expose;
+REST/ACT standardizes how a caller *installs new functionality into* a service, safely. verbsmith
+is the mechanical bridge between the two — written **once for every REST/ACT host in existence**,
+because the discovery document is uniform. Point it at the reference host, at
+[sigilverse](https://github.com/cognitivegears/sigilverse), or at any compliant server, and the
+service's verbs appear as MCP tools.
+
+## How the bridge maps
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `tools/list` | the `/.well-known/restact` discovery document (verbs, kinds, limits, declared capabilities) |
+| `tools/call` | `GET /v1/<obj>:<fn>` (pure function — host-enforced side-effect-free) / `POST /v1/<obj>:<action>` |
+| `resources/list` / `resources/read` | the object data plane (`GET /v1`, `GET /v1/<obj>`) |
+| `deploy_verb` (built-in tool) | `POST /v1/modules` for a brand-new route / `PUT /v1/<obj>:<verb>/code` to redeploy an existing one (`Content-Type` = source language; JS/Python tiers need no toolchain) |
+| `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `notifications/tools/list_changed` | fired after a successful deploy/delete, so the forged verb appears in the agent's own palette |
+
+The bridge is a **pure HTTP client** of the host — it embeds nothing and grants nothing. Its
+authority is exactly the bearer token you hand it (runs-as-caller end to end), and everything an
+agent deploys through it is confined by the host's capability model: deny-by-default imports,
+fuel/epoch/memory metering, per-tenant quotas, and the function/action purity rule — so an agent
+can deploy and freely invoke `GET` query verbs with a *server-enforced* guarantee of no side
+effects.
+
+## The demo: the forge loop
+
+1. The agent connects over MCP and lists tools — the host's deployed verbs.
+2. It's asked a question no tool answers (an aggregate over many objects).
+3. It writes a small JavaScript **function** verb (zero capability grants beyond `object` reads),
+   deploys it via `deploy_verb`, and the bridge fires `tools/list_changed`.
+4. The new tool is in its palette; one `tools/call` returns the answer — no chatty per-object
+   round-trips, no intermediate results burning context.
+
+## Agent affordances
+
+An agent that connects to verbsmith cold — no repo, no prior knowledge of REST/ACT — gets more
+than a bare tool list: `initialize`'s `instructions` give a numbered workflow (learn the object
+landscape, read the guide, then forge) and name both the embedded authoring guide and, when
+configured, the spec resource below; every tool advertises the read-only/idempotent/destructive
+hints an MCP client can act on without a trial call; a `verbsmith:guide/authoring` markdown
+resource covers the `invoke(input)` entry point, the JS runtime's `obj.*` surface, and the
+verb-name grammar; and a `restact-object` resource template gives the URL shape for the data plane
+without first listing every object. Point `VERBSMITH_OPENAPI` at an operator-supplied OpenAPI
+description of the host's verbs and discovered tools gain real `inputSchema`/`outputSchema` shapes
+wherever the doc describes a route, instead of the permissive fallback — and that same document is
+now also exposed back to the agent verbatim as a `verbsmith:spec/openapi` MCP resource (listed
+alongside the guide whenever a doc is configured), so the object/verb landscape it describes
+doesn't sit invisibly in bridge config while an agent brute-forces its way to the same information
+(see SPEC-GAPS.md (a)/(c)/(g)/(h)/(i) and DESIGN.md's M5 and M5-R2 sections for the full design).
+
+## Status
+
+All milestones landed — the bridge core, the object data plane, the forge (`deploy_verb` /
+`delete_verb` + `tools/list_changed`), the scripted end-to-end demo, Streamable HTTP transport +
+per-request bearer passthrough + multi-host, and cold-start agent affordances (OpenAPI-enriched
+schemas, tool annotations, an embedded authoring guide, resource templates, and — per the M5-R2
+field-run follow-up — the operator's OpenAPI doc exposed as its own `verbsmith:spec/openapi`
+resource) all work against the reference host (211 unit tests; black-box: 19 assertions in
+`scripts/m0-bridge.sh`, 12 in `scripts/m1-resources.sh`, 15 in `scripts/m2-forge.sh`, 11 in
+`scripts/m3-demo.sh`, 30 in `scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`).
+Milestones (black-box suites `scripts/m<N>-*.sh`, one per milestone, mirroring the
+sigilverse/REST/ACT convention):
+
+| Milestone | What |
+|---|---|
+| ✅ M0 — bridge core | stdio MCP server: discovery → `tools/list`, invoke → `tools/call`, RFC 9457 problems → MCP tool errors |
+| ✅ M1 — data plane | objects as MCP resources (list + read, `$`-fields intact) |
+| ✅ M2 — the forge | `deploy_verb` / `delete_verb` + `tools/list_changed`; deploy gated by `VERBSMITH_ALLOW_DEPLOY` |
+| ✅ M3 — the demo | scripted end-to-end forge loop (`scripts/m3-demo.sh`) against a local reference host (the human-runnable walkthrough that once accompanied it, `DEMO.md`, lives in the archived standalone verbsmith repo's git history — this repo folds the crate into the restact workspace at `mcp/` and drops the demo-only artifacts) |
+| ✅ M4 — transport & multi-host | Streamable HTTP transport (`VERBSMITH_LISTEN`), per-request bearer passthrough, multi-host (`VERBSMITH_HOSTS`) |
+| ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`VERBSMITH_OPENAPI`), MCP tool annotations, an embedded `verbsmith:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `verbsmith:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
+
+## Build & test
+
+```sh
+cargo build -p verbsmith              # build the bridge
+cargo test -p verbsmith               # unit tests + black-box milestone suites (as they land)
+cargo clippy -p verbsmith --all-targets -- -D warnings   # strict lints
+cargo run -p verbsmith                # start the bridge on stdio against $VERBSMITH_HOST_URL
+```
+
+The demo (M3) needs a running REST/ACT host — `cargo build -p restact-host` from the workspace
+root (with its prebuilt JS runner, so agent-authored `text/javascript` verbs deploy without a
+toolchain), or the container image. Its scripted form is `scripts/m3-demo.sh` (from `mcp/`, or
+`make mcp-black-box` from the repo root); the human-runnable walkthrough that once accompanied it
+(`DEMO.md`, seeded via a standalone `seed-demo.sh`) predates the crate's move into this workspace
+and lives on in the archived standalone verbsmith repo's git history.
+
+### Local test prerequisites
+
+The black-box milestone suites (`cargo test -p verbsmith` for unit tests, `make mcp-black-box` from
+the repo root for the full suite) are shell scripts that assert over MCP, so they additionally
+need `jq` and `shellcheck` on `PATH`. They also need a locally built REST/ACT host and its JS
+runner, built once from the workspace root:
+
+```sh
+cargo build -p restact-host
+bash scripts/build-js-runner.sh   # needs cargo-component + wasm32-wasip2
+```
+
+The js-runner build is the heavier, network-dependent step — it isn't part of `cargo build`/`cargo
+test` (see `.github/workflows/ci.yml`: the `suites` job builds it once via `make build-runners`
+before running `make mcp-black-box` alongside the rest of the black-box suites), so this is a
+one-time local setup cost, not a per-push one.
+
+## Configuration
+
+**Transport**
+
+- `VERBSMITH_LISTEN` — unset (default): serve MCP over stdio, exactly as M0–M3. Set to a
+  `host:port` (e.g. `127.0.0.1:8080`) to instead serve MCP's Streamable HTTP transport at
+  `http://<host:port>/mcp`. An invalid socket address is a startup error. Binding a
+  non-loopback address makes any configured `VERBSMITH_BEARER`/`VERBSMITH_BEARER_<NAME>` the
+  default identity for anyone who can reach the port — see DESIGN.md's M4 security note.
+
+**Host(s)**
+
+- `VERBSMITH_HOST_URL` — base URL of the single REST/ACT host to bridge (default
+  `http://127.0.0.1:8080`). Ignored when `VERBSMITH_HOSTS` is set.
+- `VERBSMITH_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
+  **Replaces** `VERBSMITH_HOST_URL` entirely when set. Each name must match
+  `^[a-zA-Z0-9_-]{1,32}$`; duplicate names and empty names/URLs are startup errors. **Any** named
+  entry — even a single one — switches the whole bridge into multi-host mode: every bridged tool
+  name becomes `<name>--<encoded-route>` (e.g. `alpha--demo__greet`), and `resources/list` entries
+  get a `<name>:` prefix on their `name` field (URIs stay the object's real absolute per-host URL,
+  unprefixed — see DESIGN.md). A single unnamed host (the `VERBSMITH_HOST_URL` default path) gets
+  no prefixes anywhere, bit-for-bit the same behavior as M0–M3. `deploy_verb`/`delete_verb` stay
+  unprefixed built-ins in every mode; in multi-host mode they gain an optional `host` argument
+  (which named host to target — defaults to the first one in `VERBSMITH_HOSTS` declaration order).
+- `VERBSMITH_PAGE_SIZE` — optional; when set, the bridge sends `pageSize=<n>` on every `GET /v1`
+  behind `resources/list` (MCP itself has no page-size parameter). Unset → the host's own default
+  (1000). **Multi-host caveat:** this only applies in single-host mode. With `VERBSMITH_HOSTS` set,
+  `resources/list` fetches each host's full listing with no `pageSize`/cursor forwarded at all —
+  MCP's single opaque cursor can't multiplex N independent per-host host cursors without inventing
+  bridge-side state, so multi-host `resources/list` is deliberately un-paginated (see DESIGN.md).
+
+**Auth**
+
+- `VERBSMITH_BEARER` — global fallback bearer token presented to the host(s); the bridge's whole
+  authority when nothing more specific applies. Unset → anonymous (the host's posture decides what
+  that may do).
+- `VERBSMITH_BEARER_<NAME>` — per-host bearer override (`<NAME>` is the host's `VERBSMITH_HOSTS`
+  name, uppercased, e.g. `VERBSMITH_BEARER_ALPHA` for host `alpha`). Only meaningful in multi-host
+  mode.
+- On the Streamable HTTP transport, a caller's own `Authorization: Bearer <token>` header on a
+  given MCP request **overrides everything above for that request** (runs-as-caller passthrough —
+  see DESIGN.md's M4 section and the per-request extraction mechanism it cites). Resolution order,
+  first match wins: (1) the request's own header (HTTP transport only), (2)
+  `VERBSMITH_BEARER_<NAME>` for the target host, (3) `VERBSMITH_BEARER`, (4) anonymous.
+
+**Other**
+
+- `VERBSMITH_ALLOW_DEPLOY` — set `false`/`0` to hide `deploy_verb`/`delete_verb` and serve a
+  read/invoke-only bridge.
+- `VERBSMITH_OPENAPI` — optional; a file path or `http(s)://` URL to an operator-supplied,
+  x-restact-annotated OpenAPI 3.1 document describing the host's verbs (see
+  `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
+  doc gets that operation's `requestBody`/200-response schema as its `inputSchema`/`outputSchema`,
+  instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
+  truth for what verbs exist (discovery still decides that). A file path that doesn't exist or
+  doesn't parse is a **startup error**; a URL that fails to fetch only warns and the bridge runs
+  unenriched. Loaded once at startup — editing the doc needs a bridge restart to take effect.
+  Unsetting it restores the permissive schemas exactly, everywhere. Single-host only; ignored (in
+  favor of the per-host form below) once `VERBSMITH_HOSTS` is set.
+- `VERBSMITH_OPENAPI_<NAME>` — the multi-host form of the above (`<NAME>` matches a
+  `VERBSMITH_HOSTS` entry, uppercased, e.g. `VERBSMITH_OPENAPI_ALPHA` for host `alpha`). There is
+  no global fallback — one document describes one service, so a host with no `_<NAME>` entry is
+  simply unenriched.
+
+Host-side knobs keep their `RESTACT_*` names — verbsmith adds no server configuration.
+
+## Repository layout
+
+This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibling checkout — see
+`CLAUDE.md`); the workspace root's `Makefile`/`Cargo.toml`/CI own the cross-crate commands.
+
+| Path | What |
+|---|---|
+| `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
+| `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
+| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m5-affordances.sh`) + `fixtures/` |
+| `mcp/DESIGN.md` | design rationale, per milestone |
+| `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
+| `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |
+
+## Contributing
+
+Tests are the source of truth — extend the black-box milestone suites when you change observable
+behavior. Record non-obvious design decisions the way the parent repos do.
+
+## License
+
+Provisionally `Apache-2.0 OR MIT` (to be confirmed before public release) — matching
+[restact](https://github.com/cognitivegears/restact) and
+[sigilverse](https://github.com/cognitivegears/sigilverse).

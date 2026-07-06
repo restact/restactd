@@ -1,0 +1,1923 @@
+//! `VerbsmithServer` — the `rmcp::ServerHandler` implementation that is the whole
+//! bridge. Implemented manually (no `#[tool]`/`tool_router` macros): the tool catalog
+//! is built dynamically from host discovery, which those macros have no way to
+//! express, since they expect a fixed set of Rust-defined tool functions.
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerInfo,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::ErrorData as McpError;
+use rmcp::ServerHandler;
+
+use crate::forge;
+use crate::guide;
+use crate::host::{self, HostClient, Invocation};
+use crate::openapi::LoadedDoc;
+use crate::resources;
+use crate::tools::{self, Catalog, HostDiscovery};
+
+/// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix): the
+/// operator-supplied OpenAPI doc a host was configured with (`VERBSMITH_OPENAPI[_
+/// <NAME>]`), served back to an agent verbatim so it doesn't have to brute-force the
+/// object/verb landscape while the doc already sits in the bridge's own config (the
+/// gap the second clean-room field run's retrospective surfaced — see SPEC-GAPS.md
+/// (c)'s extended interim). Pinned literal — the black-box suite greps for it
+/// verbatim (see the M5-R2 brief's surface contract): `verbsmith:spec/openapi` alone
+/// in single-host mode, `verbsmith:spec/openapi/<name>` per host in multi-host mode.
+const SPEC_URI_BASE: &str = "verbsmith:spec/openapi";
+
+/// The spec resource URI for `host_name` under the given `multi_host` mode — see
+/// `SPEC_URI_BASE`'s doc comment for the two shapes.
+fn spec_uri(multi_host: bool, host_name: &str) -> String {
+    if multi_host {
+        format!("{SPEC_URI_BASE}/{host_name}")
+    } else {
+        SPEC_URI_BASE.to_string()
+    }
+}
+
+/// The MCP `Resource` entry for one host's operator-supplied OpenAPI doc — `name`
+/// `service-openapi` single-host, `service-openapi (<name>)` multi-host (pinned), and
+/// `mimeType` the doc's own sniffed format (`application/yaml`/`application/json`),
+/// never a fixed choice — see `openapi::DocFormat::mime_type`.
+fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::model::Resource {
+    let uri = spec_uri(multi_host, host_name);
+    let name = if multi_host {
+        format!("service-openapi ({host_name})")
+    } else {
+        "service-openapi".to_string()
+    };
+    rmcp::model::Resource::new(uri, name)
+        .with_mime_type(doc.format.mime_type())
+        .with_description(format!(
+            "The operator-supplied OpenAPI document configured for host '{host_name}' \
+             (VERBSMITH_OPENAPI[_<NAME>]) — served back verbatim, to learn the object/\
+             verb landscape before writing a verb."
+        ))
+}
+
+/// Render a spec resource's contents: the doc's raw text, verbatim, with its sniffed
+/// format as the `mimeType` — no re-parsing, no re-serialization, exactly what the
+/// operator handed the bridge at startup (DESIGN.md D1: loaded once, never re-fetched).
+fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
+    let contents =
+        ResourceContents::text(doc.raw.clone(), uri).with_mime_type(doc.format.mime_type());
+    ReadResourceResult::new(vec![contents])
+}
+
+pub struct VerbsmithServer {
+    hosts: Vec<HostClient>,
+    // Parallel to `hosts` (same index) — every configured host's name, in
+    // `VERBSMITH_HOSTS` declaration order (or `["default"]` outside multi-host mode).
+    // Kept alongside `hosts` rather than folded into `HostClient` itself: naming is a
+    // bridge/catalog concern (`tools::build_catalog`, the built-ins' `host` argument),
+    // not something `HostClient`'s own HTTP plumbing needs to know about.
+    host_names: Vec<String>,
+    // Whether multi-host naming/argument behavior is active (see config.rs's
+    // `Config::multi_host` doc comment: even a single named `VERBSMITH_HOSTS` entry
+    // counts) — an explicit flag rather than `hosts.len() > 1`, since that boolean
+    // can't tell "one named host" from "the single default host" apart.
+    multi_host: bool,
+    catalog: tokio::sync::RwLock<Option<Catalog>>,
+    allow_deploy: bool,
+    // `resources/list`'s `pageSize` knob (see config.rs's `VERBSMITH_PAGE_SIZE` WHY
+    // comment) — forwarded to `HostClient::list_objects` on every `list_resources`
+    // call; `None` means "let the host use its own default". Single-host mode only
+    // (see `list_resources_impl`'s multi-host branch).
+    page_size: Option<u32>,
+    // M5: one OpenAPI-derived document per configured host, parallel to `hosts`/
+    // `host_names` (`None` for a host with no document configured or whose fetch
+    // failed — see `openapi::load`). Consulted by `refresh_catalog` (via `.schemas`)
+    // for `tools/list` enrichment, and by `spec_resources`/`read_spec_impl` (M5-R2,
+    // via `.raw`/`.format`) for the `verbsmith:spec/openapi[/name]` resource; never
+    // mutated after construction (unlike `catalog`, there's no notion of "refreshing"
+    // an operator-supplied document at runtime).
+    docs: Vec<Option<LoadedDoc>>,
+}
+
+impl VerbsmithServer {
+    pub fn new(
+        hosts: Vec<HostClient>,
+        host_names: Vec<String>,
+        multi_host: bool,
+        allow_deploy: bool,
+        page_size: Option<u32>,
+        docs: Vec<Option<LoadedDoc>>,
+    ) -> VerbsmithServer {
+        VerbsmithServer {
+            hosts,
+            host_names,
+            multi_host,
+            catalog: tokio::sync::RwLock::new(None),
+            allow_deploy,
+            page_size,
+            docs,
+        }
+    }
+
+    /// Every `verbsmith:spec/openapi[/name]` resource this server currently has a doc
+    /// for (M5-R2) — one per configured host WITH a `VERBSMITH_OPENAPI[_<NAME>]`
+    /// document, empty for a bridge with none configured at all. Shared by
+    /// `list_resources_impl` (which prepends the result, same gating as the guide) and
+    /// the bridge's own tests.
+    fn spec_resources(&self) -> Vec<rmcp::model::Resource> {
+        self.docs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, doc)| {
+                doc.as_ref()
+                    .map(|d| spec_resource(self.multi_host(), &self.host_names[idx], d))
+            })
+            .collect()
+    }
+
+    /// Resolve a `verbsmith:spec/openapi[/name]` read, or `None` if `uri` isn't that
+    /// shape at all (the caller falls through to the generic "unknown verbsmith
+    /// resource" error in that case). The bare `SPEC_URI_BASE` is only ever valid in
+    /// single-host mode (mirroring `spec_uri`'s own two shapes); a `/<name>` suffix is
+    /// only ever valid in multi-host mode naming one of `host_names` — either form used
+    /// the wrong way, or naming a host with no document configured, is a clean
+    /// `invalid_params`, never a panic or silent fallback.
+    fn read_spec_impl(&self, uri: &str) -> Option<Result<ReadResourceResult, McpError>> {
+        let host_idx = if uri == SPEC_URI_BASE {
+            if self.multi_host() {
+                return Some(Err(McpError::invalid_params(
+                    format!(
+                        "'{SPEC_URI_BASE}' needs a host name in multi-host mode \
+                         (e.g. '{SPEC_URI_BASE}/{}')",
+                        self.host_names.first().map(String::as_str).unwrap_or("")
+                    ),
+                    None,
+                )));
+            }
+            0
+        } else if let Some(name) = uri
+            .strip_prefix(SPEC_URI_BASE)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            if !self.multi_host() {
+                return Some(Err(McpError::invalid_params(
+                    format!(
+                        "'{uri}' is a multi-host spec resource URI, but this bridge is single-host"
+                    ),
+                    None,
+                )));
+            }
+            match self.host_names.iter().position(|n| n == name) {
+                Some(idx) => idx,
+                None => {
+                    return Some(Err(McpError::invalid_params(
+                        format!(
+                            "unknown host '{name}' in spec resource URI; valid hosts are: {}",
+                            self.host_names.join(", ")
+                        ),
+                        None,
+                    )))
+                }
+            }
+        } else {
+            return None;
+        };
+
+        Some(match self.docs.get(host_idx).and_then(Option::as_ref) {
+            Some(doc) => Ok(spec_read_result(uri, doc)),
+            None => Err(McpError::invalid_params(
+                format!("no OpenAPI document configured for this resource: {uri}"),
+                None,
+            )),
+        })
+    }
+
+    /// Whether multi-host naming/argument behavior is active — see the field's own
+    /// doc comment for why this isn't derived from `hosts.len()`.
+    fn multi_host(&self) -> bool {
+        self.multi_host
+    }
+
+    /// Re-fetch discovery from every host and rebuild the catalog. The host is
+    /// authoritative and there is no staleness tolerance here by design (see
+    /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
+    /// the per-request HTTP override, if any (see `host::bearer_override`) — the same
+    /// value every host call in the SAME MCP request should use.
+    async fn refresh_catalog(&self, bearer: Option<&str>) -> Result<(), McpError> {
+        let mut docs = Vec::with_capacity(self.hosts.len());
+        for (idx, host) in self.hosts.iter().enumerate() {
+            let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
+                McpError::internal_error(format!("discovery failed for host {idx}: {err}"), None)
+            })?;
+            docs.push((idx, doc));
+        }
+        let host_discoveries: Vec<HostDiscovery> = docs
+            .iter()
+            .map(|(idx, doc)| HostDiscovery {
+                host: *idx,
+                name: self.host_names[*idx].as_str(),
+                doc,
+                schemas: self.docs[*idx].as_ref().map(|d| &d.schemas),
+            })
+            .collect();
+        let catalog = tools::build_catalog(&host_discoveries, self.multi_host(), self.allow_deploy);
+        *self.catalog.write().await = Some(catalog);
+        Ok(())
+    }
+
+    /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
+    /// shared by `list_resources_impl` and `read_resource_impl` (both re-discover
+    /// before consulting `doc.service.has_feature`, same no-cache posture as
+    /// `list_tools`; kept separate from `refresh_catalog`'s own discover call, whose
+    /// error message is per-host-index instead).
+    async fn discover_or_error(
+        host: &HostClient,
+        bearer: Option<&str>,
+    ) -> Result<crate::discovery::DiscoveryDoc, McpError> {
+        host.with_bearer(bearer)
+            .discover()
+            .await
+            .map_err(|err| McpError::internal_error(format!("discovery failed: {err}"), None))
+    }
+
+    /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
+    /// `delete_verb` only — see `tools::insert_host_property`) to a host index.
+    /// Unset/absent => the first configured host (`VERBSMITH_HOSTS` declaration
+    /// order); an unknown name is a clean `invalid_params` naming every valid host,
+    /// never a panic or a silent fallback. Single-host mode ignores `requested`
+    /// entirely — there both is only ever one host AND the schema never offers a
+    /// `host` property in the first place (see `tools::deploy_verb_tool`), so a
+    /// well-behaved client never sends one.
+    fn resolve_host(&self, requested: Option<&str>) -> Result<usize, McpError> {
+        let Some(requested) = requested.filter(|_| self.multi_host()) else {
+            return Ok(0);
+        };
+        self.host_names
+            .iter()
+            .position(|name| name == requested)
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    format!(
+                        "unknown host '{requested}'; valid hosts are: {}",
+                        self.host_names.join(", ")
+                    ),
+                    None,
+                )
+            })
+    }
+
+    /// The logic behind `list_resources`, split out from the trait method itself so it
+    /// can be unit-tested directly against a mock host without having to fabricate a
+    /// full `RequestContext`/`Peer`. `bearer` is the per-request HTTP override (see
+    /// `host::bearer_override`), threaded to every host call this makes.
+    ///
+    /// Single-host: lists the one configured host's objects, `pageSize`/cursor
+    /// forwarded exactly as M1 always has. Multi-host: fans out to EVERY host
+    /// sequentially and aggregates (closing the M1 "first host only" residual);
+    /// `cursor` is accepted but never forwarded and `next_cursor` always comes back
+    /// `None` — MCP's `resources/list` has exactly one opaque cursor, which cannot
+    /// multiplex N independent per-host cursors without the bridge inventing and
+    /// persisting its own continuation state, so multi-host mode instead always
+    /// returns each host's FULL listing in one page (`page_size` un-forwarded too, for
+    /// the same reason: a bridge-side hard cap would just be a second, redundant
+    /// pagination boundary on top of the host's own). A host that doesn't advertise
+    /// `object-listing` contributes nothing beyond the guide (same "degrade, don't
+    /// fail" gate as single-host) rather than erroring the whole call.
+    ///
+    /// M5: the `verbsmith:guide/authoring` resource (`guide::resource`) is prepended —
+    /// on the first page (`cursor: None`) in single-host mode, always in multi-host
+    /// (multi-host never paginates at all — see above). It's included even when the
+    /// host doesn't advertise `object-listing`: a guide-only result is strictly more
+    /// helpful to a cold-start agent than a fully empty one, so that early return
+    /// below now carries the guide instead of `ListResourcesResult::default()`.
+    ///
+    /// M5-R2: one `verbsmith:spec/openapi[/name]` resource per host with a configured
+    /// OpenAPI doc (`spec_resources`) is prepended right after the guide, on the SAME
+    /// gating condition — a bridge with no doc configured anywhere contributes none.
+    async fn list_resources_impl(
+        &self,
+        cursor: Option<String>,
+        bearer: Option<&str>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut leading_resources = Vec::new();
+        if self.multi_host() || cursor.is_none() {
+            leading_resources.push(guide::resource());
+            leading_resources.extend(self.spec_resources());
+        }
+
+        if !self.multi_host() {
+            let host = self
+                .hosts
+                .first()
+                .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+
+            let doc = Self::discover_or_error(host, bearer).await?;
+            if !doc.service.has_feature("object-listing") {
+                // Unadvertised optional feature => treated as absent, not an error (the
+                // conformance model: degrade, don't fail) — no host objects, but the
+                // guide (if this is the first page) still comes back rather than a
+                // fully empty result.
+                return Ok(ListResourcesResult::with_all_items(leading_resources));
+            }
+
+            return match host
+                .with_bearer(bearer)
+                .list_objects(self.page_size, cursor.as_deref())
+                .await
+            {
+                Ok(Invocation::Ok { body, .. }) => {
+                    let response: resources::ObjectListResponse = serde_json::from_value(body)
+                        .map_err(|err| {
+                            McpError::internal_error(
+                                format!("malformed object listing response: {err}"),
+                                None,
+                            )
+                        })?;
+                    let mut items = leading_resources;
+                    items.extend(
+                        response
+                            .objects
+                            .iter()
+                            .map(|entry| resources::object_to_resource(host.base_url(), entry)),
+                    );
+                    let mut result = ListResourcesResult::with_all_items(items);
+                    result.next_cursor = response.next_page_token;
+                    Ok(result)
+                }
+                // Resource listing has no tool-error channel (unlike `call_tool`'s
+                // `Invocation::Problem` -> `into_tool_error`) — a host problem here is
+                // a protocol-level error, not a tool-level one. `Problem::summary`
+                // gives the same status/restact_code/detail rendering
+                // `into_tool_error` uses, rather than raw `{:?}` Debug formatting of
+                // the `Option` fields.
+                Ok(Invocation::Problem(problem)) => Err(McpError::internal_error(
+                    format!("REST/ACT problem listing objects: {}", problem.summary()),
+                    None,
+                )),
+                Err(err) => Err(McpError::internal_error(
+                    format!("host call failed: {err}"),
+                    None,
+                )),
+            };
+        }
+
+        let mut all_resources = leading_resources;
+        for (idx, host) in self.hosts.iter().enumerate() {
+            let host_name = &self.host_names[idx];
+            let doc = Self::discover_or_error(host, bearer).await?;
+            if !doc.service.has_feature("object-listing") {
+                continue;
+            }
+            match host.with_bearer(bearer).list_objects(None, None).await {
+                Ok(Invocation::Ok { body, .. }) => {
+                    let response: resources::ObjectListResponse = serde_json::from_value(body)
+                        .map_err(|err| {
+                            McpError::internal_error(
+                                format!(
+                                    "malformed object listing response from host '{host_name}': {err}"
+                                ),
+                                None,
+                            )
+                        })?;
+                    for entry in &response.objects {
+                        let mut resource = resources::object_to_resource(host.base_url(), entry);
+                        resource.name = format!("{host_name}:{}", resource.name);
+                        all_resources.push(resource);
+                    }
+                }
+                Ok(Invocation::Problem(problem)) => {
+                    return Err(McpError::internal_error(
+                        format!(
+                            "REST/ACT problem listing objects on host '{host_name}': {}",
+                            problem.summary()
+                        ),
+                        None,
+                    ))
+                }
+                Err(err) => {
+                    return Err(McpError::internal_error(
+                        format!("host '{host_name}' call failed: {err}"),
+                        None,
+                    ))
+                }
+            }
+        }
+        Ok(ListResourcesResult::with_all_items(all_resources))
+    }
+
+    /// The logic behind `list_resource_templates` (M5): one `restact-object` template
+    /// per host that advertises `data-plane` (the same feature `read_resource_impl`
+    /// gates on), naming that host's own base URL. A host whose discovery fails is
+    /// simply skipped (degrade, don't fail the whole call) — same posture as
+    /// `list_resources_impl`'s per-host handling in multi-host mode.
+    async fn list_resource_templates_impl(&self, bearer: Option<&str>) -> Vec<ResourceTemplate> {
+        let mut templates = Vec::with_capacity(self.hosts.len());
+        for (idx, host) in self.hosts.iter().enumerate() {
+            let doc = match host.with_bearer(bearer).discover().await {
+                Ok(doc) => doc,
+                Err(err) => {
+                    eprintln!(
+                        "verbsmith: resource-template discovery failed for host '{}': {err} \
+                         — omitting its template",
+                        self.host_names[idx]
+                    );
+                    continue;
+                }
+            };
+            if !doc.service.has_feature("data-plane") {
+                continue;
+            }
+            let host_base = host.base_url();
+            templates.push(
+                ResourceTemplate::new(format!("{host_base}/v1/{{+path}}"), "restact-object")
+                    .with_description(format!(
+                        "A REST/ACT object's data on host '{}' — the same URI shape \
+                         `resources/list` returns real entries for; `{{+path}}` is the \
+                         object's path (draft §Addressing).",
+                        self.host_names[idx]
+                    ))
+                    .with_mime_type("application/json"),
+            );
+        }
+        templates
+    }
+
+    /// Render the `verbsmith:guide/authoring` resource contents (M5) — see
+    /// `guide::render`'s doc comment for the JS-section gating rules. Discovery is
+    /// fetched per host purely to learn `acceptedSourceLanguages`; a host whose
+    /// discovery fails contributes `None` (unknown) rather than failing this read —
+    /// the guide must always be readable, even against an unreachable host.
+    async fn read_guide_impl(&self, bearer: Option<&str>) -> ReadResourceResult {
+        let mut host_langs: Vec<(String, Option<Vec<String>>)> =
+            Vec::with_capacity(self.hosts.len());
+        for (idx, host) in self.hosts.iter().enumerate() {
+            let langs = host
+                .with_bearer(bearer)
+                .discover()
+                .await
+                .ok()
+                .map(|doc| doc.service.accepted_source_languages);
+            host_langs.push((self.host_names[idx].clone(), langs));
+        }
+        let hosts: Vec<(&str, Option<&[String]>)> = host_langs
+            .iter()
+            .map(|(name, langs)| (name.as_str(), langs.as_deref()))
+            .collect();
+
+        let text = guide::render(&hosts);
+        let contents =
+            ResourceContents::text(text, guide::GUIDE_URI).with_mime_type("text/markdown");
+        ReadResourceResult::new(vec![contents])
+    }
+
+    /// The logic behind `read_resource` — see `list_resources_impl`'s doc comment for
+    /// why this is split out from the trait method. `parse_uri` already resolves the
+    /// owning host across however many are configured (the URI is self-describing —
+    /// see `resources::parse_uri`), so no multi-host branching is needed here beyond
+    /// threading `bearer` through.
+    ///
+    /// M5: the `verbsmith:` scheme is dispatched BEFORE `resources::parse_uri` gets a
+    /// look-in — none of verbsmith's own resources are real REST/ACT object URLs, so
+    /// trying to parse one as such would just fail `parse_uri`'s host-prefix match
+    /// anyway; checking first is clearer than relying on that fallthrough.
+    ///
+    /// M5-R2: `verbsmith:spec/openapi[/name]` is tried next, via `read_spec_impl`
+    /// (which itself returns `None` for anything that isn't that resource's shape) —
+    /// only a `verbsmith:` URI matching neither the guide nor a spec resource falls
+    /// through to the generic "unknown verbsmith resource" `invalid_params`.
+    async fn read_resource_impl(
+        &self,
+        uri: &str,
+        bearer: Option<&str>,
+    ) -> Result<ReadResourceResult, McpError> {
+        if uri.starts_with("verbsmith:") {
+            if uri == guide::GUIDE_URI {
+                return Ok(self.read_guide_impl(bearer).await);
+            }
+            if let Some(result) = self.read_spec_impl(uri) {
+                return result;
+            }
+            return Err(McpError::invalid_params(
+                format!("unknown verbsmith resource: {uri}"),
+                None,
+            ));
+        }
+
+        let (host_idx, path_and_query) =
+            resources::parse_uri(&self.hosts, uri).ok_or_else(|| {
+                McpError::invalid_params(format!("not a REST/ACT object resource URI: {uri}"), None)
+            })?;
+        // `parse_uri` only ever returns indices into `self.hosts`.
+        let host = &self.hosts[host_idx];
+
+        let doc = Self::discover_or_error(host, bearer).await?;
+        if !doc.service.has_feature("data-plane") {
+            // Unlike listing, a read cannot degrade to anything useful without the
+            // `data-plane` feature — there is no meaningful "empty" answer for one
+            // specific object, so this is a hard error naming the missing feature.
+            return Err(McpError::invalid_params(
+                format!(
+                    "host does not advertise the 'data-plane' feature required to read \
+                     objects: {uri}"
+                ),
+                None,
+            ));
+        }
+
+        match host.with_bearer(bearer).read_object(&path_and_query).await {
+            Ok(Invocation::Ok { body, is_json, .. }) => {
+                Ok(resources::body_to_read_result(uri, &body, is_json))
+            }
+            // `Problem::summary()` (not just `detail`) so the message always names the
+            // HTTP status/`restact_code`: the reference host's 404 detail ("no object
+            // data at /v1/...") never says "404" or "not-found" itself, and a client
+            // (and the m1-resources suite) should be able to see WHY the read failed
+            // from the message alone.
+            Ok(Invocation::Problem(problem)) if problem.status == Some(404) => Err(
+                McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None),
+            ),
+            // See `list_resources_impl`'s matching arm: same `Problem::summary` reuse,
+            // same "no tool-error channel here" reasoning.
+            Ok(Invocation::Problem(problem)) => Err(McpError::internal_error(
+                format!("REST/ACT problem reading {uri}: {}", problem.summary()),
+                None,
+            )),
+            Err(err) => Err(McpError::internal_error(
+                format!("host call failed reading {uri}: {err}"),
+                None,
+            )),
+        }
+    }
+
+    /// Dispatch for the two built-in tools (`deploy_verb`/`delete_verb`), called by
+    /// `call_tool` BEFORE it ever consults the discovered-verb catalog (`name` is
+    /// checked against `tools::DEPLOY_VERB_TOOL_NAME`/`DELETE_VERB_TOOL_NAME` first —
+    /// see `tools::RESERVED_NAMES`'s doc comment for why no discovered verb can ever
+    /// collide with these names). Gating layer two (layer one is `build_catalog`
+    /// leaving them out of `tools/list` entirely): even a client that cached an older
+    /// tool list from before `VERBSMITH_ALLOW_DEPLOY` was turned off gets refused here.
+    ///
+    /// Returns the `CallToolResult` plus whether the host call actually changed the
+    /// route set, so the `call_tool` trait method (which alone holds the
+    /// `RequestContext`/`Peer` needed to notify) knows whether to refresh the catalog
+    /// and emit `tools/list_changed` — kept separate so this whole dispatch, including
+    /// the PUT-vs-POST decision inside `forge::deploy_impl`, is unit-testable against a
+    /// mock host without fabricating a `Peer`. `bearer` is the per-request HTTP
+    /// override (see `host::bearer_override`); `arguments`' optional `host` key (multi-
+    /// host only — see `resolve_host`) picks which configured host actually gets the
+    /// PUT/POST/DELETE.
+    async fn call_builtin_tool_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<(CallToolResult, bool), McpError> {
+        if !self.allow_deploy {
+            return Err(McpError::invalid_params(
+                format!("'{name}' is disabled: VERBSMITH_ALLOW_DEPLOY=false"),
+                None,
+            ));
+        }
+
+        let requested_host = arguments
+            .as_ref()
+            .and_then(|args| args.get("host"))
+            .and_then(serde_json::Value::as_str);
+        let host_idx = self.resolve_host(requested_host)?;
+        let host = self
+            .hosts
+            .get(host_idx)
+            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let call = host.with_bearer(bearer);
+        let host_name = self.host_names[host_idx].as_str();
+
+        if name == tools::DEPLOY_VERB_TOOL_NAME {
+            let args = forge::parse_deploy_args(arguments)?;
+            forge::deploy_impl(&call, args, host_name, self.multi_host()).await
+        } else {
+            let args = forge::parse_delete_args(arguments)?;
+            forge::delete_impl(&call, args, host_name, self.multi_host()).await
+        }
+    }
+}
+
+impl ServerHandler for VerbsmithServer {
+    /// M5 (D7), extended M5-R2 with a numbered workflow (the field run's third
+    /// finding: nothing told an agent to learn the data landscape BEFORE writing a
+    /// verb): static instructions, not host-derived — a client reads these once at
+    /// `initialize`, well before any discovery call has happened. Always names the
+    /// spec resource and the authoring guide (a cold-start agent should read both
+    /// before writing a verb regardless of whether deploys are enabled on THIS bridge
+    /// instance); the forge workflow step — the one that names `tools/list_changed` —
+    /// is included only when `self.allow_deploy`, since `deploy_verb`/`delete_verb`
+    /// aren't even advertised in `tools/list` otherwise (see `tools::build_catalog`'s
+    /// gate) and mentioning the notification they trigger would be misleading if
+    /// nothing here can ever send it.
+    fn get_info(&self) -> ServerInfo {
+        let mut instructions = format!(
+            "This server bridges a REST/ACT host (see \
+             https://github.com/cognitivegears/restact): each MCP tool is a REST/ACT \
+             verb discovered from the host's /.well-known/restact manifest, invoked \
+             with the caller's own authority (verbsmith holds no credentials of its \
+             own — it forwards the bearer token it was given, end to end). Workflow: \
+             1) call resources/list and, when present, read {SPEC_URI_BASE} to learn \
+             the object paths and shapes an operator has documented for this host; \
+             2) read {} before writing or deploying a verb, for the input/output \
+             contract, the verb-name grammar, and worked examples.",
+            guide::GUIDE_URI
+        );
+        if self.allow_deploy {
+            instructions.push_str(
+                " 3) call deploy_verb to write a new or updated verb's source to the \
+                 host; once the resulting notifications/tools/list_changed \
+                 notification arrives, call tools/list again to see it as a callable \
+                 tool, then call it. delete_verb removes a verb's code the same way, \
+                 again followed by tools/list_changed.",
+            );
+        }
+
+        ServerInfo::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("verbsmith", env!("CARGO_PKG_VERSION")))
+        .with_instructions(instructions)
+    }
+
+    /// Re-fetches discovery from every host on *every* call — the host is
+    /// authoritative and this bridge has no cache invalidation story yet, so staleness
+    /// is avoided by simply never caching across calls (the `RwLock` only exists to
+    /// share the just-built catalog with the following `call_tool`).
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        // No pagination chunking: the whole catalog is returned in one page every
+        // time (pass-through model matching the host, which doesn't paginate verbs
+        // either). `request.cursor` is ignored for now — there is nothing to resume.
+        //
+        // If ANY configured host's discovery fails, the whole call errors (unchanged
+        // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
+        // just means there's more than one to fail on).
+        let bearer = host::bearer_override(&context.extensions);
+        self.refresh_catalog(bearer.as_deref()).await?;
+        let guard = self.catalog.read().await;
+        let tools = guard
+            .as_ref()
+            .map(|catalog| catalog.tools.clone())
+            .unwrap_or_default();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        params: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let name = params.name.as_ref();
+        // The caller's own `Authorization: Bearer ...`, if this request arrived over
+        // Streamable HTTP (see `host::bearer_override`) — every host call this method
+        // makes uses the SAME resolved value, matching one MCP request to one runs-as-
+        // caller identity end to end.
+        let bearer = host::bearer_override(&context.extensions);
+        let bearer = bearer.as_deref();
+
+        // Reserved names, checked before the discovered-verb catalog lookup below (see
+        // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
+        if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
+            let (result, catalog_changed) = self
+                .call_builtin_tool_impl(name, params.arguments, bearer)
+                .await?;
+            if catalog_changed {
+                // The deploy/delete already happened on the host by this point — a
+                // refresh or notify failure here must NOT fail the tool call itself;
+                // returning an error would just desync the client further (it would
+                // retry or report failure for something that actually succeeded)
+                // without undoing anything on the host. Log to stderr and still return
+                // the success result.
+                if let Err(err) = self.refresh_catalog(bearer).await {
+                    eprintln!("verbsmith: catalog refresh after '{name}' failed: {err}");
+                }
+                if let Err(err) = context.peer.notify_tool_list_changed().await {
+                    eprintln!(
+                        "verbsmith: tools/list_changed notification after '{name}' failed: {err}"
+                    );
+                }
+            }
+            return Ok(result);
+        }
+
+        let entry = {
+            let guard = self.catalog.read().await;
+            guard.as_ref().and_then(|c| c.by_name.get(name).cloned())
+        };
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                // Catalog might just be stale relative to a very recent deploy on the
+                // host (or this is the first call and nothing has populated it yet) —
+                // refresh once and retry before giving up.
+                self.refresh_catalog(bearer).await?;
+                let guard = self.catalog.read().await;
+                match guard.as_ref().and_then(|c| c.by_name.get(name).cloned()) {
+                    Some(entry) => entry,
+                    None => {
+                        return Err(McpError::invalid_params(
+                            format!("unknown tool: {name}"),
+                            None,
+                        ));
+                    }
+                }
+            }
+        };
+
+        let host = self.hosts.get(entry.host).ok_or_else(|| {
+            McpError::internal_error(format!("catalog entry for '{name}' has no such host"), None)
+        })?;
+
+        let input = params.arguments.map(serde_json::Value::Object);
+        match host
+            .with_bearer(bearer)
+            .invoke(&entry.route, entry.kind, input.as_ref())
+            .await
+        {
+            Ok(Invocation::Ok { body, .. }) => {
+                let pretty =
+                    serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
+                let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
+                result.structured_content = Some(body);
+                Ok(result)
+            }
+            // A REST/ACT problem is the tool having run and failed — a tool-level
+            // error the caller should see, not a protocol error (see the
+            // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
+            // The bridge itself stays healthy; only this one call is reported failed.
+            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Err(err) => Err(McpError::internal_error(
+                format!("host call failed: {err}"),
+                None,
+            )),
+        }
+    }
+
+    /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
+    /// verbatim in single-host mode (see `list_resources_impl`); the whole
+    /// discovery-then-list sequence is re-run every call, same no-cache posture as
+    /// `list_tools`.
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let cursor = request.and_then(|r| r.cursor);
+        let bearer = host::bearer_override(&context.extensions);
+        self.list_resources_impl(cursor, bearer.as_deref()).await
+    }
+
+    /// M5: one `restact-object` resource template (RFC 6570) per host advertising
+    /// `data-plane` — see `list_resource_templates_impl`. Every object already has a
+    /// concrete, discoverable URI via `list_resources`/`GET /v1` (unchanged since M1),
+    /// so this template doesn't replace that; it's an affordance for an agent that
+    /// wants to construct/recognize an object URI for a path it already knows, without
+    /// first calling `resources/list`.
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let bearer = host::bearer_override(&context.extensions);
+        let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
+    }
+
+    /// M1: read one object's caller-readable properties via the data plane. See
+    /// `read_resource_impl` for URI parsing, the `data-plane` feature gate, and the
+    /// problem/error mapping.
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResult, McpError> {
+        let bearer = host::bearer_override(&context.extensions);
+        self.read_resource_impl(&request.uri, bearer.as_deref())
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::mock::{mock_once, mock_sequence};
+    use crate::openapi::{DocFormat, SchemaIndex};
+    use rmcp::model::ErrorCode;
+
+    const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
+    const DISCOVERY_OBJECT_LISTING: &[u8] =
+        br#"{"service": {"features": ["object-listing"]}, "verbs": []}"#;
+    const DISCOVERY_DATA_PLANE: &[u8] =
+        br#"{"service": {"features": ["data-plane"]}, "verbs": []}"#;
+
+    /// A single-host, non-multi-host `VerbsmithServer` named "default" — the shape
+    /// most tests in this module want (`allow_deploy`/`page_size` are the two knobs
+    /// individual tests vary; everything else matches `Config::from_vars`'s own
+    /// single-host default).
+    fn single_host_server(
+        host: HostClient,
+        allow_deploy: bool,
+        page_size: Option<u32>,
+    ) -> VerbsmithServer {
+        VerbsmithServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            allow_deploy,
+            page_size,
+            vec![None],
+        )
+    }
+
+    /// A two-host, multi-host-mode `VerbsmithServer` named "alpha"/"beta" — the shape
+    /// every M4 multi-host test below wants (`allow_deploy: true`, `page_size: None`;
+    /// none of them varies those two knobs).
+    fn multi_host_server(host_a: HostClient, host_b: HostClient) -> VerbsmithServer {
+        VerbsmithServer::new(
+            vec![host_a, host_b],
+            vec!["alpha".to_string(), "beta".to_string()],
+            true,
+            true,
+            None,
+            vec![None, None],
+        )
+    }
+
+    /// A minimal `LoadedDoc` (M5-R2 tests) — an empty `SchemaIndex` (enrichment is M5's
+    /// own concern, already covered by `tools.rs`'s tests) paired with `raw`/`format`,
+    /// the two fields the spec resource cares about.
+    fn fake_doc(raw: &str, format: DocFormat) -> LoadedDoc {
+        LoadedDoc {
+            schemas: SchemaIndex::default(),
+            raw: raw.to_string(),
+            format,
+        }
+    }
+
+    /// Single-host `VerbsmithServer` with a configured OpenAPI doc — otherwise
+    /// identical to `single_host_server` (`allow_deploy: true`, no `page_size`).
+    fn single_host_server_with_doc(host: HostClient, doc: LoadedDoc) -> VerbsmithServer {
+        VerbsmithServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            None,
+            vec![Some(doc)],
+        )
+    }
+
+    /// Two-host, multi-host-mode `VerbsmithServer` ("alpha"/"beta") with the given
+    /// per-host docs (parallel to `hosts`) — otherwise identical to
+    /// `multi_host_server`.
+    fn multi_host_server_with_docs(
+        host_a: HostClient,
+        host_b: HostClient,
+        docs: Vec<Option<LoadedDoc>>,
+    ) -> VerbsmithServer {
+        VerbsmithServer::new(
+            vec![host_a, host_b],
+            vec!["alpha".to_string(), "beta".to_string()],
+            true,
+            true,
+            None,
+            docs,
+        )
+    }
+
+    /// `object-listing` not advertised => `list_resources` degrades to a GUIDE-ONLY
+    /// list (M5: `list_resources_impl` prepends `verbsmith:guide/authoring` on the
+    /// first page even when host object listing degrades to nothing — see its doc
+    /// comment) — not a fully empty one, though still no host objects. Since
+    /// `mock_once` only ever answers one connection, this also proves no `GET /v1`
+    /// call was attempted: a second HTTP call would find nothing listening.
+    #[tokio::test]
+    async fn object_listing_not_advertised_returns_guide_only_without_a_data_plane_call() {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        assert_eq!(result.resources.len(), 1);
+        assert_eq!(result.resources[0].uri, crate::guide::GUIDE_URI);
+    }
+
+    /// `data-plane` not advertised => `read_resource` is a hard error naming the
+    /// missing feature (a read has no useful "empty" degradation, unlike listing).
+    #[tokio::test]
+    async fn read_resource_without_data_plane_feature_names_it_in_the_error() {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let uri = format!("{url}/v1/docs/architecture");
+        let server = single_host_server(host, true, None);
+
+        let err = server.read_resource_impl(&uri, None).await.unwrap_err();
+        assert!(
+            err.message.contains("data-plane"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    /// `nextPageToken` from a `GET /v1` response becomes MCP `next_cursor` verbatim;
+    /// feeding that cursor back into a second `list_resources` call sends it back as
+    /// `pageToken` on the wire, alongside the configured `pageSize`.
+    #[tokio::test]
+    async fn cursor_round_trips_and_page_size_is_forwarded() {
+        let first_page: &'static [u8] =
+            br#"{"objects":[{"path":"docs/a","properties":1}], "nextPageToken":"abc123"}"#;
+        let second_page: &'static [u8] = br#"{"objects":[]}"#;
+
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                first_page,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                second_page,
+            ),
+        ])
+        .await;
+
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, Some(5));
+
+        let first = server.list_resources_impl(None, None).await.unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("abc123"));
+        // M5: the guide is prepended on the first page (cursor: None) — "docs/a" is
+        // now the SECOND entry, not the only one.
+        assert_eq!(first.resources.len(), 2);
+        assert_eq!(first.resources[0].uri, crate::guide::GUIDE_URI);
+        assert_eq!(first.resources[1].name, "docs/a");
+
+        let second = server
+            .list_resources_impl(Some("abc123".to_string()), None)
+            .await
+            .unwrap();
+        // Second (non-first) page: no guide re-prepended, and the host itself returned
+        // no objects — genuinely empty.
+        assert!(second.resources.is_empty());
+        assert_eq!(second.next_cursor, None);
+
+        let captured = handle.await.unwrap();
+        // captured[1] is the first call's `GET /v1` (no cursor yet, pageSize=5).
+        assert_eq!(captured[1].path, "/v1?pageSize=5");
+        // captured[3] is the second call's `GET /v1` (cursor now sent as pageToken).
+        assert!(captured[3].path.contains("pageToken=abc123"));
+        assert!(captured[3].path.contains("pageSize=5"));
+    }
+
+    /// A host 404 problem on `GET /v1/<path>` becomes `resource_not_found`, carrying
+    /// the problem's detail.
+    #[tokio::test]
+    async fn read_resource_404_problem_becomes_resource_not_found() {
+        let problem_body: &'static [u8] = br#"{"status":404,"detail":"no such object"}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DATA_PLANE,
+            ),
+            (
+                404,
+                "content-type: application/problem+json\r\n".to_string(),
+                problem_body,
+            ),
+        ])
+        .await;
+
+        let host = HostClient::new(&url, None).unwrap();
+        let uri = format!("{url}/v1/docs/missing");
+        let server = single_host_server(host, true, None);
+
+        let err = server.read_resource_impl(&uri, None).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert!(
+            err.message.contains("no such object"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    /// A non-404 problem (403) on `GET /v1` becomes an `McpError` whose message names
+    /// the status, restact_code, and detail — via `Problem::summary`, not raw `{:?}`
+    /// Debug formatting of the `Option` fields (which would render as e.g.
+    /// `status=Some(403)` and fail every assertion below).
+    #[tokio::test]
+    async fn list_resources_403_problem_message_names_status_code_and_detail() {
+        let problem_body: &'static [u8] =
+            br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                problem_body,
+            ),
+        ])
+        .await;
+
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server.list_resources_impl(None, None).await.unwrap_err();
+        assert!(err.message.contains("403"), "message was: {}", err.message);
+        assert!(
+            err.message.contains("forbidden"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("caller lacks read scope"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("Some("),
+            "message leaked raw Debug formatting: {}",
+            err.message
+        );
+    }
+
+    /// Same as above but for `read_resource`'s non-404 problem branch (`GET
+    /// /v1/<path>`).
+    #[tokio::test]
+    async fn read_resource_403_problem_message_names_status_code_and_detail() {
+        let problem_body: &'static [u8] =
+            br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DATA_PLANE,
+            ),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                problem_body,
+            ),
+        ])
+        .await;
+
+        let host = HostClient::new(&url, None).unwrap();
+        let uri = format!("{url}/v1/docs/secret");
+        let server = single_host_server(host, true, None);
+
+        let err = server.read_resource_impl(&uri, None).await.unwrap_err();
+        assert!(err.message.contains("403"), "message was: {}", err.message);
+        assert!(
+            err.message.contains("forbidden"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("caller lacks read scope"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("Some("),
+            "message leaked raw Debug formatting: {}",
+            err.message
+        );
+    }
+
+    // --- Forge dispatch: gating layer two + wiring through VerbsmithServer ----------
+
+    /// Gating layer two (layer one is `tools::build_catalog` leaving the built-ins out
+    /// of `tools/list`): even with a well-formed call, `allow_deploy: false` rejects it
+    /// naming the env var — a client that cached an older tool list must still be
+    /// refused, not silently let through.
+    #[tokio::test]
+    async fn deploy_verb_rejected_when_allow_deploy_false_names_the_env_var() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, false, None);
+
+        let err = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_verb_rejected_when_allow_deploy_false_names_the_env_var() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, false, None);
+
+        let err = server
+            .call_builtin_tool_impl(tools::DELETE_VERB_TOOL_NAME, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    /// End-to-end through `VerbsmithServer::call_builtin_tool_impl` (not just
+    /// `forge::deploy_impl` directly): `deploy_verb`'s arguments arrive as MCP's
+    /// `JsonObject`, get routed to the one configured host, and the PUT-vs-POST
+    /// decision plus success shaping happen exactly as `forge`'s own unit tests cover —
+    /// this test is about the wiring, not re-covering `forge`'s cases.
+    #[tokio::test]
+    async fn deploy_verb_dispatches_through_the_server_when_allow_deploy_true() {
+        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                discovery_empty,
+            ),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let arguments = serde_json::json!({
+            "object": "demo",
+            "verb": "shout",
+            "kind": "function",
+            "source": "return 1;"
+        });
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+
+        let (result, changed) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+    }
+
+    // --- M4: multi-host resources aggregation ----------------------------------------
+
+    /// Two hosts, each advertising `object-listing` and each contributing one object —
+    /// resource `name`s come back host-prefixed (`alpha:`/`beta:`), aggregated into one
+    /// `resources/list` result (closing the M1 "first host only" residual).
+    #[tokio::test]
+    async fn multi_host_list_resources_aggregates_both_hosts_with_prefixed_names() {
+        let (url_a, handle_a) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[{"path":"docs/a","properties":1}]}"#,
+            ),
+        ])
+        .await;
+        let (url_b, handle_b) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[{"path":"docs/b","properties":2}]}"#,
+            ),
+        ])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        let names: Vec<&str> = result.resources.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"alpha:docs/a"), "names: {names:?}");
+        assert!(names.contains(&"beta:docs/b"), "names: {names:?}");
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    /// A host that doesn't advertise `object-listing` contributes zero resources
+    /// without failing the whole call (same "degrade, don't fail" gate as single-host).
+    #[tokio::test]
+    async fn multi_host_list_resources_host_without_object_listing_contributes_nothing() {
+        let (url_a, handle_a) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[{"path":"docs/a","properties":1}]}"#,
+            ),
+        ])
+        .await;
+        let (url_b, handle_b) = mock_sequence(vec![(
+            200,
+            "content-type: application/json\r\n".to_string(),
+            DISCOVERY_NO_FEATURES,
+        )])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        // M5: the guide is always prepended in multi-host mode — 2 entries, not 1.
+        assert_eq!(result.resources.len(), 2);
+        assert_eq!(result.resources[0].uri, crate::guide::GUIDE_URI);
+        assert_eq!(result.resources[1].name, "alpha:docs/a");
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    /// `read_resource_impl` still resolves the right host purely from the URI, across
+    /// more than one configured host (see `resources::parse_uri`) — this exercises the
+    /// full pipeline (discovery + the data-plane read), not just URI parsing alone.
+    #[tokio::test]
+    async fn multi_host_read_resource_resolves_by_uri_across_hosts() {
+        let (url_a, handle_a) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DATA_PLANE,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"from":"a"}"#,
+            ),
+        ])
+        .await;
+        let (url_b, handle_b) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DATA_PLANE,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"from":"b"}"#,
+            ),
+        ])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let uri_a = format!("{url_a}/v1/docs/a");
+        let uri_b = format!("{url_b}/v1/docs/b");
+        let server = multi_host_server(host_a, host_b);
+
+        let result_a = server.read_resource_impl(&uri_a, None).await.unwrap();
+        let result_b = server.read_resource_impl(&uri_b, None).await.unwrap();
+
+        match &result_a.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                assert!(text.contains("\"a\""), "text was: {text}")
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+        match &result_b.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                assert!(text.contains("\"b\""), "text was: {text}")
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    // --- M5: get_info instructions ----------------------------------------------------
+
+    #[tokio::test]
+    async fn get_info_instructions_name_the_guide_and_the_forge_notification_when_deploy_allowed() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+        let instructions = server.get_info().instructions.unwrap();
+        assert!(instructions.contains(crate::guide::GUIDE_URI));
+        assert!(instructions.contains("tools/list_changed"));
+        assert!(instructions.contains(SPEC_URI_BASE));
+    }
+
+    #[tokio::test]
+    async fn get_info_instructions_still_name_the_guide_but_not_the_forge_notification_when_deploy_disabled(
+    ) {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, false, None);
+        let instructions = server.get_info().instructions.unwrap();
+        assert!(instructions.contains(crate::guide::GUIDE_URI));
+        assert!(!instructions.contains("tools/list_changed"));
+        assert!(instructions.contains(SPEC_URI_BASE));
+    }
+
+    // --- M5: verbsmith:guide/authoring resource (list + read) -------------------------
+
+    #[tokio::test]
+    async fn list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape() {
+        // object-listing is advertised, so a real (empty) GET /v1 follows discovery.
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[]}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        let guide = result
+            .resources
+            .iter()
+            .find(|r| r.uri == crate::guide::GUIDE_URI)
+            .expect("guide resource must be present on the first page");
+        assert_eq!(guide.mime_type.as_deref(), Some("text/markdown"));
+        assert!(guide.description.is_some());
+
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_resource_dispatches_the_guide_uri_before_parse_uri_and_sets_markdown_mime_type() {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .read_resource_impl(crate::guide::GUIDE_URI, None)
+            .await
+            .unwrap();
+        match &result.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => {
+                assert_eq!(uri, crate::guide::GUIDE_URI);
+                assert_eq!(mime_type.as_deref(), Some("text/markdown"));
+                assert!(text.contains("invoke(input)"));
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_resource_guide_tolerates_discovery_failure_and_still_returns_the_guide() {
+        // No mock server behind this URL at all — discovery will fail outright; the
+        // guide read must still succeed (language gating degrades to the "unknown"
+        // caveat path, see guide::render), not propagate the discovery error.
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .read_resource_impl(crate::guide::GUIDE_URI, None)
+            .await
+            .unwrap();
+        match &result.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                assert!(text.contains("could not"));
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_resource_unknown_verbsmith_scheme_uri_is_invalid_params() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server
+            .read_resource_impl("verbsmith:no/such/resource", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    // --- M5-R2: verbsmith:spec/openapi[/name] resource (list + read) -------------------
+
+    /// A bridge with NO configured doc lists no spec resource at all — the guide alone
+    /// (unchanged M5 behavior; this is the "ONLY for hosts with a configured doc" half
+    /// of the pinned contract).
+    #[tokio::test]
+    async fn list_resources_single_host_without_a_doc_lists_no_spec_resource() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[]}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        assert!(result
+            .resources
+            .iter()
+            .all(|r| r.uri != SPEC_URI_BASE && !r.uri.starts_with("verbsmith:spec/")));
+
+        handle.await.unwrap();
+    }
+
+    /// Single-host, doc configured: the spec resource is listed right beside the guide
+    /// on the first page, with the pinned bare URI, name, and the YAML fixture's own
+    /// sniffed mime type.
+    #[tokio::test]
+    async fn list_resources_single_host_with_a_doc_lists_the_spec_resource_pinned_shape() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_OBJECT_LISTING,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"objects":[]}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let doc = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
+        let server = single_host_server_with_doc(host, doc);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        let spec = result
+            .resources
+            .iter()
+            .find(|r| r.uri == SPEC_URI_BASE)
+            .expect("spec resource must be present when a doc is configured");
+        assert_eq!(spec.uri, "verbsmith:spec/openapi");
+        assert_eq!(spec.name, "service-openapi");
+        assert_eq!(spec.mime_type.as_deref(), Some("application/yaml"));
+
+        handle.await.unwrap();
+    }
+
+    /// `resources/read` of the single-host spec resource returns the doc's raw text
+    /// verbatim, with the matching mime type — not re-serialized, not re-parsed.
+    #[tokio::test]
+    async fn read_resource_single_host_spec_returns_the_raw_doc_verbatim() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let raw = "openapi: 3.1.0\ninfo:\n  title: demo\n";
+        let doc = fake_doc(raw, DocFormat::Yaml);
+        let server = single_host_server_with_doc(host, doc);
+
+        let result = server
+            .read_resource_impl(SPEC_URI_BASE, None)
+            .await
+            .unwrap();
+        match &result.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => {
+                assert_eq!(uri, SPEC_URI_BASE);
+                assert_eq!(mime_type.as_deref(), Some("application/yaml"));
+                assert_eq!(text, raw);
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    /// A JSON doc is served back with `application/json`, not a fixed choice — the
+    /// mime type always matches the doc's OWN sniffed format.
+    #[tokio::test]
+    async fn read_resource_single_host_spec_json_doc_uses_json_mime_type() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let doc = fake_doc(r#"{"openapi":"3.1.0"}"#, DocFormat::Json);
+        let server = single_host_server_with_doc(host, doc);
+
+        let result = server
+            .read_resource_impl(SPEC_URI_BASE, None)
+            .await
+            .unwrap();
+        match &result.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { mime_type, .. } => {
+                assert_eq!(mime_type.as_deref(), Some("application/json"));
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    /// Reading the bare `verbsmith:spec/openapi` form on a bridge with NO doc
+    /// configured is a clean `invalid_params`, not a panic.
+    #[tokio::test]
+    async fn read_resource_single_host_spec_without_a_doc_is_invalid_params() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server
+            .read_resource_impl(SPEC_URI_BASE, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    /// Multi-host: only the hosts WITH a configured doc contribute a spec resource,
+    /// each named/uri'd with its own host name — the pinned multi-host shapes.
+    #[tokio::test]
+    async fn multi_host_list_resources_only_hosts_with_a_doc_get_a_spec_resource() {
+        let (url_a, handle_a) = mock_sequence(vec![(
+            200,
+            "content-type: application/json\r\n".to_string(),
+            DISCOVERY_NO_FEATURES,
+        )])
+        .await;
+        let (url_b, handle_b) = mock_sequence(vec![(
+            200,
+            "content-type: application/json\r\n".to_string(),
+            DISCOVERY_NO_FEATURES,
+        )])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let doc_b = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
+        let server = multi_host_server_with_docs(host_a, host_b, vec![None, Some(doc_b)]);
+
+        let result = server.list_resources_impl(None, None).await.unwrap();
+        let spec_uris: Vec<&str> = result
+            .resources
+            .iter()
+            .filter(|r| r.uri.starts_with("verbsmith:spec/"))
+            .map(|r| r.uri.as_str())
+            .collect();
+        assert_eq!(spec_uris, vec!["verbsmith:spec/openapi/beta"]);
+        let beta_spec = result
+            .resources
+            .iter()
+            .find(|r| r.uri == "verbsmith:spec/openapi/beta")
+            .unwrap();
+        assert_eq!(beta_spec.name, "service-openapi (beta)");
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    /// Multi-host `resources/read` of `verbsmith:spec/openapi/<name>` resolves the
+    /// right host's doc by name.
+    #[tokio::test]
+    async fn multi_host_read_resource_spec_resolves_by_host_name() {
+        let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let doc_b = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
+        let server = multi_host_server_with_docs(host_a, host_b, vec![None, Some(doc_b)]);
+
+        let result = server
+            .read_resource_impl("verbsmith:spec/openapi/beta", None)
+            .await
+            .unwrap();
+        match &result.contents[0] {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                assert_eq!(text, "openapi: 3.1.0\n");
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    /// Unknown-suffix rejection: a `verbsmith:spec/openapi/<name>` naming a host that
+    /// doesn't exist is a clean `invalid_params` naming the valid hosts, never a panic.
+    #[tokio::test]
+    async fn multi_host_read_resource_spec_unknown_host_name_is_invalid_params() {
+        let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = multi_host_server_with_docs(host_a, host_b, vec![None, None]);
+
+        let err = server
+            .read_resource_impl("verbsmith:spec/openapi/nope", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("alpha"),
+            "message was: {}",
+            err.message
+        );
+        assert!(err.message.contains("beta"), "message was: {}", err.message);
+    }
+
+    /// Unknown-suffix rejection: the bare single-host form read against a multi-host
+    /// bridge is also a clean `invalid_params`, not a silent fallback to host 0.
+    #[tokio::test]
+    async fn multi_host_read_resource_bare_spec_uri_is_invalid_params() {
+        let host_a = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let doc_a = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
+        let server = multi_host_server_with_docs(host_a, host_b, vec![Some(doc_a), None]);
+
+        let err = server
+            .read_resource_impl(SPEC_URI_BASE, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    /// The reverse: a multi-host-shaped `/<name>` suffix read against a single-host
+    /// bridge is a clean `invalid_params`, not treated as an unusual host name.
+    #[tokio::test]
+    async fn single_host_read_resource_named_spec_uri_is_invalid_params() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let doc = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
+        let server = single_host_server_with_doc(host, doc);
+
+        let err = server
+            .read_resource_impl("verbsmith:spec/openapi/default", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    // --- M5: restact-object resource template -----------------------------------------
+
+    #[tokio::test]
+    async fn list_resource_templates_single_host_with_data_plane_emits_the_pinned_template() {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_DATA_PLANE,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let templates = server.list_resource_templates_impl(None).await;
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].name, "restact-object");
+        assert_eq!(templates[0].uri_template, format!("{url}/v1/{{+path}}"));
+        assert_eq!(templates[0].mime_type.as_deref(), Some("application/json"));
+    }
+
+    #[tokio::test]
+    async fn list_resource_templates_single_host_without_data_plane_is_empty() {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let templates = server.list_resource_templates_impl(None).await;
+        assert!(templates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_resource_templates_multi_host_only_the_data_plane_host_gets_a_template() {
+        let (url_a, _handle_a) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_DATA_PLANE,
+        )
+        .await;
+        let (url_b, _handle_b) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let templates = server.list_resource_templates_impl(None).await;
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].uri_template, format!("{url_a}/v1/{{+path}}"));
+    }
+
+    #[tokio::test]
+    async fn list_resource_templates_skips_a_host_whose_discovery_fails() {
+        // No listener behind this URL — discovery fails outright; the whole call must
+        // still succeed with an empty list, not error or panic.
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let templates = server.list_resource_templates_impl(None).await;
+        assert!(templates.is_empty());
+    }
+
+    // --- M4: built-ins' `host` argument -----------------------------------------------
+
+    fn deploy_args_json(extra: Option<(&str, &str)>) -> Option<rmcp::model::JsonObject> {
+        let mut map = serde_json::Map::new();
+        map.insert("object".to_string(), serde_json::json!("demo"));
+        map.insert("verb".to_string(), serde_json::json!("shout"));
+        map.insert("kind".to_string(), serde_json::json!("function"));
+        map.insert("source".to_string(), serde_json::json!("return 1;"));
+        if let Some((key, value)) = extra {
+            map.insert(key.to_string(), serde_json::json!(value));
+        }
+        Some(map)
+    }
+
+    /// Omitting `host` in multi-host mode routes to the FIRST configured host
+    /// (`VERBSMITH_HOSTS` declaration order) — the second host's mock never sees a
+    /// connection at all.
+    #[tokio::test]
+    async fn multi_host_deploy_verb_defaults_to_the_first_configured_host() {
+        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
+        let (url_a, handle_a) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                discovery_empty,
+            ),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        // Zero responses queued: if `call_builtin_tool_impl` ever routed to host "beta"
+        // instead, its `HostClient` would try to connect to a listener that never
+        // accepts, and the test would hang/fail rather than silently pass.
+        let (url_b, handle_b) = mock_sequence(vec![]).await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let (result, changed) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, deploy_args_json(None), None)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    /// An explicit `host: "beta"` argument routes the deploy to that host instead.
+    #[tokio::test]
+    async fn multi_host_deploy_verb_explicit_host_arg_routes_there() {
+        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
+        let (url_a, handle_a) = mock_sequence(vec![]).await;
+        let (url_b, handle_b) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                discovery_empty,
+            ),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let (result, changed) = server
+            .call_builtin_tool_impl(
+                tools::DEPLOY_VERB_TOOL_NAME,
+                deploy_args_json(Some(("host", "beta"))),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+    }
+
+    /// Review finding fix: `deploy_verb`'s success text/structured content must name
+    /// the tool the SAME way `tools::build_catalog` would in multi-host mode
+    /// (`<host>--<encoded-route>`), not the single-host encoding
+    /// `tools::tool_name_for_route` alone produces — otherwise the bridge announces a
+    /// tool name that `call_tool` itself would reject as unknown. Routes explicitly to
+    /// "beta" (not the first/default host) so this also proves the RESOLVED host name
+    /// is threaded through, not just the `multi_host` flag alone.
+    #[tokio::test]
+    async fn multi_host_deploy_verb_success_names_the_host_prefixed_tool() {
+        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
+        let (url_a, _handle_a) = mock_sequence(vec![]).await;
+        let (url_b, handle_b) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                discovery_empty,
+            ),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let mut args = deploy_args_json(Some(("host", "beta"))).unwrap();
+        args.insert("object".to_string(), serde_json::json!("forge"));
+        args.insert("verb".to_string(), serde_json::json!("stamp"));
+
+        let (result, changed) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true));
+
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["tool"], "beta--forge__stamp");
+
+        let text_has_prefixed_name = result.content.iter().any(|block| match block {
+            ContentBlock::Text(text) => text.text.contains("beta--forge__stamp"),
+            _ => false,
+        });
+        assert!(text_has_prefixed_name, "content was {:?}", result.content);
+
+        handle_b.await.unwrap();
+    }
+
+    /// An unknown `host` name is a clean `invalid_params` naming every valid host —
+    /// never a panic, never a silent fallback to some default host.
+    #[tokio::test]
+    async fn multi_host_deploy_verb_unknown_host_name_is_invalid_params_naming_valid_hosts() {
+        let (url_a, _handle_a) = mock_sequence(vec![]).await;
+        let (url_b, _handle_b) = mock_sequence(vec![]).await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let err = server
+            .call_builtin_tool_impl(
+                tools::DEPLOY_VERB_TOOL_NAME,
+                deploy_args_json(Some(("host", "nope"))),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("alpha"),
+            "message was: {}",
+            err.message
+        );
+        assert!(err.message.contains("beta"), "message was: {}", err.message);
+    }
+}

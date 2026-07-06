@@ -1,0 +1,982 @@
+# verbsmith — design notes
+
+A REST/ACT host already **is** an agent tool-server — its discovery document lists callable
+verbs, its verb kinds already distinguish side-effect-free reads from mutating actions, and its
+capability model already confines what a caller (or a caller's own freshly-deployed code) may do.
+verbsmith adds no authority of its own: it is a **pure HTTP client** that translates MCP's
+discovery/invocation surface onto the standard's own discovery/invocation surface, embedding
+nothing and granting nothing. Its whole authority is the bearer token it forwards — runs-as-caller
+end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
+
+This file records the decisions behind that translation. Sections are dated to the milestone that
+landed them — M0 through M5, all landed (see the README milestone table).
+
+## M0 — bridge core (landed)
+
+### The mapping
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `tools/list` | the `/.well-known/restact` discovery document (verbs, kinds, limits, declared capabilities) |
+| `tools/call` | `GET /v1/<obj>:<fn>` (pure function) / `POST /v1/<obj>:<action>` |
+| `resources/list` / `resources/read` | the object data plane, `GET /v1` / `GET /v1/<obj>` |
+| `deploy_verb` / `delete_verb` (built-in tools) | `POST /v1/modules` (new route) / `PUT /v1/<obj>:<verb>/code` (redeploy an existing route) / `DELETE /v1/<obj>:<verb>/code` |
+| RFC 9457 problem response | an MCP tool error (`isError: true`), never a protocol-level error |
+
+`tools/list` is the whole bridge in miniature: one GET against a document the host already
+publishes for humans and other clients, reshaped into MCP's tool array. Nothing about verbsmith is
+REST/ACT-host-specific beyond the URL it's pointed at — the same binary bridges the reference host,
+sigilverse, or any other conformant server, because discovery is uniform across implementations.
+
+### Tool-name encoding
+
+A REST/ACT route is `<obj>:<verb>` and `<obj>` may itself contain `/` (an object addressed by a
+path, e.g. `moo/room/1002:look`). MCP tool names are constrained to `^[a-zA-Z0-9_-]{1,128}$`, which
+admits neither `:` nor `/`. The bridge encodes, one-way:
+
+- `:` → `__` (double underscore — visually distinct from a route's own `/`-to-`_` substitution)
+- `/` → `_`
+- any other disallowed character → `-`
+
+So `moo/room/1002:look` becomes `moo_room_1002__look`. The encoding is **one-way by design**: the
+bridge's in-memory catalog maps encoded name → original route, and every `tools/call` looks the
+name up in that catalog rather than attempting to decode it. Decoding `_` back into either `/` or a
+literal underscore is ambiguous in general (a route may legitimately contain `_`), so the catalog —
+built fresh from the same discovery document every tool name was encoded from — is the only source
+of truth for the reverse mapping.
+
+Two encodings can collide (`a/b:c` and `a_b:c` both encode to `a_b__c`). Collisions are resolved by
+first sorting every host's flattened route list **lexicographically by route** (`tools.rs`'s
+`build_catalog`, not the discovery document's own verb order) and then walking that sorted list: the
+first occurrence in sort order keeps the plain encoded name, each subsequent collision gets a `_2`,
+`_3`, … suffix, and the bridge logs a warning to stderr naming the losing route and the candidate
+name it was assigned. Sorting first makes the suffix a given route receives **deterministic
+regardless of the discovery document's own verb ordering** — two bridge runs against the same route
+set assign the same suffixes even if the host happens to enumerate `verbs` in a different order
+between them (e.g. after an unrelated host-side change re-orders its own internal listing). That's a
+deliberate design choice, not an accepted residual: MCP tool names still aren't meant to be a stable
+long-lived identifier space the way REST/ACT routes are, but *within* a single route set the
+assignment is at least reproducible.
+
+Names longer than 128 characters (deep object paths, long verb names) are truncated to 118
+characters, then suffixed with `_` and an 8-hex-digit hash of the full original route, keeping the
+name under the MCP limit while making silent truncation collisions astronomically unlikely. **M4
+update:** in multi-host mode a `<name>--` prefix is added on top of this (see the M4 section
+below); the truncation budget accounts for the prefix length in both modes now, so the *final*
+name — prefix included — never exceeds 128, closing what was an M0-era residual (a long route's
+truncate-plus-hash-suffix name could itself have overflowed 128 once a prefix was added on top).
+
+### Catalog refresh policy
+
+The bridge re-fetches `/.well-known/restact` on **every** `tools/list` call. The host is the
+authoritative source of what verbs exist; the document is cheap to fetch (no pagination, typically
+sub-kilobyte-to-low-kilobyte JSON); and a bridge that caches risks serving a stale tool list right
+after a deploy. There is deliberately no periodic background refresh timer — the bridge only talks
+to the host in response to an MCP request, staying a faithful pass-through rather than an
+independent poller.
+
+Within a single `tools/call`, if the requested tool name isn't in the current catalog (built from
+the most recent `tools/list`, which may predate a deploy the agent just made through a different
+channel, or simply not have been called yet this session), the bridge refreshes the catalog once
+and retries the lookup before failing. After a successful `deploy_verb`/`delete_verb` (M2 — see
+below), the bridge refreshes proactively and fires `notifications/tools/list_changed`, so a forged
+verb is visible without the client needing to guess to re-list.
+
+### Permissive input schemas
+
+REST/ACT verb descriptors carry `kind`, `capabilities`, `callGraph`, and similar metadata, but
+**no** declared shape for the input payload — see SPEC-GAPS.md (a). MCP's `tools/list` requires an
+`inputSchema` per tool, so every bridged tool advertises the maximally permissive
+`{"type":"object","additionalProperties":true}`. To make up for the lost parameter guidance, the
+bridge packs everything discovery *does* know — the verb's description, kind (function/action),
+route, and declared `produces` media type — into the tool's `description` field, so an agent
+without schema-level validation at least has prose to work from.
+
+### Degrade, don't fail
+
+verbsmith mirrors `conformance`'s small-core-plus-advertised-features model: an
+optional feature the host doesn't advertise in discovery is treated as **absent**, not as an error.
+Concretely, this means the bridge never assumes a capability token, a consistency level, or a verb
+property is present just because a sibling demo (sigilverse, moo-code) happens to rely on it — it
+reads the discovery document's own feature list and degrades the corresponding MCP-facing behavior
+silently when a token is missing, the same posture the conformance runner enforces on hosts.
+
+### Errors: problems become tool errors, not protocol errors
+
+An RFC 9457 `application/problem+json` response from the host (403 forbidden-side-effect, 404
+unknown route, 429 metered-out, …) becomes an MCP **tool** error: `CallToolResult` with
+`isError: true` and the problem document carried verbatim as structured content. The bridge itself
+stays healthy — an agent's forged verb tripping a metering limit, or a caller lacking a capability,
+is exactly the kind of refusal the protocol is supposed to produce, and MCP already has a channel
+for "the tool failed" that doesn't tear down the session. A genuine transport failure (the host
+unreachable, a malformed response, a timeout) is different in kind — that becomes an MCP internal
+error, because it isn't the host telling the agent no, it's the bridge failing to ask.
+
+### Request-flow trace
+
+The ordinary path — an agent calls a plain function tool:
+
+```
+agent:  tools/call {"name": "docs__wordCount", "arguments": {"path": "notes/1"}}
+bridge: catalog lookup docs__wordCount -> route "docs:wordCount"
+bridge: GET /v1/docs:wordCount   body {"path": "notes/1"}
+host:   200 OK   {"count": 412}
+bridge: CallToolResult { content: [text "412"], structuredContent: {"count": 412} }
+```
+
+The refusal path — the same shape, but the host says no:
+
+```
+agent:  tools/call {"name": "docs__redact", "arguments": {"path": "notes/1"}}
+bridge: catalog lookup docs__redact -> route "docs:redact"
+bridge: POST /v1/docs:redact   body {"path": "notes/1"}
+host:   403 application/problem+json
+        {"type": "...", "title": "Forbidden", "restact_code": "forbidden-side-effect", ...}
+bridge: CallToolResult { isError: true, structuredContent: <problem document, verbatim> }
+```
+
+Both traces are the same request/response shape from MCP's point of view — the difference is
+entirely in the HTTP status the host returned, which is exactly the point: the bridge doesn't
+special-case failure, it forwards it.
+
+### Recorded residuals
+
+- **GET-with-body for function invocation.** Pure functions are invoked with `GET` carrying a JSON
+  body, which some intermediaries (proxies, certain HTTP clients) drop. A `?input=`-encoded query
+  fallback (the discovery-advertised `query-input` feature exists for exactly this) is deferred
+  until a real remote deployment actually needs it — every environment verbsmith has been run
+  against so far preserves GET bodies end to end.
+- **Async actions surfaced as synchronous successes.** A `202 Accepted` (an action accepted for
+  async processing) is currently returned to the agent as an ordinary successful tool result
+  carrying the operation URL as text — there's no MCP progress-notification mapping yet. An agent
+  that wants to poll has to do so by issuing another `tools/call` at the operation URL itself,
+  which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
+- **Collision suffixes are deterministic within a route set, but MCP tool names still aren't a
+  stable long-lived identifier space** (see Tool-name encoding above) — sorting before assigning
+  suffixes only guarantees two runs against the *same* route set agree; adding or removing a route
+  can still shift who gets `_2` versus `_3`. Accepted, not planned for a fix, since REST/ACT routes
+  (not MCP tool names) are the identifier space meant to be stable across a verb's lifetime.
+- **Discovery parsing is all-or-nothing per host, per verb entry.** `discovery.rs`'s `VerbKind` is a
+  closed two-variant enum (`function`/`action`); a malformed verb entry, or a future third `kind`
+  value a newer host might introduce, fails that whole host's `serde_json::from_slice` — and
+  therefore that host's entire `tools/list` — rather than skipping just the one unparseable verb and
+  degrading gracefully the way an unadvertised *feature* token does elsewhere in this file. This is
+  a residual, not a "degrade, don't fail" violation by design: unlike a feature token (an explicit,
+  advertised yes/no the bridge checks before acting), a verb descriptor's `kind` has no "unknown,
+  treat as absent" reading — the bridge has no safe default action to bridge an unrecognized kind to.
+  Recorded here rather than fixed, since fixing it (per-verb try-parse-and-skip, logging the skipped
+  route) is a real parser change, not a one-line adjustment.
+
+## M1 — objects as resources (landed)
+
+### The mapping
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `resources/list` | `GET /v1` (feature `object-listing`) — one entry per client-addressable object with stored data the caller may read |
+| `resources/read` | `GET /v1/<obj>` (feature `data-plane`), query string passed through verbatim |
+
+### The URI is the object's real URL
+
+A resource's `uri` is exactly `{VERBSMITH_HOST_URL}/v1/{path}` — the same URL a caller would `curl`
+directly, not an opaque or bridge-invented identifier. This mirrors the M0 tool-name encoding
+decision in spirit (encode as little as possible) but goes further: there's nothing *to* encode,
+because MCP resource URIs are arbitrary strings, not a constrained identifier space like tool
+names. Three consequences fall out of this for free:
+
+- **Self-describing.** An agent (or a human reading a transcript) can tell what a resource is and
+  which host it came from just by looking at the URI, with no bridge-side lookup table.
+- **Multi-host-safe by construction.** Now that M4 adds multiple hosts, two hosts' objects never
+  collide in URI space the way two hosts' verb routes could collide in tool-name space (see M0's
+  collision-suffix residual) — the host's own origin disambiguates them. This is also why
+  `resources/list`'s M1-era "first host only" implementation detail (a single-host reality at the
+  time — there was no second host to aggregate) was a non-issue to leave alone until M4, rather
+  than an actual residual: M4's aggregation change (see below) needed no URI-space rework, only a
+  fan-out loop, precisely because URIs were already absolute per-host from day one.
+- **Query pass-through falls out naturally.** A `?meta=policy` (or any other) query string is just
+  part of the URL, so `resources/read` forwards it to the host unchanged rather than needing a
+  bespoke parameter channel for `$`-field reads.
+
+### Feature gating: `object-listing` / `data-plane`
+
+Same "degrade, don't fail" posture as M0 (see above): the bridge reads the host's own discovery
+feature list rather than assuming either capability exists.
+
+- `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
+  only implements the small core (function-as-a-service, no object data plane at all — the draft
+  explicitly allows a server to omit it, see `spec/draft-byrd-restact-protocol-00.md`
+  around the object-collection-listing section) is still a valid bridge target; it just exposes no
+  resources.
+- `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
+  rather than a generic 404 — the caller asked for something the host never advertised, which is a
+  different kind of failure from "that particular object doesn't exist."
+
+**A spec-reading correction, recorded here because the M1 planning draft got the token wrong:** the
+plan draft referred to this feature as `object-data-access`. The protocol draft defines that exact
+token, but for a different thing — it's the **verb-side "world" capability tier** a deployed verb's
+`object` interface grant is scoped to (`draft-byrd-restact-protocol-00.md` §"world" tier / object
+capability, and the reference host's discovery document lists it under `defaultCapabilities.world`
+plus the service `features` array, distinct from the HTTP object-collection-listing feature). The
+token this section's `GET /v1/<obj>` (bare-object data plane) is actually gated on is **`data-plane`**
+(ADR-0023; see `http-api.md`'s "Data plane (the noun)" section). The bridge reads `data-plane`, not
+`object-data-access`, for `resources/read`.
+
+### `VERBSMITH_PAGE_SIZE`
+
+MCP's `resources/list` has no page-size parameter — only an opaque `cursor` in, an opaque
+`nextCursor` out (the client never chooses a page size). The host's `GET /v1`, by contrast, takes
+an explicit `pageSize` and defaults to 1000 objects per page. `VERBSMITH_PAGE_SIZE` (optional) lets
+an operator set the `pageSize` the bridge sends on every `GET /v1`, independent of what any given
+MCP client asks for — mainly so the black-box suite (`scripts/m1-resources.sh`) can force
+multi-page listings deterministically without seeding 1000 objects. The host's `nextPageToken` and
+MCP's `nextCursor`/`cursor` carry the identical opaque value **verbatim** in both directions — the
+bridge treats the cursor as a token to echo, never something to parse or reconstruct, the same
+"don't assume, don't reinterpret" posture as the rest of the bridge.
+
+### Errors: resources are protocol errors, not tool errors (unlike `tools/call`)
+
+M0 mapped an RFC 9457 problem to an MCP **tool** error (`isError: true`) because `tools/call` has a
+result channel built for "the tool ran and failed." `resources/read` has no equivalent —
+`ReadResourceResult` is just the contents, with no `isError` field — so a REST/ACT problem response
+becomes a JSON-RPC **protocol**-level error instead:
+
+- A URI that doesn't even parse as this bridge's own host (foreign scheme/host/port) never reaches
+  the host at all — `-32602` (invalid params). This is a bridge-side validation failure, not
+  something the host said no to.
+- A missing object (host `404`) becomes MCP's dedicated resource-not-found code, `-32002`, with the
+  host's problem detail carried in the message.
+- Any other problem status (a metering limit, a malformed query) is likewise surfaced as a
+  JSON-RPC error whose message carries the problem's `status`/`restact_code`, since there's no tool
+  result to attach `structuredContent` to the way M0 does.
+
+**A denied read is not a distinct error shape — it looks exactly like "not found."** This isn't a
+bridge simplification; it's normative REST/ACT behavior; the protocol draft's `$policy` member
+definition is explicit: "`read` gates retrieval (**a denied read behaves as not-found**)"
+(`draft-byrd-restact-protocol-00.md`, the `$policy` object-level-authorization-policy member). The
+reference host's data-plane `GET` handler has no 401/403 branch at all — `object_get`/
+`object_get_repr` return the identical `None` for "no data ever stored here" and "data stored, but
+this caller may not read it" (`host/src/executors.rs`), specifically so a caller who lacks read
+authority can't distinguish "forbidden" from "doesn't exist" and enumerate objects by their error
+codes. `scripts/m1-resources.sh`'s JWT round exercises exactly this: an anonymous read of an
+owner-read-restricted object comes back `-32002` — the same code as a genuinely missing object —
+and the assertion is that the bridge still turns it into a clean protocol error and stays alive,
+not that it gets a bespoke unauthorized-read signal (there isn't one to get).
+
+### Request-flow trace
+
+```
+agent:  resources/read {"uri": "http://host:8080/v1/library/book/1?meta=policy"}
+bridge: validate URI is under VERBSMITH_HOST_URL -> GET /v1/library/book/1?meta=policy
+host:   200 OK   {"owner":"anonymous","read":["public"],"write":["owner"],"delete":["owner"]}
+bridge: ReadResourceResult { contents: [{ uri, mimeType: "application/json", text: <body verbatim> }] }
+```
+
+The not-found path — a missing object OR a read the caller isn't authorized for, indistinguishably:
+
+```
+agent:  resources/read {"uri": "http://host:8080/v1/library/book/999"}
+bridge: GET /v1/library/book/999
+host:   404 application/problem+json
+        {"type": "about:blank", "title": "Not Found", "restact_code": "not-found", "status": 404,
+         "detail": "no object data at /v1/library/book/999"}
+bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resource not found
+```
+
+### Recorded residuals
+
+- **No `resources/subscribe`.** The host's `event-subscriptions` feature (SSE on a bare-object
+  `GET` with `Accept: text/event-stream`) would map naturally onto MCP resource subscriptions, but
+  that's deferred — M1 only wires the request/response half of the resources capability.
+- **`read_mask`/`filter` on `GET /v1` (the `object-query` feature) aren't exposed.** MCP's
+  `resources/list` has no room for arbitrary query parameters either, so there's no obvious MCP
+  surface to put them on yet; every listed resource is the bare `{uri, name, mimeType}` shape today.
+
+## M2 — the forge (landed)
+
+### The mapping
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `deploy_verb` (built-in tool) | `POST /v1/modules?verb=<obj>:<verb>&kind=<kind>&lang=<language>` (route not yet in the catalog) / `PUT /v1/<obj>:<verb>/code` with `Content-Type: <language>` (route already in the catalog — a redeploy) |
+| `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`delete_verb`, on the SAME session that made the call |
+
+`deploy_verb`/`delete_verb` are the forge: the mechanism behind the README's motivating scenario
+(an agent notices a missing tool, writes it, deploys it, and calls it — all within one MCP
+session). Unlike every other tool the bridge exposes, these two are not derived from a REST/ACT
+verb descriptor; the bridge defines them itself, which is why they get real input schemas (see
+below) instead of M0's permissive fallback.
+
+### `deploy_verb`'s arguments and the POST-vs-PUT choice
+
+`deploy_verb` takes `{object, verb, kind, language, source, calls?, produces?}` — `language`
+defaults to `text/javascript` (agent-authored verbs overwhelmingly target the interpreted JS tier;
+see `authoring-verbs.md`), everything else mirrors the host's own deploy parameters one for one
+(`kind` is `function`/`action`; `calls` is the declared call-graph allow-list; `produces` is the
+output media type). There is deliberately no raw-wasm path exposed to `deploy_verb` — verbsmith
+never builds components (see CLAUDE.md's "pure Rust, no wasm target"), so every deploy through the
+bridge is a source-language upload the host's interpreted runtime compiles/parses itself.
+
+The bridge decides `POST /v1/modules` vs `PUT /v1/<obj>:<verb>/code` by fetching **fresh discovery**
+from the host at the start of `deploy_impl` (`forge.rs`'s own `host.discover()` call — the same
+no-cache posture as `list_tools`/`list_resources_impl`, not a read of the bridge's own in-memory
+catalog, which may be stale or simply not have been built yet this session): if `<obj>:<verb>`
+already names a route in that just-fetched discovery document, redeploying it is a `PUT` to that
+route's `/code` property (idempotent replace); if it's a brand-new route, that same `PUT` would
+404 — a route can't have a property until it exists — so the bridge uses the host's
+route-creating `POST /v1/modules` instead. This mirrors the host's own verb-properties model
+(`http-api.md`'s "Verb properties" table: `PUT .../code` is "upload/replace", i.e. an existing
+object's property write) rather than inventing a bridge-side "does this route exist" heuristic
+independent of what the host itself would say.
+
+### Real input schemas — the one exception to M0's permissive-schema residual
+
+M0 recorded that ordinary bridged tools get `{"type":"object","additionalProperties":true}`
+because REST/ACT verb descriptors carry no declared input shape (SPEC-GAPS.md (a)). `deploy_verb`
+and `delete_verb` are different: the bridge itself defines their contract, so it can and does
+advertise the real shape — `"type":"object"`, `"additionalProperties":false`, and `required`
+covering `object`/`verb`/`kind`/`source` for `deploy_verb` (`object`/`verb` for `delete_verb`).
+This gives a client's schema validator (and a human skimming `tools/list`) the same guarantees
+an ordinary JSON Schema-typed tool would offer, exactly where the bridge is in a position to
+provide them.
+
+### `VERBSMITH_ALLOW_DEPLOY`: gated at discovery AND at the call layer
+
+Setting `VERBSMITH_ALLOW_DEPLOY` to `false`/`0` removes `deploy_verb`/`delete_verb` from
+`tools/list` entirely — an operator running a read/invoke-only bridge in front of an
+otherwise-writable host doesn't want an agent even seeing the forge is possible. But hiding a name
+from discovery is not, by itself, an access control: a client that cached an older `tools/list`,
+or simply guesses the reserved name, must be turned away too. So `tools/call deploy_verb` (or
+`delete_verb`) under the same config is rejected at the call layer independent of the list-omission
+above — as a JSON-RPC **protocol** error (`-32602`, invalid params), not a tool error. This
+deliberately differs from M0's "problems become tool errors" posture: there is no REST/ACT verb
+here to fail and no host round-trip made at all — the request never left the bridge, the same way
+an unrecognized tool name never reaches the host (M0's "unknown tool" case). Refusing before
+making an HTTP call is also the conservative choice operationally: an operator who set
+`VERBSMITH_ALLOW_DEPLOY=false` specifically to keep a caller from mutating the host's verb catalog
+should never see a deploy attempt reach the host, gate or no gate.
+
+### Errors: `deploy_verb`/`delete_verb` follow M0's tool-error posture, not M1's protocol-error one
+
+`deploy_verb`/`delete_verb` are ordinary `tools/call` invocations, so a REST/ACT problem response
+maps the M0 way — an MCP tool error (`isError: true`, the problem document as structured content)
+— not the M1 way (`resources/read` has no result channel to attach an error to, hence a protocol
+error there). Concretely, verified empirically against the reference host:
+
+- Unparseable source (`POST /v1/modules` with broken JS) → `422`, `restact_code: invalid-source`,
+  rejected at **deploy** time, not merely at first invoke — the host's compile-only parse catches
+  it up front.
+- A source language the host has no runtime for → `415`, `restact_code: unsupported-language`.
+- `delete_verb` on a route with no deployed code → `404`, `restact_code: not-found`.
+
+All three surface as `isError: true` with the problem's `restact_code` carried through, and the
+bridge session stays alive afterward — a bad deploy is exactly the kind of refusal the protocol
+already has a channel for, the same reasoning M0 applied to ordinary verb invocation.
+
+### Request-flow trace
+
+The forge loop — deploy, notice the notification, call the forged tool:
+
+```
+agent:  tools/call {"name": "deploy_verb", "arguments": {
+          "object": "demo", "verb": "shout", "kind": "function",
+          "source": "function invoke(input) { ... }" }}
+bridge: catalog lookup demo:shout -> not found -> POST /v1/modules?verb=demo:shout&kind=function&lang=text/javascript
+host:   201 Created
+bridge: CallToolResult { content: [text naming "demo:shout" and the new tool "demo__shout"] }
+bridge: refreshes its catalog, emits notifications/tools/list_changed   -- same session, no poll needed
+agent:  tools/call {"name": "demo__shout", "arguments": {"name": "forge"}}
+bridge: catalog lookup demo__shout -> route "demo:shout" -> GET /v1/demo:shout   body {"name":"forge"}
+host:   200 OK   {"shout": "FORGE!"}
+bridge: CallToolResult { content: [text "FORGE!"], structuredContent: {"shout": "FORGE!"} }
+```
+
+The redeploy path — the SAME route, chosen `PUT` instead of `POST` because the catalog already
+knows it:
+
+```
+agent:  tools/call {"name": "deploy_verb", "arguments": {
+          "object": "demo", "verb": "shout", "kind": "function", "source": "<new source>" }}
+bridge: catalog lookup demo:shout -> found -> PUT /v1/demo:shout/code   Content-Type: text/javascript
+host:   204 No Content
+bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
+```
+
+### Recorded residuals
+
+- **No `calls`/`produces` validation beyond what the host itself enforces.** `deploy_verb` forwards
+  these straight through to `POST /v1/modules`'s own query parameters; the bridge doesn't
+  pre-validate a `calls` entry against the current catalog (e.g. catching a typo'd callee before
+  the host does), since the host's own call-graph capability check is already the authoritative
+  gate (deny-by-default imports, per CLAUDE.md).
+- **No component/wasm deploy path.** Only source-language uploads are exposed through
+  `deploy_verb` — consistent with verbsmith never building components (CLAUDE.md), but it does mean
+  an operator who wants to deploy a precompiled component still has to do it directly against the
+  host, outside the bridge.
+- **`delete_verb` doesn't clean up a route's other properties** (`/policy`, custom data
+  properties on the verb-as-object) — it only removes `/code`, mirroring the host's own
+  `DELETE .../code` scope (`http-api.md`'s verb-properties table). A verb whose code was deleted
+  but was previously repointed (e.g. a custom policy) keeps that state until a fresh `deploy_verb`
+  overwrites it or the object is removed outright some other way.
+
+## M3 — the demo (landed)
+
+M3 adds no new bridge behavior — no `src/` change lands with it. It is the README's motivating
+scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
+is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
+reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
+forge) rather than introducing a third mapping. (A human-runnable walkthrough of the same scenario,
+`DEMO.md`, accompanied this crate before its move into the restact workspace at `mcp/`; it lives on
+in the archived standalone verbsmith repo's git history.)
+
+### The seed data and the gap
+
+`scripts/m3-demo.sh`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
+string — draft's data-plane properties are always strings). Before any deploy, `tools/list` has no
+tool for "how many pages total" — the host only has per-book data, no aggregate verb — and
+`resources/list` shows exactly those 8 objects as MCP resources (M1). That gap is the demo's setup:
+an agent facing this catalog has the raw data (resources) but no tool for the question.
+
+### The forged verb: object reads only, via `shape-at`/`get-at`
+
+The demo deploys `library:totalPages`, a pure JS **function** (`kind:"function"`) that reads only
+object data — no compose, no writes:
+
+```js
+function invoke(input) {
+  var kids = obj.shapeAt("library/book").children;
+  var total = 0;
+  for (var i = 0; i < kids.length; i++) {
+    var pages = obj.getAt(kids[i], "pages");
+    if (pages !== undefined && pages !== null) {
+      total += Number(pages) || 0;
+    }
+  }
+  return { totalPages: total, books: kids.length };
+}
+```
+
+Three things here were verified empirically (deployed with `curl`/`deploy_js` against a real host
+before being baked into the suite — see the M3 task report for the full transcript) rather than
+assumed from the docs:
+
+- **`object.shape()`/`shape-at` children are exactly one path segment deeper than the queried
+  path** (ADR-0033, `host/src/wasm_exec/data.rs`'s `object_shape`: the child filter keeps only paths
+  matching `<path>/<segment>` with no further `/`). The seeded books live at `library/book/<n>` —
+  **two** segments below `library` — so a verb bound to `library` calling `obj.shape()` (its own
+  bound object) sees zero children there; `library/book/<n>` isn't one segment down from `library`,
+  it's two. Reaching the books needs `obj.shapeAt("library/book")` instead.
+- **`shape-at` needs no binding at the queried path.** `object::shape_at(path)` takes an arbitrary
+  path and runs the identical `object_shape` logic `shape()` uses for the bound object — it doesn't
+  require `library/book` to itself be a materialized object (it isn't; only `library/book/1..8`
+  are — `GET /v1/library/book` 404s). This is what keeps the route `library:totalPages` (object arg
+  `library`, matching the natural "aggregate over the library" framing) instead of forcing the
+  bridge's `deploy_verb` object argument to the two-segment `library/book`.
+- **No `calls` declaration is needed for any of this.** `calls` gates the **compose** call graph
+  (`compose(verb, input)`); the object-data capability (`obj.get`/`getAt`/`shape`/`shapeAt`) is a
+  separate grant that a `POST /v1/modules` deploy gets **by default** — `deploy_verb`'s bridge
+  arguments have no way to send `object=deny` (see `src/host.rs`'s `post_module`, and M2's
+  `DESIGN.md` section on `deploy_verb`'s arguments), and the host's own default is `grant_data =
+  object != "deny"` (`host/src/management.rs`). So the anonymous caller this suite runs as reads the
+  seeded books through the forged verb with no JWT and no extra `deploy_verb` argument —
+  runs-as-caller, same as every other bridged call.
+
+### Request-flow trace
+
+```
+agent:  tools/list                                              -- no library__totalPages yet
+agent:  resources/list                                          -- 8 library/book/<n> resources (M1)
+agent:  tools/call deploy_verb {object:"library", verb:"totalPages", kind:"function", source:"<js above>"}
+bridge: catalog lookup library:totalPages -> not found -> POST /v1/modules?verb=library:totalPages&kind=function&lang=text/javascript
+host:   201 Created
+bridge: refreshes its catalog, emits notifications/tools/list_changed   -- same session
+agent:  tools/call library__totalPages {}
+bridge: catalog lookup library__totalPages -> route "library:totalPages" -> GET /v1/library:totalPages
+host:   200 OK   {"totalPages": 3600, "books": 8}
+agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- cleanup
+```
+
+### Recorded residuals
+
+- **The seed data is fixed, not randomized.** `scripts/m3-demo.sh`'s inline seed step's 8 books have deterministic
+  page counts (`n*100`) precisely so the suite can assert the **exact** sum (3600) rather
+  than "some plausible number" — a residual shared with every other milestone suite's preference for
+  exact assertions over fuzzy ones, not new to M3.
+- **The demo verb is a hand-picked example, not a template the bridge validates.** Nothing about
+  `deploy_verb` is specific to aggregation or to the `shapeAt`/`getAt` idiom above — an agent could
+  just as easily forge a verb that composes, writes, or does something unrelated to objects
+  entirely. M3 demonstrates one instance of the forge loop's generality, not a constrained "this is
+  the only kind of verb the demo supports" boundary.
+
+## M4 — transport, auth passthrough, multi-host (landed)
+
+### The mapping
+
+| Surface | ← mechanism |
+|---|---|
+| `VERBSMITH_LISTEN` unset | MCP over stdio, byte-identical to M0–M3 |
+| `VERBSMITH_LISTEN=host:port` | MCP's Streamable HTTP transport at `http://host:port/mcp` (rmcp's `StreamableHttpService`, stateful session mode) |
+| a request's own `Authorization: Bearer …` header (HTTP transport only) | overrides every env-configured bearer for that one request — see "Per-request auth passthrough" below |
+| `VERBSMITH_HOSTS=name=url,…` | multi-host: `<name>--<encoded-route>` tool names, `<name>:` resource-name prefixes, `deploy_verb`/`delete_verb`'s optional `host` argument |
+
+### Streamable HTTP: unset stays stdio, set adds an axum server alongside it
+
+`VERBSMITH_LISTEN` is the only transport knob. Unset, `main.rs` calls `serve(stdio())` exactly as
+M0 did — no behavioral change, verified by `scripts/m4-transport.sh`'s round 1 (the whole point of
+that round is that it's the *same* stdio coproc client every earlier suite uses, unmodified). Set,
+the bridge instead serves rmcp's `StreamableHttpService` at `/mcp` behind axum
+(`StreamableHttpServerConfig::default()`'s stateful session mode, backed by rmcp's
+`LocalSessionManager`) — one `VerbsmithServer` instance per session, the same handler code path
+either transport calls into. There is no dual-transport mode: a single bridge process is stdio *or*
+HTTP, never both, since the two only differ in how a JSON-RPC message arrives, not in what the
+bridge does with it.
+
+### Per-request auth passthrough: the mechanism, verified by spike before merge
+
+The hard question this milestone had to answer empirically, not just design on paper: can a
+Streamable HTTP handler see the `Authorization` header of the *specific* HTTP request that
+delivered a given MCP call, when many calls share one long-lived `Mcp-Session-Id`? Answered by a
+throwaway spike (branch `m4-spike`, not merged) before any production code landed — full writeup
+in `.superpowers/sdd/m4-spike-report.md`. The mechanism, confirmed against rmcp 2.1.0's actual
+source and a live PoC transcript:
+
+1. `StreamableHttpService` (`rmcp::transport::streamable_http_server::tower`) splits every POST to
+   `/mcp` into `(http::request::Parts, body)` and inserts the whole `Parts` value into the parsed
+   JSON-RPC message's **extensions**, for both `initialize` and every subsequent request/
+   notification on an established session.
+2. The service's dispatch loop moves those message extensions into the `RequestContext<RoleServer>`
+   passed to every `ServerHandler` method — the same `context` parameter `call_tool`/`list_tools`/
+   `list_resources`/`read_resource` already receive.
+3. A handler reads `context.extensions.get::<http::request::Parts>()`, then that `Parts`'s
+   `Authorization` header — present on the HTTP transport, absent (silently `None`) on stdio, with
+   **no transport-specific branching needed in the handler code**.
+
+The PoC proved the crucial property directly, not just in theory: **two `tools/call` requests on
+the *same* MCP session carried different `Authorization` bearers, and each handler invocation saw
+only its own** — auth is resolved per HTTP *request*, never bound to the session the
+`Mcp-Session-Id` identifies. `scripts/m4-transport.sh`'s round 3 reproduces exactly this (assert 7:
+a second identity's bearer, same session, denied distinctly from the first). Mechanically, the
+bridge threads an `Option<&str>` bearer override through `HostClient`'s call surface rather than
+storing it on `VerbsmithServer` — that struct is one-per-*session*, not one-per-*request*, so
+stashing a per-request bearer there would race under concurrent requests on one session.
+
+### Bearer resolution order
+
+Per host call, first match wins:
+
+1. The MCP request's own `Authorization: Bearer <token>` header (HTTP transport only — extracted
+   per the mechanism above; never present on stdio).
+2. `VERBSMITH_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
+3. `VERBSMITH_BEARER` (the global fallback, same as M0–M3).
+4. Anonymous — no `Authorization` header sent to the host at all.
+
+Only Bearer-scheme `Authorization` headers are read; a non-Bearer scheme (`Basic`, `Digest`, …) is
+treated as absent rather than forwarded, since REST/ACT's own auth story is Bearer end to end (see
+`docs/http-api.md`) and there is no sensible host-side meaning for another scheme's
+token. This falls through to step 2/3/4 exactly as if no header had been sent.
+
+**Security note, carried from the spike report:** the bridge never binds a bearer to a session —
+`Mcp-Session-Id` is a routing handle, not a credential, so a stolen session id without its own
+`Authorization` header only ever gets the env-fallback identity (steps 2–4), never a previously
+seen caller's token. The real operational risk is the *opposite* direction: a non-loopback
+`VERBSMITH_LISTEN` combined with a configured `VERBSMITH_BEARER`/`VERBSMITH_BEARER_<NAME>` means
+any network caller that simply omits the header acts with that env identity. Operators binding
+non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
+not as a private secret the bridge protects on their behalf — the bridge forwards headers
+verbatim and never mints, validates, or exchanges tokens itself.
+
+### Multi-host: naming, routing, and the no-cursor-multiplexing decision
+
+`VERBSMITH_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `VERBSMITH_HOST_URL` entirely
+when set (names `^[a-zA-Z0-9_-]{1,32}$`; duplicate/empty name or URL is a startup error). **Any**
+named entry — even a single one — switches the bridge into multi-host mode; a bare
+`VERBSMITH_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
+the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is
+additive scaffolding that simply doesn't exist when there's only one (unnamed) host to disambiguate.
+
+- **Tool names:** `<name>--<encoded-route>` (e.g. `alpha--demo__greet`) — the M0 `:`/`/` encoding
+  runs first, then the host prefix goes on top. Collision handling (sorted-route-order
+  first-occurrence wins, `_2`/`_3`… suffixes) stays per-catalog exactly as M0 defined it, now sorting
+  every configured host's flattened route list together before assigning suffixes; a collision can
+  now happen either within one host's routes or, in principle, between the *prefixed* names of two
+  hosts that happen to encode identically (extremely unlikely given the prefix is itself part of the
+  string being collision-checked, but the same sorted-order tiebreak resolves it if it ever does).
+- **The 128-cap interaction:** MCP tool names must satisfy `^[a-zA-Z0-9_-]{1,128}$` including the
+  prefix. The truncate-to-118-plus-8-hex-hash path M0 defined now budgets for `<name>--` up front in
+  both modes, so the *total* (prefix + encoded route, truncated/hashed as needed) never exceeds
+  128 — this closes what had been a latent M0 residual (a sufficiently long route's own encoded
+  name could, in principle, have come within a hash-suffix's width of the cap before any prefix was
+  ever a concern; multi-host made the gap reachable, so the budgeting fix landed for both modes at
+  once rather than only for the newly-prefixed case).
+- **Built-ins stay unprefixed, always singular.** `deploy_verb`/`delete_verb` are bridge-defined, not
+  host-derived (M2), so there is exactly one of each regardless of host count — prefixing them would
+  imply N independent forges when there's only one bridge session forging into whichever host it's
+  told to. In multi-host mode their schemas gain an optional `host` string property (default: the
+  first host in `VERBSMITH_HOSTS`'s declaration order); an unrecognized `host` value is rejected as
+  invalid params naming the valid host set. Single-host mode's schema is byte-identical to M2's —
+  no `host` property appears at all, so a client that validates against a cached single-host schema
+  never sees a spurious field.
+- **`resources/list` aggregates every host** (closing the M1 "first host only" implementation
+  reality — see the M1 section above), each entry's `name` gaining a `<name>:` prefix; `uri` stays
+  the object's real absolute per-host URL, needing no change at all, since M1 already made URIs
+  self-describing (host origin baked in) rather than bridge-invented. `read_resource`'s
+  parse-against-all-hosts logic (M1) already generalizes to N hosts unchanged. A host whose
+  discovery doesn't advertise `object-listing` (M1's feature gate) simply contributes nothing to the
+  merge, same "degrade, don't fail" posture as everywhere else.
+- **No cursor multiplexing across hosts — a deliberate scope cut, not an oversight.** MCP's
+  `resources/list` carries exactly one opaque `cursor` in and one `nextCursor` out; there is no
+  protocol room for "host alpha's cursor is X, host beta's is Y" without the bridge inventing and
+  persisting composite state of its own (which host contributed which page, in what order, kept
+  alive across calls). Rather than build that bridge-side statefulness — the same "don't invent,
+  don't assume" posture behind M1's page-size/cursor design — multi-host mode fetches each host's
+  **entire** listing with no `pageSize`/`cursor` forwarded at all, then merges. `VERBSMITH_PAGE_SIZE`
+  and single-host cursor passthrough are completely unaffected in single-host mode; multi-host
+  `resources/list` is simply un-paginated by construction. This is fine for the scale verbsmith
+  targets (a handful of hosts, each with the same order-of-hundreds object counts M1's fixture
+  already assumes) and can be revisited if a real multi-host deployment ever needs paged aggregation.
+- **Multi-host discovery failures fail the whole call**, consistent with `list_tools`'s existing
+  refresh-catalog semantics (M0): if any one host's `/.well-known/restact` fetch fails, `tools/list`
+  errors rather than silently omitting that host's tools, since a partial catalog that looks
+  complete is more dangerous than a call that visibly fails.
+
+### Request-flow trace
+
+HTTP transport, per-request passthrough, on an existing session:
+
+```
+caller: POST /mcp   Authorization: Bearer alice-jwt   Mcp-Session-Id: <sid>
+        {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"demo__secret","arguments":{}}}
+bridge: StreamableHttpService -> Parts into message extensions -> RequestContext.extensions
+bridge: bearer_override resolves: header present -> "alice-jwt" (step 1, overrides any env bearer)
+bridge: GET /v1/demo:secret   Authorization: Bearer alice-jwt
+host:   200 OK   {"secret": "top-secret"}
+bridge: CallToolResult { content: [text "..."], structuredContent: {"secret": "top-secret"} }
+```
+
+Multi-host tool routing and the built-in `host` argument:
+
+```
+agent:  tools/list                                   -- alpha--mh__thing, beta--mh__thing, deploy_verb (once)
+agent:  tools/call {"name": "beta--mh__thing", "arguments": {}}
+bridge: strip "beta--" prefix -> catalog lookup on host "beta" -> route "mh:thing" -> GET host-B's /v1/mh:thing
+host B: 200 OK   {"who": "host-b"}
+agent:  tools/call {"name": "deploy_verb", "arguments": {
+          "object": "forge", "verb": "stamp", "kind": "function", "source": "...", "host": "beta" }}
+bridge: resolve host arg "beta" -> POST host-B's /v1/modules?verb=forge:stamp&kind=function&lang=text/javascript
+host B: 201 Created                                   -- lands on host B, NOT the default host
+```
+
+### Recorded residuals
+
+- **Multi-host `resources/list` has no cursor/pagination** (see above) — accepted scope cut, not
+  planned for a fix absent a concrete deployment that needs it.
+- **A passed-through bearer is forwarded to whichever host the call routes to, with no per-host
+  audience check.** In multi-host mode the bridge cannot verify which host a caller's token was
+  actually minted for; forwarding the one token the caller presented to whichever host the tool
+  name resolves to is the direct reading of runs-as-caller, but it is a token-audience smell flagged
+  in the spike report. A future refinement is a per-host passthrough opt-out (e.g. "only forward
+  headers to host X"); not blocking for this milestone since every host still independently
+  authorizes (or rejects) whatever bearer arrives, the same as it always has.
+- **No axum middleware / pre-validated auth state.** The bridge reads the raw `Authorization` header
+  verbatim and forwards it; it does not parse, validate, or cache anything about it (consistent with
+  "the bridge holds no authority of its own" — CLAUDE.md). An operator wanting request-level
+  authentication *of the MCP transport itself* (as opposed to the REST/ACT bearer it forwards) would
+  need to add that at the axum layer themselves; verbsmith doesn't opinion it.
+- **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
+  `StreamableHttpServerConfig::default()`'s `allowed_hosts` already restricts to
+  `localhost`/`127.0.0.1`/`::1`; binding `VERBSMITH_LISTEN` to a non-loopback address is supported
+  but the security note above applies — no additional bridge-side hardening (e.g. an explicit
+  `allowed_hosts` override surfaced through config) shipped with this milestone.
+
+## M5 — cold-start agent affordances (landed)
+
+### Why: two clean-room demos, ~6 exploratory round-trips each
+
+M0–M4 gave an agent a technically complete bridge, but two clean-room demo runs (Claude Code
+pointed at nothing but the verbsmith MCP server — no repo, no prior REST/ACT knowledge) showed it
+burning exploratory round-trips on things that are static, knowable information rather than
+genuine unknowns: what shape a verb's arguments are (every tool advertises
+`{"type":"object","additionalProperties":true}` — SPEC-GAPS (a)), that the forge workflow even
+exists, and how to author a JS verb (the `invoke(input)` entry point, the camelCase verb-name
+grammar, the `obj.*` interface, the one-segment-deep `shape`/`shapeAt` gotcha M3 had to learn
+empirically) — all discovered via 400/422/script-error trial and error. M5 closes that gap with
+five additions, none of which change what a verb IS or how it's invoked (M0–M4's mapping is
+unchanged): OpenAPI-sourced schema enrichment, MCP tool annotations, an embedded authoring guide,
+a resource template, and richer `initialize` instructions.
+
+### The mapping (new surfaces; M0–M4's mapping is otherwise unchanged)
+
+| MCP surface | ← source |
+|---|---|
+| `tools/list` `inputSchema`/`outputSchema` | operator-supplied OpenAPI 3.1 doc (`VERBSMITH_OPENAPI[_<NAME>]`), matched against the host's own discovery by route+method |
+| `tools/list` `.annotations` | bridge-computed from verb kind (function/action) — no host input |
+| `resources/list`/`resources/read` `verbsmith:guide/authoring` | embedded static markdown (`include_str!`) — bridge-defined, no REST/ACT analogue |
+| `resources/templates/list` | one `restact-object` template per host advertising `data-plane` |
+| `initialize` `instructions` | bridge-defined static text, branching only on `VERBSMITH_ALLOW_DEPLOY` |
+| `deploy_verb` 422 tool error | gains a hint line naming the guide resource (D8) |
+
+### D1 — `VERBSMITH_OPENAPI`: operator-supplied, loaded once at startup
+
+REST/ACT verb descriptors carry no declared input shape (SPEC-GAPS (a)) and no host serves a
+runtime-discoverable OpenAPI document today, so M5 makes the doc **operator config**, the same
+posture as every other bridge knob: `VERBSMITH_OPENAPI` (single-host) / `VERBSMITH_OPENAPI_<NAME>`
+(multi-host, mirroring the `VERBSMITH_BEARER_<NAME>` pattern — **no** global fallback, since one
+document describes one service, not a fleet default). The value is scheme-sniffed: an
+`http(s)://` URL is fetched once at startup and a fetch failure only **warns and continues**
+unenriched (network is a runtime condition, not a config error); anything else is treated as a
+file path, and an unreadable or unparseable file is a **startup error** (config errors are startup
+errors, matching `VERBSMITH_HOSTS`'s duplicate-name/empty-URL checks). Either way the doc is
+loaded exactly once, before the bridge starts serving — it is operator config, not host state, so
+the no-cache posture that governs `tools/list`/`resources/list` (M0/M1: re-fetch discovery on
+every call) deliberately does **not** apply here. The one consequence worth being explicit about:
+**editing the doc on disk needs a bridge restart to take effect.** This is a real residual (see
+below), not an oversight — a hot-reload path would mean re-validating and re-bundling `$defs` on
+every `tools/list`, for a document that in practice describes an operator's own service and
+changes on the operator's own deploy cadence, not per-request.
+
+### D2 — YAML, because that's what the canonical artifacts are
+
+The REST/ACT ecosystem's own OpenAPI artifacts (`openapi/examples/*.openapi.yaml`) are
+YAML, so `VERBSMITH_OPENAPI` accepts YAML as the primary case (JSON is a YAML superset in the
+relevant sense, so a `.json` doc parses the same way — the bridge sniffs the first non-whitespace
+byte: `{` routes to `serde_json`, anything else to the YAML parser). This is config-file parsing
+only — never host wire traffic, which stays JSON end to end exactly as M0–M4 left it.
+
+### D3 — matching: presence of `x-restact-verb`, exact route string, method↔kind agreement
+
+An OpenAPI operation enriches a discovered tool **iff** it carries an `x-restact-verb` keyword
+(inline or `$ref` into `components.x-restact-verbs` — presence only; the bridge never reads the
+descriptor's *content* as an override of what discovery says, since discovery remains the sole
+authority on what verbs exist and what kind they are — "degrade, don't fail" applied to a second
+data source, not just a second feature token). The route key is the OpenAPI path with its leading
+`/v1/` stripped (or a bare leading `/` for an unbound verb, covering `/:bulkImport`-shaped paths),
+matched **exactly** as a string against the discovered route — both sides use the same `{id}`-style
+template syntax for a path parameter, so no template normalization is needed. The operation's HTTP
+method must agree with the discovered `kind` (`get` ↔ `function`, `post` ↔ `action`); a mismatch is
+logged to stderr and the tool keeps its permissive schema, the same as a route the doc never
+mentions at all — a doc that disagrees with the host about a verb's own taxonomy is not evidence
+enrichment should happen anyway. A route the doc describes but the host never deployed is simply a
+dead entry (never surfaced as a tool, since discovery decides what exists); a route the host
+deployed but the doc never mentions keeps the permissive fallback exactly as before M5.
+
+### D4 — extraction: `requestBody`/`200` response, local `$ref`s bundled into `$defs`
+
+`inputSchema` comes from the matched operation's `requestBody.content` schema (media type
+preference: `application/json`, then `application/restact+json`, then whatever's first); a
+function with no `requestBody` at all keeps the permissive schema (this is the legitimate
+`?input=`-style no-body case, not a doc gap). `outputSchema` comes from the `responses."200"`
+schema with the same media-type preference; a doc with no `200` entry (or only error responses)
+likewise leaves `outputSchema` absent rather than fabricating one. Local
+`#/components/schemas/...` `$ref`s inside either schema are bundled into a top-level `$defs` map
+with their `$ref`s rewritten to point into it (cycle-guarded, so a self-referential schema doesn't
+recurse forever); a non-local or otherwise-unresolvable `$ref` falls back to the permissive schema
+for that tool plus one stderr warning, rather than shipping a `tools/list` entry whose schema
+silently doesn't validate. A non-object `requestBody` (an array or scalar input) also keeps the
+permissive schema: MCP's `tools/call` arguments are an object by construction, so there is no
+faithful way to advertise "the input is actually a bare array" through `inputSchema` — a genuine
+MCP↔REST/ACT shape mismatch, not a bug, tracked as SPEC-GAPS (c)'s extended scope and recorded
+again below as a residual.
+
+### D5 — annotations: functions read-only, actions unknowable, the forge destructive
+
+`Tool::annotate` (`ToolAnnotations`) is populated purely from information the bridge already has,
+never guessed: a **function** gets `readOnlyHint: true, idempotentHint: true`, because the host
+already enforces function purity server-side (M0's "GET-safe" taxonomy) — this is a fact, not a
+hint the bridge is making up. An **action** gets **no** `.annotations` at all, deliberately: REST/
+ACT's `kind: action` says only "may have side effects," nothing about whether those side effects
+are idempotent, destructive, or safe to retry — annotating one of those hints on every action would
+be guessing, and a wrong `idempotentHint`/`destructiveHint` is worse for a client than an absent
+one. `deploy_verb`/`delete_verb`, being bridge-defined rather than host-derived, get the one case
+the bridge genuinely knows the shape of: `destructiveHint: true, idempotentHint: true,
+openWorldHint: false` (a redeploy/delete overwrites or removes what's there — destructive by
+definition; retrying the identical call is safe — idempotent; and neither tool reaches outside the
+one host it's configured against — not open-world). No `title` is set on any tool's annotations —
+the tool's own `name`/`description` already carry that information, and a second, possibly-drifting
+copy is not worth adding.
+
+### D6 — the guide resource: embedded static markdown, not a relay of host docs
+
+One resource, `verbsmith:guide/authoring` (`text/markdown`), covers what M3's own development
+needed to learn empirically: the host-uniform invocation contract (POST body / GET body-or-`?input=`,
+UTF-8 string in, string/JSON/empty out, how error detail surfaces), the forge workflow end to end,
+the verb-name grammar (camelCase, the reserved accessor/lifecycle-hook names, what the host 400s on
+— directly informed by this milestone's own empirical check, see D-Bad-Name below), a
+what-fails-when table (syntax error → 422 at deploy, a missing `invoke(input)` → script-error only
+at call time, not deploy time — verified, see SPEC-GAPS (e) — and a bad verb name → 400 at deploy),
+the one-segment-deep `shape`/`shapeAt` gotcha M3's own comments already document the hard way, and
+(for hosts that accept it) the JS runtime's `obj.*`/`caller.*`/`compose`/`publish`/`log` surface
+with a synthesized `shapeAt` aggregate example mirroring M3's own forged verb. It is **embedded**
+(`include_str!` at compile time), not fetched from the host's own `/docs/...` convenience routes —
+those are a real, but dev-only, part of some REST/ACT hosts, and a guide an agent can rely on must
+not depend on whether the particular host it's talking to today happens to serve one. This is
+"probe, don't rely": the bridge never asks the host for authoring documentation, it ships its own
+that's true of the protocol regardless of host. Relaying (or merging in) a host's own docs remains
+an explicit residual, not a design gap — see below. The guide is listed in `resources/list`'s first
+page alongside whatever host objects exist (even when the host advertises no `object-listing`
+feature at all — a guide that vanished exactly when the object listing degraded to empty would be
+the wrong failure mode for a resource that isn't object data in the first place), and
+`read_resource` recognizes the `verbsmith:` URI scheme **before** attempting to parse a URI as a
+host object at all, so a guide read never round-trips through host-URI validation it was never
+meant to satisfy.
+
+### D7 — `initialize` instructions: what tools/resources mean, plus the forge's async note
+
+The static `instructions` string (branching only on whether `VERBSMITH_ALLOW_DEPLOY` hides the
+forge) tells a cold-start agent, in prose, what M0–M4 previously left implicit in scattered tool
+descriptions: that tools are host verbs and the arguments object becomes the verb's input
+directly; that resources are the object data plane, readable via the URI template M5 also adds
+(D10); the forge workflow including the wait-for-`notifications/tools/list_changed`-then-re-list
+sequence a client has to follow to see a just-deployed verb (M2's own mechanism, now stated up
+front instead of only discoverable by noticing the notification arrive); a pointer at
+`verbsmith:guide/authoring` before writing verb source; and the one-line runs-as-caller reminder
+(CLAUDE.md's own framing, restated for the agent rather than the maintainer).
+
+### D8 — the 422 hint: point a failed deploy at the guide
+
+`forge::deploy_impl`'s existing problem-to-tool-error mapping (M2) gains one addition: when the
+host's response is a 422 with `restact_code: invalid-source` (or the raw `status` is 422 and the
+code is unavailable), the tool-error text gains a trailing hint line naming
+`verbsmith:guide/authoring`. `structuredContent` is untouched — M2's own asserts (and this
+milestone's own regression coverage) read `.structuredContent.status`/`.restact_code` directly, so
+the hint lives only in the human/agent-facing text content, never the structured problem document
+an existing client might already be parsing.
+
+### D9 — deploy/redeploy success shape: no `{"host":{"$raw":""}}` noise
+
+A field-reported wart, fixed here: the PUT-redeploy path (an existing route, `204 No Content`,
+empty response body) previously still populated `structured_content.host` with the empty body
+wrapped as `{"$raw": ""}`, which is not useful information — it's the shape of "nothing," reported
+as if it were something. Both deploy paths (`POST /v1/modules` for a new route, `PUT .../code` for
+a redeploy) now normalize to the same rule: `structuredContent` always carries `route` and `tool`;
+`host` appears **only** when the host's response body is actually meaningful (non-empty). A
+204-empty-body redeploy now yields exactly `{"route": "...", "tool": "..."}`, with no `host` key at
+all — verified directly by `scripts/m5-affordances.sh`'s redeploy assert, which checks for the
+key's absence, not merely a falsy value.
+
+### D10 — resource templates: the data-plane URL shape, once per host
+
+`list_resource_templates` (an empty default through M0–M4 — there was no REST/ACT analogue worth
+filling it with yet) now advertises one `ResourceTemplate` per host that advertises the
+`data-plane` feature: name `restact-object`, `uriTemplate` `{host_base}/v1/{+path}`, `mimeType`
+`application/json`. This is the MCP-native answer to "don't make me call `resources/list` and
+enumerate everything just to figure out how to construct a read" — an agent that already knows an
+object's path (e.g. from a tool's own description, or from context) can build the read URI
+directly from the template instead of treating `resources/list` as the only way to learn the URL
+shape.
+
+### Empirical finding: the host's own 400 on an invalid verb name
+
+Verified directly against the reference host while writing this milestone's black-box suite (curl,
+not inference from the spec text): `POST /v1/modules?verb=demo:Bad-Name&kind=function&lang=...`
+(a non-camelCase verb name — capital letter, a hyphen) is rejected with `400`, `restact_code:
+invalid-input`, `detail: "verb name 'Bad-Name' is not a valid identifier (camelCase:
+[a-z][a-zA-Z0-9]*)"`, `restact_verb: ":Bad-Name"` — a distinct problem shape from the broken-source
+`422 invalid-source` case M2 already covers. The bridge does no verb-name pre-validation of its own
+(an explicit non-goal — the host is authoritative on what names it accepts, and duplicating that
+rule bridge-side risks the two drifting), so this surfaces through the same M0-established
+problem-to-tool-error path as any other host refusal; `scripts/m5-affordances.sh` pins this exact
+`400`/`invalid-input` shape as its own assert, separate from the 422 case.
+
+### Request-flow trace: an enriched `tools/list`, then the guide
+
+```
+operator: VERBSMITH_OPENAPI=./service.openapi.yaml   -- loaded once at startup, before serving
+agent:    tools/list
+bridge:   discover() -> route "demo:greet" (kind function) exists
+bridge:   SchemaIndex.lookup("demo:greet", function) -> Some(RouteSchemas{input, output})
+bridge:   Tool { name: "demo__greet",
+                 inputSchema: <requestBody schema, $defs bundled>,
+                 outputSchema: <200 response schema>,
+                 annotations: { readOnlyHint: true, idempotentHint: true } }
+agent:    resources/read {"uri": "verbsmith:guide/authoring"}
+bridge:   dispatches on the verbsmith: scheme before any host-URI parsing
+bridge:   ReadResourceResult { contents: [{ mimeType: "text/markdown", text: <embedded guide> }] }
+```
+
+The regression path — the same route, no `VERBSMITH_OPENAPI` set:
+
+```
+agent:  tools/list
+bridge: SchemaIndex is None (no doc configured) -> permissive_schema() for every tool, as M0–M4
+bridge: Tool { name: "demo__greet", inputSchema: {"type":"object","additionalProperties":true} }
+                                    -- no outputSchema, no readOnlyHint/idempotentHint difference
+                                       beyond what D5 always applies
+```
+
+### Recorded residuals
+
+- **Restart-to-reload.** `VERBSMITH_OPENAPI` is loaded once at startup (D1); editing the file (or
+  the content behind a URL) takes effect only after the bridge process restarts. Consistent with
+  treating the doc as operator config rather than host state, but a real operational cost compared
+  to discovery's own always-fresh re-fetch — accepted for this milestone, revisit if a live-reload
+  use case actually shows up.
+- **Array/scalar-input verbs stay permissive.** A `requestBody` schema that isn't a JSON object
+  (an array or a bare scalar) can't be faithfully expressed as MCP `tools/call` arguments (which
+  are an object by construction), so such a verb keeps the permissive fallback rather than a
+  half-faithful translation — a genuine MCP↔REST/ACT shape mismatch (SPEC-GAPS (c)), not a parser
+  limitation to fix later.
+- **`outputSchema` can drift from live behavior.** The bridge trusts the operator-supplied doc's
+  `200` response schema; nothing re-validates a verb's actual output against it at call time (doing
+  so would mean the bridge itself becoming a schema validator/enforcer on host responses, a much
+  bigger scope change). A doc that's gone stale relative to a redeployed verb's real output is an
+  operator-config problem, the same category as a stale `VERBSMITH_HOSTS` entry pointing at the
+  wrong URL — not something the bridge detects on its own.
+- **Relaying a host's own served docs remains an option, not a feature.** Some REST/ACT hosts
+  serve human-readable authoring docs at dev-only routes; M5 deliberately does not fetch, merge, or
+  link to them from the embedded guide, since a guide an agent can rely on must hold up against a
+  host that serves nothing at that route. A future milestone could add an opt-in "also surface this
+  host's own docs" affordance without touching the embedded guide's own always-available baseline.
+- **In-verb root tree-walking is impossible on a sparse tree, and that's not fixable bridge-side**
+  (M5-R2 field-run finding — see the addendum below). `shapeAt("")`/`shapeAt("library")`
+  legitimately return nothing when a host only ever stores data at `library/book/1..n`: only
+  objects one segment BELOW an already-known path ever appear in that path's own shape listing.
+  Nothing in the bridge's own mapping can change this — `shape`/`shape-at` are host capabilities
+  the bridge only relays — so the fix is documentation (the guide's new "Finding your data"
+  section) and workflow ordering (`initialize`'s numbered instructions), not code.
+
+### M5-R2 field-run addendum (2026-07-05/06)
+
+A second clean-room field run (Claude Code, cold, against nothing but the verbsmith MCP server)
+surfaced three confirmed problems M5 itself didn't catch, triaged by the controller and fixed here
+in one follow-up track:
+
+1. **The authoring guide's own aggregate example was wrong**, and cost the field agent a real
+   deploy-call-redeploy round trip. `src/guide/authoring-js.md`'s `shapeAt` aggregate example
+   concatenated the parent path onto each child (``${parent}/${child}``) as though `shapeAt`'s
+   `children` were bare segment names — they are FULL object paths. Confirmed against the
+   reference host's own source, `host/src/wasm_exec/data.rs`'s `object_shape`
+   (~line 830): `children` is built by filtering `self.object_paths()` (every FULL path already in
+   the store) by `strip_prefix(&prefix)`, then collecting the surviving `p` — the untruncated
+   original path — never the stripped suffix. The working demo verb
+   (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
+   guide's own worked example simply disagreed with the guide's own working demo. Fixed: the
+   example now passes each child straight to `getAt`, renamed its property to `pages` to match the
+   demo domain, and the gotchas bullet states the "full object paths" reading explicitly, citing
+   the host source read above. Tracked normatively as SPEC-GAPS (i) (the draft itself doesn't say
+   which reading is correct).
+2. **The operator-supplied OpenAPI doc was invisible to agents.** M5's `VERBSMITH_OPENAPI` already
+   consumes the doc for `tools/list` schema enrichment, but never exposed the doc itself — the
+   field agent spent five round-trips brute-forcing object paths by hand while the doc that would
+   have named them sat unread in bridge config. Fixed: `openapi::LoadedDoc` (replacing the bare
+   `SchemaIndex` `load` used to return) now retains the doc's raw text and sniffed format alongside
+   the derived schema index; `bridge.rs` serves it back as `verbsmith:spec/openapi` (single-host)
+   or `verbsmith:spec/openapi/<name>` (multi-host, one per host with a configured doc) — listed in
+   `resources/list` beside the guide, read back verbatim with the right `mimeType`
+   (`application/yaml`/`application/json`, matching the doc's own sniffed format, never a fixed
+   choice).
+3. **Nothing told an agent to learn the data landscape BEFORE writing a verb.** `initialize`'s
+   instructions (D7) named the guide and the forge notification, but had no explicit ordering —
+   an agent could (and did) start writing verb source before ever listing resources or reading the
+   spec doc. Fixed: the instructions now open with a short numbered workflow — (1) list resources
+   and read `verbsmith:spec/openapi` when present, (2) read `verbsmith:guide/authoring` before
+   writing source, (3) deploy/wait-for-`tools/list_changed`/re-list/call (still gated on
+   `allow_deploy`, exactly as D7's own forge paragraph always was). The guide's own new "Finding
+   your data" section (`src/guide/authoring-core.md`) spells out WHY the ordering matters: some
+   path segments are intermediate (no stored data of their own, invisible to any shape listing),
+   so a verb cannot discover the landscape by walking the tree from the root — it has to be told
+   from outside, before deploy.
+
+None of this changes the bridge's core mapping (M0–M4 are untouched, M5's OpenAPI-enrichment/
+annotations/template/guide surfaces are untouched beyond the two fixes above) — it is a field-fix
+track: expose config that already existed, correct a documentation bug, and add workflow ordering
+to instructions the bridge was already emitting.

@@ -1,0 +1,109 @@
+# M5 black-box fixture — a small x-restact-annotated OpenAPI 3.1 doc describing one of the
+# three verbs scripts/m5-affordances.sh deploys against the object "demo", so discovery (what
+# the host says exists) and this doc (what the operator says the shapes are) agree on the one
+# route that IS described here. Trimmed from openapi/examples/docs.openapi.yaml's
+# shapes (same x-restact-verb / requestBody / response layout), scaled down to just what the
+# suite's enrichment asserts need: a function with a couple of requestBody properties plus one
+# local $ref (demo:greet). `demo:mystery` (a function) and `demo:record` (an action) are also
+# deployed by the suite but deliberately absent from this doc, so the suite can assert
+# "doc-only enriches, host-only stays permissive" (DESIGN.md M5, D3/D4) and that an action tool
+# carries no `.annotations` (D5) independent of enrichment.
+openapi: 3.1.0
+info:
+  title: M5 black-box fixture service
+  version: 1.0.0
+  summary: Minimal REST/ACT service description for scripts/m5-affordances.sh.
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    features:
+      - data-plane
+      - code-management
+    acceptedSourceLanguages:
+      - text/javascript
+    defaultCapabilities:
+      world: plugin
+      interfaces:
+        - rest-act:plugin/host
+      networkAccess: none
+      maxDurationSeconds: 2
+      maxComputeUnits: 200000000
+      maxMemoryBytes: 33554432
+      maxInputBytes: 1048576
+      maxOutputBytes: 1048576
+
+servers:
+  - url: http://127.0.0.1:8080
+
+paths:
+  # ---- demo:greet — a pure FUNCTION, collection-bound (no entity id: the object "demo" IS
+  # the collection here, same addressing as m0-bridge.sh's demo:record comment). Its
+  # requestBody carries a plain property (`name`) plus one local $ref (`GreetOptions`), so the
+  # suite can assert both the inline property AND a bundled `$defs` entry survive enrichment.
+  /v1/demo:greet:
+    get:
+      operationId: demoGreet
+      summary: Greet a caller by name, optionally shouting.
+      x-restact-verb:
+        name: greet
+        kind: function          # -> GET, MUST NOT mutate observable state
+        binding: collection
+        capabilities:
+          world: plugin
+          interfaces:
+            - rest-act:plugin/host
+          networkAccess: none
+          sideEffects: []        # required-empty for a function
+          maxDurationSeconds: 1
+        properties: [code]
+        sourceMediaType: text/javascript
+        description: Return a greeting for the given name.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  description: Who to greet.
+                options:
+                  $ref: "#/components/schemas/GreetOptions"
+      responses:
+        "200":
+          description: The greeting.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  greeting:
+                    type: string
+        "404": { $ref: "#/components/responses/Problem" }
+
+components:
+  responses:
+    Problem:
+      description: An RFC 9457 Problem Details error.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    GreetOptions:
+      type: object
+      description: Optional greeting modifiers.
+      properties:
+        loud:
+          type: boolean
+          description: Shout the greeting in capitals.
+
+    Problem:
+      type: object
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        restact_code: { type: string }

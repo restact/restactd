@@ -113,6 +113,7 @@ Claude Code (`/plugin marketplace add cognitivegears/rest_act`), Codex CLI, and 
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
+| [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST/ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
 | [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 | [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |
