@@ -11,7 +11,6 @@ use super::*;
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
 pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let d = Limits::default();
     // Each entry pairs the verb's route (which identifies it across objects)
     // with its x-restact-verb descriptor.
     let verbs: Vec<serde_json::Value> = state
@@ -20,6 +19,20 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         .iter()
         .map(|vi| serde_json::json!({ "route": vi.route, "verb": verb_descriptor_redacted(&state, vi) }))
         .collect();
+    Json(serde_json::json!({
+        "service": service_config_json(&state),
+        "verbs": verbs,
+    }))
+}
+
+/// The `service` object of the discovery document — the machine-readable
+/// serviceConfig (draft §Discovery + the companion OpenAPI extension). Factored
+/// out (ADR-0054) so it is the SINGLE source shared by the discovery handler and
+/// the generated OpenAPI document (`GET /openapi.json`, [`crate::openapi_doc`]);
+/// the two therefore cannot drift, and the OpenAPI document never advertises
+/// more than unauthenticated discovery.
+pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
+    let d = Limits::default();
     // Accepted source languages (ADR-0010): the executable `application/wasm`
     // plus any source language with a registered interpreter runtime (ADR-0024).
     // The `source-languages` feature is advertised only when a non-wasm language
@@ -72,6 +85,10 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
         // the `/operations/{id}` item route (ADR-0049). Unconditional: the
         // operations table always exists.
         "operations-listing",
+        // Discovery-advertised OpenAPI document (ADR-0054): the server serves a
+        // generated OpenAPI 3.1 description of its live surface at `service.openapi`
+        // (`GET /openapi.json`). Unconditional — the reference host always serves it.
+        "openapi-document",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -128,31 +145,33 @@ pub(crate) async fn discovery(State(state): State<Arc<AppState>>) -> Json<serde_
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
-    Json(serde_json::json!({
-        "service": {
-            // The advertised consistency level (ADR-0013): `conditional` (single-
-            // resource immediate consistency + ETag/If-Match) by default, or
-            // `atomic-invocation` (ADR-0046: one invocation's whole write set
-            // commits on return / discards on trap) when RESTACT_CONSISTENCY
-            // selects it — the SAME source the engine's commit strategy reads,
-            // so the advert can't drift from the behavior.
-            "version": EXT_VERSION,
-            "consistency": crate::wasm_exec::consistency_from_env(),
-            // How deploying a verb relates to the object it binds to (ADR-0030):
-            // implicit (independent planes), auto-create, or strict.
-            "objectBinding": state.object_binding.as_str(),
-            // Whether a bare-object CRUD request dispatches to a defined accessor
-            // verb (ADR-0031). When false, CRUD always serves stored object data.
-            "accessorDispatch": state.accessor_dispatch,
-            // Whether a data-plane mutation fires the object's lifecycle hook
-            // (onCreate/onChange/onDelete) verb, if deployed (ADR-0035).
-            "lifecycleHooks": state.lifecycle_hooks,
-            "features": features,
-            "acceptedSourceLanguages": accepted,
-            "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
-        },
-        "verbs": verbs,
-    }))
+    serde_json::json!({
+        // The advertised consistency level (ADR-0013): `conditional` (single-
+        // resource immediate consistency + ETag/If-Match) by default, or
+        // `atomic-invocation` (ADR-0046: one invocation's whole write set
+        // commits on return / discards on trap) when RESTACT_CONSISTENCY
+        // selects it — the SAME source the engine's commit strategy reads,
+        // so the advert can't drift from the behavior.
+        "version": EXT_VERSION,
+        "consistency": crate::wasm_exec::consistency_from_env(),
+        // How deploying a verb relates to the object it binds to (ADR-0030):
+        // implicit (independent planes), auto-create, or strict.
+        "objectBinding": state.object_binding.as_str(),
+        // Whether a bare-object CRUD request dispatches to a defined accessor
+        // verb (ADR-0031). When false, CRUD always serves stored object data.
+        "accessorDispatch": state.accessor_dispatch,
+        // Whether a data-plane mutation fires the object's lifecycle hook
+        // (onCreate/onChange/onDelete) verb, if deployed (ADR-0035).
+        "lifecycleHooks": state.lifecycle_hooks,
+        // The generated OpenAPI 3.1 document for this server's live surface
+        // (ADR-0054), a relative reference resolved against this discovery
+        // document's URL so it survives reverse proxies. Advertised together
+        // with the `openapi-document` feature token.
+        "openapi": "/openapi.json",
+        "features": features,
+        "acceptedSourceLanguages": accepted,
+        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+    })
 }
 
 /// Render a verb's capability/resource envelope as an x-restact `capabilities`.
@@ -304,4 +323,30 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         desc["dataProperties"] = serde_json::Value::Array(props);
     }
     desc
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http_tests::fresh_state;
+
+    #[test]
+    fn service_config_advertises_openapi_and_token() {
+        let state = fresh_state();
+        let svc = super::service_config_json(&state);
+        // The OpenAPI location is the relative reference (ADR-0054), so it survives
+        // reverse proxies (it is resolved against the discovery document's URL).
+        assert_eq!(svc["openapi"], "/openapi.json");
+        // The companion feature token is advertised, and unconditionally (the
+        // reference host always serves `/openapi.json`).
+        let feats: Vec<&str> = svc["features"]
+            .as_array()
+            .expect("features array")
+            .iter()
+            .filter_map(|f| f.as_str())
+            .collect();
+        assert!(
+            feats.contains(&"openapi-document"),
+            "features must advertise openapi-document, got {feats:?}"
+        );
+    }
 }

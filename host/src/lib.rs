@@ -49,6 +49,7 @@ mod invoke;
 mod management;
 mod object_list;
 mod oidc;
+mod openapi_doc;
 #[cfg(feature = "postgres")]
 mod pg;
 mod policy;
@@ -1171,6 +1172,9 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
             get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")),
         )
         .route("/.well-known/restact", get(discovery))
+        // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
+        // advertised as `service.openapi`. Unauthenticated, like discovery.
+        .route("/openapi.json", get(openapi_doc::openapi_json))
         // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
         // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
         // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
