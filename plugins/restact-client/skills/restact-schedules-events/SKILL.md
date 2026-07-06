@@ -5,6 +5,14 @@ description: Automate a REST/ACT (restact) server — async operations, timers, 
 
 # Async, schedules & subscriptions
 
+> **Prefer the bundled MCP tools when available** for the target verbs
+> themselves. This plugin ships the `restact` MCP server (the verbsmith
+> bridge, launched via `.mcp.json`) — its `tools/call` maps onto the same
+> `GET`/`POST /v1/<obj>:<verb>` invocation these mechanisms fire into.
+> Registering the mechanisms (`POST /v1/schedules`, `POST /v1/subscriptions`)
+> has no dedicated MCP tool yet, so the HTTP workflow below is how you set
+> them up on any client, MCP or not.
+
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — gate on
 > `async-operations` / `operations-listing` (operations), `schedules`
 > (timers), `verb-subscriptions` (event-driven verbs), `event-subscriptions`

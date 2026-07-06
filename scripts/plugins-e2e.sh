@@ -4,11 +4,17 @@
 # surface changes, this suite breaks before a user's agent does.
 #
 # Drives ONLY shipped plugin scripts (discover/verify/mint/deploy/invoke/preflight)
-# plus the Codex/Cursor installer's lock semantics. Starts its own host with auth
-# ON (HS256) and RESTACT_OBJECT_BINDING=strict — the pickiest client-visible mode.
+# plus the Codex/Cursor installer's lock semantics, plus (M5) the restact-client
+# plugin's bundled MCP bridge: builds `verbsmith`, runs
+# plugins/restact-client/mcp/verbsmith-bootstrap.sh with VERBSMITH_BOOTSTRAP_BIN
+# pointing at it (the same short-circuit a dev checkout or CI would use — no
+# network download in this suite), and drives it as an MCP client over stdio.
+# Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
+# the pickiest client-visible mode.
 #
-# Prereqs: the host builds (cargo), and the JS runner TCB exists
-# (scripts/build-js-runner.sh) — the deploy tests upload text/javascript.
+# Prereqs: the host + verbsmith build (cargo), the JS runner TCB exists
+# (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
+# jq is on PATH for the MCP JSON-RPC assertions.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,9 +36,13 @@ say() { printf '\n=== %s ===\n' "$1"; }
   echo "missing JS runner ($JS_RUNNER) — run: scripts/build-js-runner.sh" >&2
   exit 1
 }
+command -v jq >/dev/null 2>&1 || {
+  echo "jq not found; install: sudo apt install jq  (needed for the MCP bridge phase)" >&2
+  exit 1
+}
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restact-host || exit 1
+cargo build -p restact-host -p verbsmith || exit 1
 DATA_DIR="$(mktemp -d)"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
@@ -41,6 +51,10 @@ env RESTACT_JWT_SECRET="$SECRET" \
     ./target/debug/restact-host >"$DATA_DIR/host.log" 2>&1 &
 HOST_PID=$!
 cleanup() {
+  if [ -n "${MCP_PID:-}" ]; then
+    kill "$MCP_PID" 2>/dev/null
+    wait "$MCP_PID" 2>/dev/null
+  fi
   kill "$HOST_PID" 2>/dev/null
   wait "$HOST_PID" 2>/dev/null
   rm -rf "$DATA_DIR" "$TMPPROJ"
@@ -129,6 +143,92 @@ one="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
 two="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
 case "$one" in *'"count":1'*) ok "first POST -> $one" ;; *) bad "first POST -> $one" ;; esac
 case "$two" in *'"count":2'*) ok "second POST -> $two" ;; *) bad "second POST -> $two" ;; esac
+
+say "restact MCP bridge (verbsmith): bootstrap script + stdio JSON-RPC round-trip"
+VERBSMITH_BIN="$ROOT/target/debug/verbsmith"
+BOOTSTRAP="$ROOT/plugins/restact-client/mcp/verbsmith-bootstrap.sh"
+MCP_STDERR_LOG="$DATA_DIR/mcp-stderr.log"
+
+if [ -x "$VERBSMITH_BIN" ]; then
+  ok "verbsmith built at $VERBSMITH_BIN"
+else
+  bad "verbsmith not built at $VERBSMITH_BIN"
+fi
+
+# VERBSMITH_BOOTSTRAP_BIN short-circuits the bootstrap straight to our locally
+# built binary — no GitHub download, no cargo fallback — the same override a
+# dev checkout or CI would use. The bootstrap `exec`s it, so this coproc's
+# stdout is verbsmith's OWN stdout: any stray banner text from the bootstrap
+# script itself before the exec would show up as the first (non-JSON-RPC)
+# line here.
+coproc MCP {
+  env VERBSMITH_BOOTSTRAP_BIN="$VERBSMITH_BIN" \
+      VERBSMITH_HOST_URL="$B" \
+      VERBSMITH_BEARER="$TOKEN" \
+      "$BOOTSTRAP" 2>"$MCP_STDERR_LOG"
+}
+MCP_PID=$!
+
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"plugins-e2e","version":"0.0.0"}}}' \
+  >&"${MCP[1]}"
+
+if read -r -t 10 -u "${MCP[0]}" init_line; then
+  if printf '%s' "$init_line" | jq -e '.jsonrpc == "2.0" and .id == 0 and has("result")' >/dev/null 2>&1; then
+    ok "bootstrap: initialize round-trips via the VERBSMITH_BOOTSTRAP_BIN short-circuit"
+  else
+    bad "bootstrap: initialize response is not clean JSON-RPC (stdout purity or protocol violation): $init_line"
+  fi
+else
+  bad "bootstrap: initialize timed out"
+fi
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"${MCP[1]}"
+
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' >&"${MCP[1]}"
+if read -r -t 10 -u "${MCP[0]}" tools_line; then
+  if printf '%s' "$tools_line" | jq -e '.jsonrpc == "2.0" and .id == 1 and has("result")' >/dev/null 2>&1; then
+    ok "bootstrap: tools/list round-trips as protocol-pure JSON-RPC"
+  else
+    bad "bootstrap: tools/list response is not clean JSON-RPC: $tools_line"
+  fi
+  # The route deployed above (e2e:hello, a text/javascript function) must show
+  # up as an MCP tool named by verbsmith's `:` -> `__` route encoding.
+  if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="e2e__hello")' >/dev/null 2>&1; then
+    ok "bootstrap: deployed verb e2e:hello appears as MCP tool e2e__hello"
+  else
+    bad "bootstrap: e2e__hello missing from tools/list: $tools_line"
+  fi
+  # Enrichment sourced from the host's own discovery-advertised /openapi.json
+  # (ADR-0054, M6, no VERBSMITH_OPENAPI override here) rather than the bare
+  # unenriched fallback: build_catalog only ever sets outputSchema when SOME
+  # document described a response for the route at all (see
+  # mcp/scripts/m6-advertised-openapi.sh for the same reasoning against a live
+  # host).
+  if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
+    ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"
+  else
+    bad "bootstrap: e2e__hello should be enriched from /openapi.json (permissive fallback has no outputSchema): $tools_line"
+  fi
+else
+  bad "bootstrap: tools/list timed out"
+fi
+
+# stdout purity: nothing on the bootstrap's stdout stream besides the two
+# JSON-RPC lines we already read above (a banner or diagnostic line would have
+# shown up as, or ahead of, one of those reads and failed the assertions
+# above; this double-checks no additional stray output followed).
+if read -r -t 1 -u "${MCP[0]}" stray_line; then
+  bad "bootstrap: unexpected extra stdout line (protocol purity violation): $stray_line"
+else
+  ok "bootstrap: no stray non-JSON-RPC output on stdout"
+fi
+
+kill "$MCP_PID" 2>/dev/null
+wait "$MCP_PID" 2>/dev/null
+MCP_PID=""
+if [ -s "$MCP_STDERR_LOG" ]; then
+  ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
+fi
 
 say "negative paths (the script must explain, not just fail)"
 if out="$("$DEPLOY" "$B" e2e:nope "$TPL/hello.js" --lang text/x-ruby --token "$TOKEN" 2>&1)"; then

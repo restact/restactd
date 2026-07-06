@@ -303,6 +303,12 @@ declared capabilities, and call graph.
 `source-languages` feature token; a checkout started without the JS runner advertises neither, and a
 `text/javascript` upload returns `415`.
 
+`service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`,
+ADR-0054) points at a generated OpenAPI 3.1 description of the server's live surface — every
+discovered verb route as a path, `x-restact` carried through. `GET /openapi.json` serves it
+unconditionally; a client (or the `verbsmith` MCP bridge, `mcp/`) can use it to enrich tool/request
+schemas instead of guessing from the discovery document alone.
+
 ## Cross-cutting semantics
 
 ### Errors — RFC 9457 Problem Details

@@ -5,6 +5,15 @@ description: Authenticate to a REST/ACT (restact) server. Use when a restact req
 
 # REST/ACT auth & tokens
 
+> **Prefer the bundled MCP tools when available.** This plugin ships the
+> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) — it
+> forwards a bearer end to end (`VERBSMITH_BEARER` in the MCP server's
+> environment, or a caller-supplied `Authorization` header over the
+> Streamable HTTP transport), so `mcp__restact__*` tool calls run as whatever
+> subject you configure without hand-minting curl headers. The HTTP workflow
+> below (mint, then `Authorization: Bearer`) is the fallback for Codex/Cursor
+> and other MCP-less environments.
+
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
 > on `service.features` (e.g. `caller-groups`, `prop-matchers`). Auth *mode* is
 > deployment config and is NOT in discovery — probe for it
