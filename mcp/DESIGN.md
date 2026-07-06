@@ -980,3 +980,119 @@ None of this changes the bridge's core mapping (M0–M4 are untouched, M5's Open
 annotations/template/guide surfaces are untouched beyond the two fixes above) — it is a field-fix
 track: expose config that already existed, correct a documentation bug, and add workflow ordering
 to instructions the bridge was already emitting.
+
+## M6 — discovery-advertised OpenAPI resolution (landed, 2026-07-06)
+
+### Why: SPEC-GAPS (c), resolved upstream
+
+M5's `VERBSMITH_OPENAPI[_<NAME>]` (D1 above) closed the schema-enrichment gap the only way it
+could at the time: an operator-supplied document, loaded once at bridge startup. SPEC-GAPS (c)
+recorded the residual this left — every operator running verbsmith against a host that already has
+a perfectly good OpenAPI document still had to separately tell the bridge where it was. The
+REST/ACT host now closes that gap upstream: ADR-0054 adds an optional `service.openapi` discovery
+advert (a URI reference resolved against the discovery document's own URL) plus a generated,
+registry-derived document served at `GET /openapi.json` unconditionally. M6 is the bridge-side
+consumer of that advert: `openapi::resolve` (`src/openapi.rs`) replaces the M5 startup-only `load`
+call with a per-host resolution CHAIN, so a bridge with no `VERBSMITH_OPENAPI` configured at all
+now gets real enrichment anyway, sourced straight from whatever the host itself is willing to
+advertise or serve at the conventional path.
+
+### The mapping (new surfaces; M0–M5's mapping is otherwise unchanged)
+
+| MCP surface | ← source |
+|---|---|
+| `tools/list` `inputSchema`/`outputSchema` | (unchanged shape) now ALSO sourced from a host's discovery-advertised `service.openapi` or a conventional `<base>/openapi.json`/`.yaml` probe, when no `VERBSMITH_OPENAPI[_<NAME>]` is configured |
+| `verbsmith:spec/openapi[/name]` (M5-R2) | now backed by whichever document the chain resolved (env, advertised, or probed), not only an operator-supplied one |
+
+### D11 — the resolution chain: env > discovery-advertised > conventional probe > none
+
+`openapi::resolve` tries, in order, falling through on failure: (1) `VERBSMITH_OPENAPI[_<NAME>]`,
+UNCHANGED from M5 (D1) — a bad file is a startup error, a bad URL warns and degrades, and either
+way this is the WHOLE chain (an operator who configured something explicit gets exactly that, not
+a silent override from elsewhere); (2) the host's discovery-advertised `service.openapi`, joined
+against the discovery document's own URL (`{base}/.well-known/restact` — ADR-0054, so a relative
+`/openapi.json` survives a reverse proxy the same way it does for the host itself) and fetched —
+a fetch failure warns and falls through, but the field simply being ABSENT (a host that doesn't
+advertise one) is not a failure and warrants no warning; (3) a conventional probe of
+`<base>/openapi.json` then `<base>/openapi.yaml` — genuinely speculative (most hosts this bridge
+will ever point at are NOT REST/ACT reference hosts and won't have either), so a miss here is
+completely silent; (4) nothing found, the pre-M5 fully-permissive fallback. The chosen source is
+logged to stderr (`verbsmith: host '<name>' OpenAPI document source: ...`) exactly once per
+resolution, mirroring M0's existing "log the interesting thing, not every request" posture.
+
+### D12 — lazy re-resolution: a host that comes up late still gets enriched
+
+A host that's down at bridge startup, or simply hasn't published its document yet, must not
+saddle the WHOLE bridge with a permanently-permissive schema for its own lifetime — so
+`bridge.rs`'s `refresh_catalog` (already re-run on every `tools/list`, M0's no-cache posture)
+reruns just the discovery-advertised/probe half of the chain (`openapi::resolve_from_discovery`)
+for any host that has no env override configured and whose document is still unresolved, reusing
+the `DiscoveryDoc` `refresh_catalog` already fetched for the catalog itself rather than fetching
+discovery twice. The moment a host comes up (or starts advertising/serving a document it didn't
+before), the very next `tools/list` a client makes resolves and caches it — no bridge restart. Once
+resolved, a host's document is never re-fetched or re-validated for the rest of that
+`VerbsmithServer`'s lifetime, the same "resolve once" posture D1 already established for an
+operator-supplied document — `docs` moved from a plain `Vec` to an `RwLock<Vec<...>>` purely to
+let this ONE transition (`None` → `Some`) happen at runtime; there is no other mutation path. A
+host WITH an env override never gets this retry: env is an explicit, one-time operator decision
+(D11), not a hint to keep probing around.
+
+Under Streamable HTTP (M4), this caching is scoped to one MCP SESSION, not the whole bridge
+process: `transport.rs`'s per-session `VerbsmithServer` factory clones the `docs` vector it
+captured once at `serve()`'s own call time, so a brand new session starts from that same original
+snapshot again, not from whatever a previous session's `refresh_catalog` may have lazily resolved.
+This is consistent with how the tool catalog itself already behaves under this transport (no
+cross-session caching of anything) rather than a new inconsistency M6 introduces.
+
+### Empirical note: the reference host's own advertised document is always permissive
+
+The reference host's generated `GET /openapi.json` (ADR-0054, `host/src/openapi_doc.rs`)
+deliberately gives every verb the same permissive request/response schema regardless of route — a
+known, separately tracked spec gap (SPEC-GAPS (a)), not something M6 works around. This means a
+tool enriched from the reference host's OWN advertised document can look identical in SHAPE to the
+bridge's pre-M6 unenriched fallback; the reliable "did enrichment actually happen" signal is
+`outputSchema`'s mere PRESENCE (`tools::build_catalog` only ever sets it when some document
+described a 200 response at all), not its shape — `scripts/m6-advertised-openapi.sh`'s round 1
+asserts presence for exactly this reason, and its round 2 (env override) instead asserts a REAL
+non-permissive shape from `scripts/fixtures/m5.openapi.yaml`, precisely because an operator-
+supplied document CAN describe real shapes where the reference host's own generated one cannot yet.
+
+### Request-flow trace: a bridge with no VERBSMITH_OPENAPI, against a host that comes up late
+
+```
+bridge start: VERBSMITH_HOST_URL=http://host:8080, no VERBSMITH_OPENAPI      -- host is DOWN
+main.rs:      openapi::resolve("default", None, &client)
+              -> host.discover() fails (connection refused) -> Ok(None), degrade, don't error
+bridge:       serves stdio fine; docs[0] = None, openapi_env_configured[0] = false
+
+agent:  tools/list                                    -- host still down
+bridge: refresh_catalog -> host.discover() fails -> the WHOLE call errors (unchanged since M0;
+        discovery is mandatory to build the catalog at all, independent of OpenAPI enrichment)
+
+                                                       -- host comes up, a verb gets deployed
+agent:  tools/list                                    -- SAME bridge session, no restart
+bridge: refresh_catalog -> host.discover() succeeds this time
+bridge: docs[0] is still None, no env override -> resolve_from_discovery(...)
+bridge:   -> service.openapi = "/openapi.json" advertised -> fetched -> Some(doc)
+bridge: docs[0] = Some(doc); this AND every future refresh_catalog call reuses it, never re-fetches
+bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
+```
+
+### Recorded residuals
+
+- **Session-scoped caching under Streamable HTTP (D12).** A long-lived bridge process serving many
+  short Streamable HTTP sessions re-runs the discovery-advertised/probe attempt once per NEW
+  session until a host resolves, not once globally for the process's whole lifetime. Consistent
+  with the tool catalog's own existing no-cross-session-caching behavior, not a new gap M6
+  introduces, but worth being explicit about if a future milestone wants genuinely
+  process-lifetime caching independent of transport.
+- **Reference-host enrichment stays permissive-shaped (see the empirical note above).** Until
+  SPEC-GAPS (a) is resolved upstream (real per-verb input schemas at the host), a bridge with no
+  `VERBSMITH_OPENAPI` pointed at a bare reference host gets `outputSchema`-presence but not
+  genuinely tighter shapes — `VERBSMITH_OPENAPI` remains the way to get a REAL non-permissive
+  schema today, same as M5.
+- **A malformed `service.openapi` advert degrades exactly like a fetch failure.** `openapi.rs`'s
+  `join_against_discovery_url` returning `None` (an unparseable URI reference) and a genuine fetch
+  failure both warn to stderr and fall through to conventional probing — the two cases aren't
+  distinguished in the log line, since both leave the bridge in the identical "try the next step"
+  state and a human reading stderr doesn't need finer detail to act on it.

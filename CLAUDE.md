@@ -85,7 +85,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
-make mcp-black-box              # verbsmith MCP bridge's six milestone black-box suites (mcp/scripts/m0..m5); needs the JS runner
+make mcp-black-box              # verbsmith MCP bridge's seven milestone black-box suites (mcp/scripts/m0..m6); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both

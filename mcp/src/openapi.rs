@@ -8,12 +8,30 @@
 //! agents see real per-verb `inputSchema`/`outputSchema` instead of `{"type":"object",
 //! "additionalProperties":true}` for everything.
 //!
-//! This module never talks to the REST/ACT host itself — the OpenAPI document is a
-//! separate, operator-supplied artifact, loaded once at startup (see `load`) and never
-//! re-fetched. A wrong/stale document degrades to worse tool schemas, never to a
-//! correctness problem: `tools.rs` falls back to the permissive schema whenever
-//! `SchemaIndex::lookup` misses, so this module is free to be conservative (skip +
-//! warn) whenever a document doesn't cleanly resolve to a schema.
+//! M3 (this milestone, ADR-0054): the bridge no longer needs an operator-supplied
+//! document at all — `resolve` implements a per-host resolution CHAIN, tried in order,
+//! each step falling through to the next on failure:
+//!
+//! 1. `VERBSMITH_OPENAPI[_<NAME>]` env override (`load`, unchanged) — a bad FILE path
+//!    is a startup error, a bad URL warns to stderr and degrades to no document, and
+//!    EITHER WAY the chain stops here (no fallthrough to steps 2-3 — env is an explicit
+//!    operator choice, not a hint).
+//! 2. discovery-advertised `service.openapi` (`resolve_advertised`) — the reference is
+//!    resolved against the discovery document's OWN url (ADR-0054), so a relative
+//!    `/openapi.json` survives reverse proxies; a fetch failure warns and falls
+//!    through.
+//! 3. conventional probe of `<base>/openapi.json` then `<base>/openapi.yaml`
+//!    (`resolve_probed`) — speculative, so a miss is silent.
+//! 4. nothing found — the bridge falls back to today's fully-permissive schemas.
+//!
+//! `resolve` runs the whole chain once at startup (`main.rs`). Steps 2-3
+//! (`resolve_from_discovery`) are re-run by `bridge.rs`'s `refresh_catalog` on every
+//! `tools/list` for as long as a host's document stays unresolved and it has no env
+//! override configured (lazy re-resolution: a host that was down, or hadn't published
+//! its document yet, at startup gets discovered the moment it comes up) — reusing the
+//! discovery document `refresh_catalog` already fetched for the catalog itself, rather
+//! than fetching discovery twice. Once a document resolves it is cached for the
+//! `VerbsmithServer`'s lifetime and never re-fetched (see `bridge.rs`'s `docs` field).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +39,8 @@ use std::sync::Arc;
 use rmcp::model::JsonObject;
 use serde_json::{Map, Value};
 
-use crate::discovery::VerbKind;
+use crate::discovery::{DiscoveryDoc, VerbKind};
+use crate::host::HostClient;
 
 /// The two schemas (if any) an OpenAPI document contributes for one REST/ACT route.
 /// Either half may be `None` on its own — e.g. a function with a documented output but
@@ -440,6 +459,138 @@ async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)
     let doc = parse_document(&text)?;
     let format = sniff_format(&text);
     Ok((doc, text, format))
+}
+
+/// `fetch_and_parse`, wrapped into a `LoadedDoc` — the shape both `resolve_advertised`
+/// and `resolve_probed` need (each of which already has a candidate URL in hand, not a
+/// raw `HostConfig.openapi` value the way `load` does).
+async fn fetch_doc(url: &str) -> anyhow::Result<LoadedDoc> {
+    let (doc, raw, format) = fetch_and_parse(url).await?;
+    Ok(LoadedDoc {
+        schemas: SchemaIndex::build(&doc),
+        raw,
+        format,
+    })
+}
+
+/// Join a discovery-advertised `service.openapi` URI reference against the discovery
+/// document's OWN url (`{base}/.well-known/restact` — ADR-0054: "resolved relative to
+/// the discovery document's own URL, so it survives reverse proxies"), per normal URI
+/// reference-resolution rules: an absolute-path reference (`/openapi.json`) replaces
+/// the whole path, a path-relative one (`openapi.json`) resolves against the
+/// discovery URL's own directory, and an already-absolute URL passes through
+/// unchanged. `None` if `reference` isn't parseable as a URI reference at all (a
+/// malformed advertisement) — the caller treats that the same as a fetch failure.
+fn join_against_discovery_url(host_base_url: &str, reference: &str) -> Option<String> {
+    let discovery_url = format!("{host_base_url}/.well-known/restact");
+    let base = reqwest::Url::parse(&discovery_url).ok()?;
+    base.join(reference).ok().map(|url| url.to_string())
+}
+
+/// Resolution chain step 2: if `discovery_doc` advertises `service.openapi`, resolve it
+/// against the discovery URL and fetch it. Returns `None` — with NO warning — when the
+/// document simply doesn't advertise one (not every host does; that's not a failure).
+/// Returns `None` WITH a stderr warning when it advertises one but resolving the
+/// reference or fetching it fails, so the caller (`resolve_from_discovery`) knows to
+/// fall through to conventional probing (step 3) either way.
+async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -> Option<LoadedDoc> {
+    let reference = discovery_doc.service.openapi.as_deref()?;
+    let Some(url) = join_against_discovery_url(host_base_url, reference) else {
+        eprintln!(
+            "verbsmith: discovery-advertised OpenAPI reference '{reference}' could not be \
+             resolved against the discovery URL — falling back to conventional probing"
+        );
+        return None;
+    };
+    match fetch_doc(&url).await {
+        Ok(doc) => Some(doc),
+        Err(err) => {
+            eprintln!(
+                "verbsmith: fetching discovery-advertised OpenAPI document '{url}' failed: \
+                 {err} — falling back to conventional probing"
+            );
+            None
+        }
+    }
+}
+
+/// Resolution chain step 3: try `<base>/openapi.json` then `<base>/openapi.yaml`.
+/// Speculative — probing an arbitrary REST/ACT host that simply doesn't publish either
+/// conventional path is the ordinary case, not a misconfiguration, so a miss (network
+/// error, non-2xx, unparseable body) at either is SILENT, matching `SchemaIndex`'s own
+/// "degrade, don't warn" posture for anything downstream of a missing document.
+async fn resolve_probed(host_base_url: &str) -> Option<LoadedDoc> {
+    for suffix in ["/openapi.json", "/openapi.yaml"] {
+        let url = format!("{host_base_url}{suffix}");
+        if let Ok(doc) = fetch_doc(&url).await {
+            return Some(doc);
+        }
+    }
+    None
+}
+
+/// Resolution chain steps 2-3 combined: discovery-advertised, else conventional probe.
+/// `host_name` is only for the stderr "chosen source" log line on success — callers
+/// control whether/how to log a `None` result themselves (see `resolve`'s one-time
+/// startup log vs. `bridge.rs::refresh_catalog`'s silent lazy retry, which would
+/// otherwise spam stderr on every `tools/list` against a host with no document at all).
+pub async fn resolve_from_discovery(
+    host_name: &str,
+    host_base_url: &str,
+    discovery_doc: &DiscoveryDoc,
+) -> Option<LoadedDoc> {
+    if let Some(doc) = resolve_advertised(host_base_url, discovery_doc).await {
+        eprintln!("verbsmith: host '{host_name}' OpenAPI document source: discovery-advertised");
+        return Some(doc);
+    }
+    if let Some(doc) = resolve_probed(host_base_url).await {
+        eprintln!("verbsmith: host '{host_name}' OpenAPI document source: conventional probe");
+        return Some(doc);
+    }
+    None
+}
+
+/// The full per-host resolution chain (module doc), run once at startup by `main.rs`
+/// for each configured host. `env_value` is that host's own resolved
+/// `VERBSMITH_OPENAPI[_<NAME>]`, if any (`HostConfig.openapi`); when set, this is the
+/// WHOLE chain — steps 2-3 are never attempted, matching `load`'s pre-M3 semantics
+/// exactly (a bad file is a startup error via `?`; a bad URL warns and returns `None`,
+/// both untouched by this milestone). When absent, discovery is fetched once here to
+/// try steps 2-3; a host unreachable at startup degrades to `None` without erroring
+/// the whole bridge — `bridge.rs`'s lazy re-resolution picks it up once the host is up.
+pub async fn resolve(
+    host_name: &str,
+    env_value: Option<&str>,
+    host: &HostClient,
+) -> anyhow::Result<Option<LoadedDoc>> {
+    if let Some(value) = env_value {
+        let doc = load(value).await?;
+        eprintln!(
+            "verbsmith: host '{host_name}' OpenAPI document source: env override{}",
+            if doc.is_some() { "" } else { " (degraded, no document)" }
+        );
+        return Ok(doc);
+    }
+
+    let discovery_doc = match host.with_bearer(None).discover().await {
+        Ok(doc) => doc,
+        Err(_) => {
+            eprintln!(
+                "verbsmith: host '{host_name}' OpenAPI document source: none yet (host \
+                 unreachable at startup — will retry on the first successful tools/list)"
+            );
+            return Ok(None);
+        }
+    };
+
+    let doc = resolve_from_discovery(host_name, host.base_url(), &discovery_doc).await;
+    if doc.is_none() {
+        eprintln!(
+            "verbsmith: host '{host_name}' OpenAPI document source: none (no discovery \
+             advertisement and no conventional probe hit)"
+        );
+    }
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -897,6 +1048,238 @@ mod tests {
         )
         .await;
         let result = load(&url).await.unwrap();
+        assert!(result.is_none());
+    }
+
+    // --- M3: URL-join cases (discovery-advertised `service.openapi`) --------------------
+
+    #[test]
+    fn join_absolute_path_reference_replaces_the_whole_path() {
+        let resolved =
+            join_against_discovery_url("http://host.example:8080", "/openapi.json").unwrap();
+        assert_eq!(resolved, "http://host.example:8080/openapi.json");
+    }
+
+    #[test]
+    fn join_path_relative_reference_resolves_against_the_discovery_urls_own_directory() {
+        // The discovery URL is `{base}/.well-known/restact` (ADR-0054: "resolved
+        // relative to the discovery document's own URL") — a path-relative reference
+        // (no leading slash) replaces only the last segment ("restact"), landing
+        // *inside* `.well-known/`, not at the host root the way the absolute-path case
+        // above does.
+        let resolved =
+            join_against_discovery_url("http://host.example:8080", "openapi.json").unwrap();
+        assert_eq!(
+            resolved,
+            "http://host.example:8080/.well-known/openapi.json"
+        );
+    }
+
+    #[test]
+    fn join_absolute_url_reference_passes_through_unchanged() {
+        let resolved = join_against_discovery_url(
+            "http://host.example:8080",
+            "https://spec.example.com/spec.yaml",
+        )
+        .unwrap();
+        assert_eq!(resolved, "https://spec.example.com/spec.yaml");
+    }
+
+    // --- M3: resolution chain (env > discovery-advertised > conventional probe > none) -
+
+    fn discovery_with_openapi(reference: &str) -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"openapi": reference},
+            "verbs": []
+        }))
+        .unwrap()
+    }
+
+    fn discovery_without_openapi() -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({"service": {}, "verbs": []})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_from_discovery_uses_the_advertised_document_and_never_probes() {
+        let (url, handle) = crate::host::mock::mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"paths": {}}"#,
+        )
+        .await;
+        let discovery_doc = discovery_with_openapi("/spec.json");
+        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
+        assert!(doc.is_some());
+        // Only ONE response was ever served (`mock_once`) — the captured request's
+        // path proves it was consumed by the ADVERTISED fetch (the joined
+        // `/spec.json`), not by a conventional probe (`/openapi.json`/`.yaml`), which
+        // would only ever be attempted if the advertised step were skipped or came
+        // second.
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.path, "/spec.json");
+    }
+
+    #[tokio::test]
+    async fn resolve_from_discovery_falls_through_to_probe_when_the_advertised_fetch_fails() {
+        let (url, handle) = crate::host::mock::mock_sequence(vec![
+            (500, "content-type: text/plain\r\n".to_string(), b"boom" as &[u8]),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"paths": {}}"# as &[u8],
+            ),
+        ])
+        .await;
+        let discovery_doc = discovery_with_openapi("/spec.json");
+        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
+        assert!(doc.is_some());
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].path, "/spec.json");
+        assert_eq!(captured[1].path, "/openapi.json");
+    }
+
+    #[tokio::test]
+    async fn resolve_from_discovery_probes_json_then_yaml_when_nothing_is_advertised() {
+        let (url, handle) = crate::host::mock::mock_sequence(vec![
+            (404, String::new(), b"" as &[u8]),
+            (
+                200,
+                "content-type: application/yaml\r\n".to_string(),
+                b"paths: {}\n" as &[u8],
+            ),
+        ])
+        .await;
+        let discovery_doc = discovery_without_openapi();
+        let doc = resolve_from_discovery("test-host", &url, &discovery_doc)
+            .await
+            .unwrap();
+        assert_eq!(doc.format, DocFormat::Yaml);
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[0].path, "/openapi.json");
+        assert_eq!(captured[1].path, "/openapi.yaml");
+    }
+
+    #[tokio::test]
+    async fn resolve_from_discovery_returns_none_when_nothing_resolves() {
+        let (url, _handle) = crate::host::mock::mock_sequence(vec![
+            (404, String::new(), b"" as &[u8]),
+            (404, String::new(), b"" as &[u8]),
+        ])
+        .await;
+        let discovery_doc = discovery_without_openapi();
+        let doc = resolve_from_discovery("test-host", &url, &discovery_doc).await;
+        assert!(doc.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_env_file_override_wins_without_ever_contacting_the_host() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/m5.openapi.yaml"
+        );
+        // Nothing listens on this address — if `resolve` fell through to discovery
+        // when an env override is configured, this would fail to connect instead of
+        // returning the env-loaded document (env decides the WHOLE chain when set;
+        // see the module doc / `resolve`'s own doc comment).
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let doc = resolve("test-host", Some(path), &host)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(doc
+            .schemas
+            .lookup("docs/{id}:wordCount", VerbKind::Function)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_env_bad_file_is_a_startup_error() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let err = resolve("test-host", Some("/no/such/file.yaml"), &host)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no/such/file.yaml"));
+    }
+
+    #[tokio::test]
+    async fn resolve_env_bad_url_degrades_to_none_and_does_not_fall_through() {
+        let (env_url, _handle) =
+            crate::host::mock::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let result = resolve("test-host", Some(&env_url), &host).await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_no_env_and_host_unreachable_degrades_to_none_at_startup() {
+        // The "host down at startup" edge case: no env configured, and discovery
+        // itself can't be reached — this must not be a startup error (the bridge
+        // still starts; `bridge.rs`'s lazy re-resolution retries once the host is up).
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let result = resolve("test-host", None, &host).await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_no_env_uses_the_discovery_advertised_document() {
+        let (url, handle) = crate::host::mock::mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {"openapi": "/spec.json"}, "verbs": []}"# as &[u8],
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"paths": {}}"# as &[u8],
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let doc = resolve("test-host", None, &host).await.unwrap().unwrap();
+        assert_eq!(doc.raw, r#"{"paths": {}}"#);
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[0].path, "/.well-known/restact");
+        assert_eq!(captured[1].path, "/spec.json");
+    }
+
+    #[tokio::test]
+    async fn resolve_no_env_falls_back_to_conventional_probe_when_not_advertised() {
+        let (url, handle) = crate::host::mock::mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {}, "verbs": []}"# as &[u8],
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"paths": {}}"# as &[u8],
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let doc = resolve("test-host", None, &host).await.unwrap();
+        assert!(doc.is_some());
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].path, "/openapi.json");
+    }
+
+    #[tokio::test]
+    async fn resolve_no_env_returns_none_when_nothing_resolves() {
+        let (url, _handle) = crate::host::mock::mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"service": {}, "verbs": []}"# as &[u8],
+            ),
+            (404, String::new(), b"" as &[u8]),
+            (404, String::new(), b"" as &[u8]),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = resolve("test-host", None, &host).await.unwrap();
         assert!(result.is_none());
     }
 }

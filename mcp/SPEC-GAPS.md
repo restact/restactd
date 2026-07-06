@@ -64,25 +64,42 @@ equivalent concept `limits`. The bridge only ever summarizes this value in a too
 never interprets it, so it stays opaque `serde_json::Value` rather than a typed struct — see
 `src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
 
-## (c) Discovery should advertise the service's own OpenAPI document location — OPEN
+## (c) Discovery should advertise the service's own OpenAPI document location — SHIPPED (restact ADR-0054)
 
 **Wanted:** runtime-discoverable per-verb schemas for `tools/list`, without an operator having to
 hand the bridge a document out of band. Complements (a): (a) is about the verb descriptor itself
-carrying no input shape; this is about there being no *pointer* from the one document a host does
+carrying no input shape; this was about there being no *pointer* from the one document a host does
 serve (`/.well-known/restact`) to a fuller OpenAPI description, even when a host maintainer has
 already written one (as the reference host's own `openapi/examples/` shows is common
 practice).
 
-**Recommended:** an optional `serviceConfig` field (or a `features` token, e.g. `openapi-doc`)
-naming the doc's URL, in the same `info.x-restact` shape `x-restact-extension.schema.json` already
-defines — discovery-advertised and optional, per the small-core model, so a host with no such
-document simply omits the field rather than a client having to guess a well-known path.
+**Recommended → shipped:** ADR-0054 adds an optional `service.openapi` field (a URI reference,
+resolved against the discovery document's own URL) plus the `openapi-document` feature token, in
+the same `x-restact-extension.schema.json` `serviceConfig` shape this gap asked for — discovery-
+advertised and optional, per the small-core model. The reference host additionally serves a
+generated, registry-derived document at `GET /openapi.json` (`host/src/openapi_doc.rs`) so a host
+with no hand-written doc still has SOMETHING to advertise.
 
-**Interim:** `VERBSMITH_OPENAPI` / `VERBSMITH_OPENAPI_<NAME>` (M5) — an operator points the bridge
-at the document directly, by file path or URL, at bridge-startup time (`src/openapi.rs`). This
-works today but means every operator running verbsmith against a host that already has a perfectly
-good OpenAPI doc has to separately tell the bridge where it is; a discovery-advertised pointer
-would let the bridge find it on its own, the same way it already finds everything else.
+**Resolved (verbsmith M3):** the bridge no longer needs `VERBSMITH_OPENAPI` at all to get
+enrichment — `openapi::resolve` (`src/openapi.rs`) runs a per-host resolution chain on top of
+M5's original operator-config workaround, each step falling through to the next:
+
+1. `VERBSMITH_OPENAPI[_<NAME>]` env override, if configured — unchanged M5 semantics (a bad file
+   is a startup error, a bad URL warns and degrades to no document), and EITHER way this is the
+   whole chain: no fallthrough to steps 2-3 when an operator has made an explicit choice.
+2. discovery-advertised `service.openapi` — resolved against the discovery URL (so a relative
+   `/openapi.json` survives reverse proxies) and fetched; a failure here warns and falls through.
+3. conventional probe of `<base>/openapi.json` then `<base>/openapi.yaml` — speculative, so a
+   miss is silent (probing an arbitrary server that just doesn't publish either is the ordinary
+   case, not a misconfiguration).
+4. nothing found — the pre-M3 fully-permissive fallback schema, unchanged.
+
+Steps 2-3 are retried lazily (`bridge.rs`'s `refresh_catalog`, on every `tools/list`) for as long
+as a host has no env override and its document hasn't resolved yet — so a bridge started before
+its configured host comes up, or pointed at a host that publishes its document later, becomes
+enriched the moment a client calls `tools/list` again, with no bridge restart. `VERBSMITH_OPENAPI`
+remains supported as the explicit override (still useful to point at a document a host doesn't
+serve itself, or to pin a specific version); it is no longer the ONLY way to get enrichment.
 
 ## (d) No standardized runtime authoring/binding documentation — OPEN
 
