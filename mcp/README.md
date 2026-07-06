@@ -82,7 +82,7 @@ milestone, mirroring the sigilverse/REST/ACT convention):
 | ✅ M0 — bridge core | stdio MCP server: discovery → `tools/list`, invoke → `tools/call`, RFC 9457 problems → MCP tool errors |
 | ✅ M1 — data plane | objects as MCP resources (list + read, `$`-fields intact) |
 | ✅ M2 — the forge | `deploy_verb` / `delete_verb` + `tools/list_changed`; deploy gated by `VERBSMITH_ALLOW_DEPLOY` |
-| ✅ M3 — the demo | scripted end-to-end forge loop (`scripts/m3-demo.sh`) against a local reference host (the human-runnable walkthrough that once accompanied it, `DEMO.md`, lives in the archived standalone verbsmith repo's git history — this repo folds the crate into the restact workspace at `mcp/` and drops the demo-only artifacts) |
+| ✅ M3 — the demo | scripted end-to-end forge loop (`scripts/m3-demo.sh`) against a local reference host (the human-runnable walkthrough that once accompanied it predates the crate's move into this workspace and lives in the archived standalone verbsmith repo's git history — but the demo itself is back, with real data, as the workspace root's [`DEMO.md`](../DEMO.md), M7) |
 | ✅ M4 — transport & multi-host | Streamable HTTP transport (`VERBSMITH_LISTEN`), per-request bearer passthrough, multi-host (`VERBSMITH_HOSTS`) |
 | ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`VERBSMITH_OPENAPI`), MCP tool annotations, an embedded `verbsmith:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `verbsmith:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
 | ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `VERBSMITH_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
@@ -99,9 +99,11 @@ cargo run -p verbsmith                # start the bridge on stdio against $VERBS
 The demo (M3) needs a running REST/ACT host — `cargo build -p restact-host` from the workspace
 root (with its prebuilt JS runner, so agent-authored `text/javascript` verbs deploy without a
 toolchain), or the container image. Its scripted form is `scripts/m3-demo.sh` (from `mcp/`, or
-`make mcp-black-box` from the repo root); the human-runnable walkthrough that once accompanied it
-(`DEMO.md`, seeded via a standalone `seed-demo.sh`) predates the crate's move into this workspace
-and lives on in the archived standalone verbsmith repo's git history.
+`make mcp-black-box` from the repo root), with its own small inlined seed, independent of any
+other corpus. The human-runnable walkthrough that once accompanied this crate before its move
+into this workspace lives on in the archived standalone verbsmith repo's git history; the demo is
+back as the workspace root's [`DEMO.md`](../DEMO.md) (M7), seeded via `scripts/seed-demo.sh` against
+a real ~215-record book library.
 
 ### Local test prerequisites
 
