@@ -448,17 +448,55 @@ pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
     }
 }
 
+/// Cap on a fetched OpenAPI document's body size (10 MiB — comfortably above any
+/// legitimate REST/ACT service's discovery-derived OpenAPI doc, which is generated, not
+/// hand-authored). Enforced by actually counting received bytes as they stream in (see
+/// `read_capped_body`), not by trusting a declared `Content-Length` — a hostile host
+/// controls that header too.
+const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
+
+/// Fetch and parse an OpenAPI document from `url` — this is the one HTTP call in the
+/// whole M6 resolution chain (module doc), reachable with an attacker-influenceable URL
+/// (`resolve_advertised`'s discovery-advertised `service.openapi` passes a compromised
+/// host's own claim through verbatim) at startup AND, while unresolved, on every
+/// `tools/list`. Hardened accordingly: `crate::host::http_client` bounds connect/total
+/// time and redirect count (shared with `HostClient` so this can't regress by hand-
+/// rolling a bare client), and `read_capped_body` bounds the body actually buffered in
+/// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = reqwest::Client::builder().build()?;
+    let client = crate::host::http_client()?;
     let response = client.get(url).send().await?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("HTTP {status}");
     }
-    let text = response.text().await?;
+    let bytes = read_capped_body(response, MAX_OPENAPI_DOC_BYTES).await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| anyhow::anyhow!("response body is not valid UTF-8: {err}"))?;
     let doc = parse_document(&text)?;
     let format = sniff_format(&text);
     Ok((doc, text, format))
+}
+
+/// Read `response`'s body via its byte stream, aborting the moment the running total
+/// would exceed `max_bytes` — rather than `.bytes()`/`.text()`, which buffer the WHOLE
+/// body unconditionally regardless of size. This matters specifically because the body
+/// can come from a hostile/compromised host (see `fetch_and_parse`'s doc comment): a
+/// declared `Content-Length` can't be trusted either, since the same host controls it,
+/// so this counts bytes as they actually arrive instead of trusting any header.
+async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    use futures_util::StreamExt;
+
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        buf.extend_from_slice(&chunk);
+        if buf.len() > max_bytes {
+            anyhow::bail!("response body exceeded the {max_bytes}-byte cap");
+        }
+    }
+    Ok(buf)
 }
 
 /// `fetch_and_parse`, wrapped into a `LoadedDoc` — the shape both `resolve_advertised`
@@ -994,6 +1032,24 @@ mod tests {
         // there is no successfully-loaded document to retain raw text or a format for.
         let (url, _handle) =
             crate::host::mock::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+        assert!(load(&url).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn load_from_a_url_with_an_oversized_body_degrades_like_any_other_fetch_failure() {
+        // `read_capped_body`'s size cap (`fetch_and_parse`): a body over
+        // `MAX_OPENAPI_DOC_BYTES` must fail the fetch and hit the same warn-and-degrade
+        // path as a network error or non-2xx status — never buffered whole, never
+        // handed to the YAML/JSON parser. (This exercises the byte-counting cap
+        // end-to-end over a real TCP mock server, not just the pure helper in
+        // isolation — `mock_once` sends a genuine `Content-Length`, so this doesn't by
+        // itself prove the cap survives a lying header, but `read_capped_body` counts
+        // received bytes rather than trusting that header at all.)
+        let oversized: &'static [u8] =
+            Box::leak(vec![b'a'; MAX_OPENAPI_DOC_BYTES + 1].into_boxed_slice());
+        let (url, _handle) =
+            crate::host::mock::mock_once(200, "content-type: application/yaml\r\n", oversized)
+                .await;
         assert!(load(&url).await.unwrap().is_none());
     }
 

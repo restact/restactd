@@ -12,9 +12,40 @@
 //! reach them, so `with_bearer(None)` — which falls back to `self.bearer`, the
 //! env-resolved default — reproduces the exact M0–M3 stdio behavior verbatim.
 
+use std::time::Duration;
+
 use crate::discovery::{DiscoveryDoc, VerbKind};
 use crate::problem::{Problem, SYNTHESIZED_DETAIL_LIMIT};
 use serde_json::{json, Value};
+
+/// Connect-phase deadline for every outbound HTTP client this bridge builds — bounds a
+/// host that accepts the TCP connection but stalls the TLS/HTTP handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whole-request deadline (connect + send + first byte + read) for every outbound HTTP
+/// client this bridge builds.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Redirect ceiling for every outbound HTTP client this bridge builds — pinned
+/// explicitly rather than left at reqwest's own default so the ceiling is a visible,
+/// intentional choice instead of a library default that could silently change.
+const MAX_REDIRECTS: usize = 5;
+
+/// The one `reqwest::Client` constructor for the whole bridge: `HostClient::new` (this
+/// module) AND `openapi::fetch_and_parse` both go through this, so neither can regress
+/// to a bare, timeout-less `Client::builder().build()` — which is exactly what let a
+/// discovery-advertised (i.e. attacker-influenceable, since it comes from the host
+/// verbatim) `service.openapi` URL tarpit the bridge indefinitely or feed it an
+/// unbounded redirect chain (see openapi.rs's `fetch_and_parse` doc comment for the
+/// matching body-size cap, which this helper can't enforce since that's a per-response,
+/// not per-client, concern).
+pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .build()
+}
 
 /// Extract the caller's own bearer from a Streamable HTTP MCP request, if this request
 /// arrived that way at all: rmcp's `StreamableHttpService` injects the raw
@@ -82,7 +113,7 @@ pub enum Invocation {
 
 impl HostClient {
     pub fn new(url: &str, bearer: Option<String>) -> anyhow::Result<HostClient> {
-        let client = reqwest::Client::builder().build()?;
+        let client = http_client()?;
         Ok(HostClient {
             base_url: url.trim_end_matches('/').to_string(),
             bearer,

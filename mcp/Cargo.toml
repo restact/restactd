@@ -20,7 +20,11 @@ path = "src/main.rs"
 anyhow = "1"
 # Pure-Rust TLS stack (rustls, not the system/OpenSSL backend) — matches the family's
 # no-C-TLS-in-the-TCB posture. `json` gets us typed request/response bodies for free.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# `stream` backs `Response::bytes_stream()`, which `openapi::fetch_and_parse` reads
+# through a running byte-count cap — a network-fetched OpenAPI document (the
+# discovery-advertised `service.openapi` URL, attacker-influenceable since it comes from
+# the host verbatim) must not be buffered unbounded via a bare `.text()`/`.bytes()` call.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 # Official MCP Rust SDK. Pinned exact (not `2.1`) because 2.x is still churning; bump
 # deliberately, not via an unattended `cargo update`. `default-features = false` because
 # we hand-roll `ServerHandler` (no `#[tool]`/tool_router macros — the tool catalog is
@@ -49,13 +53,21 @@ serde_json = "1"
 # derived tool schemas (openapi.rs) — canonical REST/ACT OpenAPI artifacts are YAML
 # (see `openapi/examples/*.yaml`). NOT `serde_yaml` (the obvious/original
 # crate): it's archived and carries RUSTSEC-2024-0320 (unmaintained advisory);
-# `serde_yaml_ng` is the maintained fork with the same API. This only ever parses
-# operator config at startup, never host wire traffic, so it sits outside the
-# runs-as-caller trust boundary `reqwest`'s TLS posture is about.
+# `serde_yaml_ng` is the maintained fork with the same API. M6 (ADR-0054) widened this
+# past "operator config at startup": `openapi::resolve`'s discovery-advertised and
+# conventional-probe steps fetch a document from the NETWORK (a possibly hostile host),
+# both at startup and, while unresolved, on every `tools/list` — so this crosses the
+# runs-as-caller trust boundary after all, hence `fetch_and_parse`'s size cap + client
+# timeouts (host.rs's `http_client`), not just `reqwest`'s TLS posture.
 serde_yaml_ng = "0.10"
 # rmcp's server runtime is async and mandates a tokio executor; `rt-multi-thread` (over
 # `rt`) because outbound host calls should not block a single-threaded reactor.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# Backs `openapi::fetch_and_parse`'s capped streaming read of `reqwest::Response::
+# bytes_stream()` (`StreamExt::next`) — already in the workspace `Cargo.lock`
+# transitively, pinned here directly since this crate now reads a stream itself rather
+# than just a whole-body `.bytes()`/`.text()`.
+futures-util = "0.3"
 
 # Mirror the REST/ACT family's security-critical lint posture (the bridge carries the
 # caller's bearer token — trusted code); inherited from the workspace root (unsafe
