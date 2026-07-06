@@ -8,6 +8,8 @@
 #                  step, then runs both black-box suites with RESTACT_REQUIRE_JS=1
 #                  so a missing/unbuildable runner FAILS instead of silently
 #                  skipping. conformance runs against both executor backends.
+#                  Also runs the verbsmith MCP bridge's black-box suites
+#                  (mcp/scripts/m0..m5, `make mcp-black-box`).
 #   supply-chain — cargo-deny over the workspace AND the (workspace-excluded)
 #                  runner, whose rquickjs/QuickJS tree is the real TCB.
 #
@@ -188,6 +190,12 @@ jobs:
       # debited to the parent's quota ledger (the only worker-boundary fuel coverage).
       - name: process-isolation worker fuel debiting
         run: bash scripts/isolation-test.sh
+      # verbsmith (the MCP bridge, vendored at mcp/): six milestone black-box suites
+      # driving the bridge as an MCP client over stdio against a real host. Needs the
+      # JS runner (already built above) since every suite deploys JavaScript verbs;
+      # jq is preinstalled on ubuntu-latest.
+      - name: mcp bridge black-box suites (mcp/scripts/m0..m5)
+        run: make mcp-black-box
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: a fast static lint (frontmatter, path references, shellcheck,
