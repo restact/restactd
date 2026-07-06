@@ -1,10 +1,12 @@
 # Release the `verbsmith` MCP bridge (mcp/, vendored by a sibling milestone) as
 # prebuilt binaries attached to a GitHub Release, for every `v*` tag.
 #
-# The restact-client plugin's MCP bootstrap (a later milestone) downloads one of
-# these tarballs by target triple, verifies it against the sha256 pinned in
-# plugins/restact-client/mcp/verbsmith-pins.env, and falls back to `cargo build`
-# if the pin is empty (pre-first-release) or the download/verify fails. This
+# The restact-client plugin's MCP bootstrap (plugins/restact-client/mcp/
+# verbsmith-bootstrap.sh) downloads one of these tarballs by target triple,
+# verifies it against the sha256 pinned in
+# plugins/restact-client/mcp/verbsmith-pins.env, and falls back to
+# `cargo install --git` (HEAD, or the pinned tag if one exists) if the pin is
+# empty (pre-first-release) or the download/verify fails. This
 # workflow only produces the release side; the pins file is refreshed
 # separately by running plugins/tools/update-mcp-pins.sh <tag> after a release
 # publishes (see "Release ritual" in plugins/README.md) — deliberately not
