@@ -199,6 +199,12 @@ pub(crate) struct AppState {
     /// Process-monotonic checkpoint sequence — disambiguates same-second
     /// snapshots in the directory name.
     pub(crate) checkpoint_seq: AtomicU64,
+    /// The operator-supplied OpenAPI base document (ADR-0055), loaded once at
+    /// startup from `RESTACT_OPENAPI_SPEC` by `openapi_doc::load_openapi_base`.
+    /// `None` (the default — no env var set) → `/openapi.json` serves exactly
+    /// today's fully-generated document; `Some(base)` → each request MERGES it
+    /// with the live generated parts (`openapi_doc::merge_openapi_base`).
+    pub(crate) openapi_base: Option<serde_json::Value>,
 }
 
 impl AppState {

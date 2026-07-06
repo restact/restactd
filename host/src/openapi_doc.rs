@@ -14,8 +14,22 @@
 //!
 //! The dev-mode `repo_doc` static fallback ([`crate::site`]) is NOT the canonical
 //! OpenAPI surface — this generated document is.
+//!
+//! ## Operator-supplied base document (ADR-0055)
+//!
+//! `RESTACT_OPENAPI_SPEC=<path>` names an operator-authored OpenAPI 3.1 document
+//! (loaded once at startup by [`load_openapi_base`]) that the host MERGES with the
+//! live generated parts above on every `/openapi.json` request
+//! ([`merge_openapi_base`]): the base is the ONLY source of data-plane documentation
+//! (the host never infers one), while `info."x-restact"` and each generated verb's
+//! `x-restact-verb` stay live, so the document can never go stale or claim more
+//! than the running server actually grants. A path/method the base already
+//! documents keeps the operator's operation object (schemas and all) untouched
+//! apart from a refreshed `x-restact-verb`; everything else in the base — including
+//! routes for verbs that are not (or not yet) deployed — passes through unchanged.
 
 use super::*;
+use anyhow::Context;
 use axum::http::{
     header::{ETAG, IF_NONE_MATCH},
     HeaderMap, HeaderValue, StatusCode,
@@ -153,20 +167,137 @@ fn openapi_paths(state: &AppState) -> serde_json::Value {
     serde_json::Value::Object(paths)
 }
 
-/// The complete generated OpenAPI 3.1 document for the server's live surface.
+/// The complete OpenAPI 3.1 document for the server's live surface: the
+/// generated document (today's behavior) when no operator base is configured, or
+/// the MERGE of that base with the live generated parts (ADR-0055,
+/// [`merge_openapi_base`]) when `RESTACT_OPENAPI_SPEC` loaded one onto
+/// [`AppState::openapi_base`].
 pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
-    serde_json::json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "REST/ACT service",
-            "version": EXT_VERSION,
-            // The service-wide serviceConfig — the SAME value the discovery
-            // document publishes under `service` (ADR-0054), so the two cannot
-            // drift and the document never advertises more than discovery.
-            "x-restact": crate::discovery::service_config_json(state),
-        },
-        "paths": openapi_paths(state),
-    })
+    let live_x_restact = crate::discovery::service_config_json(state);
+    let generated_paths = openapi_paths(state);
+    match &state.openapi_base {
+        Some(base) => {
+            let generated_paths = generated_paths.as_object().cloned().unwrap_or_default();
+            merge_openapi_base(base, live_x_restact, &generated_paths)
+        }
+        None => serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {
+                "title": "REST/ACT service",
+                "version": EXT_VERSION,
+                // The service-wide serviceConfig — the SAME value the discovery
+                // document publishes under `service` (ADR-0054), so the two cannot
+                // drift and the document never advertises more than discovery.
+                "x-restact": live_x_restact,
+            },
+            "paths": generated_paths,
+        }),
+    }
+}
+
+/// Merge an operator-supplied base OpenAPI document with the live generated parts
+/// (ADR-0055): pure over `serde_json::Value`, no state/HTTP involved, so it is
+/// unit-testable directly.
+///
+/// * `info."x-restact"` is ALWAYS overwritten with `live_x_restact` — never a
+///   stale operator claim. The base's `info.title`/`version`/other keys and its
+///   top-level `openapi` field are otherwise preserved; only when the base omits
+///   `info`/`openapi` entirely are the generator's own defaults filled in (the
+///   same ones the no-base document uses).
+/// * `generated_paths` is the `path -> {method -> operation}` map
+///   [`openapi_paths`] builds from the live registry. For each path+method:
+///   - path present, method present (collision): the OPERATOR's operation object
+///     is kept as-is, except its `x-restact-verb` is overwritten with the
+///     generated (live, redacted) descriptor.
+///   - path present, method absent: the generated operation is inserted beside
+///     the operator's other methods on that path.
+///   - path absent: the whole generated path item is inserted.
+/// * Everything else in the base — other paths (including ones documenting a
+///   verb that isn't currently deployed), `servers`, `components`, prose — passes
+///   through untouched.
+///
+/// A non-object `base` (a malformed document that somehow made it past
+/// [`load_openapi_base`]) is treated as empty rather than panicking.
+pub(crate) fn merge_openapi_base(
+    base: &serde_json::Value,
+    live_x_restact: serde_json::Value,
+    generated_paths: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut root = base.as_object().cloned().unwrap_or_default();
+
+    root.entry("openapi".to_string())
+        .or_insert_with(|| serde_json::json!("3.1.0"));
+
+    let mut info = root
+        .get("info")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    info.entry("title".to_string())
+        .or_insert_with(|| serde_json::json!("REST/ACT service"));
+    info.entry("version".to_string())
+        .or_insert_with(|| serde_json::json!(EXT_VERSION));
+    // Always overwritten (ADR-0055): the live service config, never a stale
+    // operator claim.
+    info.insert("x-restact".to_string(), live_x_restact);
+    root.insert("info".to_string(), serde_json::Value::Object(info));
+
+    let mut paths = root
+        .get("paths")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (path_key, generated_item) in generated_paths {
+        let Some(generated_methods) = generated_item.as_object() else {
+            continue;
+        };
+        match paths.get_mut(path_key).and_then(|v| v.as_object_mut()) {
+            Some(existing_methods) => {
+                for (method, generated_op) in generated_methods {
+                    match existing_methods.get_mut(method) {
+                        // Collision: keep the operator's operation object; only
+                        // refresh the live x-restact-verb descriptor.
+                        Some(existing_op) => {
+                            if let Some(descriptor) = generated_op.get("x-restact-verb") {
+                                if let Some(op_map) = existing_op.as_object_mut() {
+                                    op_map.insert("x-restact-verb".to_string(), descriptor.clone());
+                                }
+                            }
+                        }
+                        // Path exists, method doesn't: insert beside it.
+                        None => {
+                            existing_methods.insert(method.clone(), generated_op.clone());
+                        }
+                    }
+                }
+            }
+            // Path absent: insert the whole generated path item.
+            None => {
+                paths.insert(path_key.clone(), generated_item.clone());
+            }
+        }
+    }
+    root.insert("paths".to_string(), serde_json::Value::Object(paths));
+
+    serde_json::Value::Object(root)
+}
+
+/// Load the operator-supplied OpenAPI base document named by
+/// `RESTACT_OPENAPI_SPEC` (ADR-0055): `.yaml`/`.yml` parses as YAML (via
+/// `serde_yaml_ng`), anything else as JSON. Returns `Err` on a missing file or a
+/// syntax error — the caller (`serve`) treats that as fatal at startup, mirroring
+/// the `RESTACT_DATABASE_URL` convention; this function itself just reports it.
+pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read RESTACT_OPENAPI_SPEC file '{path}'"))?;
+    let is_yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+    if is_yaml {
+        serde_yaml_ng::from_str(&text)
+            .with_context(|| format!("cannot parse RESTACT_OPENAPI_SPEC file '{path}' as YAML"))
+    } else {
+        serde_json::from_str(&text)
+            .with_context(|| format!("cannot parse RESTACT_OPENAPI_SPEC file '{path}' as JSON"))
+    }
 }
 
 /// A strong ETag over the serialized document body: `"<sha256-hex>"`. Mirrors the
@@ -296,5 +427,205 @@ mod tests {
         assert_eq!(a, b, "same body must yield the same ETag");
         assert!(a.starts_with('"') && a.ends_with('"'), "strong ETag is quoted");
         assert_ne!(a, body_etag(b"different"));
+    }
+
+    // ---- merge_openapi_base (ADR-0055) --------------------------------------
+
+    #[test]
+    fn merge_always_overwrites_x_restact_even_when_base_has_one() {
+        let base = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "T", "version": "1.0.0", "x-restact": { "stale": true } },
+            "paths": {}
+        });
+        let live = serde_json::json!({ "version": "0.1.0", "openapi": "/openapi.json" });
+        let merged = merge_openapi_base(&base, live.clone(), &serde_json::Map::new());
+        assert_eq!(merged["info"]["x-restact"], live);
+    }
+
+    #[test]
+    fn merge_preserves_base_info_and_openapi_version_when_present() {
+        let base = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Operator Title", "version": "9.9.9", "summary": "keep me" },
+            "paths": {}
+        });
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
+        assert_eq!(merged["openapi"], "3.0.3", "base's own openapi version is preserved");
+        assert_eq!(merged["info"]["title"], "Operator Title");
+        assert_eq!(merged["info"]["version"], "9.9.9");
+        assert_eq!(merged["info"]["summary"], "keep me", "other info keys pass through");
+    }
+
+    #[test]
+    fn merge_fills_defaults_when_base_omits_info_and_openapi() {
+        let base = serde_json::json!({ "paths": {} });
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
+        assert_eq!(merged["openapi"], "3.1.0");
+        assert_eq!(merged["info"]["title"], "REST/ACT service");
+        assert_eq!(merged["info"]["version"], EXT_VERSION);
+    }
+
+    #[test]
+    fn merge_collision_keeps_operator_operation_but_refreshes_verb_descriptor() {
+        let base = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {},
+            "paths": {
+                "/v1/api:wc": {
+                    "get": {
+                        "operationId": "operatorsWordCount",
+                        "x-restact-verb": { "stale": true },
+                        "responses": { "200": { "description": "operator's own" } }
+                    }
+                }
+            }
+        });
+        let mut generated = serde_json::Map::new();
+        generated.insert(
+            "/v1/api:wc".to_string(),
+            serde_json::json!({
+                "get": { "x-restact-verb": { "kind": "function" }, "operationId": "generated" }
+            }),
+        );
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+        let op = &merged["paths"]["/v1/api:wc"]["get"];
+        // The operator's own fields survive…
+        assert_eq!(op["operationId"], "operatorsWordCount");
+        assert_eq!(op["responses"]["200"]["description"], "operator's own");
+        // …but the descriptor is refreshed to the live one.
+        assert_eq!(op["x-restact-verb"]["kind"], "function");
+    }
+
+    #[test]
+    fn merge_inserts_generated_method_beside_operator_method_on_same_path() {
+        let base = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {},
+            "paths": {
+                "/v1/library/book/{id}": {
+                    "get": { "operationId": "readBook" }
+                }
+            }
+        });
+        let mut generated = serde_json::Map::new();
+        generated.insert(
+            "/v1/library/book/{id}".to_string(),
+            serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
+        );
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+        assert_eq!(
+            merged["paths"]["/v1/library/book/{id}"]["get"]["operationId"],
+            "readBook",
+            "the operator's existing method is untouched"
+        );
+        assert_eq!(
+            merged["paths"]["/v1/library/book/{id}"]["post"]["x-restact-verb"]["kind"],
+            "action",
+            "the generated method is inserted beside it"
+        );
+    }
+
+    #[test]
+    fn merge_inserts_whole_path_item_when_base_lacks_the_path() {
+        let base = serde_json::json!({ "openapi": "3.1.0", "info": {}, "paths": {} });
+        let mut generated = serde_json::Map::new();
+        generated.insert(
+            "/v1/api:run".to_string(),
+            serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
+        );
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+        assert_eq!(merged["paths"]["/v1/api:run"]["post"]["x-restact-verb"]["kind"], "action");
+    }
+
+    #[test]
+    fn merge_leaves_undeployed_documented_routes_untouched() {
+        // The base documents a route for a verb that isn't (or isn't currently)
+        // deployed: no matching entry in `generated_paths` at all. It must survive
+        // the merge byte-for-byte, hand-written x-restact-verb included.
+        let base = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {},
+            "paths": {
+                "/v1/library/author/{id}": {
+                    "get": { "operationId": "readAuthor" },
+                    "delete": {
+                        "operationId": "deleteAuthor",
+                        "x-restact-verb": { "name": "delete", "kind": "action" }
+                    }
+                }
+            }
+        });
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
+        assert_eq!(merged["paths"]["/v1/library/author/{id}"]["get"]["operationId"], "readAuthor");
+        assert_eq!(
+            merged["paths"]["/v1/library/author/{id}"]["delete"]["x-restact-verb"]["name"],
+            "delete"
+        );
+    }
+
+    #[test]
+    fn merge_is_panic_free_over_a_non_object_base() {
+        // A malformed base that somehow made it past load_openapi_base (defensive
+        // only — the merge itself must never panic).
+        let base = serde_json::json!("not an object");
+        let mut generated = serde_json::Map::new();
+        generated.insert("/v1/api:run".to_string(), serde_json::json!({ "post": {} }));
+        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+        assert!(merged["paths"]["/v1/api:run"]["post"].is_object());
+    }
+
+    // ---- load_openapi_base (ADR-0055) ---------------------------------------
+
+    #[test]
+    fn load_openapi_base_parses_json_by_default_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.json");
+        std::fs::write(&path, r#"{"openapi":"3.1.0","info":{"title":"J"},"paths":{}}"#).unwrap();
+        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
+        assert_eq!(doc["info"]["title"], "J");
+    }
+
+    #[test]
+    fn load_openapi_base_parses_yaml_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.yaml");
+        std::fs::write(&path, "openapi: 3.1.0\ninfo:\n  title: Y\npaths: {}\n").unwrap();
+        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
+        assert_eq!(doc["info"]["title"], "Y");
+    }
+
+    #[test]
+    fn load_openapi_base_parses_yml_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.yml");
+        std::fs::write(&path, "openapi: 3.1.0\ninfo:\n  title: Y2\npaths: {}\n").unwrap();
+        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
+        assert_eq!(doc["info"]["title"], "Y2");
+    }
+
+    #[test]
+    fn load_openapi_base_errs_on_missing_file() {
+        let err = load_openapi_base("/no/such/openapi-base-file.json").unwrap_err();
+        assert!(err.to_string().contains("/no/such/openapi-base-file.json"));
+    }
+
+    #[test]
+    fn load_openapi_base_errs_on_bad_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        std::fs::write(&path, "{ this is not valid json").unwrap();
+        let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn load_openapi_base_errs_on_bad_yaml_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.yaml");
+        // Mismatched indentation / an unterminated flow mapping — invalid YAML.
+        std::fs::write(&path, "openapi: 3.1.0\ninfo: [unterminated\n").unwrap();
+        let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains(path.to_str().unwrap()));
     }
 }

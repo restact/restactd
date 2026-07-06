@@ -142,6 +142,10 @@ fn mk_state_bound(
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        // Operator OpenAPI base (ADR-0055): off by default; tests that need a
+        // merged document override via `with_openapi_base` before any router/
+        // request holds a second `Arc` reference.
+        openapi_base: None,
     })
 }
 
@@ -165,6 +169,14 @@ fn with_checkpoint_policy(
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.checkpoint_policy = Some(crate::policy::parse_subjects(&toks));
     st.checkpoint_dir = dir.to_path_buf();
+    Arc::new(st)
+}
+
+/// The same state with an operator OpenAPI base document loaded (ADR-0055 tests).
+/// Call BEFORE any router/request holds a second `Arc` reference.
+fn with_openapi_base(state: Arc<AppState>, base: serde_json::Value) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.openapi_base = Some(base);
     Arc::new(st)
 }
 
@@ -377,6 +389,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        openapi_base: None,
     })
 }
 
@@ -554,6 +567,67 @@ async fn openapi_document_disambiguates_multi_wildcard_routes() {
     // is untouched — still the registry's own `{id}`-for-every-wildcard
     // rendering, only the PATH KEY got disambiguated.
     assert_eq!(op["summary"], "Invoke the action verb a/{id}/b/{id}:probe");
+}
+
+// An operator-supplied OpenAPI base document (ADR-0055, RESTACT_OPENAPI_SPEC):
+// `/openapi.json` merges it with the live generated parts end to end — the
+// base's data-plane path passes through, a live verb route is inserted, and
+// info."x-restact" is overwritten with the live service config — with ETag/304
+// still working on the MERGED body.
+#[tokio::test]
+async fn openapi_json_merges_operator_base_with_live_generated_parts() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let base = fresh_state();
+    deploy_demo(&base, "verb=api:wc&kind=function", &demo).await;
+
+    let base_doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Operator's Library Service",
+            "version": "9.9.9",
+            "x-restact": { "stale": "operator claim, must be overwritten" },
+        },
+        "paths": {
+            // A pure data-plane path the generator never produces — the whole
+            // point of an operator base (ADR-0055).
+            "/v1/library/book/{id}": {
+                "get": {
+                    "operationId": "readBook",
+                    "responses": { "200": { "description": "The book." } }
+                }
+            }
+        }
+    });
+    let st = with_openapi_base(base, base_doc);
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, h, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    // The base's own info (title/version) survives untouched…
+    assert_eq!(doc["info"]["title"], "Operator's Library Service");
+    assert_eq!(doc["info"]["version"], "9.9.9");
+    // …but x-restact is ALWAYS the live service config, never the stale claim.
+    assert_eq!(doc["info"]["x-restact"]["openapi"], "/openapi.json");
+    assert!(doc["info"]["x-restact"].get("stale").is_none());
+
+    // The base's data-plane path passes through untouched.
+    assert_eq!(doc["paths"]["/v1/library/book/{id}"]["get"]["operationId"], "readBook");
+
+    // The live verb route is inserted beside it, carrying a real x-restact-verb.
+    assert_eq!(doc["paths"]["/v1/api:wc"]["get"]["x-restact-verb"]["kind"], "function");
+
+    // ETag/304 machinery still works over the merged body.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .header(header::IF_NONE_MATCH, &etag)
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
 }
 
 // =========================================================================
@@ -4753,6 +4827,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        openapi_base: None,
     })
 }
 
