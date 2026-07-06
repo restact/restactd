@@ -215,7 +215,7 @@ plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.mani
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck + vendored-copy & sources.lock drift
+plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh

@@ -9,8 +9,9 @@
 #     actually existing on disk
 #   - every scripts/*.sh being executable
 # plus: plugin.json / marketplace.json parse and their versions agree, the
-# vendored sources.lock is current, and (if shellcheck is installed) every
-# plugins/**/*.sh passes shellcheck.
+# vendored sources.lock is current, (if shellcheck is installed) every
+# plugins/**/*.sh passes shellcheck, and the mcp/verbsmith-pins.env updater's
+# fixture test (tools/test-update-mcp-pins.sh) passes.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -135,6 +136,9 @@ fi
 
 # --- vendored drift sentinels -------------------------------------------------
 "$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
+
+# --- mcp/verbsmith-pins.env updater fixture test (M4) -------------------------
+"$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

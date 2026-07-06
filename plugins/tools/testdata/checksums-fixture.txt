@@ -1,0 +1,4 @@
+8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8  verbsmith-v9.9.9-fixture-x86_64-unknown-linux-gnu.tar.gz
+d188e75d11c4f62ca5aa6982c36ed8897389449846c727274aa0f6a88b7e6d6d  verbsmith-v9.9.9-fixture-aarch64-unknown-linux-gnu.tar.gz
+1072268572b070273b2919acaa7f616e311d02458ec641bab666509cc66a818b  verbsmith-v9.9.9-fixture-x86_64-apple-darwin.tar.gz
+716000d64f841f85056da4ca4c733c14a69c0ac22064c75a4ab285861a5fad81  verbsmith-v9.9.9-fixture-aarch64-apple-darwin.tar.gz

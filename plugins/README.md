@@ -50,6 +50,40 @@ preserved).
 - Codex/Cursor: `git pull` the checkout, re-run `install-skills.sh` (it refuses
   to clobber skills you edited locally unless `--force`).
 
+## Release ritual (verbsmith MCP bridge binaries)
+
+The `restact-client` plugin's MCP bootstrap downloads a prebuilt `verbsmith`
+binary (the `mcp/` crate) from GitHub Releases rather than requiring a Rust
+toolchain, verifying it against a pinned sha256 before running it, with a
+`cargo build --release -p verbsmith` fallback. The pin lives at
+[`restact-client/mcp/verbsmith-pins.env`](restact-client/mcp/verbsmith-pins.env)
+(a shell-sourceable file — see its header comment for the full contract) and
+is refreshed by hand after each release, not automatically:
+
+1. Push a `v*` tag. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+   builds `verbsmith` for four targets (linux x86_64/aarch64, macOS
+   x86_64/aarch64, all native — no cross toolchain), packages each as
+   `verbsmith-<tag>-<target>.tar.gz`, and attaches all four tarballs plus one
+   `checksums.txt` to the GitHub Release for that tag.
+2. Run `./plugins/tools/update-mcp-pins.sh <tag>` locally. It downloads the
+   release's `checksums.txt` (`gh release download`, falling back to a plain
+   `curl` of the public download URL) and rewrites `verbsmith-pins.env` with
+   the tag and one sha256 per target. `--check` verifies the pins file against
+   a checksums.txt without writing (used by the fixture test below).
+3. Review the diff (a real sha change per target, plus the new tag) and commit
+   it.
+
+**Pre-first-release posture:** `verbsmith-pins.env` ships with
+`VERBSMITH_RELEASE_TAG=""` and every `SHA256_*` empty — the bootstrap script
+(a later addition) reads an empty tag as "no release yet" and always falls
+back to `cargo build --release -p verbsmith` until step 2 above has run at
+least once.
+
+The updater itself is covered by a network-free fixture test
+(`plugins/tools/test-update-mcp-pins.sh`, driven off
+`plugins/tools/testdata/checksums-fixture.txt`), wired into
+`make plugins-check` via `tools/lint-skills.sh`.
+
 ## Repo development
 
 Plugins are validated in CI (`make plugins-check`) and exercised end-to-end
