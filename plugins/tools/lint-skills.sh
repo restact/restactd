@@ -96,7 +96,7 @@ done
 
 # --- single canonical marketplace ---------------------------------------------
 # The repo-root .claude-plugin/marketplace.json is the ONE discovered
-# marketplace (metadata.pluginRoot: "./plugins" + bare-name sources). A second
+# marketplace (explicit "./plugins/<name>" path sources). A second
 # marketplace.json anywhere under plugins/ would shadow it for a Claude Code
 # checkout install and has bitten this repo before (an untracked
 # plugins/.claude-plugin/marketplace.json) — refuse to regress.
@@ -124,20 +124,26 @@ except Exception as e:  # noqa: BLE001
     die(f".claude-plugin/marketplace.json: {e}")
     sys.exit(1)
 
-# Claude Code marketplace semantics: metadata.pluginRoot prefixes BARE-NAME
-# sources only (e.g. "restact-client"); an explicit relative/absolute path
-# (starting "./", "../", or "/") resolves against the directory containing
-# .claude-plugin/ (the repo root here) and ignores pluginRoot.
-plugin_root = mp.get("metadata", {}).get("pluginRoot", ".")
+# Claude Code marketplace semantics: local plugin sources must be EXPLICIT
+# relative paths starting "./", resolved against the directory containing
+# .claude-plugin/ (the repo root here). Bare-name sources (resolved via
+# metadata.pluginRoot) are rejected by shipping Claude Code releases with
+# "This plugin uses a source type your Claude Code version does not support"
+# (empirically confirmed on 2.1.201) — refuse them here so they can't regress.
 
 def resolve_source(src):
-    if src.startswith("./") or src.startswith("../") or src.startswith("/"):
-        return root / src
-    return root / plugin_root / src
+    return root / src
 
 for entry in mp.get("plugins", []):
     name = entry.get("name", "?")
     src = entry.get("source", "")
+    if not src.startswith("./"):
+        die(
+            f"marketplace plugin '{name}': source {src!r} must be an explicit"
+            " './'-prefixed relative path (bare names fail to install on"
+            " current Claude Code)"
+        )
+        continue
     pj_path = resolve_source(src) / ".claude-plugin/plugin.json"
     if not pj_path.is_file():
         die(f"marketplace plugin '{name}': missing {pj_path.relative_to(root)}")

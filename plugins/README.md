@@ -22,8 +22,9 @@ whatever server the user points it at, in addition to the HTTP-driven skills.
 ## Install
 
 **Claude Code** (plugin marketplace — the single canonical
-`.claude-plugin/marketplace.json` at this repo's root; `metadata.pluginRoot`
-is `./plugins`, so both entries below are bare plugin names, not paths):
+`.claude-plugin/marketplace.json` at this repo's root; each entry's `source`
+is an explicit `./plugins/<name>` path, the form shipping Claude Code
+releases install — bare names via `metadata.pluginRoot` are refused):
 
 ```
 /plugin marketplace add cognitivegears/restact      # or a local path to a checkout
