@@ -248,7 +248,13 @@ The reference host also unconditionally serves `GET /openapi.json` — a generat
 document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
 source discovery redacts from, so it never reveals more than unauthenticated discovery does;
 advertised as `service.openapi` + feature `openapi-document` (ADR-0054; `openapi_doc.rs`) — the one
-surface with no on/off env var.
+surface with no on/off env var. `RESTACT_OPENAPI_SPEC` (path to an operator-authored OpenAPI 3.1
+base document, ADR-0055) has that endpoint MERGE the base with the same live generated parts instead
+of serving them bare: `x-restact` + each verb's descriptor always stay live, a documented-and-deployed
+verb keeps the operator's own operation object (only its descriptor refreshes), and the base is the
+ONLY source of data-plane documentation (no automated inference); absent → unchanged; a bad file is
+fatal at startup, `.yaml`/`.yml` parses as YAML else JSON (`openapi/examples/library.openapi.yaml` is
+a worked example).
 
 ## Architecture (`host/src/`)
 
@@ -375,7 +381,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0054); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0055); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

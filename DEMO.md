@@ -22,11 +22,13 @@ deploy (the agent's forged verb is one of these). Build it once — skip this st
 bash scripts/build-js-runner.sh   # one-time; needs cargo-component + wasm32-wasip2, network
 ```
 
-Start the host on a scratch data dir:
+Start the host on a scratch data dir, pointed at the sample OpenAPI base document for the library
+(`openapi/examples/library.openapi.yaml`, ADR-0055 — see below):
 
 ```sh
 RESTACT_DATA_DIR=$(mktemp -d) \
 RESTACT_JS_RUNNER_WASM=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
+RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
   target/debug/restact-host &
 ```
 
@@ -52,6 +54,34 @@ curl -fsS http://127.0.0.1:8080/openapi.json | jq '.info."x-restact"'
 # -> the x-restact extension block: version, features, defaultCapabilities,
 #    acceptedSourceLanguages, objectBinding, ...
 ```
+
+The host was also started with `RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml` (ADR-0055):
+an operator-authored BASE document describing the seeded book/author/series data plane with real field
+schemas — something the generator has no way to produce on its own, since it only ever knows about
+deployed verbs. `/openapi.json` merges that base with the live generated parts on every request:
+
+```sh
+curl -fsS http://127.0.0.1:8080/openapi.json | jq '.paths | keys'
+# -> [
+#      "/v1",
+#      "/v1/counters/{id}:increment",
+#      "/v1/demo:other",
+#      "/v1/demo:run",
+#      "/v1/docs:renderHTML",
+#      "/v1/docs:renderPDF",
+#      "/v1/hello:greet",
+#      "/v1/library/author/{id}",     <- from the base document
+#      "/v1/library/book/{id}",       <- from the base document
+#      "/v1/library/series/{id}",     <- from the base document
+#      "/v1/whoami:me"
+#    ]
+```
+
+The `library/*` collections come from the base file; every other path is a live deployed verb route,
+generated exactly as ADR-0054 describes. `info."x-restact"` above is still ALWAYS the live service
+config — never the base file's own claim — so the two can't drift apart. The base deliberately does
+NOT document any aggregate verb: the forge loop below only works if the agent has to notice that gap
+and forge the answer itself.
 
 The bridge's `openapi::resolve` chain (env override → discovery-advertised `service.openapi` →
 conventional `<base>/openapi.json`/`.yaml` probe → none) means no `VERBSMITH_OPENAPI` wiring is

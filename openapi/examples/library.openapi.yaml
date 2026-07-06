@@ -1,0 +1,295 @@
+# Annotated REST/ACT OpenAPI 3.1 example — the DEMO.md book-API library, an
+# operator-supplied BASE document (ADR-0055, RESTACT_OPENAPI_SPEC).
+#
+# Unlike docs.openapi.yaml (which documents uploaded ACT VERBS), this file
+# documents the seeded book/author/series DATA PLANE (the bare object noun —
+# GET/PUT/DELETE /v1/<obj>, ADR-0023) with real schemas, matching what
+# scripts/seed-demo.sh actually stores: string-valued properties, `author`/
+# `series` holding the slug-join id of another object (see each schema's
+# description). The host merges this base with its own live generated parts on
+# every /openapi.json request (openapi_doc.rs): info."x-restact" below is a
+# worked example only — the running server ALWAYS overwrites it with its own
+# live service config, never a stale operator claim.
+#
+# Deliberately does NOT document any aggregate verb (e.g. a total-pages-per-
+# series rollup): that's the whole premise of DEMO.md's forge loop — the doc
+# must not hand the agent the answer it's supposed to notice is missing and
+# forge itself. A verb the agent later deploys is simply invisible here, same
+# as any other undescribed route (the generator's own permissive schema, not
+# this file's).
+#
+# Validate with:
+#   python3 openapi/scripts/validate.py
+openapi: 3.1.0
+info:
+  title: Library Service (REST/ACT demo)
+  version: 1.0.0
+  summary: The seeded book/author/series library DEMO.md's forge loop aggregates over.
+  # Service-wide REST/ACT configuration — a worked example only (see the header
+  # comment above); the reference host overwrites this block live on every
+  # request.
+  x-restact:
+    version: "0.1.0"
+    discovery: /.well-known/restact
+    openapi: /openapi.json
+    asyncStatusPath: /operations
+    consistency: conditional
+    objectBinding: implicit
+    features:
+      - data-plane
+      - object-listing
+      - code-management
+      - composition
+      - async-operations
+      - conditional-requests
+      - collections
+      - openapi-document
+    acceptedSourceLanguages:
+      - application/wasm
+      - text/javascript
+    defaultCapabilities:
+      world: plugin
+      interfaces:
+        - rest-act:plugin/host
+      networkAccess: none
+      maxDurationSeconds: 2
+      maxComputeUnits: 200000000
+      maxMemoryBytes: 33554432
+      maxInputBytes: 1048576
+      maxOutputBytes: 1048576
+
+servers:
+  - url: http://127.0.0.1:8080
+
+paths:
+  # ---- One book. No x-restact-verb: a stored-object read/write, not a verb. ---
+  /v1/library/book/{id}:
+    parameters:
+      - $ref: "#/components/parameters/BookId"
+    get:
+      operationId: readBook
+      summary: Read one book's caller-readable properties.
+      responses:
+        "200":
+          description: The book's properties.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Book" }
+        "404":
+          description: >-
+            No such book, or not readable by the caller — deliberately
+            indistinguishable (the draft's no-existence-oracle rule).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+    put:
+      operationId: writeBook
+      summary: Create or merge a book's string-valued properties.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Book" }
+      responses:
+        "204":
+          description: >-
+            Stored (PUT merges string-valued fields; per-property write ACLs
+            and `final` are honored).
+        "403": { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: deleteBook
+      summary: Delete the book object's stored data.
+      responses:
+        "204": { description: Deleted. }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  # ---- One author. --------------------------------------------------------
+  /v1/library/author/{id}:
+    parameters:
+      - $ref: "#/components/parameters/AuthorId"
+    get:
+      operationId: readAuthor
+      summary: Read one author's caller-readable properties.
+      responses:
+        "200":
+          description: The author's properties.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Author" }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      operationId: writeAuthor
+      summary: Create or merge an author's string-valued properties.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Author" }
+      responses:
+        "204": { description: Stored. }
+        "403": { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: deleteAuthor
+      summary: Delete the author object's stored data.
+      responses:
+        "204": { description: Deleted. }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  # ---- One series. ---------------------------------------------------------
+  /v1/library/series/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SeriesId"
+    get:
+      operationId: readSeries
+      summary: Read one series' caller-readable properties.
+      responses:
+        "200":
+          description: The series' properties.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Series" }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      operationId: writeSeries
+      summary: Create or merge a series' string-valued properties.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Series" }
+      responses:
+        "204": { description: Stored. }
+        "403": { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: deleteSeries
+      summary: Delete the series object's stored data.
+      responses:
+        "204": { description: Deleted. }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  # ---- The OBJECT COLLECTION: GET /v1 lists objects that have data. ---------
+  # A built-in (not a verb): enumerates the client-addressable objects with
+  # stored data that the caller may read, filtered by per-property read ACL
+  # (feature object-listing, ADR-0028).
+  /v1:
+    get:
+      operationId: listObjects
+      summary: List the objects that have stored data and are readable by the caller.
+      parameters:
+        - name: pageSize
+          in: query
+          required: false
+          description: Maximum entries to return (server caps to its own maximum, e.g. 1000).
+          schema: { type: integer, minimum: 1 }
+        - name: pageToken
+          in: query
+          required: false
+          description: Continuation token from a prior response's nextPageToken; resumes after it.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The readable object collection (a page of it).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [objects]
+                properties:
+                  objects:
+                    type: array
+                    items:
+                      type: object
+                      required: [path, properties]
+                      properties:
+                        path:
+                          type: string
+                          description: The object's client-addressable path.
+                        properties:
+                          type: integer
+                          minimum: 1
+                          description: Count of caller-readable properties on the object.
+                  nextPageToken:
+                    type: string
+                    description: >-
+                      Present only when more readable objects remain; pass it as pageToken to
+                      fetch the next page. Absent on the final page (never a silent truncation).
+
+components:
+  parameters:
+    BookId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: The book's numeric id (e.g. `1`).
+    AuthorId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: The author's slug (e.g. `ursula-k-le-guin`).
+    SeriesId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: The series' slug (e.g. `earthsea`).
+
+  responses:
+    Problem:
+      description: An RFC 9457 Problem Details error with REST/ACT members.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  # The data plane stores string-valued properties (scripts/seed-demo.sh PUTs
+  # them as strings, including numeric-looking ones); `author`/`series` fields
+  # hold the SLUG of another object, not a nested representation — the join is
+  # left to the reader (or a forged verb), same idiom the archived verbsmith
+  # demo used.
+  schemas:
+    Book:
+      type: object
+      properties:
+        title:
+          type: string
+        pages:
+          type: string
+          description: Page count as a numeric string (data-plane properties are strings).
+        author:
+          type: string
+          description: The author's slug — join against `library/author/<slug>`.
+        series:
+          type: string
+          description: >-
+            The series' slug — join against `library/series/<slug>`. Empty
+            string for a standalone book (not part of a series).
+    Author:
+      type: object
+      properties:
+        name:
+          type: string
+    Series:
+      type: object
+      properties:
+        name:
+          type: string
+        author:
+          type: string
+          description: The series' (first) author's slug — join against `library/author/<slug>`.
+    Problem:
+      type: object
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        restact_code:
+          type: string
+          description: >-
+            timeout | cpu-budget | quota | memory-limit | composition-cycle |
+            disallowed-import | not-declared | unsupported-feature | conflict |
+            invalid-input | (registered extensions)
+        restact_verb: { type: string }
+        restact_grpc_code: { type: string }
