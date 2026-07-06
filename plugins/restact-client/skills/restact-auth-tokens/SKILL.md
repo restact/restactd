@@ -19,6 +19,12 @@ description: Authenticate to a REST/ACT (restact) server. Use when a restact req
 > deployment config and is NOT in discovery — probe for it
 > (`references/auth-modes.md`).
 
+> **Then read the OpenAPI document, before any manual probing.**
+> `service.openapi` → `GET /openapi.json` (over MCP, a resource) — a verb's
+> `x-restact-verb` descriptor there may declare `requiresFeatures` or a policy
+> shape the discovery listing doesn't spell out. Auth *mode* itself still isn't
+> in either document; keep probing per `references/auth-modes.md`.
+
 ## When you need a token
 
 - A server with **no auth configured** (typical local dev) is anonymous-open:

@@ -67,6 +67,7 @@ mod wasm_exec;
 #[cfg(test)]
 mod http_tests;
 
+use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -896,6 +897,21 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         ),
         None => println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)"),
     }
+    // Operator-supplied OpenAPI base document (ADR-0055): `/openapi.json` merges
+    // it with the live generated parts on every request (openapi_doc.rs). Absent
+    // → exactly today's fully-generated document. A bad path or a parse failure
+    // is FATAL at startup, mirroring the RESTACT_DATABASE_URL convention — a
+    // broken base is an operator configuration mistake, caught immediately
+    // rather than silently ignored or serving a stale/partial document.
+    let openapi_base = match env_opt("RESTACT_OPENAPI_SPEC") {
+        Some(path) => {
+            let doc = openapi_doc::load_openapi_base(&path)
+                .with_context(|| format!("fatal: cannot load RESTACT_OPENAPI_SPEC={path}"))?;
+            println!("openapi: merging operator base spec from {path} (ADR-0055)");
+            Some(doc)
+        }
+        None => None,
+    };
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
@@ -924,6 +940,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         checkpoint_policy,
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
+        openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(
             match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {

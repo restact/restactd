@@ -19,6 +19,12 @@ description: Read and write object data on a REST/ACT (restact) server — the n
 > `event-subscriptions`. Also read `service.objectBinding` and
 > `service.accessorDispatch` — they change what CRUD does (below).
 
+> **Then read the OpenAPI document, before probing an object by hand.**
+> `service.openapi` → `GET /openapi.json` (over MCP, a resource). Discovery
+> never describes object *properties* — but when the operator supplies a base
+> spec (ADR-0055), the OpenAPI document does, with real per-field schemas for
+> `PUT`/`GET`. Absent that, fall back to a probing `GET`.
+
 ## The four operations
 
 ```sh

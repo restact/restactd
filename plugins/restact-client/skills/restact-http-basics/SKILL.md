@@ -18,11 +18,35 @@ description: Interact with any live REST/ACT (restact) server over HTTP. Use whe
 > `service.acceptedSourceLanguages`. Never assume the reference host — servers
 > legally implement a small core plus only the features they advertise.
 
+> **Then read the OpenAPI document, before any manual probing.**
+> `service.openapi` → `GET /openapi.json` (over MCP, exposed as a resource) —
+> read it right after discovery, before reaching for curl to guess at a
+> request/response shape. Use curl only for what neither document answers.
+
 REST/ACT extends REST: an object (`/v1/<obj>`) holds data (the noun), and
 **verbs** (`/v1/<obj>:<verb>`) are sandboxed programs deployed onto it. A
 **function** is pure → invoked with `GET` (safe, cacheable). An **action** has
 side effects → invoked with `POST`. The host enforces the method (`405` on a
 mismatch).
+
+## Discovery → OpenAPI
+
+Discovery (above) names the verbs, their kinds, and the advertised features —
+it carries no request/response schemas. Once you have it:
+
+1. Fetch `service.openapi` (conventionally `GET /openapi.json`, feature token
+   `openapi-document`, always served on the reference host).
+2. Every deployed verb turns up there as a path with its `x-restact-verb`
+   descriptor — the same one discovery redacts, so it never claims more than
+   discovery does.
+3. If the operator configured a base document (`RESTACT_OPENAPI_SPEC`,
+   ADR-0055), the document ALSO documents the bare-object **data plane** —
+   real per-property schemas for `GET`/`PUT`/`DELETE /v1/<obj>` — instead of
+   the generator's permissive placeholder. A host with no base configured just
+   has no data-plane paths there; that's not a bug.
+
+Only fall back to hand-probing (`OPTIONS`, a speculative `GET`) for whatever
+neither document answers.
 
 ## Workflow
 

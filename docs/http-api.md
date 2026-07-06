@@ -309,6 +309,16 @@ discovered verb route as a path, `x-restact` carried through. `GET /openapi.json
 unconditionally; a client (or the `verbsmith` MCP bridge, `mcp/`) can use it to enrich tool/request
 schemas instead of guessing from the discovery document alone.
 
+An operator MAY additionally set `RESTACT_OPENAPI_SPEC=<path>` to an OpenAPI 3.1 **base document**
+(ADR-0055): the host then MERGES it with the same generated parts on every request instead of serving
+the bare generated document. `info."x-restact"` and each verb's `x-restact-verb` always stay live (a
+stale operator claim can never survive a merge); a path/method the base already documents keeps the
+operator's own operation object, refreshing only its descriptor; everything else in the base — notably
+the bare-object **data plane**, which the generator has no way to document on its own — passes through
+untouched. The host performs no automated data-plane generation or inference: the base is the only
+source of that documentation. `openapi/examples/library.openapi.yaml` is a worked example (the
+book-API demo's data plane).
+
 ## Cross-cutting semantics
 
 ### Errors — RFC 9457 Problem Details

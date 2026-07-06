@@ -19,6 +19,13 @@ description: Automate a REST/ACT (restact) server — async operations, timers, 
 > (SSE streams). A host may omit any; registration against a disabled feature
 > is `501`.
 
+> **Then read the OpenAPI document before wiring a target verb in.**
+> `service.openapi` → `GET /openapi.json` (over MCP, a resource) — the verb a
+> schedule or subscription is about to fire names its `x-restact-verb`
+> descriptor there (kind, capabilities, call graph), so you can confirm it's
+> the action you think it is before registering. Probe by hand only for
+> whatever the document doesn't answer.
+
 ## Async operations (a `202` came back)
 
 The `Location` header is your handle:
