@@ -97,10 +97,10 @@ wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and
 decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
 
 **Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
-`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs) and
-`restact-builder` (embed the host, build verb-based apps, validate conformance) — installable in
-Claude Code (`/plugin marketplace add cognitivegears/rest_act`), Codex CLI, and Cursor
-([`plugins/README.md`](plugins/README.md)).
+`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs — and on Claude
+Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
+host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
+marketplace add cognitivegears/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
 
 ## Repository layout
 

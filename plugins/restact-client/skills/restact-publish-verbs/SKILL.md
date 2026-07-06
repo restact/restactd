@@ -5,6 +5,15 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 
 # Publishing verbs to a REST/ACT server
 
+> **Prefer the bundled MCP tools when available.** This plugin ships the
+> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) with
+> built-in `deploy_verb` / `delete_verb` tools (`mcp__restact__deploy_verb` /
+> `mcp__restact__delete_verb`) that wrap the code-management PUT/DELETE below
+> and fire `notifications/tools/list_changed` so a newly deployed verb shows
+> up in `tools/list` immediately — the "write it, deploy it, call it" forge
+> loop, without leaving the MCP session. The HTTP workflow below is the
+> fallback for Codex/Cursor and other MCP-less environments.
+
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` →
 > `service.acceptedSourceLanguages` is the list of upload `Content-Type`s that
 > won't `415`. No `text/javascript` there = this host has no JS tier; no

@@ -5,6 +5,14 @@ description: Read and write object data on a REST/ACT (restact) server — the n
 
 # REST/ACT object data (the noun)
 
+> **Prefer the bundled MCP tools when available.** This plugin ships the
+> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) — its
+> `resources/list` and `resources/read` map onto `GET /v1` and `GET /v1/<obj>`
+> directly, so reading object data through `mcp__restact__*` needs no curl at
+> all. Writes (`PUT`/`DELETE`) have no MCP resource-write equivalent yet, so
+> the HTTP workflow below still applies for mutating object data, on any
+> client.
+
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — the data
 > plane needs feature `data-plane`; listing needs `object-listing`; `$policy`
 > needs `object-policy`; blobs need `binary-values`; SSE needs

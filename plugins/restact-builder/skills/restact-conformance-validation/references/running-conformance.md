@@ -61,8 +61,9 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 Every check has an id mapping to a draft section: `CORE/<AREA>-NN` for the mandatory core (e.g.
 `CORE/METH-03` = a GET on an action is `405`), `OPT/<AREA>-NN` for an optional feature (e.g.
 `OPT/COMP-03` = a composition cycle is `508 composition-cycle`; `OPT/ASYNC-02` = `202` → poll →
-`done`). Internally each carries a `Level`: `Must`, `Should`, or `Optional(featureToken)` — the
-`Optional` checks are the ones gated on the advertised feature set.
+`done`; `OPT/OPENAPI-01` = the `openapi-document` feature's `GET /openapi.json` parses and covers
+every discovered verb route, ADR-0054). Internally each carries a `Level`: `Must`, `Should`, or
+`Optional(featureToken)` — the `Optional` checks are the ones gated on the advertised feature set.
 
 ## Coverage (what it asserts)
 
@@ -77,7 +78,7 @@ Every check has an id mapping to a draft section: `CORE/<AREA>-NN` for the manda
   `508`, shared budget); capability denial (`403 disallowed-import`); the code/policy/meta
   management plane; per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, code DELETE
   round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async operations
-  (`202`/poll/cancel).
+  (`202`/poll/cancel); the discovery-advertised OpenAPI document (`openapi-document`).
 
 ## Interpreting a run
 

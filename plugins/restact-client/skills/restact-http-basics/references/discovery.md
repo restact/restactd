@@ -15,6 +15,7 @@ advertises.
     "objectBinding": "implicit | auto-create | strict",
     "accessorDispatch": true,
     "lifecycleHooks": true,
+    "openapi": "/openapi.json",
     "features": ["data-plane", "code-management", "…"],
     "acceptedSourceLanguages": ["application/wasm", "text/javascript", "…"],
     "defaultCapabilities": { "world": "…", "interfaces": ["…"], "networkAccess": "none", "…": "…" }
@@ -38,6 +39,7 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | `accessorDispatch` | when true, bare-object CRUD may dispatch to accessor verbs (`:get`/`:list`/`:update`/`:set`/`:create`/`:delete`) instead of serving stored data |
 | `lifecycleHooks` | when true, data-plane PUT/DELETE fire a deployed `onCreate`/`onChange`/`onDelete` hook |
 | `acceptedSourceLanguages` | the ONLY upload `Content-Type`s that won't `415`. No `text/javascript` here = no JS tier on this host |
+| `openapi` | path to a generated OpenAPI 3.1 description of the live surface (`/openapi.json` on the reference host, feature `openapi-document`) — every verb route as a path; useful for enriching tool/request schemas instead of guessing |
 
 ## Feature tokens (gate before use)
 
@@ -67,6 +69,7 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | `schedules` | `POST /v1/schedules` timers |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `query-input` | function input via `?input=` |
+| `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host) |
 
 A host may omit any of these. An optional feature that is not advertised is not
 a bug — calling it anyway typically yields `501`, `415`, or `404`.

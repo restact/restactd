@@ -15,7 +15,9 @@ integration tests.
 
 Each check has an id mapped to a draft section, e.g. `CORE/METH-03` (§HTTP Method Semantics — a GET
 on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composition-cycle`),
-`OPT/ASYNC-02` (§Async Operations — `202` → poll → `done`).
+`OPT/ASYNC-02` (§Async Operations — `202` → poll → `done`), `OPT/OPENAPI-01` (§Discovery — the
+`openapi-document` feature's `/openapi.json` parses and covers every discovered verb route,
+ADR-0054).
 
 ## Coverage
 
@@ -34,7 +36,9 @@ on an action is `405`), `OPT/COMP-03` (§Composition — a cycle is `508 composi
   code/policy/meta management
   plane (read/replace code, read/replace policy), per-property `OPTIONS` Allow sets, `415`,
   oversized-upload `413`, and the code DELETE round-trip; conditional requests (`If-None-Match` →
-  `304`, `If-Match` → `412`); async operations (`202`/poll/cancel).
+  `304`, `If-Match` → `412`); async operations (`202`/poll/cancel); the discovery-advertised OpenAPI
+  document (`service.openapi` + `GET /openapi.json` parse and describe every verb route,
+  `openapi-document`).
 
 ## Run
 
