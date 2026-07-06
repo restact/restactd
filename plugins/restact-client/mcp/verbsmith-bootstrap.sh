@@ -161,7 +161,10 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 log "sha256 verified ($ACTUAL_SHA)"
 
-tar -xzf "$TARBALL" -C "$TAG_DIR"
+if ! tar -xzf "$TARBALL" -C "$TAG_DIR"; then
+  rm -f "$TARBALL"
+  cargo_fallback "extraction of $ASSET failed (sha256-verified tarball, but tar rejected its contents)"
+fi
 chmod +x "$BIN" 2>/dev/null || true
 
 if [ ! -x "$BIN" ]; then

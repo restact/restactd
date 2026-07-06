@@ -91,7 +91,7 @@ milestone, mirroring the sigilverse/REST/ACT convention):
 
 ```sh
 cargo build -p verbsmith              # build the bridge
-cargo test -p verbsmith               # unit tests + black-box milestone suites (as they land)
+cargo test -p verbsmith               # unit tests only; black-box milestone suites are make mcp-black-box
 cargo clippy -p verbsmith --all-targets -- -D warnings   # strict lints
 cargo run -p verbsmith                # start the bridge on stdio against $VERBSMITH_HOST_URL
 ```
@@ -105,10 +105,11 @@ and lives on in the archived standalone verbsmith repo's git history.
 
 ### Local test prerequisites
 
-The black-box milestone suites (`cargo test -p verbsmith` for unit tests, `make mcp-black-box` from
-the repo root for the full suite) are shell scripts that assert over MCP, so they additionally
-need `jq` and `shellcheck` on `PATH`. They also need a locally built REST/ACT host and its JS
-runner, built once from the workspace root:
+The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
+`mcp/scripts/m0-bridge.sh` … `m6-advertised-openapi.sh`) are shell scripts that assert over MCP, so
+they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
+JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
+unit tests and needs none of that.)
 
 ```sh
 cargo build -p restact-host

@@ -116,6 +116,11 @@ if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
 fi
 
 say "Starting host"
+# Defensive: a leftover foreign host on :8080 (from an interrupted prior run) would
+# taint this run's assertions. Bracket trick (hos[t]) so the pattern doesn't
+# self-match this invocation's own command line.
+pkill -f 'target/debug/restact-hos[t]' 2>/dev/null || true
+sleep 0.2
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
 ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!

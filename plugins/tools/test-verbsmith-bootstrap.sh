@@ -316,6 +316,59 @@ else
   fi
 fi
 
+# ============================================================================
+# 7. Downloaded tarball passes sha256 verification but isn't valid gzip (e.g.
+#    a truncated download or a CDN hiccup that still lands on the pinned
+#    byte-for-byte content) -> `tar -xzf` fails; NEVER execs a
+#    partially-unpacked binary, diagnoses the failure on stderr, cleans up
+#    the bad tarball, and falls back to cargo (M6 hardening: this used to
+#    abort under `set -e` with no diagnostic and no fallback).
+# ============================================================================
+S7="$(scratch_bootstrap s7-badtar)"
+CORRUPT_CONTENT="not-a-real-gzip-tarball-just-plain-text"
+if command -v sha256sum >/dev/null 2>&1; then
+  CORRUPT_SHA="$(printf '%s' "$CORRUPT_CONTENT" | sha256sum | awk '{print $1}')"
+else
+  CORRUPT_SHA="$(printf '%s' "$CORRUPT_CONTENT" | shasum -a 256 | awk '{print $1}')"
+fi
+write_pins "$(dirname "$S7")" "v1.2.3" "$CORRUPT_SHA"
+CACHE7="$(fresh_cache_home s7-badtar)"
+CARGO_LOG7="$TMP/s7-cargo.log"
+CURL_LOG7="$TMP/s7-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE7" \
+  CARGO_LOG="$CARGO_LOG7" CURL_LOG="$CURL_LOG7" \
+  CURL_FIXTURE_CONTENT="$CORRUPT_CONTENT" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S7" 2>"$TMP/s7.err")"
+
+if [ "$out" = "cargo-fallback-verbsmith-ran" ]; then
+  pass "a sha256-verified but non-gzip (corrupt) download falls back to cargo, not a silent abort"
+else
+  fail "corrupt-tarball fallback: expected 'cargo-fallback-verbsmith-ran', got '$out' (stderr: $(cat "$TMP/s7.err"))"
+fi
+if grep -q "sha256 verified" "$TMP/s7.err"; then
+  pass "corrupt-tarball fallback: sha256 verification itself passed (proving extraction, not verification, is what failed)"
+else
+  fail "expected the sha256-verified log line before the extraction attempt, got: $(cat "$TMP/s7.err")"
+fi
+if grep -q "extraction of .* failed" "$TMP/s7.err"; then
+  pass "tar extraction failure is diagnosed on stderr"
+else
+  fail "expected an extraction-failure diagnostic on stderr, got: $(cat "$TMP/s7.err")"
+fi
+downloaded_tarball7="$CACHE7/restact/verbsmith/v1.2.3/verbsmith-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+if [ -e "$downloaded_tarball7" ]; then
+  fail "the failed-extraction tarball was left behind: $downloaded_tarball7"
+else
+  pass "the failed-extraction tarball is cleaned up"
+fi
+if [ -f "$CARGO_LOG7" ] && grep -q -- '--tag v1.2.3' "$CARGO_LOG7"; then
+  pass "corrupt-tarball fallback pins cargo install to the release tag (v1.2.3)"
+else
+  fail "expected cargo install --tag v1.2.3, got: $(cat "$CARGO_LOG7" 2>/dev/null)"
+fi
+
 if [ "$FAILURES" -gt 0 ]; then
   echo "test-verbsmith-bootstrap: $FAILURES failure(s)" >&2
   exit 1

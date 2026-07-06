@@ -20,3 +20,5 @@ path = "../../wit"
 # Needs the `object` capability to record the event it was fired for (via set-at
 # to a separate log object), so the firing is observable from a test (ADR-0035).
 world = "plugin-object"
+
+[workspace]
