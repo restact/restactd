@@ -2,7 +2,7 @@
 
 Gaps in the REST/ACT standard surfaced while building verbsmith: things the bridge needs that
 the draft doesn't specify, ambiguities, or places where MCP semantics and REST/ACT semantics
-don't line up. Convention mirrors `../moo-code/HOST-REQUESTS.md` — each entry states what was
+don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
 needed, the recommended spec/host change and why, and the interim workaround the bridge uses;
 entries are updated in place when the spec or host resolves them (cite the ADR/commit).
 
@@ -14,7 +14,7 @@ Entry template:
 **Wanted:** what the bridge needs and the MCP surface that needs it.
 
 **Recommended:** the spec/host change and why (prefer optional, discovery-advertised features
-over additions to the mandatory core — see /spec/README.md).
+over additions to the mandatory core — see spec/README.md).
 
 **Interim:** how verbsmith works around it today, and where in the code.
 ```

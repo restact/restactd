@@ -1,4 +1,4 @@
-# Provisional license — conventional Rust dual-license, matching restact + sigilverse.
+# Provisional license — conventional Rust dual-license, matching restact.
 # Confirm before any public release.
 [package]
 name = "verbsmith"

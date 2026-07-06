@@ -806,7 +806,7 @@ at call time, not deploy time — verified, see SPEC-GAPS (e) — and a bad verb
 the one-segment-deep `shape`/`shapeAt` gotcha M3's own comments already document the hard way, and
 (for hosts that accept it) the JS runtime's `obj.*`/`caller.*`/`compose`/`publish`/`log` surface
 with a synthesized `shapeAt` aggregate example mirroring M3's own forged verb. It is **embedded**
-(`include_str!` at compile time), not fetched from the host's own `docs/...` convenience routes —
+(`include_str!` at compile time), not fetched from the host's own `/docs/...` convenience routes —
 those are a real, but dev-only, part of some REST/ACT hosts, and a guide an agent can rely on must
 not depend on whether the particular host it's talking to today happens to serve one. This is
 "probe, don't rely": the bridge never asks the host for authoring documentation, it ships its own
