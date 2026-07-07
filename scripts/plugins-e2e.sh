@@ -51,9 +51,9 @@ env RESTACT_JWT_SECRET="$SECRET" \
     ./target/debug/restact-host >"$DATA_DIR/host.log" 2>&1 &
 HOST_PID=$!
 cleanup() {
-  if [ -n "${MCP_PID:-}" ]; then
-    kill "$MCP_PID" 2>/dev/null
-    wait "$MCP_PID" 2>/dev/null
+  if [ -n "${MCP_SRV_PID:-}" ]; then
+    kill "$MCP_SRV_PID" 2>/dev/null
+    wait "$MCP_SRV_PID" 2>/dev/null
   fi
   kill "$HOST_PID" 2>/dev/null
   wait "$HOST_PID" 2>/dev/null
@@ -167,7 +167,11 @@ coproc MCP {
       VERBSMITH_BEARER="$TOKEN" \
       "$BOOTSTRAP" 2>"$MCP_STDERR_LOG"
 }
-MCP_PID=$!
+# bash's coproc machinery owns MCP_PID and UNSETS it when the coprocess
+# terminates — under `set -u` a bare "$MCP_PID" in teardown then aborts the
+# whole suite (seen in CI when verbsmith exited during the idle purity read).
+# Keep our own copy that survives the coprocess.
+MCP_SRV_PID=$!
 
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"plugins-e2e","version":"0.0.0"}}}' \
@@ -237,9 +241,11 @@ else
   ok "bootstrap: no stray non-JSON-RPC output on stdout"
 fi
 
-kill "$MCP_PID" 2>/dev/null
-wait "$MCP_PID" 2>/dev/null
-MCP_PID=""
+if [ -n "${MCP_SRV_PID:-}" ]; then
+  kill "$MCP_SRV_PID" 2>/dev/null
+  wait "$MCP_SRV_PID" 2>/dev/null
+fi
+MCP_SRV_PID=""
 if [ -s "$MCP_STDERR_LOG" ]; then
   ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
 fi
