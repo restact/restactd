@@ -1098,3 +1098,126 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   failure both warn to stderr and fall through to conventional probing — the two cases aren't
   distinguished in the log line, since both leave the bridge in the identical "try the next step"
   state and a human reading stderr doesn't need finer detail to act on it.
+
+## M7 — data-plane built-in tools + spec-first server instructions (landed, 2026-07-06)
+
+### Why: demo feedback — agents curl the data plane and never read the spec
+
+A field run of the bundled MCP bridge surfaced a gap M5/M5-R2/M6 didn't close: the bridge exposed
+the object data plane only as MCP *resources* (`resources/list`/`resources/read`, M1), never as
+*tools*. An agent whose task needed to read or write object data had no `tools/call` path to do it
+— so agents fell back to shelling out to `curl` against the host directly, bypassing the bridge
+(and its bearer-forwarding, runs-as-caller posture) entirely. Separately, even though M5-R2/M6 had
+already wired a `verbsmith:spec/openapi` resource and mentioned it in `initialize`'s instructions,
+agents still weren't reading it before acting — the instructions named it as step 1 of a workflow
+that was really about the AUTHORING guide, not about learning the data landscape first. M7 closes
+both gaps together: four new built-in tools bridging the data plane, and a rewritten,
+unambiguously spec-first instruction recipe.
+
+### The mapping (new surfaces; M0–M6's mapping is otherwise unchanged)
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `list_objects` (built-in tool) | `GET /v1` (ACL-filtered listing; `prefix`/`pageSize`/`pageToken`) |
+| `get_object` (built-in tool) | `GET /v1/<path>` |
+| `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge) |
+| `delete_object` (built-in tool) | `DELETE /v1/<path>` |
+
+### D13 — four tools, not one generic "data" tool
+
+An earlier sketch considered one `object` tool taking an `op` enum (`list`/`get`/`put`/`delete`).
+Rejected: MCP's per-tool annotations (`readOnlyHint`/`destructiveHint`/...) are a PER-TOOL property,
+not a per-argument one — a single tool covering both a safe read and a destructive delete could
+only ever advertise the annotations of its most dangerous branch (or none at all), losing exactly
+the "read-only" signal `list_objects`/`get_object` should give a client that decides whether to ask
+for confirmation before a call. Four separate tools, each following `deploy_verb`/`delete_verb`'s
+own established shape (a real `additionalProperties: false` input schema, not the permissive
+fallback every discovered verb gets), let each carry its own honest annotation set — see D14.
+
+### D14 — annotations: reads are read-only+idempotent, `put_object` is idempotent-only, `delete_object` is destructive
+
+Mirrors M5-A's own pinned annotation policy (`describe`'s function-verb annotations, and the forge
+tools' `forge_tool_annotations`): `list_objects`/`get_object` get `readOnlyHint`+`idempotentHint`
+(both true — a REST/ACT `GET` is safe and repeatable); `put_object` gets `idempotentHint` only (an
+upsert-MERGE converges to the same end state no matter how many times the same call is repeated,
+but it does mutate, so it's not read-only); `delete_object` gets `destructiveHint`+`idempotentHint`
+(deleting an already-deleted object is a no-op end state, but the ACT of deleting is destructive).
+All four also get `openWorldHint: false`, same as the forge tools: they only ever act on this
+bridge's configured host(s), never anywhere else.
+
+### D15 — the write gate: `VERBSMITH_ALLOW_DATA_WRITES`, independent of `VERBSMITH_ALLOW_DEPLOY`
+
+`put_object`/`delete_object` are gated the exact same two-layer way `deploy_verb`/`delete_verb`
+already are (`config.rs`'s `allow_deploy` is the template `allow_data_writes` follows verbatim):
+layer one, `tools::build_catalog` omits them from `tools/list` entirely when the flag is off; layer
+two, `bridge::call_builtin_data_tool_impl` refuses the call even if a client cached an older tool
+list from before the flag was turned off. `list_objects`/`get_object` are never gated — they're
+reads, and hiding a read behind a WRITE-sounding flag name would be confusing. The new flag is
+independent of `VERBSMITH_ALLOW_DEPLOY`: an operator running a read-only demo bridge might still
+want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
+want agents mutating seeded data directly), so the two knobs don't imply each other either way.
+
+### D16 — `list_objects`'s `prefix`: a bridge-side filter, not a new host query param (SPEC-GAPS)
+
+The brief's original sketch assumed `GET /v1` accepts a `prefix` query parameter the way the
+store's internal `query_objects` primitive does. It doesn't: `docs/http-api.md`'s "Object
+collection" section and `host/src/object_list.rs`'s `list_objects_op` show the ACTUAL wire surface
+is `pageSize`/`pageToken`/`filter`/`read_mask` only — the ordered-query primitive's own `prefix`
+parameter is hardcoded to `""` by the `GET /v1` handler and is reachable only by composing a native
+query verb, not from the bare collection endpoint. Rather than silently dropping the argument (the
+brief's OWN acceptance suite needs it to narrow a listing) or forwarding a query param the host
+would silently ignore (worse: it would look like it worked while doing nothing), `list_objects`
+applies `prefix` bridge-side, over the page the host already returned (`tools::
+filter_objects_by_prefix`) — a pure narrowing of an already-ACL-filtered result, never a widening,
+so it introduces no client-side ACL logic. The tradeoff is real and recorded: with a small
+`pageSize`, a caller may need several `pageToken`-driven calls to find every prefix match, since the
+filter only ever sees one host page at a time. Recorded as SPEC-GAPS.md (j) — the fix is a real
+`prefix=` (or richer path-scoped) parameter on `GET /v1` itself.
+
+### D17 — the spec-first recipe: instructions become a numbered "read this, then that" workflow
+
+`get_info`'s `instructions` (D7/M5-R2) already named the spec resource and the guide, but as two
+items in an unordered "learn things" preamble rather than an explicit sequence a cold-start agent
+could follow literally. M7 rewrites it as a numbered recipe: (1) read `verbsmith:spec/openapi`
+FIRST, when the bridge has one — it documents the service and, when the operator supplied a base
+document (ADR-0055), every data collection's field schema; (2) read/write object data with
+whichever of `list_objects`/`get_object`/`put_object`/`delete_object` are actually available (the
+wording itself is conditional on `allow_data_writes`, exactly like the forge step already was
+conditional on `allow_deploy` — naming a tool that `tools/list` won't advertise would be as
+misleading as naming a notification nothing can ever send, M5-R2's own established reasoning);
+(3) invoke domain logic through the discovered verb tools; (4) read the authoring guide before
+writing a verb; (5), only when `allow_deploy`, forge one with `deploy_verb`. Kept static (not
+host-derived) and concise, per the brief — a client reads this once at `initialize`, well before
+any discovery call has happened, so it can't depend on what a specific host's catalog turns out to
+contain.
+
+### Request-flow trace: a cold-start agent, spec-first
+
+```
+agent:  initialize
+bridge: instructions: "1) read verbsmith:spec/openapi FIRST ... 2) read and write object data
+        with list_objects/get_object/put_object/delete_object ... 3) invoke domain logic ...
+        4) read the guide ... 5) forge with deploy_verb ..."
+
+agent:  resources/read verbsmith:spec/openapi         -- learns library/book's field schema
+agent:  tools/call list_objects {prefix: "library/book"}
+bridge: GET /v1?pageSize=...  -> host returns a page -> bridge narrows to the "library/book" prefix
+agent:  tools/call get_object {path: "library/book/1"}
+bridge: GET /v1/library/book/1 -> host's stored properties, shaped as structuredContent
+agent:  tools/call put_object {path: "library/book/1", value: {pages: "412"}}
+bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the path
+```
+
+### Recorded residuals
+
+- **`prefix` is a bridge-side convenience, not a real host capability (D16).** Until SPEC-GAPS (j)
+  is resolved upstream, a `list_objects` caller with a narrow `pageSize` may need multiple
+  `pageToken`-driven round-trips to exhaust one prefix's matches, since the filter only sees one
+  host page at a time and never widens a page to compensate.
+- **No feature-gating on `data-plane`/`object-listing`.** Unlike `list_resources_impl` (M1), the
+  four data-plane tools don't check `doc.service.has_feature(...)` before calling — they're always
+  in the catalog (subject only to the write gate) and simply let the host's own response (including
+  a 404/501 from a host that doesn't implement the data plane at all) flow through the same
+  problem→tool-error mapping every other built-in already uses. This matches `deploy_verb`/
+  `delete_verb`'s own existing posture (neither checks for a "management" feature either) rather
+  than introducing a new, asymmetric gating rule just for these four.
