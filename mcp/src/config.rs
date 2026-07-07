@@ -33,6 +33,13 @@ pub struct Config {
     pub hosts: Vec<HostConfig>,
     pub bearer: Option<String>,
     pub allow_deploy: bool,
+    // M7: gates the two data-plane WRITE built-in tools (`put_object`/`delete_object`)
+    // out of the catalog when `false` — `list_objects`/`get_object` (reads) are never
+    // gated by this flag. Parsed exactly like `allow_deploy` (permissive boolean:
+    // "false"/"0" disables, anything else — including unset — leaves the default
+    // (allowed) in place); independent knob, so an operator can disable deploy without
+    // disabling data writes or vice versa.
+    pub allow_data_writes: bool,
     // MCP's `resources/list` request carries no page-size parameter (only an opaque
     // `cursor`), yet the reference host defaults `GET /v1`'s own page size to 1000 —
     // without a bridge-side knob, cursor paging (`nextPageToken`/`next_cursor`
@@ -100,6 +107,12 @@ impl Config {
             None => true,
             Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
         };
+        // M7: same permissive-boolean parse as `allow_deploy` above, on its own
+        // independent env var.
+        let allow_data_writes = match get("VERBSMITH_ALLOW_DATA_WRITES") {
+            None => true,
+            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
+        };
         // Unset or empty => host default (None). Anything else must be a positive
         // integer; garbage or 0 fails startup rather than silently falling back — a
         // config error here is a startup error, matching the rest of this module.
@@ -133,6 +146,7 @@ impl Config {
             hosts,
             bearer,
             allow_deploy,
+            allow_data_writes,
             page_size,
             listen,
             multi_host,
@@ -223,6 +237,7 @@ mod tests {
         assert_eq!(config.hosts[0].url, DEFAULT_HOST_URL);
         assert_eq!(config.bearer, None);
         assert!(config.allow_deploy);
+        assert!(config.allow_data_writes);
     }
 
     #[test]
@@ -269,6 +284,62 @@ mod tests {
     fn allow_deploy_uppercase_true_stays_true() {
         let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "TRUE")])).unwrap();
         assert!(config.allow_deploy);
+    }
+
+    // --- M7: VERBSMITH_ALLOW_DATA_WRITES ----------------------------------------------
+
+    #[test]
+    fn allow_data_writes_false_disables() {
+        let config =
+            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "false")])).unwrap();
+        assert!(!config.allow_data_writes);
+    }
+
+    #[test]
+    fn allow_data_writes_zero_disables() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "0")])).unwrap();
+        assert!(!config.allow_data_writes);
+    }
+
+    #[test]
+    fn allow_data_writes_unset_stays_true() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(config.allow_data_writes);
+    }
+
+    #[test]
+    fn allow_data_writes_true_stays_true() {
+        let config =
+            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "true")])).unwrap();
+        assert!(config.allow_data_writes);
+    }
+
+    #[test]
+    fn allow_data_writes_uppercase_true_stays_true() {
+        let config =
+            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "TRUE")])).unwrap();
+        assert!(config.allow_data_writes);
+    }
+
+    /// The two gates are independent: disabling deploy must not disable data writes,
+    /// and vice versa.
+    #[test]
+    fn allow_deploy_and_allow_data_writes_are_independent_knobs() {
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_ALLOW_DEPLOY", "false"),
+            ("VERBSMITH_ALLOW_DATA_WRITES", "true"),
+        ]))
+        .unwrap();
+        assert!(!config.allow_deploy);
+        assert!(config.allow_data_writes);
+
+        let config = Config::from_vars(&vars(&[
+            ("VERBSMITH_ALLOW_DEPLOY", "true"),
+            ("VERBSMITH_ALLOW_DATA_WRITES", "false"),
+        ]))
+        .unwrap();
+        assert!(config.allow_deploy);
+        assert!(!config.allow_data_writes);
     }
 
     #[test]

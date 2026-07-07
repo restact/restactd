@@ -6,11 +6,16 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rmcp::model::{JsonObject, Tool, ToolAnnotations};
-use serde_json::Value;
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::ErrorData as McpError;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
+use crate::bridge::SPEC_URI_BASE;
 use crate::discovery::{DiscoveryDoc, VerbKind};
+use crate::forge::{deserialize_args, require_non_empty};
 use crate::guide;
+use crate::host::{HostCall, Invocation};
 use crate::openapi::SchemaIndex;
 
 /// MCP tool names are constrained to a much smaller alphabet than REST/ACT routes
@@ -103,7 +108,25 @@ fn truncate_if_needed(encoded: String, route: &str) -> String {
 pub(crate) const DEPLOY_VERB_TOOL_NAME: &str = "deploy_verb";
 pub(crate) const DELETE_VERB_TOOL_NAME: &str = "delete_verb";
 
-const RESERVED_NAMES: [&str; 2] = [DEPLOY_VERB_TOOL_NAME, DELETE_VERB_TOOL_NAME];
+/// The bridge's four data-plane built-in tool names (M7) — bridging the object data
+/// plane's `GET`/`PUT`/`DELETE /v1/<path>` and its `GET /v1` collection listing. Reads
+/// (`list_objects`/`get_object`) are always in the catalog; the two writes
+/// (`put_object`/`delete_object`) are gated by `VERBSMITH_ALLOW_DATA_WRITES`, mirroring
+/// `DEPLOY_VERB_TOOL_NAME`/`DELETE_VERB_TOOL_NAME`'s own `VERBSMITH_ALLOW_DEPLOY` gate —
+/// see `build_catalog`'s doc comment.
+pub(crate) const LIST_OBJECTS_TOOL_NAME: &str = "list_objects";
+pub(crate) const GET_OBJECT_TOOL_NAME: &str = "get_object";
+pub(crate) const PUT_OBJECT_TOOL_NAME: &str = "put_object";
+pub(crate) const DELETE_OBJECT_TOOL_NAME: &str = "delete_object";
+
+const RESERVED_NAMES: [&str; 6] = [
+    DEPLOY_VERB_TOOL_NAME,
+    DELETE_VERB_TOOL_NAME,
+    LIST_OBJECTS_TOOL_NAME,
+    GET_OBJECT_TOOL_NAME,
+    PUT_OBJECT_TOOL_NAME,
+    DELETE_OBJECT_TOOL_NAME,
+];
 
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
@@ -141,8 +164,15 @@ pub struct HostDiscovery<'a> {
 /// argument default. `allow_deploy` gates whether `deploy_verb`/`delete_verb` (M2's
 /// forge tools) are included at all — layer one of the two-layer gate; layer two is
 /// `bridge::call_tool` refusing them even if a client cached an older `tools/list`
-/// from before deploy was disabled.
-pub fn build_catalog(docs: &[HostDiscovery], multi_host: bool, allow_deploy: bool) -> Catalog {
+/// from before deploy was disabled. `allow_data_writes` (M7) is the analogous layer-one
+/// gate for `put_object`/`delete_object` — `list_objects`/`get_object` are unconditional,
+/// since they're reads (see the data-plane built-ins section below).
+pub fn build_catalog(
+    docs: &[HostDiscovery],
+    multi_host: bool,
+    allow_deploy: bool,
+    allow_data_writes: bool,
+) -> Catalog {
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
     // many fields to keep straight positionally" is lower than this, and a 6-tuple
@@ -220,20 +250,34 @@ pub fn build_catalog(docs: &[HostDiscovery], multi_host: bool, allow_deploy: boo
         );
     }
 
+    // `host_names` is every configured host, in declaration order (`docs` always has one
+    // entry per configured host, even a host with zero verbs — see
+    // `bridge::VerbsmithServer::refresh_catalog`) — every built-in's `host` schema
+    // property (multi-host only) defaults to `host_names[0]`. Shared by the forge tools
+    // below AND the M7 data-plane tools, so it's computed once regardless of which gates
+    // are open.
+    let host_names: Vec<&str> = docs.iter().map(|hd| hd.name).collect();
+
+    // Not inserted into `by_name`, for every built-in pushed below: `bridge::call_tool`
+    // dispatches all six by literal name BEFORE ever consulting the catalog (see
+    // `RESERVED_NAMES`'s doc comment) — a `by_name` entry would be dead weight, since a
+    // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
+    // that decides its own host call per-request.
     if allow_deploy {
-        // Not inserted into `by_name`: `bridge::call_tool` dispatches these two by
-        // literal name BEFORE ever consulting the catalog (see `RESERVED_NAMES`'s doc
-        // comment) — a `by_name` entry would be dead weight, since a
-        // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a
-        // built-in that decides its own host call per-request.
-        //
-        // `host_names` is every configured host, in declaration order (`docs` always
-        // has one entry per configured host, even a host with zero verbs — see
-        // `bridge::VerbsmithServer::refresh_catalog`) — the built-ins' `host` schema
-        // property (multi-host only) defaults to `host_names[0]`.
-        let host_names: Vec<&str> = docs.iter().map(|hd| hd.name).collect();
         tools.push(deploy_verb_tool(multi_host, &host_names));
         tools.push(delete_verb_tool(multi_host, &host_names));
+    }
+
+    // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
+    // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
+    // `build_catalog`'s own doc comment and `bridge::call_builtin_data_tool_impl`'s call-
+    // time layer two), independent of `allow_deploy` — an operator may want a read/invoke-
+    // only bridge with deploy disabled but data writes on, or vice versa.
+    tools.push(list_objects_tool(multi_host, &host_names));
+    tools.push(get_object_tool(multi_host, &host_names));
+    if allow_data_writes {
+        tools.push(put_object_tool(multi_host, &host_names));
+        tools.push(delete_object_tool(multi_host, &host_names));
     }
 
     Catalog { tools, by_name }
@@ -404,6 +448,347 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     .annotate(forge_tool_annotations())
 }
 
+// --- M7: data-plane built-in tools (list_objects/get_object/put_object/delete_object) --
+//
+// Bridging the object data plane (draft §Addressing "the noun"; `docs/http-api.md` "Data
+// plane"/"Object collection") the same way the forge tools above bridge the management
+// plane: a real (not permissive) input schema per tool, the shared `host` property in
+// multi-host mode, and a description that names the `verbsmith:spec/openapi[/name]`
+// resource (`SPEC_URI_BASE`) so a cold-start agent reads the object landscape's field
+// schemas BEFORE guessing at a path — the field-feedback motivating this whole milestone
+// (demo feedback: agents were curling the data plane and never reading the spec). Their
+// host-call logic (`*_impl` below) is intentionally kept here rather than in a new
+// module, alongside the schema/name/annotation definitions, matching this file's existing
+// deploy/delete-verb-adjacent shape; `forge.rs` stays scoped to the verb-code management
+// plane it's named for.
+
+/// `list_objects`'s input schema: every refinement param is optional (an empty call lists
+/// the first page of everything the caller may read). See `exact_schema`'s doc comment
+/// for why this is real, not permissive, and `deploy_verb_tool`'s for `multi_host`/
+/// `host_names`.
+fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "prefix".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Only return objects whose path starts with this prefix, e.g. \
+                \"library/book\". Applied bridge-side over the page the host returns — \
+                the host's GET /v1 has no server-side prefix filter of its own (see \
+                mcp/SPEC-GAPS.md) — so a small pageSize may need several pageToken-driven \
+                calls to find every match."
+        }),
+    );
+    properties.insert(
+        "pageSize".to_string(),
+        serde_json::json!({
+            "type": "integer",
+            "description": "Maximum number of objects to return in this page. Omit to use the host's own default."
+        }),
+    );
+    properties.insert(
+        "pageToken".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page."
+        }),
+    );
+    if multi_host {
+        insert_host_property(&mut properties, host_names);
+    }
+
+    Tool::new(
+        LIST_OBJECTS_TOOL_NAME,
+        format!(
+            "Lists the REST/ACT objects the caller may read (GET /v1: ACL-filtered, \
+             ordered by path, paginated) — the object data plane's collection view. Each \
+             object's own field structure is documented in the server's OpenAPI document, \
+             when the operator has supplied one — read the MCP resource {SPEC_URI_BASE} \
+             first to learn what data collections exist and their schemas, rather than \
+             guessing at paths."
+        ),
+        exact_schema(properties, &[]),
+    )
+    .annotate(ToolAnnotations::new().read_only(true).idempotent(true))
+}
+
+/// `get_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
+/// rationale (spec-first description, `multi_host`/`host_names`).
+fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "path".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
+        }),
+    );
+    if multi_host {
+        insert_host_property(&mut properties, host_names);
+    }
+
+    Tool::new(
+        GET_OBJECT_TOOL_NAME,
+        format!(
+            "Reads one REST/ACT object's stored data (GET /v1/<path>) — the properties \
+             the caller may read. The object's field schema, when documented, is in the \
+             server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
+             you don't already know this object's shape. 404 if the object has no stored \
+             data."
+        ),
+        exact_schema(properties, &["path"]),
+    )
+    .annotate(ToolAnnotations::new().read_only(true).idempotent(true))
+}
+
+/// `put_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
+/// rationale.
+fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "path".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix). Creates the object if it doesn't exist yet."
+        }),
+    );
+    properties.insert(
+        "value".to_string(),
+        serde_json::json!({
+            "type": "object",
+            "description": "String-valued properties to write."
+        }),
+    );
+    if multi_host {
+        insert_host_property(&mut properties, host_names);
+    }
+
+    Tool::new(
+        PUT_OBJECT_TOOL_NAME,
+        format!(
+            "Writes an object's data to the REST/ACT host (PUT /v1/<path>). This is an \
+             upsert-MERGE, not a replace: `value`'s string-valued fields are merged into \
+             the object's existing stored properties, honoring each property's write ACL \
+             and any `final` declaration — properties already stored but absent from \
+             `value` are left untouched. Creates the object (and its ownership) if it \
+             doesn't exist yet. The object's expected fields, when documented, are in the \
+             server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
+             you don't already know this object's shape."
+        ),
+        exact_schema(properties, &["path", "value"]),
+    )
+    .annotate(ToolAnnotations::new().idempotent(true).open_world(false))
+}
+
+/// `delete_object`'s input schema — see `list_objects_tool`'s doc comment for the shared
+/// rationale.
+fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "path".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
+        }),
+    );
+    if multi_host {
+        insert_host_property(&mut properties, host_names);
+    }
+
+    Tool::new(
+        DELETE_OBJECT_TOOL_NAME,
+        format!(
+            "Permanently deletes an object's stored data from the REST/ACT host (DELETE \
+             /v1/<path>) — on a host running a coupled object-binding mode this can also \
+             cascade to the object's bound verbs and shared state (host-side decision, \
+             ADR-0030). This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
+             first if you're unsure whether this object's data is meant to be deleted."
+        ),
+        exact_schema(properties, &["path"]),
+    )
+    .annotate(
+        ToolAnnotations::new()
+            .destructive(true)
+            .idempotent(true)
+            .open_world(false),
+    )
+}
+
+/// `list_objects`'s arguments — every field optional (see `list_objects_tool`). `host`
+/// (multi-host only) is read directly off the raw arguments by
+/// `bridge::call_builtin_data_tool_impl`, the same way the forge tools' `host` argument
+/// is, so it isn't a field here.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListObjectsArgs {
+    pub prefix: Option<String>,
+    #[serde(rename = "pageSize")]
+    pub page_size: Option<u32>,
+    #[serde(rename = "pageToken")]
+    pub page_token: Option<String>,
+}
+
+/// `get_object`'s/`delete_object`'s shared shape — just the object path.
+#[derive(Debug, Deserialize)]
+pub struct ObjectPathArgs {
+    pub path: String,
+}
+
+/// `put_object`'s arguments.
+#[derive(Debug, Deserialize)]
+pub struct PutObjectArgs {
+    pub path: String,
+    pub value: Value,
+}
+
+/// Parse a `list_objects` `tools/call` argument object — see `forge::deserialize_args`.
+/// Every field is optional, so a missing/empty `arguments` object is valid (lists the
+/// first page of everything).
+pub fn parse_list_objects_args(arguments: Option<JsonObject>) -> Result<ListObjectsArgs, McpError> {
+    deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)
+}
+
+/// Parse a `get_object`/`delete_object` `tools/call` argument object — both share the
+/// `{path}` shape (`ObjectPathArgs`); `tool_name` names which one in a parse error.
+pub fn parse_object_path_args(
+    arguments: Option<JsonObject>,
+    tool_name: &str,
+) -> Result<ObjectPathArgs, McpError> {
+    let args: ObjectPathArgs = deserialize_args(arguments, tool_name)?;
+    require_non_empty("path", &args.path)?;
+    Ok(args)
+}
+
+/// Parse a `put_object` `tools/call` argument object.
+pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectArgs, McpError> {
+    let args: PutObjectArgs = deserialize_args(arguments, PUT_OBJECT_TOOL_NAME)?;
+    require_non_empty("path", &args.path)?;
+    Ok(args)
+}
+
+/// Shape a successful data-plane READ (`list_objects`/`get_object`) the same way
+/// `bridge::call_tool` shapes a successful discovered-verb invocation: pretty-printed
+/// JSON text plus the raw body as `structured_content`. `put_object`/`delete_object`
+/// don't use this — their host response is always an empty 204 (see
+/// `put_object_success_result`/`delete_object_success_result` below), so their own
+/// success result instead names the object path that was written/deleted.
+fn data_read_result(body: Value) -> CallToolResult {
+    let pretty = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
+    let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
+    result.structured_content = Some(body);
+    result
+}
+
+/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded), then a
+/// bridge-side `prefix` narrowing over the returned page (see `list_objects_tool`'s and
+/// `filter_objects_by_prefix`'s doc comments for why this can't be a real query param
+/// yet). A REST/ACT problem becomes a tool error (`into_tool_error`), matching every
+/// other built-in's error posture — no client-side ACL logic anywhere in this path, only
+/// forwarding the caller's own bearer and reshaping what the host already decided.
+pub async fn list_objects_impl(
+    host: &HostCall<'_>,
+    args: ListObjectsArgs,
+) -> Result<CallToolResult, McpError> {
+    let invocation = host
+        .list_objects(args.page_size, args.page_token.as_deref())
+        .await
+        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    match invocation {
+        Invocation::Ok { mut body, .. } => {
+            if let Some(prefix) = args.prefix.as_deref() {
+                filter_objects_by_prefix(&mut body, prefix);
+            }
+            Ok(data_read_result(body))
+        }
+        Invocation::Problem(problem) => Ok(problem.into_tool_error()),
+    }
+}
+
+/// Narrow a `GET /v1` response body's `objects` array to entries whose `path` starts
+/// with `prefix`, in place. `GET /v1` has no server-side path-prefix filter of its own —
+/// only `pageSize`/`pageToken`/`filter`/`read_mask` (see `docs/http-api.md` and
+/// `host/src/object_list.rs`'s `list_objects_op`, which hardcodes the ordered-query
+/// primitive's own `prefix` parameter to `""`) — so `list_objects`'s `prefix` argument is
+/// applied HERE, bridge-side, over the page the host already returned. This NARROWS,
+/// never widens, what the host already decided the caller may read (no ACL logic, purely
+/// a convenience filter over an already-ACL-filtered result) — recorded as a gap in
+/// `mcp/SPEC-GAPS.md`. `nextPageToken`, if present, is left untouched: it resumes the
+/// host's own underlying page sequence and is independent of this bridge-side narrowing.
+fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
+    let Some(objects) = body.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    objects.retain(|entry| {
+        entry
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.starts_with(prefix))
+    });
+}
+
+/// `get_object`'s host-call logic: one `GET /v1/<path>` call, shaped the same way as
+/// `list_objects_impl` — see its doc comment for the error posture.
+pub async fn get_object_impl(
+    host: &HostCall<'_>,
+    args: ObjectPathArgs,
+) -> Result<CallToolResult, McpError> {
+    let invocation = host
+        .read_object(&args.path)
+        .await
+        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    match invocation {
+        Invocation::Ok { body, .. } => Ok(data_read_result(body)),
+        Invocation::Problem(problem) => Ok(problem.into_tool_error()),
+    }
+}
+
+/// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
+/// body. The host's success response is always an empty 204 (no representation to shape
+/// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
+pub async fn put_object_impl(
+    host: &HostCall<'_>,
+    args: PutObjectArgs,
+) -> Result<CallToolResult, McpError> {
+    let invocation = host
+        .put_object(&args.path, &args.value)
+        .await
+        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    match invocation {
+        Invocation::Ok { .. } => Ok(put_object_success_result(&args.path)),
+        Invocation::Problem(problem) => Ok(problem.into_tool_error()),
+    }
+}
+
+fn put_object_success_result(path: &str) -> CallToolResult {
+    let text =
+        format!("Wrote object data to '{path}' (merged into any existing stored properties).");
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(json!({"path": path}));
+    result
+}
+
+/// `delete_object`'s host-call logic: one `DELETE /v1/<path>` call — see
+/// `put_object_impl`'s doc comment for why success just names the path.
+pub async fn delete_object_impl(
+    host: &HostCall<'_>,
+    args: ObjectPathArgs,
+) -> Result<CallToolResult, McpError> {
+    let invocation = host
+        .delete_object(&args.path)
+        .await
+        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    match invocation {
+        Invocation::Ok { .. } => Ok(delete_object_success_result(&args.path)),
+        Invocation::Problem(problem) => Ok(problem.into_tool_error()),
+    }
+}
+
+fn delete_object_success_result(path: &str) -> CallToolResult {
+    let text = format!("Deleted object data at '{path}'.");
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(json!({"path": path}));
+    result
+}
+
 /// Resolve `base_name` against the in-progress `used_names` set, appending `_2`,
 /// `_3`, ... until free. Warns to stderr on every collision (including against the
 /// reserved built-in tool names) so a route rename surfacing a new collision is
@@ -567,7 +952,7 @@ mod tests {
         ];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
 
         let name_re = |s: &str| {
             !s.is_empty()
@@ -596,7 +981,7 @@ mod tests {
         ];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
 
         // Filtered to the discovered-route names: `catalog.tools` also carries
         // `deploy_verb`/`delete_verb` now (`allow_deploy: true`), which this test isn't
@@ -631,7 +1016,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
         assert_eq!(
             tool.input_schema.get("type"),
@@ -648,7 +1033,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let description = catalog.tools[0].description.as_deref().unwrap();
         assert!(description.contains("function"));
         assert!(description.contains("docs:summarize"));
@@ -660,7 +1045,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![(":bulkImport", VerbKind::Action)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let description = catalog.tools[0].description.as_deref().unwrap();
         assert!(!description.contains("Pure function"));
     }
@@ -670,7 +1055,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let description = catalog.tools[0].description.as_deref().unwrap();
         assert!(!description.contains("on host"));
     }
@@ -680,7 +1065,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "alpha", &doc)];
-        let catalog = build_catalog(&docs, true, true);
+        let catalog = build_catalog(&docs, true, true, true);
         let description = catalog.tools[0].description.as_deref().unwrap();
         assert!(description.contains("on host alpha"));
     }
@@ -692,7 +1077,7 @@ mod tests {
     fn allow_deploy_false_excludes_built_ins_from_catalog() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, false);
+        let catalog = build_catalog(&docs, false, false, true);
         assert!(!catalog.by_name.contains_key(DEPLOY_VERB_TOOL_NAME));
         assert!(!catalog.by_name.contains_key(DELETE_VERB_TOOL_NAME));
         assert!(catalog
@@ -708,7 +1093,7 @@ mod tests {
     fn allow_deploy_true_includes_built_ins_in_tools_list_but_not_by_name() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         assert!(catalog
             .tools
             .iter()
@@ -728,7 +1113,7 @@ mod tests {
     fn deploy_verb_schema_has_required_fields_and_forbids_extras() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = catalog
             .tools
             .iter()
@@ -774,7 +1159,7 @@ mod tests {
     fn delete_verb_schema_has_required_fields_and_forbids_extras() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = catalog
             .tools
             .iter()
@@ -802,7 +1187,7 @@ mod tests {
         let alpha_doc = doc_with_routes(&routes);
         let beta_doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "alpha", &alpha_doc), hd(1, "beta", &beta_doc)];
-        let catalog = build_catalog(&docs, true, true);
+        let catalog = build_catalog(&docs, true, true, true);
 
         let names: Vec<&str> = catalog.tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(
@@ -816,7 +1201,7 @@ mod tests {
     fn multi_host_catalog_keeps_builtins_unprefixed_and_present_once() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
-        let catalog = build_catalog(&docs, true, true);
+        let catalog = build_catalog(&docs, true, true, true);
 
         assert_eq!(
             catalog
@@ -841,7 +1226,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
 
         assert!(catalog.tools.iter().any(|t| t.name == "docs__summarize"));
     }
@@ -882,7 +1267,7 @@ mod tests {
     fn single_host_deploy_and_delete_verb_schemas_have_no_host_property() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
 
         for tool_name in [DEPLOY_VERB_TOOL_NAME, DELETE_VERB_TOOL_NAME] {
             let tool = catalog.tools.iter().find(|t| t.name == tool_name).unwrap();
@@ -903,7 +1288,7 @@ mod tests {
     {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
-        let catalog = build_catalog(&docs, true, true);
+        let catalog = build_catalog(&docs, true, true, true);
 
         for tool_name in [DEPLOY_VERB_TOOL_NAME, DELETE_VERB_TOOL_NAME] {
             let tool = catalog.tools.iter().find(|t| t.name == tool_name).unwrap();
@@ -973,7 +1358,7 @@ mod tests {
             doc: &doc,
             schemas: Some(&index),
         }];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
 
         assert_eq!(
@@ -1006,7 +1391,7 @@ mod tests {
             doc: &doc,
             schemas: Some(&index),
         }];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
 
         assert_eq!(
@@ -1021,7 +1406,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
 
         let annotations = tool
@@ -1039,7 +1424,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![(":bulkImport", VerbKind::Action)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
 
         assert!(tool.annotations.is_none());
@@ -1049,7 +1434,7 @@ mod tests {
     fn deploy_and_delete_verb_tools_get_the_pinned_destructive_annotations() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
 
         for tool_name in [DEPLOY_VERB_TOOL_NAME, DELETE_VERB_TOOL_NAME] {
             let tool = catalog.tools.iter().find(|t| t.name == tool_name).unwrap();
@@ -1067,7 +1452,7 @@ mod tests {
     fn deploy_verb_description_contains_the_input_contract_and_the_guide_uri() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = catalog
             .tools
             .iter()
@@ -1084,7 +1469,7 @@ mod tests {
     fn deploy_verb_verb_property_description_contains_the_name_grammar() {
         let doc = doc_with_routes(&[]);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = catalog
             .tools
             .iter()
@@ -1119,7 +1504,7 @@ mod tests {
         let routes: Vec<(&str, VerbKind)> = vec![("docs:summarize", VerbKind::Function)];
         let doc = doc_with_routes(&routes);
         let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true);
+        let catalog = build_catalog(&docs, false, true, true);
         let tool = &catalog.tools[0];
 
         assert_eq!(
@@ -1131,5 +1516,528 @@ mod tests {
             Some(&Value::Bool(true))
         );
         assert!(tool.output_schema.is_none());
+    }
+
+    // --- M7: data-plane built-in tools ------------------------------------------------
+
+    fn find_tool<'a>(catalog: &'a Catalog, name: &str) -> &'a Tool {
+        catalog
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("tool '{name}' missing from catalog"))
+    }
+
+    #[test]
+    fn allow_data_writes_true_includes_all_four_data_tools_but_not_in_by_name() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+
+        for name in [
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+        ] {
+            assert!(
+                catalog.tools.iter().any(|t| t.name == name),
+                "{name} missing from tools/list"
+            );
+            assert!(
+                !catalog.by_name.contains_key(name),
+                "{name} unexpectedly in by_name"
+            );
+        }
+    }
+
+    /// `VERBSMITH_ALLOW_DATA_WRITES=false` (layer one — see `build_catalog`'s doc
+    /// comment): `put_object`/`delete_object` are omitted from the catalog entirely, but
+    /// the two reads stay present — independent of `allow_deploy`.
+    #[test]
+    fn allow_data_writes_false_excludes_only_the_two_write_tools() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, false);
+
+        assert!(catalog.tools.iter().any(|t| t.name == LIST_OBJECTS_TOOL_NAME));
+        assert!(catalog.tools.iter().any(|t| t.name == GET_OBJECT_TOOL_NAME));
+        assert!(!catalog.tools.iter().any(|t| t.name == PUT_OBJECT_TOOL_NAME));
+        assert!(!catalog
+            .tools
+            .iter()
+            .any(|t| t.name == DELETE_OBJECT_TOOL_NAME));
+    }
+
+    /// `allow_deploy: false` must not affect the data-plane tools at all — the two gates
+    /// are independent (see `build_catalog`'s doc comment).
+    #[test]
+    fn allow_deploy_false_still_includes_the_data_tools() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, false, true);
+
+        for name in [
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+        ] {
+            assert!(catalog.tools.iter().any(|t| t.name == name), "{name} missing");
+        }
+    }
+
+    #[test]
+    fn list_objects_schema_has_no_required_fields_and_forbids_extras() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, LIST_OBJECTS_TOOL_NAME);
+
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(required.is_empty());
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        for key in ["prefix", "pageSize", "pageToken"] {
+            assert!(properties.contains_key(key), "missing property '{key}'");
+            assert!(properties[key].get("description").is_some());
+        }
+    }
+
+    #[test]
+    fn get_object_schema_requires_path() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, GET_OBJECT_TOOL_NAME);
+
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(required, &vec![Value::String("path".to_string())]);
+    }
+
+    #[test]
+    fn put_object_schema_requires_path_and_value() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, PUT_OBJECT_TOOL_NAME);
+
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap();
+        let required: Vec<&str> = required.iter().filter_map(Value::as_str).collect();
+        assert_eq!(required, vec!["path", "value"]);
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(
+            properties["value"].get("type"),
+            Some(&Value::String("object".to_string()))
+        );
+    }
+
+    #[test]
+    fn delete_object_schema_requires_path() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, DELETE_OBJECT_TOOL_NAME);
+
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(required, &vec![Value::String("path".to_string())]);
+    }
+
+    #[test]
+    fn list_objects_and_get_object_are_read_only_and_idempotent() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+
+        for name in [LIST_OBJECTS_TOOL_NAME, GET_OBJECT_TOOL_NAME] {
+            let tool = find_tool(&catalog, name);
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} must have annotations"));
+            assert_eq!(annotations.read_only_hint, Some(true), "{name}");
+            assert_eq!(annotations.idempotent_hint, Some(true), "{name}");
+        }
+    }
+
+    #[test]
+    fn put_object_is_not_read_only() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, PUT_OBJECT_TOOL_NAME);
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_ne!(annotations.read_only_hint, Some(true));
+    }
+
+    #[test]
+    fn delete_object_is_destructive() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, DELETE_OBJECT_TOOL_NAME);
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations.destructive_hint, Some(true));
+    }
+
+    #[test]
+    fn all_four_data_tool_descriptions_name_the_spec_resource() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+
+        for name in [
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+        ] {
+            let tool = find_tool(&catalog, name);
+            let description = tool.description.as_deref().unwrap();
+            assert!(
+                description.contains(SPEC_URI_BASE),
+                "{name} description should name {SPEC_URI_BASE}: {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn put_object_description_explains_upsert_merge_semantics() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = find_tool(&catalog, PUT_OBJECT_TOOL_NAME);
+        let description = tool.description.as_deref().unwrap();
+        assert!(description.to_lowercase().contains("merge"));
+    }
+
+    #[test]
+    fn multi_host_data_tools_gain_a_host_property() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
+        let catalog = build_catalog(&docs, true, true, true);
+
+        for name in [
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+        ] {
+            let tool = find_tool(&catalog, name);
+            let properties = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .unwrap();
+            let host_property = properties
+                .get("host")
+                .unwrap_or_else(|| panic!("{name} schema missing 'host' property"));
+            assert_eq!(
+                host_property.get("enum"),
+                Some(&serde_json::json!(["alpha", "beta"]))
+            );
+        }
+    }
+
+    #[test]
+    fn single_host_data_tools_have_no_host_property() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+
+        for name in [
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+        ] {
+            let tool = find_tool(&catalog, name);
+            let properties = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .unwrap();
+            assert!(!properties.contains_key("host"));
+        }
+    }
+
+    // --- M7: argument parsing -----------------------------------------------------------
+
+    fn args_map(json: Value) -> Option<JsonObject> {
+        match json {
+            Value::Object(map) => Some(map),
+            _ => panic!("expected a JSON object"),
+        }
+    }
+
+    #[test]
+    fn list_objects_args_all_absent_is_valid() {
+        let args = parse_list_objects_args(None).unwrap();
+        assert_eq!(args.prefix, None);
+        assert_eq!(args.page_size, None);
+        assert_eq!(args.page_token, None);
+    }
+
+    #[test]
+    fn list_objects_args_parses_all_fields() {
+        let args = parse_list_objects_args(args_map(json!({
+            "prefix": "library/book",
+            "pageSize": 5,
+            "pageToken": "tok"
+        })))
+        .unwrap();
+        assert_eq!(args.prefix.as_deref(), Some("library/book"));
+        assert_eq!(args.page_size, Some(5));
+        assert_eq!(args.page_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn get_object_args_missing_path_is_a_clean_invalid_params_error() {
+        let err = parse_object_path_args(args_map(json!({})), GET_OBJECT_TOOL_NAME).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn get_object_args_empty_path_is_a_clean_invalid_params_error() {
+        let err = parse_object_path_args(args_map(json!({"path": "  "})), GET_OBJECT_TOOL_NAME)
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn get_object_args_parses_path() {
+        let args =
+            parse_object_path_args(args_map(json!({"path": "library/book/1"})), GET_OBJECT_TOOL_NAME)
+                .unwrap();
+        assert_eq!(args.path, "library/book/1");
+    }
+
+    #[test]
+    fn put_object_args_missing_value_is_a_clean_invalid_params_error() {
+        let err = parse_put_object_args(args_map(json!({"path": "library/book/1"}))).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn put_object_args_parses_path_and_value() {
+        let args = parse_put_object_args(args_map(json!({
+            "path": "library/book/1",
+            "value": {"title": "Dune"}
+        })))
+        .unwrap();
+        assert_eq!(args.path, "library/book/1");
+        assert_eq!(args.value, json!({"title": "Dune"}));
+    }
+
+    // --- M7: host-call impl (against a mock host) --------------------------------------
+
+    use crate::host::mock::mock_once;
+    use crate::host::HostClient;
+
+    #[tokio::test]
+    async fn list_objects_impl_forwards_page_size_and_token() {
+        let body: &'static [u8] = br#"{"objects":[{"path":"library/book/1","properties":1}]}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = list_objects_impl(
+            &host.with_bearer(None),
+            ListObjectsArgs {
+                prefix: None,
+                page_size: Some(5),
+                page_token: Some("tok".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "GET");
+        assert!(captured.path.contains("pageSize=5"));
+        assert!(captured.path.contains("pageToken=tok"));
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"objects":[{"path":"library/book/1","properties":1}]}))
+        );
+    }
+
+    #[tokio::test]
+    async fn list_objects_impl_filters_by_prefix_bridge_side() {
+        let body: &'static [u8] = br#"{"objects":[
+            {"path":"library/book/1","properties":1},
+            {"path":"library/author/1","properties":1}
+        ]}"#;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = list_objects_impl(
+            &host.with_bearer(None),
+            ListObjectsArgs {
+                prefix: Some("library/book".to_string()),
+                page_size: None,
+                page_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let structured = result.structured_content.unwrap();
+        let objects = structured.get("objects").and_then(Value::as_array).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["path"], "library/book/1");
+    }
+
+    #[tokio::test]
+    async fn list_objects_impl_problem_becomes_tool_error() {
+        let body: &'static [u8] = br#"{"status": 403, "detail": "nope"}"#;
+        let (url, _handle) =
+            mock_once(403, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = list_objects_impl(&host.with_bearer(None), ListObjectsArgs::default())
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn get_object_impl_reads_the_path() {
+        let body: &'static [u8] = br#"{"title": "Dune"}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = get_object_impl(
+            &host.with_bearer(None),
+            ObjectPathArgs {
+                path: "library/book/1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "GET");
+        assert_eq!(captured.path, "/v1/library/book/1");
+        assert_eq!(result.structured_content, Some(json!({"title": "Dune"})));
+    }
+
+    #[tokio::test]
+    async fn get_object_impl_404_becomes_tool_error() {
+        let body: &'static [u8] = br#"{"status": 404, "detail": "no object data"}"#;
+        let (url, _handle) =
+            mock_once(404, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = get_object_impl(
+            &host.with_bearer(None),
+            ObjectPathArgs {
+                path: "library/book/missing".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn put_object_impl_sends_the_value_and_names_the_path_on_success() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/1".to_string(),
+                value: json!({"title": "Dune"}),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_eq!(captured.path, "/v1/library/book/1");
+        let sent: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, json!({"title": "Dune"}));
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"path": "library/book/1"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn put_object_impl_problem_becomes_tool_error() {
+        let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;
+        let (url, _handle) =
+            mock_once(403, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = put_object_impl(
+            &host.with_bearer(None),
+            PutObjectArgs {
+                path: "library/book/1".to_string(),
+                value: json!({"title": "Dune"}),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn delete_object_impl_names_the_path_on_success() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = delete_object_impl(
+            &host.with_bearer(None),
+            ObjectPathArgs {
+                path: "library/book/1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "DELETE");
+        assert_eq!(captured.path, "/v1/library/book/1");
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({"path": "library/book/1"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_object_impl_problem_becomes_tool_error() {
+        let body: &'static [u8] = br#"{"status": 404, "detail": "no object data"}"#;
+        let (url, _handle) =
+            mock_once(404, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = delete_object_impl(
+            &host.with_bearer(None),
+            ObjectPathArgs {
+                path: "library/book/missing".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
     }
 }

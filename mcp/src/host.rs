@@ -220,6 +220,34 @@ impl HostClient {
         &self.base_url
     }
 
+    /// `PUT {base}/v1/<path>` — the object data-plane write (draft §Addressing;
+    /// `docs/http-api.md` "Data plane (the noun)"): an upsert-merge of `value`'s
+    /// string-valued fields into the object's existing stored properties (creating the
+    /// object if it doesn't exist), honoring per-property write ACL and `final`. Bridges
+    /// the `put_object` built-in tool (M7) — sibling to `read_object`'s GET and
+    /// `delete_object` below, none of which touch a verb's `:code`/`:policy`/... property
+    /// surface the way `put_code`/`post_module`/`delete_code` do.
+    async fn put_object(
+        &self,
+        path: &str,
+        value: &Value,
+        bearer: Option<&str>,
+    ) -> anyhow::Result<Invocation> {
+        let url = format!("{}/v1/{path}", self.base_url);
+        let request = self.client.put(&url).json(value);
+        self.execute(request, bearer).await
+    }
+
+    /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
+    /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
+    /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
+    /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
+    /// `delete_code`, which removes a VERB's code, not an object's data.
+    async fn delete_object(&self, path: &str, bearer: Option<&str>) -> anyhow::Result<Invocation> {
+        let url = format!("{}/v1/{path}", self.base_url);
+        self.execute(self.client.delete(&url), bearer).await
+    }
+
     /// `PUT {base}/v1/<route>/code` — redeploy an EXISTING route's source (management
     /// surface bridging `deploy_verb`; draft §Addressing + ADR-0010). `Content-Type` is
     /// the source language (`application/wasm`/absent = component, anything else = a
@@ -421,6 +449,14 @@ impl HostCall<'_> {
 
     pub async fn delete_code(&self, route: &str) -> anyhow::Result<Invocation> {
         self.host.delete_code(route, self.bearer).await
+    }
+
+    pub async fn put_object(&self, path: &str, value: &Value) -> anyhow::Result<Invocation> {
+        self.host.put_object(path, value, self.bearer).await
+    }
+
+    pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
+        self.host.delete_object(path, self.bearer).await
     }
 }
 
@@ -889,6 +925,85 @@ mod tests {
         let result = host
             .with_bearer(None)
             .delete_code("demo:missing")
+            .await
+            .unwrap();
+        match result {
+            Invocation::Problem(problem) => assert_eq!(problem.status, Some(404)),
+            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
+        }
+    }
+
+    // --- M7: put_object / delete_object (data-plane built-in tools) ------------------
+
+    #[tokio::test]
+    async fn put_object_sends_json_body_and_content_type() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let value = json!({"title": "Dune"});
+        let result = host
+            .with_bearer(None)
+            .put_object("library/book/1", &value)
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_eq!(captured.path, "/v1/library/book/1");
+        assert!(captured
+            .header("content-type")
+            .unwrap_or_default()
+            .starts_with("application/json"));
+        let sent: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, value);
+        match result {
+            Invocation::Ok { status, .. } => assert_eq!(status, 204),
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_object_problem_response_becomes_invocation_problem() {
+        let body: &'static [u8] = br#"{"status": 403, "detail": "not the owner"}"#;
+        let (url, _handle) =
+            mock_once(403, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .put_object("library/book/1", &json!({"title": "Dune"}))
+            .await
+            .unwrap();
+        match result {
+            Invocation::Problem(problem) => assert_eq!(problem.status, Some(403)),
+            Invocation::Ok { .. } => panic!("expected Invocation::Problem"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_object_issues_delete_on_the_object_path() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .delete_object("library/book/1")
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "DELETE");
+        assert_eq!(captured.path, "/v1/library/book/1");
+        match result {
+            Invocation::Ok { status, .. } => assert_eq!(status, 204),
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_object_404_problem() {
+        let body: &'static [u8] = br#"{"status": 404, "detail": "no object data"}"#;
+        let (url, _handle) =
+            mock_once(404, "content-type: application/problem+json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .delete_object("library/book/missing")
             .await
             .unwrap();
         match result {
