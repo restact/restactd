@@ -209,6 +209,20 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   else
     bad "bootstrap: e2e__hello should be enriched from /openapi.json (permissive fallback has no outputSchema): $tools_line"
   fi
+  # M7: the data-plane built-in tools (list_objects/get_object/put_object/
+  # delete_object) are always in the catalog by default (VERBSMITH_ALLOW_DATA_WRITES
+  # unset here) — assert the two reads appear, mirroring this phase's existing
+  # e2e__hello presence check.
+  if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="list_objects")' >/dev/null 2>&1; then
+    ok "bootstrap: list_objects (M7 data-plane built-in) appears in tools/list"
+  else
+    bad "bootstrap: list_objects missing from tools/list: $tools_line"
+  fi
+  if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="get_object")' >/dev/null 2>&1; then
+    ok "bootstrap: get_object (M7 data-plane built-in) appears in tools/list"
+  else
+    bad "bootstrap: get_object missing from tools/list: $tools_line"
+  fi
 else
   bad "bootstrap: tools/list timed out"
 fi
