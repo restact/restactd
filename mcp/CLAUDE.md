@@ -40,7 +40,7 @@ Run from the **workspace root** unless noted:
 
 - `cargo build -p verbsmith` — build the bridge (or `cargo build --workspace` for everything)
 - `cargo test -p verbsmith` — unit tests (run a single test with `cargo test -p verbsmith <name>`)
-- `make mcp-black-box` — the seven milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge`, `m1-resources`, `m2-forge`, `m3-demo`, `m4-transport`, `m5-affordances`, `m6-advertised-openapi`); folded into `make suites`
+- `make mcp-black-box` — the eight milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge`, `m1-resources`, `m2-forge`, `m3-demo`, `m4-transport`, `m5-affordances`, `m6-advertised-openapi`, `m7-data-tools`); folded into `make suites`
 - `cargo clippy -p verbsmith --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace)
 - `cargo run -p verbsmith` — start the bridge on stdio against `$VERBSMITH_HOST_URL`
 

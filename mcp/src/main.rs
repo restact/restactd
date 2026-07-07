@@ -70,8 +70,13 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     eprintln!(
-        "verbsmith: bridging [{host_summary}] (deploy {}, multi-host {})",
+        "verbsmith: bridging [{host_summary}] (deploy {}, data writes {}, multi-host {})",
         if config.allow_deploy {
+            "allowed"
+        } else {
+            "disabled"
+        },
+        if config.allow_data_writes {
             "allowed"
         } else {
             "disabled"
@@ -101,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
                 host_names,
                 config.multi_host,
                 config.allow_deploy,
+                config.allow_data_writes,
                 config.page_size,
                 docs,
                 openapi_env_configured,
@@ -119,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
                 host_names,
                 config.multi_host,
                 config.allow_deploy,
+                config.allow_data_writes,
                 config.page_size,
                 docs,
                 openapi_env_configured,

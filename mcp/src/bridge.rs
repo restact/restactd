@@ -30,8 +30,10 @@ use crate::tools::{self, Catalog, HostDiscovery};
 /// SPEC-GAPS.md (c)'s M5-R2 interim, now resolved upstream). Pinned literal — the
 /// black-box suites grep for it verbatim (see the M5-R2 brief's surface contract):
 /// `verbsmith:spec/openapi` alone in single-host mode, `verbsmith:spec/openapi/<name>`
-/// per host in multi-host mode.
-const SPEC_URI_BASE: &str = "verbsmith:spec/openapi";
+/// per host in multi-host mode. `pub(crate)`: `tools.rs`'s M7 data-plane built-ins name
+/// this same resource in their own tool descriptions (spec-first framing), so both
+/// modules share the one literal rather than each hand-copying the URI string.
+pub(crate) const SPEC_URI_BASE: &str = "verbsmith:spec/openapi";
 
 /// The spec resource URI for `host_name` under the given `multi_host` mode — see
 /// `SPEC_URI_BASE`'s doc comment for the two shapes.
@@ -92,6 +94,12 @@ pub struct VerbsmithServer {
     multi_host: bool,
     catalog: tokio::sync::RwLock<Option<Catalog>>,
     allow_deploy: bool,
+    // `VERBSMITH_ALLOW_DATA_WRITES` (M7): gates `put_object`/`delete_object` out of the
+    // catalog (layer one — `tools::build_catalog`) and, independently, out of
+    // `call_tool` itself (layer two — `call_builtin_data_tool_impl`), mirroring
+    // `allow_deploy`'s own two-layer gate exactly. `list_objects`/`get_object` are never
+    // gated by this flag (they're reads).
+    allow_data_writes: bool,
     // `resources/list`'s `pageSize` knob (see config.rs's `VERBSMITH_PAGE_SIZE` WHY
     // comment) — forwarded to `HostClient::list_objects` on every `list_resources`
     // call; `None` means "let the host use its own default". Single-host mode only
@@ -126,6 +134,7 @@ impl VerbsmithServer {
         host_names: Vec<String>,
         multi_host: bool,
         allow_deploy: bool,
+        allow_data_writes: bool,
         page_size: Option<u32>,
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
@@ -136,6 +145,7 @@ impl VerbsmithServer {
             multi_host,
             catalog: tokio::sync::RwLock::new(None),
             allow_deploy,
+            allow_data_writes,
             page_size,
             docs: tokio::sync::RwLock::new(docs),
             openapi_env_configured,
@@ -274,7 +284,12 @@ impl VerbsmithServer {
                 schemas: docs[*idx].as_ref().map(|d| &d.schemas),
             })
             .collect();
-        let catalog = tools::build_catalog(&host_discoveries, self.multi_host(), self.allow_deploy);
+        let catalog = tools::build_catalog(
+            &host_discoveries,
+            self.multi_host(),
+            self.allow_deploy,
+            self.allow_data_writes,
+        );
         *self.catalog.write().await = Some(catalog);
         Ok(())
     }
@@ -653,40 +668,110 @@ impl VerbsmithServer {
             forge::delete_impl(&call, args, host_name, self.multi_host()).await
         }
     }
+
+    /// Dispatch for the four M7 data-plane built-in tools (`list_objects`/`get_object`/
+    /// `put_object`/`delete_object`), called by `call_tool` BEFORE it ever consults the
+    /// discovered-verb catalog — same posture as `call_builtin_tool_impl` above (see
+    /// `tools::RESERVED_NAMES`'s doc comment). Unlike the forge tools, no catalog refresh
+    /// or `tools/list_changed` notification is needed afterward: a data write never
+    /// changes which verbs/tools exist, only an object's stored data, so the caller
+    /// (`call_tool`) can just return this result directly.
+    ///
+    /// Gating layer two (layer one is `tools::build_catalog` leaving `put_object`/
+    /// `delete_object` out of `tools/list` when `VERBSMITH_ALLOW_DATA_WRITES=false`):
+    /// even a client that cached an older tool list still gets refused here.
+    /// `list_objects`/`get_object` are never gated. `bearer`/`arguments`' optional `host`
+    /// key behave exactly as `call_builtin_tool_impl`'s.
+    async fn call_builtin_data_tool_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        let is_write =
+            name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
+        if is_write && !self.allow_data_writes {
+            return Err(McpError::invalid_params(
+                format!("'{name}' is disabled: VERBSMITH_ALLOW_DATA_WRITES=false"),
+                None,
+            ));
+        }
+
+        let requested_host = arguments
+            .as_ref()
+            .and_then(|args| args.get("host"))
+            .and_then(serde_json::Value::as_str);
+        let host_idx = self.resolve_host(requested_host)?;
+        let host = self
+            .hosts
+            .get(host_idx)
+            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let call = host.with_bearer(bearer);
+
+        if name == tools::LIST_OBJECTS_TOOL_NAME {
+            let args = tools::parse_list_objects_args(arguments)?;
+            tools::list_objects_impl(&call, args).await
+        } else if name == tools::GET_OBJECT_TOOL_NAME {
+            let args = tools::parse_object_path_args(arguments, name)?;
+            tools::get_object_impl(&call, args).await
+        } else if name == tools::PUT_OBJECT_TOOL_NAME {
+            let args = tools::parse_put_object_args(arguments)?;
+            tools::put_object_impl(&call, args).await
+        } else {
+            let args = tools::parse_object_path_args(arguments, name)?;
+            tools::delete_object_impl(&call, args).await
+        }
+    }
 }
 
 impl ServerHandler for VerbsmithServer {
-    /// M5 (D7), extended M5-R2 with a numbered workflow (the field run's third
-    /// finding: nothing told an agent to learn the data landscape BEFORE writing a
-    /// verb): static instructions, not host-derived — a client reads these once at
-    /// `initialize`, well before any discovery call has happened. Always names the
-    /// spec resource and the authoring guide (a cold-start agent should read both
-    /// before writing a verb regardless of whether deploys are enabled on THIS bridge
-    /// instance); the forge workflow step — the one that names `tools/list_changed` —
-    /// is included only when `self.allow_deploy`, since `deploy_verb`/`delete_verb`
-    /// aren't even advertised in `tools/list` otherwise (see `tools::build_catalog`'s
-    /// gate) and mentioning the notification they trigger would be misleading if
-    /// nothing here can ever send it.
+    /// M5 (D7)/M5-R2, rewritten M7 into a spec-first recipe (demo feedback: agents were
+    /// still curling the data plane by hand and never reading the OpenAPI spec resource,
+    /// because nothing told them to read it FIRST, before anything else). Static
+    /// instructions, not host-derived — a client reads these once at `initialize`, well
+    /// before any discovery call has happened. Step 1 always names the spec resource
+    /// (`SPEC_URI_BASE`) as the FIRST thing to read, whenever the bridge has one for at
+    /// least one host; step 2 names whichever data-plane built-ins are actually
+    /// available (all four when `self.allow_data_writes`, else just the two reads —
+    /// mirrors the forge step's own conditional, so an agent is never pointed at a tool
+    /// that `tools/list` won't actually advertise); step 4 always names the authoring
+    /// guide; the forge step (5) — the one naming `tools/list_changed` — is included
+    /// only when `self.allow_deploy`, since `deploy_verb`/`delete_verb` aren't even
+    /// advertised in `tools/list` otherwise (see `tools::build_catalog`'s gate) and
+    /// mentioning the notification they trigger would be misleading if nothing here can
+    /// ever send it.
     fn get_info(&self) -> ServerInfo {
+        let data_tools = if self.allow_data_writes {
+            "list_objects/get_object/put_object/delete_object"
+        } else {
+            "list_objects/get_object (read-only here: VERBSMITH_ALLOW_DATA_WRITES=false)"
+        };
         let mut instructions = format!(
             "This server bridges a REST/ACT host (see \
              https://github.com/cognitivegears/restact): each MCP tool is a REST/ACT \
              verb discovered from the host's /.well-known/restact manifest, invoked \
              with the caller's own authority (verbsmith holds no credentials of its \
              own — it forwards the bearer token it was given, end to end). Workflow: \
-             1) call resources/list and, when present, read {SPEC_URI_BASE} to learn \
-             the object paths and shapes an operator has documented for this host; \
-             2) read {} before writing or deploying a verb, for the input/output \
+             1) read {SPEC_URI_BASE} FIRST, when present — it documents this service \
+             and, when the operator has supplied a base document, every data \
+             collection's field schema, so you know the object landscape before \
+             touching it; \
+             2) read and write object data with {data_tools} rather than guessing at a \
+             raw HTTP call; \
+             3) invoke domain logic through the discovered verb tools, each a REST/ACT \
+             function (GET, side-effect-free) or action (POST); \
+             4) read {} before writing or deploying a verb, for the input/output \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
         );
         if self.allow_deploy {
             instructions.push_str(
-                " 3) call deploy_verb to write a new or updated verb's source to the \
-                 host; once the resulting notifications/tools/list_changed \
-                 notification arrives, call tools/list again to see it as a callable \
-                 tool, then call it. delete_verb removes a verb's code the same way, \
-                 again followed by tools/list_changed.",
+                " 5) when no tool answers a request (e.g. an aggregate over many \
+                 objects), forge one with deploy_verb — once the resulting \
+                 notifications/tools/list_changed notification arrives, call \
+                 tools/list again to see it as a callable tool, then call it. \
+                 delete_verb removes a verb's code the same way, again followed by \
+                 tools/list_changed.",
             );
         }
 
@@ -763,6 +848,19 @@ impl ServerHandler for VerbsmithServer {
                 }
             }
             return Ok(result);
+        }
+
+        // The four M7 data-plane built-ins — same "reserved name, dispatched before the
+        // catalog" posture, but no catalog refresh/notify afterward (see
+        // `call_builtin_data_tool_impl`'s doc comment for why).
+        if name == tools::LIST_OBJECTS_TOOL_NAME
+            || name == tools::GET_OBJECT_TOOL_NAME
+            || name == tools::PUT_OBJECT_TOOL_NAME
+            || name == tools::DELETE_OBJECT_TOOL_NAME
+        {
+            return self
+                .call_builtin_data_tool_impl(name, params.arguments, bearer)
+                .await;
         }
 
         let entry = {
@@ -889,11 +987,25 @@ mod tests {
         allow_deploy: bool,
         page_size: Option<u32>,
     ) -> VerbsmithServer {
+        single_host_server_full(host, allow_deploy, true, page_size)
+    }
+
+    /// Like `single_host_server`, but also varying `allow_data_writes` (M7) — used only
+    /// by the tests that specifically exercise `VERBSMITH_ALLOW_DATA_WRITES`; every other
+    /// test goes through `single_host_server`, which hardcodes `allow_data_writes: true`
+    /// (M0–M6-compat: none of those tests are about this M7 knob).
+    fn single_host_server_full(
+        host: HostClient,
+        allow_deploy: bool,
+        allow_data_writes: bool,
+        page_size: Option<u32>,
+    ) -> VerbsmithServer {
         VerbsmithServer::new(
             vec![host],
             vec!["default".to_string()],
             false,
             allow_deploy,
+            allow_data_writes,
             page_size,
             vec![None],
             vec![true],
@@ -908,6 +1020,7 @@ mod tests {
         VerbsmithServer::new(
             vec![host_a, host_b],
             vec!["alpha".to_string(), "beta".to_string()],
+            true,
             true,
             true,
             None,
@@ -935,6 +1048,7 @@ mod tests {
             vec!["default".to_string()],
             false,
             true,
+            true,
             None,
             vec![Some(doc)],
             vec![true],
@@ -952,6 +1066,7 @@ mod tests {
         VerbsmithServer::new(
             vec![host_a, host_b],
             vec!["alpha".to_string(), "beta".to_string()],
+            true,
             true,
             true,
             None,
@@ -1222,6 +1337,145 @@ mod tests {
         );
     }
 
+    // --- M7: data-plane built-in tool dispatch + gating -------------------------------
+
+    /// `VERBSMITH_ALLOW_DATA_WRITES=false` (layer two — see
+    /// `call_builtin_data_tool_impl`'s doc comment): even a well-formed `put_object` call
+    /// is refused, naming the env var, exactly like `allow_deploy`'s own call-time gate.
+    #[tokio::test]
+    async fn put_object_rejected_when_allow_data_writes_false_names_the_env_var() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, true, false, None);
+
+        let arguments = serde_json::json!({"path": "library/book/1", "value": {"title": "Dune"}});
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let err = server
+            .call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_object_rejected_when_allow_data_writes_false_names_the_env_var() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, true, false, None);
+
+        let arguments = serde_json::json!({"path": "library/book/1"});
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let err = server
+            .call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    /// `list_objects`/`get_object` are never gated by `allow_data_writes` — a read must
+    /// still dispatch through even when writes are disabled.
+    #[tokio::test]
+    async fn list_objects_still_dispatches_when_allow_data_writes_false() {
+        let body: &'static [u8] = br#"{"objects":[]}"#;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server_full(host, true, false, None);
+
+        let result = server
+            .call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, None, None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+    }
+
+    /// End-to-end through `VerbsmithServer::call_builtin_data_tool_impl` (not just
+    /// `tools::put_object_impl` directly): arguments arrive as MCP's `JsonObject` and get
+    /// routed to the one configured host — the wiring, not re-covering `tools.rs`'s own
+    /// cases.
+    #[tokio::test]
+    async fn put_object_dispatches_through_the_server_when_allow_data_writes_true() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let arguments = serde_json::json!({"path": "library/book/1", "value": {"title": "Dune"}});
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let result = server
+            .call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "PUT");
+        assert_eq!(captured.path, "/v1/library/book/1");
+    }
+
+    #[tokio::test]
+    async fn get_object_dispatches_through_the_server() {
+        let body: &'static [u8] = br#"{"title": "Dune"}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let arguments = serde_json::json!({"path": "library/book/1"});
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let result = server
+            .call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "GET");
+        assert_eq!(captured.path, "/v1/library/book/1");
+    }
+
+    #[tokio::test]
+    async fn delete_object_dispatches_through_the_server_when_allow_data_writes_true() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let arguments = serde_json::json!({"path": "library/book/1"});
+        let arguments = match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let result = server
+            .call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, Some(arguments), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "DELETE");
+        assert_eq!(captured.path, "/v1/library/book/1");
+    }
+
+    // NOTE: `call_tool` itself (not just `call_builtin_data_tool_impl`) dispatches
+    // `list_objects`/`get_object`/`put_object`/`delete_object` before ever consulting the
+    // discovered-verb catalog — the same "reserved name short-circuits the catalog
+    // lookup" proof `m0-bridge.sh`'s black-box suite makes for `deploy_verb`/
+    // `delete_verb`. Exercising THAT specific path needs a full `RequestContext`/`Peer`,
+    // so it's covered black-box instead (`mcp/scripts/m7-data-tools.sh`); the dispatch
+    // tests above already prove `call_builtin_data_tool_impl` itself end-to-end.
+
     /// End-to-end through `VerbsmithServer::call_builtin_tool_impl` (not just
     /// `forge::deploy_impl` directly): `deploy_verb`'s arguments arrive as MCP's
     /// `JsonObject`, get routed to the one configured host, and the PUT-vs-POST
@@ -1422,6 +1676,58 @@ mod tests {
         assert!(instructions.contains(crate::guide::GUIDE_URI));
         assert!(!instructions.contains("tools/list_changed"));
         assert!(instructions.contains(SPEC_URI_BASE));
+    }
+
+    // --- M7: get_info instructions are spec-first ---------------------------------------
+
+    #[tokio::test]
+    async fn get_info_instructions_read_the_spec_resource_before_the_data_tools() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+        let instructions = server.get_info().instructions.unwrap();
+
+        let spec_pos = instructions
+            .find(SPEC_URI_BASE)
+            .expect("instructions must name the spec resource");
+        let list_objects_pos = instructions
+            .find(tools::LIST_OBJECTS_TOOL_NAME)
+            .expect("instructions must name list_objects");
+        assert!(
+            spec_pos < list_objects_pos,
+            "the spec resource must be read FIRST, before list_objects is mentioned: {instructions}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_info_instructions_name_all_four_data_tools_when_writes_allowed() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, true, true, None);
+        let instructions = server.get_info().instructions.unwrap();
+
+        for name in [
+            tools::LIST_OBJECTS_TOOL_NAME,
+            tools::GET_OBJECT_TOOL_NAME,
+            tools::PUT_OBJECT_TOOL_NAME,
+            tools::DELETE_OBJECT_TOOL_NAME,
+        ] {
+            assert!(
+                instructions.contains(name),
+                "instructions should name {name}: {instructions}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_info_instructions_omit_the_write_tools_when_data_writes_disabled() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, true, false, None);
+        let instructions = server.get_info().instructions.unwrap();
+
+        assert!(instructions.contains(tools::LIST_OBJECTS_TOOL_NAME));
+        assert!(instructions.contains(tools::GET_OBJECT_TOOL_NAME));
+        assert!(!instructions.contains(tools::PUT_OBJECT_TOOL_NAME));
+        assert!(!instructions.contains(tools::DELETE_OBJECT_TOOL_NAME));
+        assert!(instructions.contains("VERBSMITH_ALLOW_DATA_WRITES"));
     }
 
     // --- M5: verbsmith:guide/authoring resource (list + read) -------------------------

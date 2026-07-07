@@ -48,7 +48,10 @@ pub struct DeleteArgs {
 /// Deserialize a `tools/call` argument object into `T`, naming `tool_name` in the
 /// error so a malformed `deploy_verb`/`delete_verb` call becomes a clean
 /// `invalid_params` `McpError` — never a panic — pointing at which tool it was for.
-fn deserialize_args<T: serde::de::DeserializeOwned>(
+/// `pub(crate)`: `tools.rs`'s M7 data-plane built-ins (`list_objects`/`get_object`/
+/// `put_object`/`delete_object`) reuse this exact deserialize-or-`invalid_params` shape
+/// rather than duplicating it.
+pub(crate) fn deserialize_args<T: serde::de::DeserializeOwned>(
     arguments: Option<JsonObject>,
     tool_name: &str,
 ) -> Result<T, McpError> {
@@ -77,7 +80,9 @@ pub fn parse_delete_args(arguments: Option<JsonObject>) -> Result<DeleteArgs, Mc
     Ok(args)
 }
 
-fn require_non_empty(field: &str, value: &str) -> Result<(), McpError> {
+/// `pub(crate)`: shared with `tools.rs`'s M7 data-plane built-ins for their own
+/// `path`/`object`/`verb`-shaped required-string-field checks.
+pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError> {
     if value.trim().is_empty() {
         return Err(McpError::invalid_params(
             format!("'{field}' must not be empty"),

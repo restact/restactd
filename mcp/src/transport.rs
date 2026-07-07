@@ -24,8 +24,9 @@ use crate::openapi::LoadedDoc;
 /// Bind `listen` and serve the bridge over Streamable HTTP at `http://{listen}/mcp`
 /// until the process exits (mirrors stdio's `running.waiting()` — this future only
 /// resolves on a listener/serve failure). `hosts`/`host_names`/`multi_host`/
-/// `allow_deploy`/`page_size`/`docs`/`openapi_env_configured` are exactly
-/// `VerbsmithServer::new`'s own parameters, captured by the session factory below.
+/// `allow_deploy`/`allow_data_writes`/`page_size`/`docs`/`openapi_env_configured` are
+/// exactly `VerbsmithServer::new`'s own parameters, captured by the session factory
+/// below.
 ///
 /// One fresh `VerbsmithServer` per MCP session (the factory closure), NOT a single
 /// shared instance reused across sessions: `VerbsmithServer` itself already documents
@@ -50,6 +51,7 @@ pub async fn serve(
     host_names: Vec<String>,
     multi_host: bool,
     allow_deploy: bool,
+    allow_data_writes: bool,
     page_size: Option<u32>,
     docs: Vec<Option<LoadedDoc>>,
     openapi_env_configured: Vec<bool>,
@@ -61,6 +63,7 @@ pub async fn serve(
                 host_names.clone(),
                 multi_host,
                 allow_deploy,
+                allow_data_writes,
                 page_size,
                 docs.clone(),
                 openapi_env_configured.clone(),

@@ -23,6 +23,10 @@ service's verbs appear as MCP tools.
 | `resources/list` / `resources/read` | the object data plane (`GET /v1`, `GET /v1/<obj>`) |
 | `deploy_verb` (built-in tool) | `POST /v1/modules` for a brand-new route / `PUT /v1/<obj>:<verb>/code` to redeploy an existing one (`Content-Type` = source language; JS/Python tiers need no toolchain) |
 | `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`) |
+| `get_object` (built-in tool) | `GET /v1/<path>` |
+| `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge; gated by `VERBSMITH_ALLOW_DATA_WRITES`) |
+| `delete_object` (built-in tool) | `DELETE /v1/<path>` (gated by `VERBSMITH_ALLOW_DATA_WRITES`) |
 | `notifications/tools/list_changed` | fired after a successful deploy/delete, so the forged verb appears in the agent's own palette |
 
 The bridge is a **pure HTTP client** of the host — it embeds nothing and grants nothing. Its
@@ -44,13 +48,15 @@ effects.
 ## Agent affordances
 
 An agent that connects to verbsmith cold — no repo, no prior knowledge of REST/ACT — gets more
-than a bare tool list: `initialize`'s `instructions` give a numbered workflow (learn the object
-landscape, read the guide, then forge) and name both the embedded authoring guide and, when
-configured, the spec resource below; every tool advertises the read-only/idempotent/destructive
-hints an MCP client can act on without a trial call; a `verbsmith:guide/authoring` markdown
-resource covers the `invoke(input)` entry point, the JS runtime's `obj.*` surface, and the
-verb-name grammar; and a `restact-object` resource template gives the URL shape for the data plane
-without first listing every object. Discovered tools gain real `inputSchema`/`outputSchema` shapes
+than a bare tool list: `initialize`'s `instructions` give a spec-first numbered recipe (read the
+OpenAPI spec resource FIRST, then read/write object data with the built-in data-plane tools, then
+invoke domain-logic verb tools, then — when deploy is allowed — forge one) and name both the
+embedded authoring guide and, when configured, the spec resource below; every tool advertises the
+read-only/idempotent/destructive hints an MCP client can act on without a trial call; a
+`verbsmith:guide/authoring` markdown resource covers the `invoke(input)` entry point, the JS
+runtime's `obj.*` surface, and the verb-name grammar; and a `restact-object` resource template gives
+the URL shape for the data plane without first listing every object. Discovered tools gain real
+`inputSchema`/`outputSchema` shapes
 wherever an OpenAPI document describes a route, instead of the permissive fallback — and the bridge
 now finds that document on its own (ADR-0054): a REST/ACT host's own discovery-advertised
 `service.openapi` (or a conventional `<base>/openapi.json`/`.yaml` probe) is resolved automatically,
@@ -63,6 +69,13 @@ whenever one resolved), so the object/verb landscape it describes doesn't sit in
 config while an agent brute-forces its way to the same information (see SPEC-GAPS.md
 (a)/(c)/(g)/(h)/(i) and DESIGN.md's M5, M5-R2, and M6 sections for the full design).
 
+Four built-in tools bridge the object data plane directly, so an agent never has to curl it by
+hand: `list_objects`/`get_object` (reads, always present) and `put_object`/`delete_object` (writes,
+gated by `VERBSMITH_ALLOW_DATA_WRITES` — `false`/`0` hides them, mirroring `deploy_verb`/
+`delete_verb`'s own `VERBSMITH_ALLOW_DEPLOY` gate, and independent of it). Every one of the four
+names the `verbsmith:spec/openapi` resource in its own description, so a cold-start agent knows to
+read the object landscape's field schemas before guessing at a path (see DESIGN.md's M7 section).
+
 ## Status
 
 All milestones landed — the bridge core, the object data plane, the forge (`deploy_verb` /
@@ -70,12 +83,13 @@ All milestones landed — the bridge core, the object data plane, the forge (`de
 per-request bearer passthrough + multi-host, cold-start agent affordances (OpenAPI-enriched
 schemas, tool annotations, an embedded authoring guide, resource templates, and — per the M5-R2
 field-run follow-up — the resolved OpenAPI doc exposed as its own `verbsmith:spec/openapi`
-resource), and self-discovered OpenAPI resolution (ADR-0054) all work against the reference host
-(225 unit tests; black-box: 19 assertions in `scripts/m0-bridge.sh`, 12 in
+resource), self-discovered OpenAPI resolution (ADR-0054), and data-plane built-in tools +
+spec-first server instructions all work against the reference host
+(275 unit tests; black-box: 19 assertions in `scripts/m0-bridge.sh`, 12 in
 `scripts/m1-resources.sh`, 15 in `scripts/m2-forge.sh`, 11 in `scripts/m3-demo.sh`, 30 in
 `scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`, 9 in
-`scripts/m6-advertised-openapi.sh`). Milestones (black-box suites `scripts/m<N>-*.sh`, one per
-milestone, mirroring the sigilverse/REST/ACT convention):
+`scripts/m6-advertised-openapi.sh`, 18 in `scripts/m7-data-tools.sh`). Milestones (black-box suites
+`scripts/m<N>-*.sh`, one per milestone, mirroring the sigilverse/REST/ACT convention):
 
 | Milestone | What |
 |---|---|
@@ -86,6 +100,7 @@ milestone, mirroring the sigilverse/REST/ACT convention):
 | ✅ M4 — transport & multi-host | Streamable HTTP transport (`VERBSMITH_LISTEN`), per-request bearer passthrough, multi-host (`VERBSMITH_HOSTS`) |
 | ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`VERBSMITH_OPENAPI`), MCP tool annotations, an embedded `verbsmith:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `verbsmith:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
 | ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `VERBSMITH_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
+| ✅ M7 — data-plane tools + spec-first instructions | four built-in tools bridging `GET /v1`/`GET`/`PUT`/`DELETE /v1/<path>` (`list_objects`/`get_object`/`put_object`/`delete_object`; the two writes gated by `VERBSMITH_ALLOW_DATA_WRITES`), plus `initialize`'s instructions rewritten into a spec-first numbered recipe (demo feedback: agents were curling the data plane and never reading the OpenAPI spec resource) |
 
 ## Build & test
 
@@ -108,7 +123,7 @@ a real ~215-record book library.
 ### Local test prerequisites
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
-`mcp/scripts/m0-bridge.sh` … `m6-advertised-openapi.sh`) are shell scripts that assert over MCP, so
+`mcp/scripts/m0-bridge.sh` … `m7-data-tools.sh`) are shell scripts that assert over MCP, so
 they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
 JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
 unit tests and needs none of that.)
@@ -172,6 +187,9 @@ one-time local setup cost, not a per-push one.
 
 - `VERBSMITH_ALLOW_DEPLOY` — set `false`/`0` to hide `deploy_verb`/`delete_verb` and serve a
   read/invoke-only bridge.
+- `VERBSMITH_ALLOW_DATA_WRITES` — set `false`/`0` to hide `put_object`/`delete_object` (the two
+  data-plane WRITE built-in tools; M7) — `list_objects`/`get_object` (reads) are never gated by
+  this. Independent of `VERBSMITH_ALLOW_DEPLOY`: an operator can disable one without the other.
 - `VERBSMITH_OPENAPI` — optional; a file path or `http(s)://` URL to an operator-supplied,
   x-restact-annotated OpenAPI 3.1 document describing the host's verbs (see
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
