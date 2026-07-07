@@ -97,8 +97,18 @@ you just built — the same short-circuit `scripts/plugins-e2e.sh` uses — **be
 Claude Code:
 
 ```sh
-export VERBSMITH_BOOTSTRAP_BIN=$PWD/target/debug/verbsmith
+# run this INSIDE the restact checkout — the value must be the ABSOLUTE path to
+# the binary built above, and it must hold even if you launch Claude Code from
+# some other directory:
+export VERBSMITH_BOOTSTRAP_BIN="$(pwd)/target/debug/verbsmith"
+ls -l "$VERBSMITH_BOOTSTRAP_BIN"   # sanity: must exist and be executable
 ```
+
+If the variable points at a path that doesn't exist (the classic mistake: exporting
+`$PWD/...` from a different directory), the MCP server fails to start and Claude Code
+reports `MCP error -32000: Connection closed` / "Failed to reconnect" — the real
+diagnostic (`VERBSMITH_BOOTSTRAP_BIN=... is not an executable file`, plus a hint) is in
+the MCP log under `~/.cache/claude-cli-nodejs/<project>/mcp-logs-plugin-restact-client-restact/`.
 
 Then, in Claude Code:
 

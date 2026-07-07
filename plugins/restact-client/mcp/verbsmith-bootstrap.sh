@@ -108,6 +108,10 @@ cargo_fallback() {
 if [ -n "${VERBSMITH_BOOTSTRAP_BIN:-}" ]; then
   if [ ! -x "$VERBSMITH_BOOTSTRAP_BIN" ]; then
     log "VERBSMITH_BOOTSTRAP_BIN=$VERBSMITH_BOOTSTRAP_BIN is not an executable file"
+    log "hint: the override must be an absolute path to a built verbsmith binary"
+    log "hint: ('cargo build -p verbsmith' in the restact checkout, then export"
+    log "hint: VERBSMITH_BOOTSTRAP_BIN=<checkout>/target/debug/verbsmith), or unset"
+    log "hint: it to use the pinned-release download / cargo fallback instead."
     exit 1
   fi
   log "VERBSMITH_BOOTSTRAP_BIN override -> $VERBSMITH_BOOTSTRAP_BIN"
