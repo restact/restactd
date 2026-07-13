@@ -189,10 +189,10 @@ impl VerbsmithServer {
                 )));
             }
             0
-        } else if let Some(name) = uri
-            .strip_prefix(SPEC_URI_BASE)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
+        } else {
+            let name = uri
+                .strip_prefix(SPEC_URI_BASE)
+                .and_then(|rest| rest.strip_prefix('/'))?;
             if !self.multi_host() {
                 return Some(Err(McpError::invalid_params(
                     format!(
@@ -213,8 +213,6 @@ impl VerbsmithServer {
                     )))
                 }
             }
-        } else {
-            return None;
         };
 
         let docs = self.docs.read().await;
