@@ -105,6 +105,7 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | What | Request |
 |---|---|
 | Service manifest | `GET /.well-known/restact` |
+| Generated OpenAPI 3.1 description | `GET /openapi.json` (`service.openapi`, feature `openapi-document`, always served; merges an operator base doc when `RESTACT_OPENAPI_SPEC` is set, ADR-0055 — may then document the data plane too) |
 | Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |

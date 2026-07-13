@@ -1078,6 +1078,42 @@ fn checks(r: &mut Runner, disc: &Resp) {
         contains(&resp.body, "\"operations\"")
     });
 
+    // Discovery-advertised OpenAPI (ADR-0054): the server advertises `service.openapi`,
+    // and the referenced document describes the live surface. Resolve the reference
+    // against the base URL (a relative reference is sent as a path), fetch it, and
+    // assert it parses with an `openapi` member + `info.x-restact`, and that every
+    // verb route in discovery appears under `paths` (one path per deployed verb).
+    let disc_body = disc.body.clone();
+    r.run("OPT/OPENAPI-01", "§Discovery", Level::Optional("openapi-document"), move |c| {
+        let dv: serde_json::Value =
+            serde_json::from_str(&disc_body).map_err(|e| format!("discovery JSON: {e}"))?;
+        let loc = dv["service"]["openapi"]
+            .as_str()
+            .ok_or("service.openapi missing from discovery")?;
+        let resp = c.send("GET", loc, &[], None)?;
+        status(&resp, 200)?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&resp.body).map_err(|e| format!("openapi JSON: {e}"))?;
+        if doc.get("openapi").and_then(|v| v.as_str()).is_none() {
+            return Err("document has no `openapi` member".into());
+        }
+        if doc["info"].get("x-restact").is_none() {
+            return Err("document has no `info.x-restact`".into());
+        }
+        let paths = doc.get("paths").and_then(|p| p.as_object()).ok_or("no `paths` object")?;
+        if let Some(verbs) = dv["verbs"].as_array() {
+            for entry in verbs {
+                if let Some(route) = entry["route"].as_str() {
+                    let key = format!("/v1/{route}");
+                    if !paths.contains_key(&key) {
+                        return Err(format!("verb route {key} missing from openapi paths"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
     // Authorization (runs-as-caller). Requires a server with auth + test tokens.
     // MOD-T9: filter EMPTY tokens (the harness exports `RESTACT_TOKEN_ALICE=""` when
     // openssl is unavailable to mint them) so the AUTHZ checks SKIP cleanly rather

@@ -1,0 +1,112 @@
+# Release the `verbsmith` MCP bridge (mcp/, vendored by a sibling milestone) as
+# prebuilt binaries attached to a GitHub Release, for every `v*` tag.
+#
+# The restact-client plugin's MCP bootstrap (plugins/restact-client/mcp/
+# verbsmith-bootstrap.sh) downloads one of these tarballs by target triple,
+# verifies it against the sha256 pinned in
+# plugins/restact-client/mcp/verbsmith-pins.env, and falls back to
+# `cargo install --git` (HEAD, or the pinned tag if one exists) if the pin is
+# empty (pre-first-release) or the download/verify fails. This
+# workflow only produces the release side; the pins file is refreshed
+# separately by running plugins/tools/update-mcp-pins.sh <tag> after a release
+# publishes (see "Release ritual" in plugins/README.md) — deliberately not
+# automated here, so a human reviews the sha diff before it's trusted.
+#
+#   build   — matrix: native build (no cross toolchain) for four targets, each
+#             packaged as verbsmith-<tag>-<target>.tar.gz.
+#   release — aggregates the four tarballs, generates ONE checksums.txt
+#             (`sha256sum` format), and attaches everything to the GitHub
+#             Release for the tag.
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native builds only — no cross toolchain, no QEMU: each target runs
+          # on a GitHub-hosted runner of that native architecture.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-13
+          - target: aarch64-apple-darwin
+            os: macos-14
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build verbsmith (release)
+        run: cargo build --release --target ${{ matrix.target }} -p verbsmith
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          target="${{ matrix.target }}"
+          stage="dist/verbsmith-${tag}-${target}"
+          mkdir -p "$stage"
+          cp "target/${target}/release/verbsmith" "$stage/"
+          # mcp/README.md ships with the vendored verbsmith crate (a sibling
+          # milestone); it should always be present by release time.
+          if [ -f mcp/README.md ]; then
+            cp mcp/README.md "$stage/"
+          else
+            echo "warning: mcp/README.md not found — packaging without it" >&2
+          fi
+          # Include a root LICENSE file if/when one exists; none does today.
+          for f in LICENSE LICENSE.md LICENSE.txt; do
+            if [ -f "$f" ]; then
+              cp "$f" "$stage/"
+              break
+            fi
+          done
+          tar -czf "verbsmith-${tag}-${target}.tar.gz" -C dist "verbsmith-${tag}-${target}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verbsmith-${{ matrix.target }}
+          path: verbsmith-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verbsmith-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        working-directory: dist
+        run: sha256sum *.tar.gz > checksums.txt
+
+      - name: Attach release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/checksums.txt

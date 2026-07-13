@@ -8,9 +8,13 @@
 #   - every references/, scripts/ and ../restact-* path mentioned in the body
 #     actually existing on disk
 #   - every scripts/*.sh being executable
-# plus: plugin.json / marketplace.json parse and their versions agree, the
-# vendored sources.lock is current, and (if shellcheck is installed) every
-# plugins/**/*.sh passes shellcheck.
+# plus: plugin.json / marketplace.json parse and their versions agree, a
+# single canonical marketplace.json (the repo-root .claude-plugin/ one — a
+# second marketplace.json anywhere under plugins/ would shadow it), the
+# vendored sources.lock is current, (if shellcheck is installed) every
+# plugins/**/*.sh passes shellcheck, and the mcp/verbsmith-pins.env updater's
+# fixture test (tools/test-update-mcp-pins.sh) and the MCP bootstrap's
+# decision-logic fixture test (tools/test-verbsmith-bootstrap.sh) pass.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -90,6 +94,16 @@ for skill_md in "$REPO_ROOT"/plugins/*/skills/*/SKILL.md; do
 done
 [ -n "$found_any" ] || fail "no SKILL.md files found under plugins/*/skills/"
 
+# --- single canonical marketplace ---------------------------------------------
+# The repo-root .claude-plugin/marketplace.json is the ONE discovered
+# marketplace (explicit "./plugins/<name>" path sources). A second
+# marketplace.json anywhere under plugins/ would shadow it for a Claude Code
+# checkout install and has bitten this repo before (an untracked
+# plugins/.claude-plugin/marketplace.json) — refuse to regress.
+while IFS= read -r stray; do
+  fail "stray marketplace.json under plugins/ (shadows the canonical .claude-plugin/marketplace.json): ${stray#"$REPO_ROOT"/}"
+done < <(find "$REPO_ROOT/plugins" -name 'marketplace.json')
+
 # --- manifest JSON + version agreement ---------------------------------------
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$REPO_ROOT" <<'PY' || FAILURES=$((FAILURES + 1))
@@ -110,10 +124,27 @@ except Exception as e:  # noqa: BLE001
     die(f".claude-plugin/marketplace.json: {e}")
     sys.exit(1)
 
+# Claude Code marketplace semantics: local plugin sources must be EXPLICIT
+# relative paths starting "./", resolved against the directory containing
+# .claude-plugin/ (the repo root here). Bare-name sources (resolved via
+# metadata.pluginRoot) are rejected by shipping Claude Code releases with
+# "This plugin uses a source type your Claude Code version does not support"
+# (empirically confirmed on 2.1.201) — refuse them here so they can't regress.
+
+def resolve_source(src):
+    return root / src
+
 for entry in mp.get("plugins", []):
     name = entry.get("name", "?")
     src = entry.get("source", "")
-    pj_path = root / src / ".claude-plugin/plugin.json"
+    if not src.startswith("./"):
+        die(
+            f"marketplace plugin '{name}': source {src!r} must be an explicit"
+            " './'-prefixed relative path (bare names fail to install on"
+            " current Claude Code)"
+        )
+        continue
+    pj_path = resolve_source(src) / ".claude-plugin/plugin.json"
     if not pj_path.is_file():
         die(f"marketplace plugin '{name}': missing {pj_path.relative_to(root)}")
         continue
@@ -135,6 +166,12 @@ fi
 
 # --- vendored drift sentinels -------------------------------------------------
 "$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
+
+# --- mcp/verbsmith-pins.env updater fixture test (M4) -------------------------
+"$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
+
+# --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
+"$REPO_ROOT/plugins/tools/test-verbsmith-bootstrap.sh" || FAILURES=$((FAILURES + 1))
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

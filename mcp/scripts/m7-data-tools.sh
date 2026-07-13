@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# M7 — data-plane built-in tools (list_objects/get_object/put_object/delete_object) + the
+# spec-first server instructions. Demo feedback motivating this milestone: agents using the
+# bundled MCP bridge were curling the host's data plane directly and never reading the OpenAPI
+# spec resource, because the bridge exposed no data-plane tools of its own and nothing steered a
+# cold-start agent to the spec. This suite deploys no JS verbs, so (like m1-resources.sh) it does
+# NOT require the js-runner.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+# shellcheck source=SCRIPTDIR/lib.sh
+. scripts/lib.sh
+
+require_jq
+require_host_bin
+
+pkill -f "$VBIN" 2>/dev/null && sleep 0.3
+pkill -f "$HOST_BIN" 2>/dev/null && sleep 0.3
+
+run_data_tools_round() {
+  say "M7 — list_objects/get_object/put_object/delete_object: tools/list shape, round-trip, prefix, delete"
+
+  start_host || exit 1
+
+  mcp_start VERBSMITH_HOST_URL="$BASE"
+
+  # -- (a) the four tools appear in tools/list with their annotations ---------------------------
+
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[].name] | index("list_objects")) != null
+      and ([.result.tools[].name] | index("get_object")) != null
+      and ([.result.tools[].name] | index("put_object")) != null
+      and ([.result.tools[].name] | index("delete_object")) != null
+    ' >/dev/null 2>&1; then
+    ok "tools/list: list_objects/get_object/put_object/delete_object all present"
+  else
+    bad "tools/list missing one of the four data-plane tools: $BODY"
+  fi
+
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="list_objects") | .annotations) as $l
+      | (.result.tools[] | select(.name=="get_object") | .annotations) as $g
+      | ($l.readOnlyHint == true) and ($l.idempotentHint == true)
+      and ($g.readOnlyHint == true) and ($g.idempotentHint == true)
+    ' >/dev/null 2>&1; then
+    ok "list_objects/get_object annotations: readOnlyHint+idempotentHint true"
+  else
+    bad "list_objects/get_object annotations mismatch ($BODY)"
+  fi
+
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="put_object") | .annotations) as $p
+      | ($p.readOnlyHint != true)
+    ' >/dev/null 2>&1; then
+    ok "put_object annotations: not read-only"
+  else
+    bad "put_object should not be read-only ($BODY)"
+  fi
+
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="delete_object") | .annotations) as $d
+      | ($d.destructiveHint == true)
+    ' >/dev/null 2>&1; then
+    ok "delete_object annotations: destructiveHint true"
+  else
+    bad "delete_object should be destructive ($BODY)"
+  fi
+
+  # Descriptions name the spec resource (verbatim literal the bridge registers).
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[] | select(.name=="list_objects" or .name=="get_object" or .name=="put_object" or .name=="delete_object")
+        | select(.description | contains("verbsmith:spec/openapi") | not)] | length) == 0
+    ' >/dev/null 2>&1; then
+    ok "all four data-plane tool descriptions name the verbsmith:spec/openapi resource"
+  else
+    bad "a data-plane tool description doesn't name the spec resource: $BODY"
+  fi
+
+  # -- (b) put_object -> get_object round-trips a value ------------------------------------------
+
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/book/1", value:{title:"Dune"}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object library/book/1: success"
+  else
+    bad "put_object library/book/1 ($BODY)"
+  fi
+
+  mcp_req tools/call "$(jq -nc '{name:"get_object", arguments:{path:"library/book/1"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and (.result.structuredContent.title == "Dune")
+    ' >/dev/null 2>&1; then
+    ok "get_object library/book/1: round-trips the value just written (title=Dune)"
+  else
+    bad "get_object library/book/1 round-trip ($BODY)"
+  fi
+
+  # -- (c) list_objects returns the created object, and honors prefix -----------------------------
+
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/author/1", value:{name:"Herbert"}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object library/author/1 (a second object, different prefix): success"
+  else
+    bad "put_object library/author/1 ($BODY)"
+  fi
+
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and ([.result.structuredContent.objects[].path] | index("library/book/1")) != null
+      and ([.result.structuredContent.objects[].path] | index("library/author/1")) != null
+    ' >/dev/null 2>&1; then
+    ok "list_objects (no prefix): both created objects present"
+  else
+    bad "list_objects (no prefix) ($BODY)"
+  fi
+
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{prefix:"library/book"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and ([.result.structuredContent.objects[].path] | index("library/book/1")) != null
+      and ([.result.structuredContent.objects[].path] | index("library/author/1")) == null
+    ' >/dev/null 2>&1; then
+    ok "list_objects prefix=library/book: only the book object, not the author"
+  else
+    bad "list_objects prefix=library/book ($BODY)"
+  fi
+
+  # -- (d) delete_object removes it ----------------------------------------------------------------
+
+  mcp_req tools/call "$(jq -nc '{name:"delete_object", arguments:{path:"library/book/1"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "delete_object library/book/1: success"
+  else
+    bad "delete_object library/book/1 ($BODY)"
+  fi
+
+  mcp_req tools/call "$(jq -nc '{name:"get_object", arguments:{path:"library/book/1"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError == true and (.result.structuredContent.status? == 404)
+    ' >/dev/null 2>&1; then
+    ok "get_object library/book/1 after delete: 404 tool error"
+  else
+    bad "get_object after delete should 404 ($BODY)"
+  fi
+
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{prefix:"library/book"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and ([.result.structuredContent.objects[].path] | index("library/book/1")) == null
+    ' >/dev/null 2>&1; then
+    ok "list_objects prefix=library/book after delete: book/1 gone"
+  else
+    bad "list_objects after delete should not include book/1 ($BODY)"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_write_gate_round() {
+  say "M7 — VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
+
+  start_host || exit 1
+
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DATA_WRITES=0
+
+  # -- (e) with VERBSMITH_ALLOW_DATA_WRITES=0 the write tools are ABSENT and reads still work ------
+
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[].name] | index("list_objects")) != null
+      and ([.result.tools[].name] | index("get_object")) != null
+      and ([.result.tools[].name] | index("put_object")) == null
+      and ([.result.tools[].name] | index("delete_object")) == null
+    ' >/dev/null 2>&1; then
+    ok "VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object absent, list_objects/get_object still present"
+  else
+    bad "tools/list should hide only put_object/delete_object ($BODY)"
+  fi
+
+  # Discovery hiding the write tools is not by itself proof the call path is guarded too — a
+  # client that cached an older tools/list (or just guesses the name) must still be rejected.
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/book/1", value:{title:"Dune"}}}')"
+  if printf '%s' "$MCP_ERR" | jq -e '.code == -32602' >/dev/null 2>&1; then
+    ok "tools/call put_object while writes disallowed: JSON-RPC -32602 (invalid params), not a tool error"
+  else
+    bad "tools/call put_object while writes disallowed should be -32602 ($MCP_ERR / $BODY)"
+  fi
+
+  # Reads still work: list_objects (against whatever's already stored, e.g. nothing) succeeds.
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "list_objects still works with VERBSMITH_ALLOW_DATA_WRITES=0"
+  else
+    bad "list_objects should still work when only writes are disallowed ($BODY)"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_instructions_round() {
+  say "M7 — initialize instructions are spec-first: name the spec resource and list_objects"
+
+  start_host || exit 1
+
+  mcp_start VERBSMITH_HOST_URL="$BASE"
+
+  # -- (f) the initialize instructions mention the spec resource and list_objects -----------------
+
+  if printf '%s' "$BODY" | jq -e '
+      (.result.instructions // "") as $i
+      | ($i | contains("verbsmith:spec/openapi")) and ($i | contains("list_objects"))
+    ' >/dev/null 2>&1; then
+    ok "initialize instructions name the spec resource and list_objects"
+  else
+    bad "initialize instructions missing spec resource or list_objects mention: $BODY"
+  fi
+
+  # Spec-first: the spec resource is mentioned before list_objects (numbered recipe order).
+  spec_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "verbsmith:spec/openapi" | head -1 | cut -d: -f1)
+  list_objects_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "list_objects" | head -1 | cut -d: -f1)
+  if [ -n "$spec_pos" ] && [ -n "$list_objects_pos" ] && [ "$spec_pos" -lt "$list_objects_pos" ]; then
+    ok "initialize instructions read the spec resource before list_objects is mentioned"
+  else
+    bad "initialize instructions should mention the spec resource before list_objects (spec@${spec_pos:-<none>} list_objects@${list_objects_pos:-<none>})"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_data_tools_round
+run_write_gate_round
+run_instructions_round
+
+summary

@@ -1160,6 +1160,16 @@ A server MAY add further fields; clients MUST ignore unknown ones. The full sche
 optional feature's fields) is defined by the companion OpenAPI extension ({{iana}}), which extends
 but does not contradict this minimum.
 
+A server MAY additionally advertise a `service.openapi` member: a URI reference, resolved relative to
+the discovery document's own URL, naming an OpenAPI document that describes the server's live surface
+(conventionally `/openapi.json`). A server that advertises it MUST also advertise the
+`openapi-document` feature token, and the referenced document SHOULD carry the companion extension's
+`x-restact` (service-wide) and `x-restact-verb` (per-operation) members so a generic OpenAPI client
+can recover the REST/ACT semantics. The document MUST NOT reveal more than the unauthenticated
+discovery document does. This lets a client discover the OpenAPI description from the server itself
+rather than being handed it out of band; it is a convenience, not a substitute for the discovery
+document or `OPTIONS`.
+
 These channels have defined roles: **`OPTIONS`** is authoritative for the capabilities of a
 specific path (mandatory, evaluated live); the **`/.well-known/restact`** document is the
 service-level manifest (and MAY be cached); the **`$verbs`** representation field
@@ -1240,7 +1250,8 @@ This document requests the following registrations (details to be completed in a
   `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
-  `caller-identity`, `object-binding`, `lifecycle-hooks`, and `event-subscriptions`.
+  `caller-identity`, `object-binding`, `lifecycle-hooks`, `event-subscriptions`, and
+  `openapi-document`.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/

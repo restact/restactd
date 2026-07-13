@@ -1,0 +1,204 @@
+# M5 schema-derivation fixture, trimmed from openapi/examples/docs.openapi.yaml.
+# Exercises openapi.rs's matching/extraction rules:
+#   - docs/{id}:wordCount   — a function (GET) with a requestBody object schema that
+#                             references a local $ref (components.schemas.CountOptions).
+#   - docs/{id}:summarize   — an action (POST) with a plain object requestBody, output
+#                             preferring application/restact+json over application/json.
+#   - docs/{id}:mismatched  — x-restact-verb declares kind: action but lives under GET:
+#                             a method/kind mismatch openapi.rs must skip + warn about.
+#   - docs/{id}:bulkTag     — an action whose requestBody schema is an array, not an
+#                             object: MCP arguments are objects by construction, so this
+#                             must become None input (+ warn), not a bogus array schema.
+#   - docs/{id}:legacyImport — an action whose requestBody content has neither
+#                             application/json nor application/restact+json — exercises
+#                             the "first entry" input fallback.
+#   - docs/{id}                — the plain object data-plane GET, no x-restact-verb at
+#                             all: a doc-only route that must contribute nothing.
+#   - docs/{id}:refObject     — an action whose requestBody schema is a BARE top-level
+#                             $ref (`{"$ref": "#/components/schemas/RefObjectBody"}`,
+#                             no sibling "type") to an object-typed component — the
+#                             object-type check must follow the ref, not just look at
+#                             the wrapper.
+#   - docs/{id}:refNonObject  — same bare-top-level-$ref shape, but pointing at a
+#                             non-object (string enum) component: must still fall back
+#                             to permissive + warn, since the referenced schema really
+#                             isn't an object.
+openapi: 3.1.0
+info:
+  title: M5 Schema Fixture
+  version: 1.0.0
+  x-restact:
+    version: "0.1.0"
+    features: [data-plane, object-listing]
+
+paths:
+  /v1/docs/{id}:wordCount:
+    get:
+      operationId: wordCount
+      x-restact-verb:
+        name: wordCount
+        kind: function
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                options:
+                  $ref: "#/components/schemas/CountOptions"
+      responses:
+        "200":
+          description: word count
+          content:
+            application/restact+json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+
+  /v1/docs/{id}:summarize:
+    post:
+      operationId: summarize
+      x-restact-verb:
+        name: summarize
+        kind: action
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                maxSentences: { type: integer }
+      responses:
+        "200":
+          description: summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summary: { type: string }
+            application/restact+json:
+              schema:
+                type: object
+                properties:
+                  summary: { type: string }
+                  language: { type: string }
+
+  /v1/docs/{id}:mismatched:
+    get:
+      operationId: mismatched
+      x-restact-verb:
+        name: mismatched
+        kind: action
+      responses:
+        "200":
+          description: mismatch
+          content:
+            application/json:
+              schema: { type: object }
+
+  /v1/docs/{id}:bulkTag:
+    post:
+      operationId: bulkTag
+      x-restact-verb:
+        name: bulkTag
+        kind: action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { type: string }
+      responses:
+        "200":
+          description: tagged
+          content:
+            application/json:
+              schema: { type: object }
+
+  /v1/docs/{id}:legacyImport:
+    post:
+      operationId: legacyImport
+      x-restact-verb:
+        name: legacyImport
+        kind: action
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema:
+              type: object
+              properties:
+                raw: { type: string }
+      responses:
+        "200":
+          description: imported
+          content:
+            application/json:
+              schema: { type: object }
+
+  /v1/docs/{id}:
+    get:
+      operationId: getDoc
+      responses:
+        "200":
+          description: doc
+          content:
+            application/json:
+              schema: { type: object }
+
+  /v1/docs/{id}:refObject:
+    post:
+      operationId: refObject
+      x-restact-verb:
+        name: refObject
+        kind: action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefObjectBody"
+      responses:
+        "200":
+          description: tagged via ref
+          content:
+            application/json:
+              schema: { type: object }
+
+  /v1/docs/{id}:refNonObject:
+    post:
+      operationId: refNonObject
+      x-restact-verb:
+        name: refNonObject
+        kind: action
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatusEnum"
+      responses:
+        "200":
+          description: status set via ref
+          content:
+            application/json:
+              schema: { type: object }
+
+components:
+  schemas:
+    CountOptions:
+      type: object
+      properties:
+        caseSensitive: { type: boolean }
+    RefObjectBody:
+      type: object
+      properties:
+        tag: { type: string }
+    StatusEnum:
+      type: string
+      enum: [draft, published, archived]

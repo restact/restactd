@@ -20,3 +20,5 @@ path = "../../wit"
 # Both data access AND composition, so it can exercise the deadlock-safe
 # interplay of object writes and nested compose (ADR-0023).
 world = "plugin-object-compose"
+
+[workspace]

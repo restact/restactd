@@ -85,7 +85,8 @@
         "source-languages",
         "admin-reset",
         "admin-checkpoint",
-        "operations-listing"
+        "operations-listing",
+        "openapi-document"
       ]
     },
     "world": {
@@ -452,6 +453,11 @@
         },
         "discovery": {
           "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact.",
+          "type": "string",
+          "format": "uri-reference"
+        },
+        "openapi": {
+          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. Resolved relative to the discovery document's URL. Advertised together with the openapi-document feature.",
           "type": "string",
           "format": "uri-reference"
         },

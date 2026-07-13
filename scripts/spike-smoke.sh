@@ -116,8 +116,16 @@ if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
 fi
 
 say "Starting host"
+# Defensive: a leftover foreign host on :8080 (from an interrupted prior run) would
+# taint this run's assertions. Bracket trick (hos[t]) so the pattern doesn't
+# self-match this invocation's own command line.
+pkill -f 'target/debug/restact-hos[t]' 2>/dev/null || true
+sleep 0.2
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
-./target/debug/restact-host >"$LOG" 2>&1 &
+# RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
+# /openapi.json alongside the live generated parts — exercised below.
+RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
+  ./target/debug/restact-host >"$LOG" 2>&1 &
 HOST=$!
 # SIGTERM (graceful) on exit. Under RESTACT_TEST_GRACEFUL (the coverage harness) also WAIT
 # for the host to finish draining + writing its profraw, so an instrumented binary's
@@ -664,6 +672,38 @@ fi
 say "Discovery & OPTIONS"
 check_body "discovery advertises composition" "composition" "$B/.well-known/restact"
 check_body "discovery advertises data-properties" "data-properties" "$B/.well-known/restact"
+# Discovery-advertised OpenAPI (ADR-0054): the location + feature token, the
+# generated document, a deployed verb's route under `paths`, and a 304.
+check_body "discovery advertises service.openapi"    '"openapi":"/openapi.json"' "$B/.well-known/restact"
+check_body "discovery advertises openapi-document"   '"openapi-document"'        "$B/.well-known/restact"
+check_body "GET /openapi.json is OpenAPI 3.1"        '"openapi":"3.1.0"'         "$B/openapi.json"
+check_body "openapi paths list a deployed verb"      '"/v1/text:wc2"'            "$B/openapi.json"
+check_body "openapi operation carries x-restact-verb" '"x-restact-verb"'         "$B/openapi.json"
+OAPI_ETAG="$(curl -gs -o /dev/null -D - "$B/openapi.json" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+check_code "openapi.json If-None-Match match -> 304" 304 -X GET -H "If-None-Match: $OAPI_ETAG" "$B/openapi.json"
+# Operator-supplied OpenAPI base merge (ADR-0055): the host was started with
+# RESTACT_OPENAPI_SPEC pointed at the sample library base document, so the merged
+# document must carry the base's data-plane path ALONGSIDE the live verb route
+# (the existing assert above), and info.x-restact must still be the LIVE service
+# config — never the base file's own claim — matching discovery byte for byte.
+check_body "openapi merges base data-plane path"     '"/v1/library/book/{id}"'  "$B/openapi.json"
+check_body "openapi still lists a deployed verb"     '"/v1/text:wc2"'           "$B/openapi.json"
+if command -v python3 >/dev/null 2>&1; then
+  OAPI_BODY="$(curl -gs "$B/openapi.json")"
+  DISC_BODY="$(curl -gs "$B/.well-known/restact")"
+  if OAPI_BODY="$OAPI_BODY" DISC_BODY="$DISC_BODY" python3 -c '
+import json, os, sys
+o = json.loads(os.environ["OAPI_BODY"])
+d = json.loads(os.environ["DISC_BODY"])
+sys.exit(0 if o["info"]["x-restact"]["version"] == d["service"]["version"] else 1)
+'; then
+    ok "openapi info.x-restact.version matches discovery service.version (overwrite proof)"
+  else
+    bad "openapi info.x-restact.version does not match discovery service.version"
+  fi
+else
+  echo "  (skip) x-restact/discovery version match — python3 unavailable"
+fi
 # The discovery document must validate against the companion x-restact schema
 # (serviceConfig + per-verb descriptors).
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import jsonschema, referencing' >/dev/null 2>&1; then

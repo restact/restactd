@@ -18,6 +18,9 @@ CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
+# The verbsmith MCP bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
+# landed milestone — mirrors the old standalone repo's Makefile SUITES list).
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -183,7 +186,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/native/binary/lifecycle/schedule/atomic/persistence/quota/isolation black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/native/binary/lifecycle/schedule/atomic/persistence/quota/isolation + mcp black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -200,6 +203,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
+	$(MAKE) mcp-black-box
 
 .PHONY: native-test
 native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)
@@ -209,13 +213,18 @@ native-test: build ## Native (host-implemented) verbs + register_route custom ro
 binary-test: build ## Binary/blob object values + object.get-bytes, both backends (ADR-0053)
 	./scripts/binary-test.sh
 
+.PHONY: mcp-black-box
+mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m7-data-tools.sh); needs the JS runner (make build-js-runner)
+	cargo build -p verbsmith
+	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
+
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
 plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck + vendored-copy & sources.lock drift
+plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh

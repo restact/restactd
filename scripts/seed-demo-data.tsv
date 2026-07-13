@@ -1,0 +1,168 @@
+# scripts/seed-demo-data.tsv — book-API demo corpus (M7). One book per row:
+#   title<TAB>pages<TAB>author<TAB>series
+# `series` is empty for a standalone book. Lines starting with '#' (this one included)
+# are comments and skipped by scripts/seed-demo.sh. ~160 real books by ~35 real authors
+# across ~20 real series (SF/fantasy/classics); page counts are plausible published
+# lengths, not a generated pattern. scripts/seed-demo.sh derives the unique author and
+# series lists from these rows and computes all summary totals from this file at runtime
+# — nothing here is hand-counted or hardcoded elsewhere.
+Dune	412	Frank Herbert	Dune
+Dune Messiah	256	Frank Herbert	Dune
+Children of Dune	444	Frank Herbert	Dune
+God Emperor of Dune	411	Frank Herbert	Dune
+Heretics of Dune	480	Frank Herbert	Dune
+Chapterhouse: Dune	455	Frank Herbert	Dune
+Prelude to Foundation	403	Isaac Asimov	Foundation
+Forward the Foundation	417	Isaac Asimov	Foundation
+Foundation	255	Isaac Asimov	Foundation
+Foundation and Empire	247	Isaac Asimov	Foundation
+Second Foundation	210	Isaac Asimov	Foundation
+Foundation's Edge	367	Isaac Asimov	Foundation
+Foundation and Earth	373	Isaac Asimov	Foundation
+The Caves of Steel	206	Isaac Asimov	Robot
+The Naked Sun	187	Isaac Asimov	Robot
+The Robots of Dawn	417	Isaac Asimov	Robot
+Robots and Empire	400	Isaac Asimov	Robot
+Consider Phlebas	471	Iain M. Banks	Culture
+The Player of Games	405	Iain M. Banks	Culture
+Use of Weapons	416	Iain M. Banks	Culture
+Excession	450	Iain M. Banks	Culture
+Look to Windward	399	Iain M. Banks	Culture
+Matter	593	Iain M. Banks	Culture
+The Colour of Magic	285	Terry Pratchett	Discworld
+The Light Fantastic	288	Terry Pratchett	Discworld
+Mort	271	Terry Pratchett	Discworld
+Guards! Guards!	355	Terry Pratchett	Discworld
+Reaper Man	382	Terry Pratchett	Discworld
+Small Gods	383	Terry Pratchett	Discworld
+Men at Arms	394	Terry Pratchett	Discworld
+Soul Music	376	Terry Pratchett	Discworld
+Feet of Clay	399	Terry Pratchett	Discworld
+Going Postal	470	Terry Pratchett	Discworld
+Hyperion	482	Dan Simmons	Hyperion Cantos
+The Fall of Hyperion	517	Dan Simmons	Hyperion Cantos
+Endymion	441	Dan Simmons	Hyperion Cantos
+The Rise of Endymion	579	Dan Simmons	Hyperion Cantos
+Ender's Game	324	Orson Scott Card	Ender
+Speaker for the Dead	415	Orson Scott Card	Ender
+Xenocide	592	Orson Scott Card	Ender
+Children of the Mind	349	Orson Scott Card	Ender
+Shards of Honor	313	Lois McMaster Bujold	Vorkosigan
+Barrayar	382	Lois McMaster Bujold	Vorkosigan
+The Warrior's Apprentice	352	Lois McMaster Bujold	Vorkosigan
+Brothers in Arms	325	Lois McMaster Bujold	Vorkosigan
+Mirror Dance	528	Lois McMaster Bujold	Vorkosigan
+Memory	480	Lois McMaster Bujold	Vorkosigan
+A Wizard of Earthsea	183	Ursula K. Le Guin	Earthsea
+The Tombs of Atuan	163	Ursula K. Le Guin	Earthsea
+The Farthest Shore	223	Ursula K. Le Guin	Earthsea
+Tehanu	252	Ursula K. Le Guin	Earthsea
+Tales from Earthsea	285	Ursula K. Le Guin	Earthsea
+The Other Wind	246	Ursula K. Le Guin	Earthsea
+The Fellowship of the Ring	423	J.R.R. Tolkien	The Lord of the Rings
+The Two Towers	352	J.R.R. Tolkien	The Lord of the Rings
+The Return of the King	416	J.R.R. Tolkien	The Lord of the Rings
+Leviathan Wakes	561	James S.A. Corey	The Expanse
+Caliban's War	595	James S.A. Corey	The Expanse
+Abaddon's Gate	539	James S.A. Corey	The Expanse
+Cibola Burn	583	James S.A. Corey	The Expanse
+Nemesis Games	536	James S.A. Corey	The Expanse
+Babylon's Ashes	541	James S.A. Corey	The Expanse
+Persepolis Rising	566	James S.A. Corey	The Expanse
+Tiamat's Wrath	543	James S.A. Corey	The Expanse
+Leviathan Falls	526	James S.A. Corey	The Expanse
+The Fifth Season	468	N.K. Jemisin	Broken Earth
+The Obelisk Gate	410	N.K. Jemisin	Broken Earth
+The Stone Sky	398	N.K. Jemisin	Broken Earth
+The Three-Body Problem	399	Liu Cixin	Remembrance of Earth's Past
+The Dark Forest	512	Liu Cixin	Remembrance of Earth's Past
+Death's End	604	Liu Cixin	Remembrance of Earth's Past
+Red Mars	572	Kim Stanley Robinson	Mars trilogy
+Green Mars	535	Kim Stanley Robinson	Mars trilogy
+Blue Mars	609	Kim Stanley Robinson	Mars trilogy
+Assassin's Apprentice	327	Robin Hobb	Realm of the Elderlings
+Royal Assassin	438	Robin Hobb	Realm of the Elderlings
+Assassin's Quest	596	Robin Hobb	Realm of the Elderlings
+Fool's Errand	592	Robin Hobb	Realm of the Elderlings
+The Golden Fool	598	Robin Hobb	Realm of the Elderlings
+Fool's Fate	757	Robin Hobb	Realm of the Elderlings
+Mistborn: The Final Empire	541	Brandon Sanderson	Mistborn
+The Well of Ascension	592	Brandon Sanderson	Mistborn
+The Hero of Ages	572	Brandon Sanderson	Mistborn
+A Game of Thrones	694	George R.R. Martin	A Song of Ice and Fire
+A Clash of Kings	761	George R.R. Martin	A Song of Ice and Fire
+A Storm of Swords	973	George R.R. Martin	A Song of Ice and Fire
+A Feast for Crows	753	George R.R. Martin	A Song of Ice and Fire
+A Dance with Dragons	1016	George R.R. Martin	A Song of Ice and Fire
+The Lion, the Witch and the Wardrobe	206	C.S. Lewis	Chronicles of Narnia
+Prince Caspian	223	C.S. Lewis	Chronicles of Narnia
+The Voyage of the Dawn Treader	243	C.S. Lewis	Chronicles of Narnia
+The Silver Chair	238	C.S. Lewis	Chronicles of Narnia
+The Horse and His Boy	225	C.S. Lewis	Chronicles of Narnia
+The Magician's Nephew	221	C.S. Lewis	Chronicles of Narnia
+The Last Battle	228	C.S. Lewis	Chronicles of Narnia
+Northern Lights	399	Philip Pullman	His Dark Materials
+The Subtle Knife	326	Philip Pullman	His Dark Materials
+The Amber Spyglass	518	Philip Pullman	His Dark Materials
+The Shadow of the Torturer	303	Gene Wolfe	The Book of the New Sun
+The Claw of the Conciliator	317	Gene Wolfe	The Book of the New Sun
+The Sword of the Lictor	256	Gene Wolfe	The Book of the New Sun
+The Citadel of the Autarch	271	Gene Wolfe	The Book of the New Sun
+The Hobbit	310	J.R.R. Tolkien
+The Left Hand of Darkness	304	Ursula K. Le Guin
+The Dispossessed	387	Ursula K. Le Guin
+The Lathe of Heaven	184	Ursula K. Le Guin
+The Gods Themselves	288	Isaac Asimov
+The End of Eternity	191	Isaac Asimov
+The Dosadi Experiment	241	Frank Herbert
+Fevre Dream	351	George R.R. Martin
+The City We Became	448	N.K. Jemisin
+Neuromancer	271	William Gibson
+Count Zero	289	William Gibson
+Mona Lisa Overdrive	308	William Gibson
+Pattern Recognition	356	William Gibson
+Snow Crash	440	Neal Stephenson
+The Diamond Age	499	Neal Stephenson
+Cryptonomicon	918	Neal Stephenson
+Anathem	935	Neal Stephenson
+Kindred	287	Octavia E. Butler
+Parable of the Sower	299	Octavia E. Butler
+Wild Seed	275	Octavia E. Butler
+Dawn	263	Octavia E. Butler
+Childhood's End	218	Arthur C. Clarke
+Rendezvous with Rama	243	Arthur C. Clarke
+The City and the Stars	311	Arthur C. Clarke
+2001: A Space Odyssey	297	Arthur C. Clarke
+Lord of Light	302	Roger Zelazny
+This Immortal	223	Roger Zelazny
+Nine Princes in Amber	175	Roger Zelazny
+Do Androids Dream of Electric Sheep?	210	Philip K. Dick
+Ubik	216	Philip K. Dick
+The Man in the High Castle	259	Philip K. Dick
+A Scanner Darkly	277	Philip K. Dick
+Fahrenheit 451	194	Ray Bradbury
+The Martian Chronicles	222	Ray Bradbury
+Something Wicked This Way Comes	293	Ray Bradbury
+Slaughterhouse-Five	215	Kurt Vonnegut
+Cat's Cradle	287	Kurt Vonnegut
+The Sirens of Titan	319	Kurt Vonnegut
+The War of the Worlds	189	H.G. Wells
+The Time Machine	118	H.G. Wells
+The Invisible Man	192	H.G. Wells
+Brave New World	311	Aldous Huxley
+Island	335	Aldous Huxley
+Nineteen Eighty-Four	328	George Orwell
+Animal Farm	112	George Orwell
+Frankenstein	280	Mary Shelley
+The Last Man	479	Mary Shelley
+Twenty Thousand Leagues Under the Sea	355	Jules Verne
+Journey to the Center of the Earth	241	Jules Verne
+Around the World in Eighty Days	247	Jules Verne
+The Handmaid's Tale	311	Margaret Atwood
+Oryx and Crake	374	Margaret Atwood
+The Blind Assassin	521	Margaret Atwood
+Doomsday Book	578	Connie Willis
+To Say Nothing of the Dog	434	Connie Willis
+Blackout	491	Connie Willis
+Stories of Your Life and Others	281	Ted Chiang
+Exhalation	350	Ted Chiang

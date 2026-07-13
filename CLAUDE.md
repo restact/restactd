@@ -26,7 +26,8 @@ one.
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; `pkill -f target/debug/restact-host`
   before restarting. Run it in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
-  **excluded from the Cargo workspace** (the workspace is just `host` + `conformance`).
+  **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
+  vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -84,6 +85,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 ./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
+make mcp-black-box              # verbsmith MCP bridge's eight milestone black-box suites (mcp/scripts/m0..m7); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -242,6 +244,18 @@ denial-of-wallet under-count, not a DoS). **On by default**,
 set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
 `lifecycle-hooks` feature)).
 
+The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
+document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
+source discovery redacts from, so it never reveals more than unauthenticated discovery does;
+advertised as `service.openapi` + feature `openapi-document` (ADR-0054; `openapi_doc.rs`) — the one
+surface with no on/off env var. `RESTACT_OPENAPI_SPEC` (path to an operator-authored OpenAPI 3.1
+base document, ADR-0055) has that endpoint MERGE the base with the same live generated parts instead
+of serving them bare: `x-restact` + each verb's descriptor always stay live, a documented-and-deployed
+verb keeps the operator's own operation object (only its descriptor refreshes), and the base is the
+ONLY source of data-plane documentation (no automated inference); absent → unchanged; a bad file is
+fatal at startup, `.yaml`/`.yml` parses as YAML else JSON (`openapi/examples/library.openapi.yaml` is
+a worked example).
+
 ## Architecture (`host/src/`)
 
 - **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
@@ -367,7 +381,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0053); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0055); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.
@@ -381,5 +395,10 @@ features and runs against any compliant server.
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
   fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
-  client-plugin scripts against a live local host. If you change the HTTP surface, update the affected
-  `plugins/**/references/*.md` cheat-sheets in the same PR.
+  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `verbsmith` and
+  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/verbsmith-bootstrap.sh`) as an
+  MCP client over stdio. That bootstrap script `exec`s a resolved `verbsmith` binary (a
+  `VERBSMITH_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
+  fallback); the pinned release tag/shas live in `verbsmith-pins.env`, updated per the release ritual
+  in `plugins/README.md` via `plugins/tools/update-mcp-pins.sh <tag>`. If you change the HTTP surface,
+  update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.

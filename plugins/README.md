@@ -14,13 +14,20 @@ directory. Skills are **discovery-driven**: they gate every behavior on the
 server's advertised `/.well-known/restact` features, so they work against any
 compliant server, not just this repo's reference host.
 
+`restact-client` additionally bundles a live **MCP server** (`.mcp.json` +
+`mcp/verbsmith-bootstrap.sh`, see "MCP bridge" below) — on Claude Code, an
+installed `restact-client` gives an agent real `mcp__restact__*` tools against
+whatever server the user points it at, in addition to the HTTP-driven skills.
+
 ## Install
 
-**Claude Code** (plugin marketplace — the `.claude-plugin/marketplace.json` at
-this repo's root):
+**Claude Code** (plugin marketplace — the single canonical
+`.claude-plugin/marketplace.json` at this repo's root; each entry's `source`
+is an explicit `./plugins/<name>` path, the form shipping Claude Code
+releases install — bare names via `metadata.pluginRoot` are refused):
 
 ```
-/plugin marketplace add cognitivegears/rest_act     # or a local path to a checkout
+/plugin marketplace add cognitivegears/restact      # or a local path to a checkout
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
 ```
@@ -34,8 +41,8 @@ automatically):
 # or for every project (installs to ~/.agents/skills):
 ./plugins/install-skills.sh --global
 # no permanent checkout? one-liner:
-git clone --depth 1 https://github.com/cognitivegears/rest_act /tmp/rest_act \
-  && /tmp/rest_act/plugins/install-skills.sh --plugin restact-client --project .
+git clone --depth 1 https://github.com/cognitivegears/restact /tmp/restact \
+  && /tmp/restact/plugins/install-skills.sh --plugin restact-client --project .
 ```
 
 `--mode symlink` keeps a checkout live-editable; `--check` reports
@@ -49,6 +56,72 @@ preserved).
 - Claude Code: `/plugin marketplace update restact` (plugins refresh from the repo).
 - Codex/Cursor: `git pull` the checkout, re-run `install-skills.sh` (it refuses
   to clobber skills you edited locally unless `--force`).
+
+## MCP bridge (restact-client)
+
+`restact-client` bundles a live MCP server: its
+[`.mcp.json`](restact-client/.mcp.json) points Claude Code at
+[`restact-client/mcp/verbsmith-bootstrap.sh`](restact-client/mcp/verbsmith-bootstrap.sh),
+which resolves a `verbsmith` binary (the `mcp/` crate — see its own README/
+`mcp/CLAUDE.md`) and `exec`s it as the MCP server. No env is baked into
+`.mcp.json`; `VERBSMITH_HOST_URL` / `VERBSMITH_BEARER` / etc. pass through
+from whatever environment Claude Code launches the server in (the bridge's
+own default host is `http://127.0.0.1:8080` when `VERBSMITH_HOST_URL` is
+unset).
+
+The bootstrap script's resolution order, in `plugins/restact-client/mcp/verbsmith-bootstrap.sh`:
+
+1. `VERBSMITH_BOOTSTRAP_BIN` env override — if set, `exec` it directly (used
+   by `scripts/plugins-e2e.sh` and dev checkouts that already have a build;
+   skips everything below).
+2. Otherwise, read the pinned release from `verbsmith-pins.env` (below),
+   detect the platform's Rust target triple, download
+   `verbsmith-<tag>-<target>.tar.gz` from that GitHub Release into
+   `${XDG_CACHE_HOME:-$HOME/.cache}/restact/verbsmith/<tag>/`, verify it
+   against the pinned sha256, and unpack — a cache hit skips the download
+   entirely.
+3. A no-release-yet tag, an unsupported platform, or a failed
+   download/sha-verify falls back to `cargo install --git
+   https://github.com/cognitivegears/restact` (pinned to the release tag when
+   one exists, else plain `HEAD`) into the same cache dir. A bad sha256 is
+   never `exec`'d — it always falls through to this cargo path instead, with a
+   stderr warning. Every diagnostic goes to stderr; stdout is reserved for the
+   MCP stdio JSON-RPC channel the whole script exists to hand off to.
+
+**Cold start:** the pinned-release path is near-instant on a cache hit; a
+cold `cargo install` build can take on the order of 30 seconds — see
+[`restact-client/README.md`](restact-client/README.md) for the client-facing
+note (`MCP_TIMEOUT`, reconnect-after-cold-build).
+
+## Release ritual (verbsmith MCP bridge binaries)
+
+The pin the bootstrap script above reads lives at
+[`restact-client/mcp/verbsmith-pins.env`](restact-client/mcp/verbsmith-pins.env)
+(a shell-sourceable file — see its header comment for the full contract) and
+is refreshed by hand after each release, not automatically:
+
+1. Push a `v*` tag. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+   builds `verbsmith` for four targets (linux x86_64/aarch64, macOS
+   x86_64/aarch64, all native — no cross toolchain), packages each as
+   `verbsmith-<tag>-<target>.tar.gz`, and attaches all four tarballs plus one
+   `checksums.txt` to the GitHub Release for that tag.
+2. Run `./plugins/tools/update-mcp-pins.sh <tag>` locally. It downloads the
+   release's `checksums.txt` (`gh release download`, falling back to a plain
+   `curl` of the public download URL) and rewrites `verbsmith-pins.env` with
+   the tag and one sha256 per target. `--check` verifies the pins file against
+   a checksums.txt without writing (used by the fixture test below).
+3. Review the diff (a real sha change per target, plus the new tag) and commit
+   it.
+
+**Pre-first-release posture:** `verbsmith-pins.env` ships with
+`VERBSMITH_RELEASE_TAG=""` and every `SHA256_*` empty — the bootstrap script
+reads an empty tag as "no release yet" and always falls back to `cargo
+install --git` (HEAD) until step 2 above has run at least once.
+
+The updater itself is covered by a network-free fixture test
+(`plugins/tools/test-update-mcp-pins.sh`, driven off
+`plugins/tools/testdata/checksums-fixture.txt`), wired into
+`make plugins-check` via `tools/lint-skills.sh`.
 
 ## Repo development
 
@@ -66,7 +139,11 @@ against a locally built host (`make plugins-e2e`):
   `./plugins/tools/sync-vendored.sh --update-lock`.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's scripts through discover → verify → mint → deploy → invoke,
-  including the negative paths.
+  including the negative paths, plus (M5) builds `verbsmith` and drives the
+  bootstrap script (via `VERBSMITH_BOOTSTRAP_BIN`, no network download) as an
+  MCP client over stdio — asserting a deployed verb shows up in `tools/list`,
+  stdout stays protocol-pure, and tool schemas are enriched from the host's
+  own `/openapi.json`.
 
 Layout rule (enforced by how installs work on every platform): **each skill
 directory is self-contained or references sibling skills of the same plugin by

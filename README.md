@@ -94,13 +94,16 @@ Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
 
 Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md), the normative
 wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
-decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0041).
+decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 
 **Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
-`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs) and
-`restact-builder` (embed the host, build verb-based apps, validate conformance) — installable in
-Claude Code (`/plugin marketplace add cognitivegears/rest_act`), Codex CLI, and Cursor
-([`plugins/README.md`](plugins/README.md)).
+`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs — and on Claude
+Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
+host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
+marketplace add cognitivegears/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
+See **[`DEMO.md`](DEMO.md)** for a live, human-runnable walkthrough: seed a real book library,
+install `restact-client`, and watch an agent forge a new verb over MCP to answer a question no
+existing tool can.
 
 ## Repository layout
 
@@ -113,6 +116,7 @@ Claude Code (`/plugin marketplace add cognitivegears/rest_act`), Codex CLI, and 
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
+| [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST/ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
 | [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 | [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |
@@ -127,8 +131,10 @@ reference host (addressing/resolution, RFC 9457 errors, discovery, durable conte
 storage, OIDC/JWKS bearer-token verification (RS256/ES256, plus HS256 + trusted-header) with a MOO
 policy + runs-as-caller, per-call capability
 attenuation, per-tenant quotas, the `:verb/{code,policy,meta}` management plane, conditional
-requests, idempotency, async operations, and a pluggable `Executor` seam with a process-isolation
-backend), a black-box conformance suite that passes on **both** executor backends, a server-side
+requests, idempotency, async operations, a generated OpenAPI 3.1 document of the live surface at
+`GET /openapi.json` ([ADR-0054](spec/decisions/0054-discovery-advertised-openapi.md)), and a
+pluggable `Executor` seam with a process-isolation backend), a black-box conformance suite that
+passes on **both** executor backends, a server-side
 **JavaScript verb tier** interpreted by an embedded QuickJS runner
 ([ADR-0024](spec/decisions/0024-js-scripting-embed-interpret.md)), and an interactive website. The
 gated **object-data capability**

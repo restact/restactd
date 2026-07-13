@@ -1,0 +1,90 @@
+//! Streamable HTTP transport wiring (M4): only entered from `main.rs` when
+//! `VERBSMITH_LISTEN` is set — the stdio path (M0–M3, still the default) never touches
+//! this module or its dependencies (axum, rmcp's `transport-streamable-http-server`
+//! feature) at runtime, only at compile time.
+//!
+//! The mechanism this relies on is settled, not re-derived here: rmcp 2.1.0's
+//! `StreamableHttpService` already threads each POST's `http::request::Parts` into
+//! `RequestContext.extensions` for every `ServerHandler` call
+//! (`.superpowers/sdd/m4-spike-report.md`, gitignored — throwaway spike research, not
+//! shipped), which is exactly what `host::bearer_override` reads in `bridge.rs`. No
+//! axum middleware is needed for that to work — this module's whole job is just
+//! binding a listener and nesting rmcp's tower service under `/mcp`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+
+use crate::bridge::VerbsmithServer;
+use crate::host::HostClient;
+use crate::openapi::LoadedDoc;
+
+/// Bind `listen` and serve the bridge over Streamable HTTP at `http://{listen}/mcp`
+/// until the process exits (mirrors stdio's `running.waiting()` — this future only
+/// resolves on a listener/serve failure). `hosts`/`host_names`/`multi_host`/
+/// `allow_deploy`/`allow_data_writes`/`page_size`/`docs`/`openapi_env_configured` are
+/// exactly `VerbsmithServer::new`'s own parameters, captured by the session factory
+/// below.
+///
+/// One fresh `VerbsmithServer` per MCP session (the factory closure), NOT a single
+/// shared instance reused across sessions: `VerbsmithServer` itself already documents
+/// why per-request state (like the bearer override) must never live on the struct
+/// (concurrent requests on one session would race) — this goes one step further and
+/// doesn't even share the struct across sessions, matching the spike's own "one
+/// handler per session, state arrives via `RequestContext.extensions` at call time"
+/// wiring sketch. `HostClient` is cheap to clone (an `Arc`-backed `reqwest::Client`
+/// plus two `String`s), so cloning the whole host list per session is not a real cost;
+/// `docs` (M5, extended M5-R2) is `LoadedDoc`'s own `Clone` (an `Arc`-backed schema map
+/// per route, plus the raw doc text/format), same story; `openapi_env_configured` is a
+/// plain `Vec<bool>`. Note the consequence for M3's lazy re-resolution: each new
+/// session's `VerbsmithServer` starts from THIS closure's captured `docs` snapshot
+/// again, not from whatever a previous session's `refresh_catalog` may have lazily
+/// resolved — "resolve once, cache for the server's lifetime" (see `bridge.rs`'s
+/// `docs` field) means once per SESSION under Streamable HTTP, same as the tool
+/// catalog itself already behaves per session, not once globally for the process.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve(
+    listen: SocketAddr,
+    hosts: Vec<HostClient>,
+    host_names: Vec<String>,
+    multi_host: bool,
+    allow_deploy: bool,
+    allow_data_writes: bool,
+    page_size: Option<u32>,
+    docs: Vec<Option<LoadedDoc>>,
+    openapi_env_configured: Vec<bool>,
+) -> anyhow::Result<()> {
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(VerbsmithServer::new(
+                hosts.clone(),
+                host_names.clone(),
+                multi_host,
+                allow_deploy,
+                allow_data_writes,
+                page_size,
+                docs.clone(),
+                openapi_env_configured.clone(),
+            ))
+        },
+        Arc::new(LocalSessionManager::default()),
+        // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS
+        // rebinding protection) — fine for the loopback-listener case `VERBSMITH_
+        // LISTEN` is documented for; a non-loopback deploy would need to widen this
+        // explicitly, which isn't wired up as a separate knob (see the M4 spike
+        // report's security notes) since `VERBSMITH_LISTEN` has no such deployment
+        // story yet.
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|err| anyhow::anyhow!("binding VERBSMITH_LISTEN address {listen}: {err}"))?;
+    axum::serve(listener, router)
+        .await
+        .map_err(|err| anyhow::anyhow!("Streamable HTTP server on {listen} failed: {err}"))?;
+    Ok(())
+}

@@ -17,6 +17,9 @@ info:
   x-restact:
     version: "0.1.0"
     discovery: /.well-known/restact
+    # The OpenAPI document for the live surface (ADR-0054), resolved relative to
+    # the discovery document's URL. Advertised with the openapi-document feature.
+    openapi: /openapi.json
     asyncStatusPath: /operations
     consistency: conditional
     # How verb deployment couples to object existence (ADR-0030). implicit is the
@@ -33,6 +36,7 @@ info:
       - async-operations
       - conditional-requests
       - collections
+      - openapi-document
     # Defaults applied to any verb that does not override its capabilities.
     defaultCapabilities:
       world: plugin

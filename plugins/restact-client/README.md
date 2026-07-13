@@ -1,12 +1,34 @@
 # restact-client
 
 Agent skills for **using a live REST/ACT server** over HTTP — no checkout of
-the rest_act repo required, just a server URL (and a credential, if the server
+the restact repo required, just a server URL (and a credential, if the server
 has auth configured).
 
 Give your agent a base URL and a task ("publish a JS verb to
 http://localhost:8080 that counts words"); the skills handle the rest —
 discovery-first, feature-gated, with the curl sharp edges scripted away.
+
+## Bundled MCP server
+
+On Claude Code, installing this plugin also registers a live MCP server named
+`restact` (`.mcp.json` → `mcp/verbsmith-bootstrap.sh`, wrapping the
+`verbsmith` bridge) — so an agent gets real `mcp__restact__*` tools (one per
+discovered verb, plus `deploy_verb`/`delete_verb`) and resources (the object
+data plane) against whatever server you configure, no HTTP scripting
+required. Configure it with environment variables where you launch Claude
+Code: `VERBSMITH_HOST_URL` (default `http://127.0.0.1:8080`), `VERBSMITH_BEARER`
+(bearer token, if the server has auth on). See
+[`../README.md`](../README.md#mcp-bridge-restact-client) for how the bootstrap
+script resolves a `verbsmith` binary.
+
+**Cold start:** the first launch on a machine with no pinned release
+available for its platform (or before the project's first `v*` release) falls
+back to `cargo install --git`, which can take on the order of **30 seconds**.
+Claude Code's MCP connection attempt may time out during that window; the
+binary keeps building in the background and the *next* `/mcp` reconnect (or
+tool call) picks up the now-cached binary instantly. Raise the client-side
+timeout while a cold build is expected by setting `MCP_TIMEOUT` (milliseconds)
+in Claude Code's environment before launching.
 
 | Skill | Covers |
 |---|---|

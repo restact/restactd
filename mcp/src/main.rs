@@ -1,0 +1,137 @@
+//! verbsmith entry point: config → host clients → the bridge → stdio or Streamable
+//! HTTP MCP transport. On stdio, stdout is the MCP wire and every diagnostic goes to
+//! stderr instead (see `main` below) — on Streamable HTTP the wire is the `/mcp` HTTP
+//! endpoint itself, so stdout is free, but diagnostics stay on stderr regardless for
+//! one consistent operational story across both transports.
+
+mod bridge;
+mod config;
+mod discovery;
+mod forge;
+mod guide;
+mod host;
+mod openapi;
+mod problem;
+mod resources;
+mod tools;
+mod transport;
+
+use anyhow::Context;
+use rmcp::ServiceExt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = config::Config::from_env()?;
+
+    let mut hosts = Vec::with_capacity(config.hosts.len());
+    let mut host_names = Vec::with_capacity(config.hosts.len());
+    for host_config in &config.hosts {
+        // Each host's OWN resolved bearer (`VERBSMITH_BEARER_<NAME>` or the global
+        // fallback — see `config::HostConfig::bearer`'s doc comment), not the raw
+        // global `config.bearer` uniformly: that would ignore per-host overrides in
+        // multi-host mode.
+        let client = host::HostClient::new(&host_config.url, host_config.bearer.clone())
+            .with_context(|| format!("building HTTP client for host '{}'", host_config.name))?;
+        hosts.push(client);
+        host_names.push(host_config.name.clone());
+    }
+
+    // M5, extended M5-R2 and M3 (this milestone, ADR-0054): one loaded OpenAPI document
+    // per configured host, parallel to `hosts`/`host_names` — resolved via
+    // `openapi::resolve`'s per-host chain (env override > discovery-advertised >
+    // conventional probe > none; see that function's doc comment). `None` for a host
+    // nothing in the chain found — including one that was unreachable at startup,
+    // which `bridge.rs`'s lazy re-resolution then retries on the first successful
+    // `tools/list`. Each `LoadedDoc` carries both the derived `SchemaIndex` (M5's
+    // `tools/list` enrichment) and the raw text + sniffed format (M5-R2's
+    // `verbsmith:spec/openapi[/name]` resource).
+    let mut docs = Vec::with_capacity(config.hosts.len());
+    for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
+        let doc = openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
+        docs.push(doc);
+    }
+    // Parallel to `hosts`/`docs`: whether each host had an env override configured at
+    // startup — gates `bridge.rs`'s lazy re-resolution (a host WITH one never retries;
+    // its env semantics are decided once here and stay exactly as they were before this
+    // milestone, per the M3 brief's binding constraint).
+    let openapi_env_configured: Vec<bool> = config
+        .hosts
+        .iter()
+        .map(|host_config| host_config.openapi.is_some())
+        .collect();
+
+    // stderr only — on stdio, stdout is the MCP JSON-RPC wire and must never carry
+    // anything else; kept the same posture on Streamable HTTP too, for one consistent
+    // startup log regardless of transport.
+    let host_summary = config
+        .hosts
+        .iter()
+        .map(|h| format!("{}={}", h.name, h.url))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "verbsmith: bridging [{host_summary}] (deploy {}, data writes {}, multi-host {})",
+        if config.allow_deploy {
+            "allowed"
+        } else {
+            "disabled"
+        },
+        if config.allow_data_writes {
+            "allowed"
+        } else {
+            "disabled"
+        },
+        if config.multi_host { "on" } else { "off" }
+    );
+    let hosts_with_docs: Vec<&str> = host_names
+        .iter()
+        .zip(docs.iter())
+        .filter(|(_, doc)| doc.is_some())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if hosts_with_docs.is_empty() {
+        eprintln!("verbsmith: no OpenAPI-derived schemas configured");
+    } else {
+        eprintln!(
+            "verbsmith: OpenAPI-derived schemas loaded for host(s): {}",
+            hosts_with_docs.join(", ")
+        );
+    }
+
+    match config.listen {
+        None => {
+            eprintln!("verbsmith: serving MCP over stdio");
+            let server = bridge::VerbsmithServer::new(
+                hosts,
+                host_names,
+                config.multi_host,
+                config.allow_deploy,
+                config.allow_data_writes,
+                config.page_size,
+                docs,
+                openapi_env_configured,
+            );
+            let running = server
+                .serve(rmcp::transport::stdio())
+                .await
+                .context("starting MCP stdio transport")?;
+            running.waiting().await.context("serving MCP session")?;
+        }
+        Some(addr) => {
+            eprintln!("verbsmith: serving MCP over Streamable HTTP at http://{addr}/mcp");
+            transport::serve(
+                addr,
+                hosts,
+                host_names,
+                config.multi_host,
+                config.allow_deploy,
+                config.allow_data_writes,
+                config.page_size,
+                docs,
+                openapi_env_configured,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}

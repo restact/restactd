@@ -1,0 +1,78 @@
+# Provisional license — conventional Rust dual-license, matching restact.
+# Confirm before any public release.
+[package]
+name = "verbsmith"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "MCP bridge for REST/ACT hosts: verbs as tools, objects as resources, and a self-extending-toolset demo"
+
+[[bin]]
+name = "verbsmith"
+path = "src/main.rs"
+
+[dependencies]
+# main/setup boundary only — no thiserror, no custom error enums (sibling convention).
+# `Problem` (problem.rs) is a data struct, not an error type; anyhow is for "can't start"
+# / "transport broke" failures the bridge just logs and exits or maps to an MCP error.
+anyhow = "1"
+# Pure-Rust TLS stack (rustls, not the system/OpenSSL backend) — matches the family's
+# no-C-TLS-in-the-TCB posture. `json` gets us typed request/response bodies for free.
+# `stream` backs `Response::bytes_stream()`, which `openapi::fetch_and_parse` reads
+# through a running byte-count cap — a network-fetched OpenAPI document (the
+# discovery-advertised `service.openapi` URL, attacker-influenceable since it comes from
+# the host verbatim) must not be buffered unbounded via a bare `.text()`/`.bytes()` call.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# Official MCP Rust SDK. Pinned exact (not `2.1`) because 2.x is still churning; bump
+# deliberately, not via an unattended `cargo update`. `default-features = false` because
+# we hand-roll `ServerHandler` (no `#[tool]`/tool_router macros — the tool catalog is
+# built dynamically from host discovery, which the macros can't express); `server` for
+# the server-side types, `transport-io` for the stdio transport the bridge runs on,
+# `transport-streamable-http-server` (M4) for the `VERBSMITH_LISTEN` HTTP transport —
+# settled via the M4 spike (`.superpowers/sdd/m4-spike-report.md`, gitignored): its
+# `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP
+# request's extensions, which is how `host::bearer_override` sees the caller's own
+# `Authorization` header per-request with no extra middleware.
+rmcp = { version = "=2.1.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+# M4: hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when
+# `VERBSMITH_LISTEN` is set (see transport.rs). `default-features = false` — just
+# enough (`http1`, `tokio`) to nest a tower service behind a TCP listener; no need for
+# axum's extractors/multipart/etc, since all request handling stays inside rmcp.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# Names `http::request::Parts`, the type rmcp's `StreamableHttpService` injects into
+# each MCP request's extensions (see `host::bearer_override`). MUST stay on the same
+# major as rmcp's own `http` dependency: `Extensions::get` is `TypeId`-keyed, so a
+# mismatched `http` major would silently never match and bearer passthrough would look
+# like it compiles but never fire (proven in the M4 spike — don't re-derive this).
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# M5: parses operator-supplied OpenAPI documents (`VERBSMITH_OPENAPI[_<NAME>]`) for
+# derived tool schemas (openapi.rs) — canonical REST/ACT OpenAPI artifacts are YAML
+# (see `openapi/examples/*.yaml`). NOT `serde_yaml` (the obvious/original
+# crate): it's archived and carries RUSTSEC-2024-0320 (unmaintained advisory);
+# `serde_yaml_ng` is the maintained fork with the same API. M6 (ADR-0054) widened this
+# past "operator config at startup": `openapi::resolve`'s discovery-advertised and
+# conventional-probe steps fetch a document from the NETWORK (a possibly hostile host),
+# both at startup and, while unresolved, on every `tools/list` — so this crosses the
+# runs-as-caller trust boundary after all, hence `fetch_and_parse`'s size cap + client
+# timeouts (host.rs's `http_client`), not just `reqwest`'s TLS posture.
+serde_yaml_ng = "0.10"
+# rmcp's server runtime is async and mandates a tokio executor; `rt-multi-thread` (over
+# `rt`) because outbound host calls should not block a single-threaded reactor.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# Backs `openapi::fetch_and_parse`'s capped streaming read of `reqwest::Response::
+# bytes_stream()` (`StreamExt::next`) — already in the workspace `Cargo.lock`
+# transitively, pinned here directly since this crate now reads a stream itself rather
+# than just a whole-body `.bytes()`/`.text()`.
+futures-util = "0.3"
+
+# Mirror the REST/ACT family's security-critical lint posture (the bridge carries the
+# caller's bearer token — trusted code); inherited from the workspace root (unsafe
+# forbidden, clippy::all + unwrap/expect/panic denied in production code — see the
+# root Cargo.toml `[workspace.lints]` and clippy.toml, which this crate picks up by
+# directory walk since it has none of its own).
+[lints]
+workspace = true
