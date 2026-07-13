@@ -7,6 +7,11 @@
 
 use super::*;
 
+/// The `application/vnd.restact.ui+json` media type (ADR-0056): a verb declaring
+/// it via `?produces=` is a presentation (view) verb — it returns a declarative UI
+/// document drawn from the component catalog. Used to tag the descriptor `role`.
+pub(crate) const PRESENTATION_MEDIA_TYPE: &str = "application/vnd.restact.ui+json";
+
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
@@ -89,6 +94,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // generated OpenAPI 3.1 description of its live surface at `service.openapi`
         // (`GET /openapi.json`). Unconditional — the reference host always serves it.
         "openapi-document",
+        // Presentation verbs (ADR-0056): a `kind=function` verb with
+        // `produces=application/vnd.restact.ui+json` returns a declarative UI
+        // document a trusted, catalog-aware client renders (the component
+        // catalog is the trust boundary). Unconditional — it is a convention on
+        // top of the existing `produces` machinery (the host always stamps the
+        // media type + `nosniff`); the token just announces the contract so a
+        // client/agent can confirm the ecosystem endorses it. Such verbs are
+        // additionally tagged `role: "view"` in their descriptor.
+        "presentation-verbs",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -296,6 +310,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
         // matching data-plane mutation of the bound object.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
+    } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
+        // A presentation (view) verb (ADR-0056): a non-reserved-name function
+        // producing a UI document. Tagged so a catalog-aware client can build
+        // its navigation from discovery (the `produces` type is the equivalent
+        // signal). A reserved-name view (e.g. `:get`) keeps its accessor role
+        // above; the client keys on `produces` there.
+        desc["role"] = serde_json::Value::String("view".into());
     }
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {

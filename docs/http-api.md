@@ -319,6 +319,16 @@ untouched. The host performs no automated data-plane generation or inference: th
 source of that documentation. `openapi/examples/library.openapi.yaml` is a worked example (the
 book-API demo's data plane).
 
+**Presentation verbs** (ADR-0056, feature token `presentation-verbs`, always advertised): a
+`kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
+**UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
+catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
+is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
+client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
+templated ones (`library/book/{id}:detailView`) are per-object. See
+[`spec/presentation-verbs.md`](../spec/presentation-verbs.md) and the reference client
+[`demo/tabularasa`](../demo/tabularasa).
+
 ## Cross-cutting semantics
 
 ### Errors — RFC 9457 Problem Details

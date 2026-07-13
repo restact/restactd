@@ -86,7 +86,8 @@
         "admin-reset",
         "admin-checkpoint",
         "operations-listing",
-        "openapi-document"
+        "openapi-document",
+        "presentation-verbs"
       ]
     },
     "world": {
@@ -229,9 +230,9 @@
           "minLength": 1
         },
         "role": {
-          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (draft §Events).",
+          "description": "What kind of verb this is. `application` (default) = an ordinary custom verb; `accessor` = a representation accessor (ADR-0012, draft §Active Properties); `lifecycle-hook` = a server-invoked event hook (draft §Events); `view` = a presentation verb (ADR-0056): a function producing `application/vnd.restact.ui+json`, a declarative UI document a catalog-aware client renders.",
           "type": "string",
-          "enum": ["application", "accessor", "lifecycle-hook"],
+          "enum": ["application", "accessor", "lifecycle-hook", "view"],
           "default": "application"
         },
         "kind": {
@@ -311,6 +312,23 @@
                 "pattern": "^[a-z][A-Za-z0-9]*$",
                 "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
               }
+            }
+          }
+        },
+        {
+          "$comment": "Presentation (view) verbs (ADR-0056): an application-style name, a GET-safe function, producing the UI-document media type.",
+          "if": {
+            "required": ["role"],
+            "properties": { "role": { "const": "view" } }
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "pattern": "^[a-z][A-Za-z0-9]*$",
+                "not": { "enum": ["get", "list", "create", "update", "delete", "set"] }
+              },
+              "kind": { "const": "function" },
+              "produces": { "const": "application/vnd.restact.ui+json" }
             }
           }
         },

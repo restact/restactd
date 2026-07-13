@@ -1142,7 +1142,7 @@ pub(crate) fn check_object_write(
             )));
         }
     }
-    for (name, _) in incoming.iter() {
+    for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
             Some((p, owner, _def)) => {
                 // `shared` state is single-valued on the definition object and
