@@ -30,7 +30,11 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Long-running | → `202` + `Location: /operations/{id}` | see async below |
 
 Output `Content-Type` is the verb's declared `produces` (default
-`application/octet-stream`).
+`application/octet-stream`). A function whose `produces` is
+`application/vnd.restact.ui+json` is a **presentation verb** (feature
+`presentation-verbs`, ADR-0056): its output is a declarative UI document a
+catalog-aware client renders; such verbs carry `role: "view"` in their
+discovery descriptor.
 
 ## Data plane (feature `data-plane`)
 
