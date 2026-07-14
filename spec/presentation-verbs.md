@@ -70,7 +70,7 @@ registry both speak, they agree.
 - A client MUST validate every verb route received in a UI document (`link.view`, `action.verb`,
   `form.submit.verb`) against the route grammar **before** issuing any request, and MUST NOT
   fetch an invalid or unresolvable route.
-- A client MUST render an unknown node `type` as an inert placeholder (or omit it); it MUST NOT
+- A client MUST render an unknown node `type` as an inert placeholder; it MUST NOT
   interpret unknown nodes as markup or skip-and-reparent their children.
 - A client MUST ignore unknown fields on known node types.
 - A client MUST restrict any URL-valued field to safe schemes.
