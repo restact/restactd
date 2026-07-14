@@ -10,10 +10,11 @@ become the initial contents of the corresponding IANA registries.
 | REST/ACT Verb Property Names | [`verb-property-names.md`](verb-property-names.md) | draft §Verb properties; `x-restact-verb.properties` |
 | REST/ACT Capability Interfaces | [`capability-interfaces.md`](capability-interfaces.md) | draft §Capability Model; `x-restact-verb.capabilities.interfaces`; the frozen `wit/world.wit` |
 | REST/ACT Source Languages | [`source-languages.md`](source-languages.md) | draft §Verb code; `x-restact-verb.sourceMediaType` |
+| REST/ACT UI Catalog Node Types | [`ui-catalog-nodes.md`](ui-catalog-nodes.md) | [`../presentation-verbs.md`](../presentation-verbs.md); `application/vnd.restact.ui+json` documents |
 
 ## Registration policy
 
-All three registries use **Specification Required** ([RFC 8126](https://www.rfc-editor.org/info/rfc8126)):
+All registries use **Specification Required** ([RFC 8126](https://www.rfc-editor.org/info/rfc8126)):
 a registration must reference a stable, publicly available specification reviewed by a designated
 expert. Until the protocol is published, the change controller is the REST/ACT project; entries are
 added by pull request against these files with the reviewing rationale recorded in the PR.

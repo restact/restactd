@@ -1237,6 +1237,8 @@ TLS.
 This document requests the following registrations (details to be completed in a later revision).
 
 * **Media type** `application/restact+json` for REST/ACT native representations.
+* **Media type** `application/vnd.restact.ui+json` for presentation-verb UI documents
+  (`spec/presentation-verbs.md`).
 * A well-known URI {{RFC8615}} `restact` for the discovery document ({{discovery}}).
 * A **"REST/ACT Verb Property Names"** registry (initial entries `code`, `policy`, `meta`),
   registration policy Specification Required {{RFC8126}}.
@@ -1250,12 +1252,15 @@ This document requests the following registrations (details to be completed in a
   `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
-  `caller-identity`, `object-binding`, `lifecycle-hooks`, `event-subscriptions`, and
-  `openapi-document`.
+  `caller-identity`, `object-binding`, `lifecycle-hooks`, `event-subscriptions`,
+  `presentation-verbs`, and `openapi-document`.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/
   `object-binding`/`unsupported-feature` conditions).
+* A **"REST/ACT UI Catalog Node Types"** registry for the presentation-verb component catalog
+  (`spec/presentation-verbs.md`; initial entries in `spec/registries/ui-catalog-nodes.md`),
+  registration policy Specification Required, additive-only.
 
 If no registrations are ultimately required, this section will state that this document has no IANA
 actions.
