@@ -69,8 +69,20 @@ registry both speak, they agree.
 - A client MUST create text content only via text nodes (no `innerHTML`-family API on any
   catalog-rendering path).
 - A client MUST validate every verb route received in a UI document (`link.view`,
-  `card.link.view`, `action.verb`, `form.submit.verb`) against the route grammar **before**
-  issuing any request, and MUST NOT fetch an invalid or unresolvable route.
+  `card.link.view`, `image.link.view`, `action.verb`, `form.submit.verb`, `upload.then.verb`, and
+  each entry of `table.rowLinks`) against the route grammar **before** issuing any request, and
+  MUST NOT fetch an invalid or unresolvable route.
+- A client MUST validate every object path received in a UI document (`image.src`,
+  `upload.pathPrefix`, `slideshow.images[].src`) against the registry's path grammar **before**
+  issuing any fetch, and MUST resolve a valid object path only against the **same-origin data
+  plane** (discovery base + `/v1/` + path). This is the sharpened form of the safe-schemes
+  requirement for path-valued fields: a valid object path is scheme-free by construction, so
+  external URLs and `data:` URIs are unrepresentable.
+- Declared client-side constraints and confirm prompts (the registry's advisory-validation rule)
+  are advisory UX, never a security control: a client MAY decline to submit while a declared
+  constraint fails, but a server MUST validate all input regardless of what the document declared.
+  There is no author-supplied regex anywhere in the catalog — typed formats are validated only by
+  the browser's native input-type machinery.
 - A client MUST render an unknown node `type` as an inert placeholder; it MUST NOT
   interpret unknown nodes as markup or skip-and-reparent their children.
 - A client MUST ignore unknown fields on known node types.
@@ -117,6 +129,14 @@ each by invoking it and interpreting the returned document. The client needs **n
 of the application's domain** — which is what lets a newly deployed view verb appear with no client
 edit.
 
+One catalog node is additionally **feature-gated on discovery**: `upload` depends on the data
+plane's binary object values ([ADR-0053](decisions/0053-data-plane-enablers-query-negotiation-binary.md)),
+so when `service.features` lacks **`binary-values`** a client MUST render `upload` inert with a
+visible notice (copy non-normative) instead of attempting a data-plane `PUT`. This is the
+catalog's first feature-gated node, and the pattern generalizes: a node whose behavior depends on
+an optional server feature is gated on that feature's discovery token and degrades to
+inert-with-notice when the token is absent — the node is known, the capability is not.
+
 ## 6. Relationship to other REST/ACT features
 
 - **`render-html` ([ADR-0023](decisions/0023-object-data-capability.md))** is the precedent: a pure
@@ -127,7 +147,10 @@ edit.
 - **Accessor verbs ([ADR-0031](decisions/0031-object-policy-inheritance-accessors.md))**: a view MAY be
   named `:get`/`:list` to serve the UI document from the bare-object path.
 - **Events/SSE ([ADR-0039](decisions/0039-lifecycle-hooks-and-events.md))**: a catalog-aware client can
-  subscribe to an object over SSE and re-invoke the affected views to live-update.
+  subscribe to an object over SSE and re-invoke the affected views to live-update. Until a client
+  does, `page.refresh` (registry, v0.2) is the deliberately coarse polling stand-in: client-side
+  re-invocation of the current view on a fixed interval with a normative ≥ 5 s floor, paused
+  while the document is hidden. A later push transport is an additive upgrade, not a redesign.
 - **Native verbs + embedding ([ADR-0052](decisions/0052-native-verbs-and-embedding-api.md))**: the
   demo client is served by an embedding binary; the demo's book data and views are seeded over the
   ordinary HTTP surface, so the whole demo is standard REST/ACT.
