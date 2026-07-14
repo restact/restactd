@@ -311,11 +311,20 @@ impl SharedState for PgSharedState {
 /// Cross-node cumulative quota over PostgreSQL (ADR-0050).
 pub struct PgQuotaStore {
     backend: Arc<PgBackend>,
+    /// Accounting window (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057; unset/`0` → lifetime).
+    /// Expiry is judged by the DB clock (`now() - window_start`), not a node's, so
+    /// every node agrees on the rollover. Read from the env here to mirror
+    /// `Quotas::from_env`.
+    window_secs: Option<i64>,
 }
 
 impl PgQuotaStore {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend }
+        let window_secs = std::env::var("RESTACT_QUOTA_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|s| *s > 0);
+        Self { backend, window_secs }
     }
 }
 
@@ -323,13 +332,20 @@ impl QuotaStore for PgQuotaStore {
     fn usage(&self, tenant: &str) -> (u64, u64) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
+        let window = self.window_secs;
         let r: io::Result<(u64, u64)> = self.backend.block(async move {
-            let row: Option<(i64, i64)> =
-                sqlx::query_as("SELECT fuel, calls FROM quota_usage WHERE tenant = $1")
-                    .bind(&tenant_s)
-                    .fetch_optional(&pool)
-                    .await
-                    .map_err(to_io)?;
+            // An expired window reads as zero (the row simply doesn't match); the
+            // next debit does the actual reset — lazy, like the in-process tally.
+            let row: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT fuel, calls FROM quota_usage WHERE tenant = $1 \
+                 AND ($2::bigint IS NULL \
+                      OR now() - window_start < make_interval(secs => $2::double precision))",
+            )
+            .bind(&tenant_s)
+            .bind(window)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
             Ok(row.map(|(f, c)| (f.max(0) as u64, c.max(0) as u64)).unwrap_or((0, 0)))
         });
         r.unwrap_or_else(|e| {
@@ -345,15 +361,34 @@ impl QuotaStore for PgQuotaStore {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let fuel_i = fuel as i64;
+        let window = self.window_secs;
         let r = self.backend.block(async move {
-            // Atomic cumulative upsert: one round-trip, cluster-wide.
+            // Atomic cumulative upsert: one round-trip, cluster-wide. With a window
+            // configured, a debit landing after the window elapsed restarts the tally
+            // and restamps window_start (the lazy rollover, ADR-0057).
             sqlx::query(
-                "INSERT INTO quota_usage (tenant, fuel, calls) VALUES ($1, $2, 1) \
-                 ON CONFLICT (tenant) DO UPDATE \
-                 SET fuel = quota_usage.fuel + EXCLUDED.fuel, calls = quota_usage.calls + 1",
+                "INSERT INTO quota_usage (tenant, fuel, calls, window_start) \
+                 VALUES ($1, $2, 1, now()) \
+                 ON CONFLICT (tenant) DO UPDATE SET \
+                 fuel = CASE WHEN $3::bigint IS NOT NULL \
+                                  AND now() - quota_usage.window_start \
+                                      >= make_interval(secs => $3::double precision) \
+                             THEN EXCLUDED.fuel \
+                             ELSE quota_usage.fuel + EXCLUDED.fuel END, \
+                 calls = CASE WHEN $3::bigint IS NOT NULL \
+                                   AND now() - quota_usage.window_start \
+                                       >= make_interval(secs => $3::double precision) \
+                              THEN 1 \
+                              ELSE quota_usage.calls + 1 END, \
+                 window_start = CASE WHEN $3::bigint IS NOT NULL \
+                                          AND now() - quota_usage.window_start \
+                                              >= make_interval(secs => $3::double precision) \
+                                     THEN now() \
+                                     ELSE quota_usage.window_start END",
             )
             .bind(&tenant_s)
             .bind(fuel_i)
+            .bind(window)
             .execute(&pool)
             .await
             .map_err(to_io)?;

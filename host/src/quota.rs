@@ -5,8 +5,12 @@
 //! BEFORE dispatch and debited after each request root. Caps come from
 //! `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS`; unset → unlimited (no
 //! enforcement), preserving the open spike behavior. Accounting is in-memory
-//! and cumulative for the process; a windowed/persistent variant is a later
-//! refinement.
+//! and cumulative for the process, OR — with `RESTACT_QUOTA_WINDOW_SECS` set —
+//! windowed (ADR-0057): a tenant's fuel/calls tally expires that many seconds
+//! after its window opened, so the breaker becomes a per-window budget instead
+//! of a lifetime one. Expiry is lazy (an expired tally reads as zero; the next
+//! debit restarts the window) — no timer or sweep. Storage is NOT windowed:
+//! stored bytes are a level, not a rate, and don't expire with time.
 //!
 //! **Soft cap, bounded overshoot (MOD-C1).** The cap is a cumulative-usage circuit
 //! breaker, not a hard rate limit: admission is check-then-debit (the check reads the
@@ -21,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::sync::LockExt;
 
@@ -44,6 +49,10 @@ pub trait QuotaStore: Send + Sync {
 struct Usage {
     fuel: u64,
     calls: u64,
+    /// Start of the current accounting window (ADR-0057). `None` until fuel/calls are
+    /// first debited; restamped when a debit lands after the window elapsed. Only
+    /// meaningful when a window is configured.
+    window_start: Option<Instant>,
     /// Cumulative stored binary-blob bytes (ADR-0053). Tracked in-process per node — so
     /// on a PostgreSQL cluster the storage cap is per-node (N× the configured value),
     /// like the documented best-effort fuel/calls degradation; cross-node-exact storage
@@ -57,6 +66,11 @@ pub struct Quotas {
     max_calls: Option<u64>,
     /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0053.
     max_storage: Option<u64>,
+    /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
+    /// `None` (unset/`0`) → lifetime cumulative, the original behavior. Applies only
+    /// to the in-process tally; a cross-node `backend` judges expiry itself (by the
+    /// DB clock, so all nodes agree on the rollover).
+    window: Option<Duration>,
     /// In-process tally (the default backend for fuel/calls; ALWAYS the backend for
     /// `storage`). Unused for fuel/calls when `backend` is `Some`.
     usage: Mutex<HashMap<String, Usage>>,
@@ -73,9 +87,15 @@ impl Quotas {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
             max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
+            window: parse("RESTACT_QUOTA_WINDOW_SECS").filter(|s| *s > 0).map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
         }
+    }
+
+    /// Has `u`'s accounting window elapsed? Always `false` without a configured window.
+    fn expired(&self, u: &Usage) -> bool {
+        matches!((self.window, u.window_start), (Some(w), Some(s)) if s.elapsed() >= w)
     }
 
     /// Env-configured caps, but a cross-node ledger (ADR-0050) — the PostgreSQL
@@ -99,7 +119,14 @@ impl Quotas {
             Some(b) => b.usage(principal),
             None => {
                 let cur = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
-                (cur.fuel, cur.calls)
+                // An expired window reads as zero without mutating (a tripped tenant
+                // recovers on the read path — no debit ever reaches them otherwise);
+                // the next debit does the actual reset + restamp.
+                if self.expired(&cur) {
+                    (0, 0)
+                } else {
+                    (cur.fuel, cur.calls)
+                }
             }
         };
         self.max_fuel.is_some_and(|m| fuel >= m) || self.max_calls.is_some_and(|m| calls >= m)
@@ -116,6 +143,15 @@ impl Quotas {
         }
         let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
+        if self.expired(e) {
+            // Lazy window rollover (ADR-0057): the tally restarts, storage stays.
+            e.fuel = 0;
+            e.calls = 0;
+            e.window_start = None;
+        }
+        if e.window_start.is_none() {
+            e.window_start = Some(Instant::now());
+        }
         e.fuel = e.fuel.saturating_add(fuel);
         e.calls = e.calls.saturating_add(1);
     }
@@ -164,6 +200,7 @@ mod tests {
             max_fuel,
             max_calls,
             max_storage: None,
+            window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
         }
@@ -174,6 +211,7 @@ mod tests {
             max_fuel: None,
             max_calls: None,
             max_storage,
+            window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
         }
@@ -237,6 +275,19 @@ mod tests {
         q.debit("p", u64::MAX);
         q.debit("p", u64::MAX); // saturating_add must not panic/overflow
         assert!(q.is_exceeded("p")); // >= 2 calls
+    }
+
+    #[test]
+    fn windowed_quota_recovers_after_the_window() {
+        let q = Quotas { window: Some(Duration::from_millis(50)), ..quotas(Some(100), None) };
+        q.debit("alice", 100);
+        assert!(q.is_exceeded("alice"), "tripped within the window");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!q.is_exceeded("alice"), "expired window reads as zero (no debit needed)");
+        q.debit("alice", 30);
+        assert!(!q.is_exceeded("alice"), "debit after rollover restarts the tally");
+        q.debit("alice", 70);
+        assert!(q.is_exceeded("alice"), "the cap still enforces within the new window");
     }
 
     #[test]
