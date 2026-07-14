@@ -242,6 +242,12 @@ w3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHA
 { [ "$w1" = "200" ] && [ "$w2" = "200" ] && [ "$w3" = "429" ]; } \
   && ok "windowed cap trips cluster-wide (A:$w1 A:$w2 B:$w3)" \
   || bad "windowed trip: want 200/200/429, got A:$w1 A:$w2 B:$w3"
+# ADR-0057 signaling on PG: the 429's Retry-After is the DB-clock remaining window.
+wra=$(curl -si -m 10 -H "Authorization: Bearer $CHARLIE" "$B/v1/whoami:me" | tr -d '\r' | awk -F': ' 'tolower($1)=="retry-after"{print $2}')
+case "$wra" in
+  1|2|3) ok "windowed 429 Retry-After is DB-clock window-aware ($wra s <= 3s window)" ;;
+  *) bad "windowed 429 Retry-After: want 1..3, got '$wra'" ;;
+esac
 sleep 4
 w4=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$B/v1/whoami:me")
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \

@@ -65,7 +65,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 | **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`; ADR-0007/ADR-0032). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`; `public`/`owner` are the defaults. |
 | **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header (ADR-0026 Phase 1) + HS256 JWT. Absent secret → anonymous-only. |
 | **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT ([ADR-0026](../spec/decisions/0026-frontend-agnostic-identity-seam.md) Phase 2): alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
-| **`quota.rs`** | Per-tenant cumulative fuel/call quotas, fail-closed. |
+| **`quota.rs`** | Per-tenant fuel/call quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`, [ADR-0057](../spec/decisions/0057-windowed-quota.md)); names the tripped dimension + window rollover for the 429. |
 | **`executors.rs`** | The `Executor` trait — the seam that lets the same verb run in-process or via process isolation (and, in principle, on a cloud sandbox). |
 | **`process_exec.rs`** | The process-isolation backend: a worker subprocess carrying the full principal (`RESTACT_ISOLATION=process`). |
 | **`sync.rs`** | Small synchronization helpers used across the planes. |

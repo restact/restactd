@@ -295,8 +295,8 @@ pub(crate) async fn upload_module(
     // disk exhaustion). An over-quota tenant is refused before that work, and each
     // accepted deploy is debited a representative cost (security-F1). With no quota
     // configured this is a no-op (the open default).
-    if state.exec.quota_exceeded(principal.label()) {
-        return invoke_error_to_problem(&p.verb, InvokeError::Quota);
+    if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(&p.verb, InvokeError::Quota(hit));
     }
     // Object-binding gate (ADR-0030) + deploy + (auto-create on success), all OFF
     // the async reactor in one `spawn_blocking` (PERF-1). The gate is a pure
@@ -323,7 +323,7 @@ pub(crate) async fn upload_module(
         // itself needs no separate debit — an auto-create IS a deploy, already metered
         // by the per-deploy debit below (MOD-D1), so charging again here would
         // double-count it against the call quota.
-        if auto_obj.is_some() && exec.quota_exceeded(&tenant) {
+        if auto_obj.is_some() && exec.quota_exceeded(&tenant).is_some() {
             return Err(GateOrDeploy::Gate {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "quota",
@@ -547,8 +547,8 @@ pub(crate) fn property_op(
             // work, so refuse an over-quota tenant and debit on success either way —
             // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
             // disk-exhaustion channel parallel to `POST /v1/modules`.
-            if state.exec.quota_exceeded(principal.label()) {
-                return invoke_error_to_problem(route, InvokeError::Quota);
+            if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+                return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body)

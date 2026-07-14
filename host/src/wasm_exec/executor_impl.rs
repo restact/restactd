@@ -189,13 +189,13 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<(), InvokeError> {
         WasmtimeExecutor::object_delete(self, object_path, principal, cascade)
     }
-    fn quota_exceeded(&self, tenant: &str) -> bool {
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
     }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> bool {
+    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
     }
     fn quota_debit_storage(&self, tenant: &str, bytes: u64) {

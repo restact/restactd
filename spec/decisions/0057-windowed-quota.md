@@ -44,6 +44,27 @@ Design choices, deliberately minimal:
   `RESTACT_ISOLATION=process` the parent owns the ledger and debits the reported fuel; the
   worker's own quota state stays ephemeral and unconsulted.
 
+### 429 signaling (audit follow-up)
+
+A budget a tenant recovers from is a budget the tenant must be able to *see*, so the quota
+check returns a `QuotaHit` (which dimension tripped + seconds to rollover) instead of a bool,
+threaded through `InvokeError::Quota` into the response:
+
+- **`Retry-After` is honest.** A windowed fuel/calls 429 carries the tenant's actual remaining
+  window (DB-clock-derived on PostgreSQL, cold-path only). Where waiting genuinely won't help —
+  lifetime caps, the storage dimension — the header is **omitted** rather than lying; the
+  pre-existing generic advisory `Retry-After: 1` (MIN-8) still applies to transient
+  compute-budget (`cpu-budget`) 429s.
+- **The problem `detail` names the dimension** (`fuel` / `calls` / `storage`) and, when
+  windowed, the rollover ("window resets in ~Ns"). A storage 429 says stored bytes don't
+  expire and deleting objects/blobs is the remedy. `restact_code` stays `quota` (frozen).
+- **Startup echoes the resolved posture** (`quota: fuel=… calls=… storage_bytes=… window=…`)
+  and **warns on an unusable `RESTACT_QUOTA_WINDOW_SECS`** (units like `1h`, negatives,
+  absurd magnitudes) instead of silently reverting to the lifetime lockout the operator set
+  the var to escape. One shared env reader (`window_secs_from_env`, bounded at 100 years so
+  the PostgreSQL interval math can't overflow into its fail-open path) feeds both backends,
+  so they can never disagree on the window.
+
 ## Consequences
 
 - A long-running host can finally run with quotas on without tenants bricking themselves;

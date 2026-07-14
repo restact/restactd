@@ -18,16 +18,74 @@
 //! requests in flight for the same tenant can each pass the check before any debits.
 //! The overshoot is therefore bounded by the tenant's concurrent in-flight requests
 //! (≤ `RESTACT_MAX_INFLIGHT`); once the debits land the breaker fail-closes and stays
-//! closed. This is acceptable for a *lifetime cumulative* quota — a tenant cannot run
-//! away, only briefly exceed the line — and avoids a hot-path reservation on every
-//! invocation. A deployment needing an EXACT cap sets a stricter limit, or pairs the
-//! quota with the global in-flight cap to bound the window.
+//! closed for the rest of the accounting window (forever, when unwindowed). A tenant
+//! cannot run away, only briefly exceed the line — acceptable for a budget breaker,
+//! and it avoids a hot-path reservation on every invocation. A deployment needing an
+//! EXACT cap sets a stricter limit, or pairs the quota with the global in-flight cap
+//! to bound the overshoot.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::sync::LockExt;
+
+/// Upper bound on an accepted window (100 years). Anything longer is
+/// indistinguishable from lifetime and would overflow the PostgreSQL interval
+/// math — where the resulting query error FAILS OPEN, i.e. a fat-fingered huge
+/// window would silently turn quota enforcement OFF. Rejected (→ lifetime,
+/// warned at startup) instead.
+const MAX_WINDOW_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// Parse a `RESTACT_QUOTA_WINDOW_SECS` value. `Ok(None)` = lifetime (unset or
+/// an explicit `0`); `Err(raw)` = set but unusable — the caller warns rather
+/// than silently reverting to the lifetime lockout the operator set the var to
+/// escape.
+fn parse_window(raw: Option<String>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    match raw.trim().parse::<u64>() {
+        Ok(0) => Ok(None),
+        Ok(s) if s <= MAX_WINDOW_SECS => Ok(Some(s)),
+        _ => Err(raw),
+    }
+}
+
+/// The ONE reader of `RESTACT_QUOTA_WINDOW_SECS`, shared by the in-process
+/// tally and the PostgreSQL backend so the two can never disagree on the window.
+pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
+    parse_window(std::env::var("RESTACT_QUOTA_WINDOW_SECS").ok())
+}
+
+/// Which quota dimension refused the caller and — when windowed — how long
+/// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
+/// `detail`) so a refused caller learns what to do: wait out the window, free
+/// stored bytes, or contact the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaHit {
+    /// `"fuel"`, `"calls"`, or `"storage"`.
+    pub dimension: &'static str,
+    /// Seconds until the tenant's window rolls over; `None` when waiting won't
+    /// help (lifetime caps, the storage dimension).
+    pub retry_after_secs: Option<u64>,
+}
+
+impl QuotaHit {
+    pub(crate) fn storage() -> Self {
+        Self { dimension: "storage", retry_after_secs: None }
+    }
+
+    /// The problem-details `detail` line (shared by the HTTP mapping, the
+    /// worker wire mapping, and `InvokeError`'s `Display`).
+    pub fn detail(&self) -> String {
+        match (self.dimension, self.retry_after_secs) {
+            ("storage", _) => "per-tenant storage quota exhausted; stored bytes do not \
+                               expire with time — delete objects or blobs to free budget"
+                .into(),
+            (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
+            (d, None) => format!("per-tenant {d} quota exhausted"),
+        }
+    }
+}
 
 /// Pluggable cross-node quota ledger (ADR-0050). The default is in-process (the
 /// `Mutex<HashMap>` below); the PostgreSQL backend implements this so a tenant's
@@ -41,6 +99,12 @@ pub trait QuotaStore: Send + Sync {
     fn usage(&self, tenant: &str) -> (u64, u64);
     /// Record one invocation's `fuel` + a call against `tenant`.
     fn debit(&self, tenant: &str, fuel: u64);
+    /// Seconds until `tenant`'s accounting window rolls over (ADR-0057). Only
+    /// consulted on the already-refused path (a 429's `Retry-After`), so a
+    /// round-trip is fine; `None` when unwindowed/unknown (advisory only).
+    fn window_remaining_secs(&self, _tenant: &str) -> Option<u64> {
+        None
+    }
     /// Forget all accrued usage (the operator clean-reset).
     fn reset(&self);
 }
@@ -87,9 +151,33 @@ impl Quotas {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
             max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
-            window: parse("RESTACT_QUOTA_WINDOW_SECS").filter(|s| *s > 0).map(Duration::from_secs),
+            window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
+        }
+    }
+
+    /// One startup line echoing the resolved quota posture, plus a warning when
+    /// `RESTACT_QUOTA_WINDOW_SECS` is set but unusable — otherwise a typo (`1h`,
+    /// `-1`, an absurd magnitude) silently reverts to the lifetime lockout the
+    /// operator set the var to escape. Called once by the parent `run` (not the
+    /// worker, which would duplicate it per invocation).
+    pub fn log_config(&self) {
+        if let Err(raw) = window_secs_from_env() {
+            eprintln!(
+                "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of \
+                 seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
+            );
+        }
+        if self.enabled() || self.max_storage.is_some() {
+            let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
+            eprintln!(
+                "quota: fuel={} calls={} storage_bytes={} window={}",
+                show(self.max_fuel),
+                show(self.max_calls),
+                show(self.max_storage),
+                self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs())),
+            );
         }
     }
 
@@ -112,8 +200,14 @@ impl Quotas {
 
     /// True if `principal` is at or over either cap (fail-closed).
     pub fn is_exceeded(&self, principal: &str) -> bool {
+        self.exceeded(principal).is_some()
+    }
+
+    /// `Some(hit)` if `principal` is at or over a cap (fail-closed), naming the
+    /// dimension that tripped and — when windowed — the seconds until rollover.
+    pub fn exceeded(&self, principal: &str) -> Option<QuotaHit> {
         if !self.enabled() {
-            return false;
+            return None;
         }
         let (fuel, calls) = match &self.backend {
             Some(b) => b.usage(principal),
@@ -129,7 +223,26 @@ impl Quotas {
                 }
             }
         };
-        self.max_fuel.is_some_and(|m| fuel >= m) || self.max_calls.is_some_and(|m| calls >= m)
+        let dimension = if self.max_fuel.is_some_and(|m| fuel >= m) {
+            "fuel"
+        } else if self.max_calls.is_some_and(|m| calls >= m) {
+            "calls"
+        } else {
+            return None;
+        };
+        // Only computed on the refused path (cold): remaining window = advisory
+        // Retry-After. Lifetime caps get None — waiting genuinely won't help.
+        let retry_after_secs = self.window.and_then(|w| match &self.backend {
+            Some(b) => b.window_remaining_secs(principal),
+            None => self
+                .usage
+                .lock_safe()
+                .get(principal)
+                .and_then(|u| u.window_start)
+                .and_then(|s| w.checked_sub(s.elapsed()))
+                .map(|d| d.as_secs().saturating_add(1)), // round up; never advise 0
+        });
+        Some(QuotaHit { dimension, retry_after_secs })
     }
 
     /// Record one invocation's compute against `principal`.
@@ -288,6 +401,66 @@ mod tests {
         assert!(!q.is_exceeded("alice"), "debit after rollover restarts the tally");
         q.debit("alice", 70);
         assert!(q.is_exceeded("alice"), "the cap still enforces within the new window");
+    }
+
+    #[test]
+    fn windowed_calls_cap_rolls_over_but_storage_survives() {
+        // The calls dimension through a rollover, and the ADR-0057 invariant that
+        // a rollover restarts fuel/calls ONLY — stored bytes are a level, not a
+        // rate, and must survive the window.
+        let q = Quotas {
+            window: Some(Duration::from_millis(50)),
+            max_storage: Some(100),
+            ..quotas(None, Some(2))
+        };
+        q.debit_storage("alice", 80);
+        q.debit("alice", 0);
+        q.debit("alice", 0);
+        assert!(q.is_exceeded("alice"), "2 calls >= cap 2");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!q.is_exceeded("alice"), "calls tally expired with the window");
+        q.debit("alice", 0); // rollover happens on this debit
+        assert!(!q.is_exceeded("alice"), "1 call in the new window");
+        assert!(q.is_storage_exceeded("alice", 30), "storage survived the rollover (80+30>100)");
+        assert!(!q.is_storage_exceeded("alice", 20), "and is still the pre-rollover tally");
+    }
+
+    #[test]
+    fn exceeded_names_the_dimension_and_window_rollover() {
+        // Windowed: the hit names what tripped and how long until recovery.
+        let q = Quotas { window: Some(Duration::from_secs(60)), ..quotas(Some(100), None) };
+        assert_eq!(q.exceeded("alice"), None);
+        q.debit("alice", 100);
+        let hit = q.exceeded("alice").expect("tripped");
+        assert_eq!(hit.dimension, "fuel");
+        let retry = hit.retry_after_secs.expect("windowed → rollover advice");
+        assert!((1..=61).contains(&retry), "remaining window, rounded up: {retry}");
+        // Lifetime: no rollover to advise (waiting won't help).
+        let q = quotas(None, Some(1));
+        q.debit("bob", 0);
+        let hit = q.exceeded("bob").expect("tripped");
+        assert_eq!(hit.dimension, "calls");
+        assert_eq!(hit.retry_after_secs, None);
+        // Storage: fixed hit, never time-based.
+        assert_eq!(QuotaHit::storage().retry_after_secs, None);
+        assert!(QuotaHit::storage().detail().contains("delete objects or blobs"));
+    }
+
+    #[test]
+    fn parse_window_accepts_seconds_and_rejects_garbage() {
+        // Unset / explicit 0 → lifetime, silently (documented semantics).
+        assert_eq!(parse_window(None), Ok(None));
+        assert_eq!(parse_window(Some("0".into())), Ok(None));
+        // Valid (with tolerant whitespace).
+        assert_eq!(parse_window(Some("86400".into())), Ok(Some(86400)));
+        assert_eq!(parse_window(Some(" 60 ".into())), Ok(Some(60)));
+        // Set-but-unusable → Err(raw), so startup can warn instead of silently
+        // reverting to the lifetime lockout: units, negatives, absurd magnitude.
+        assert_eq!(parse_window(Some("1h".into())), Err("1h".into()));
+        assert_eq!(parse_window(Some("-5".into())), Err("-5".into()));
+        assert_eq!(parse_window(Some(u64::MAX.to_string())), Err(u64::MAX.to_string()));
+        assert_eq!(parse_window(Some((MAX_WINDOW_SECS + 1).to_string())), Err((MAX_WINDOW_SECS + 1).to_string()));
+        assert_eq!(parse_window(Some(MAX_WINDOW_SECS.to_string())), Ok(Some(MAX_WINDOW_SECS)));
     }
 
     #[test]

@@ -313,17 +313,17 @@ pub struct PgQuotaStore {
     backend: Arc<PgBackend>,
     /// Accounting window (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057; unset/`0` → lifetime).
     /// Expiry is judged by the DB clock (`now() - window_start`), not a node's, so
-    /// every node agrees on the rollover. Read from the env here to mirror
-    /// `Quotas::from_env`.
+    /// every node agrees on the rollover. Parsed by the ONE shared reader in
+    /// `quota.rs` (bounded ≤ 100 years, so the `as i64` cast can't wrap and the
+    /// interval math can't overflow) so this backend and the in-process tally can
+    /// never disagree on the window.
     window_secs: Option<i64>,
 }
 
 impl PgQuotaStore {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        let window_secs = std::env::var("RESTACT_QUOTA_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|s| *s > 0);
+        let window_secs =
+            crate::quota::window_secs_from_env().ok().flatten().map(|s| s as i64);
         Self { backend, window_secs }
     }
 }
@@ -397,6 +397,28 @@ impl QuotaStore for PgQuotaStore {
         if let Err(e) = r {
             eprintln!("warning: quota debit failed for '{tenant}': {e}");
         }
+    }
+
+    fn window_remaining_secs(&self, tenant: &str) -> Option<u64> {
+        // Advisory Retry-After for an already-refused caller (cold path, one
+        // round-trip). Judged by the same DB clock as the rollover itself.
+        let window = self.window_secs?;
+        let pool = self.backend.pool();
+        let tenant_s = tenant.to_string();
+        let r: io::Result<Option<i64>> = self.backend.block(async move {
+            let row: Option<(i64,)> = sqlx::query_as(
+                "SELECT GREATEST(1, $2 - CAST(EXTRACT(EPOCH FROM (now() - window_start)) \
+                 AS bigint)) FROM quota_usage WHERE tenant = $1",
+            )
+            .bind(&tenant_s)
+            .bind(window)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(row.map(|(s,)| s))
+        });
+        // Advisory only — on a DB blip the 429 just goes out without a rollover hint.
+        r.ok().flatten().map(|s| s.max(1) as u64)
     }
 
     fn reset(&self) {

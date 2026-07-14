@@ -228,8 +228,8 @@ pub(crate) fn start_async(
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.
-    if state.exec.quota_exceeded(principal.label()) {
-        return invoke_error_to_problem(route, InvokeError::Quota);
+    if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+        return invoke_error_to_problem(route, InvokeError::Quota(hit));
     }
     // Register the operation behind the `SharedState` seam: id generation (an
     // unguessable counter+suffix id, M3), the MOD-C5 evict-only-settled bound, and

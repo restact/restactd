@@ -429,13 +429,13 @@ impl Executor for ProcessExecutor {
     ) -> Result<(), InvokeError> {
         self.inner.object_delete(object_path, principal, cascade)
     }
-    fn quota_exceeded(&self, tenant: &str) -> bool {
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
     }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> bool {
+    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
         // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
         self.inner.quota_storage_exceeded(tenant, additional)
     }
@@ -453,8 +453,8 @@ impl Executor for ProcessExecutor {
     ) -> Result<Vec<u8>, InvokeError> {
         let label = principal.label().to_string();
         // Quota stays parent-side: fail-closed before dispatch.
-        if self.inner.quota_exceeded(&label) {
-            return Err(InvokeError::Quota);
+        if let Some(hit) = self.inner.quota_exceeded(&label) {
+            return Err(InvokeError::Quota(hit));
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(got.get("greeting").map(String::as_str), Some("hi"));
 
         // Quota delegations (no caps configured → never exceeded).
-        assert!(!pe.quota_exceeded("anonymous"));
+        assert!(pe.quota_exceeded("anonymous").is_none());
         pe.quota_debit("anonymous", 10);
 
         // register_script_runtime delegates (a non-component is rejected).

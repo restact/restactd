@@ -572,7 +572,7 @@ pub(crate) async fn subscription_item(
 /// precedent): a failing target never breaks the loops.
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     let registrant = registrant_principal(&rec.owner);
-    if state.exec.quota_exceeded(&rec.owner) {
+    if state.exec.quota_exceeded(&rec.owner).is_some() {
         eprintln!(
             "[{} {}] not fired: registrant '{}' over quota",
             rec.kind, rec.id, rec.owner

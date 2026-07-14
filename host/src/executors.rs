@@ -10,6 +10,7 @@
 
 use crate::auth::Principal;
 use crate::policy::Policy;
+use crate::quota::QuotaHit;
 use crate::registry::VerbInfo;
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
@@ -262,18 +263,21 @@ pub trait Executor: Send + Sync {
         cascade: bool,
     ) -> Result<(), InvokeError>;
 
-    /// Whether `tenant` is over its per-tenant quota (for metering data-plane
-    /// writes at the HTTP layer; invocation metering is internal to `invoke`).
-    fn quota_exceeded(&self, tenant: &str) -> bool;
+    /// `Some(hit)` when `tenant` is over its per-tenant quota (for metering
+    /// data-plane writes at the HTTP layer; invocation metering is internal to
+    /// `invoke`). The hit names the tripped dimension + window rollover so the
+    /// 429 can carry an honest `Retry-After` and detail (ADR-0057).
+    fn quota_exceeded(&self, tenant: &str) -> Option<QuotaHit>;
 
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
 
-    /// Would storing `additional` blob bytes push `tenant` over its storage quota
-    /// (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053)? Checked before a blob `PUT`. The
-    /// default is `false` (no storage cap); the in-process executor consults its quotas.
-    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> bool {
-        false
+    /// `Some(hit)` when storing `additional` blob bytes would push `tenant` over
+    /// its storage quota (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). Checked before
+    /// a blob `PUT`. The default is `None` (no storage cap); the in-process
+    /// executor consults its quotas.
+    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> Option<QuotaHit> {
+        None
     }
 
     /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default

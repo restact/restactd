@@ -719,6 +719,10 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
     // HTTP-layer only and lives in AppState.
+    // One startup line echoing the resolved quota posture + a warning on an
+    // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
+    // "lifetime", the lockout the operator set it to escape) — ADR-0057.
+    quotas.log_config();
     let wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
     // Register host extensions (native verbs; ADR-0052) before the executor is moved
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP

@@ -1252,7 +1252,7 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         ),
         InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
-        InvokeError::Quota => ie("quota", "per-tenant quota exhausted".into()),
+        InvokeError::Quota(hit) => ie("quota", hit.detail()),
         InvokeError::TooLarge(m) => ie("object-too-large", m),
         InvokeError::FunctionSideEffect(m) => ie("forbidden-side-effect", m),
         // A worker only runs a single request tree in its own process; a remote
@@ -1812,8 +1812,8 @@ impl WasmtimeExecutor {
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
-        if self.ctx.quotas.is_exceeded(&tenant) {
-            return Err(InvokeError::Quota);
+        if let Some(hit) = self.ctx.quotas.exceeded(&tenant) {
+            return Err(InvokeError::Quota(hit));
         }
         // Authorization (execute) is enforced uniformly in invoke_core, so it
         // also covers every composed sub-invocation against this caller. The
