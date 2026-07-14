@@ -10,6 +10,7 @@ become the initial contents of the corresponding IANA registries.
 | REST/ACT Verb Property Names | [`verb-property-names.md`](verb-property-names.md) | draft §Verb properties; `x-restact-verb.properties` |
 | REST/ACT Capability Interfaces | [`capability-interfaces.md`](capability-interfaces.md) | draft §Capability Model; `x-restact-verb.capabilities.interfaces`; the frozen `wit/world.wit` |
 | REST/ACT Source Languages | [`source-languages.md`](source-languages.md) | draft §Verb code; `x-restact-verb.sourceMediaType` |
+| REST/ACT UI Catalog Node Types | [`ui-catalog-nodes.md`](ui-catalog-nodes.md) | [`../presentation-verbs.md`](../presentation-verbs.md); `application/vnd.restact.ui+json` documents |
 
 ## Registration policy
 
