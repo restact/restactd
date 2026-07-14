@@ -188,10 +188,12 @@ pub(crate) fn data_plane_op(
                 // size-capped attribute map, so without a storage dimension a loop of
                 // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
                 // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if state.exec.quota_exceeded(tenant)
-                    || state.exec.quota_storage_exceeded(tenant, n)
+                if let Some(hit) = state
+                    .exec
+                    .quota_exceeded(tenant)
+                    .or_else(|| state.exec.quota_storage_exceeded(tenant, n))
                 {
-                    return invoke_error_to_problem(object_path, InvokeError::Quota);
+                    return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob(object_path, principal, &ct, body.to_vec()) {
@@ -318,8 +320,8 @@ pub(crate) fn data_plane_op(
             // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
             // directly and is intentionally NOT metered here.
             let tenant = principal.label();
-            if state.exec.quota_exceeded(tenant) {
-                return invoke_error_to_problem(object_path, InvokeError::Quota);
+            if let Some(hit) = state.exec.quota_exceeded(tenant) {
+                return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
             }
             match state.exec.object_put(object_path, principal, incoming) {
                 // The create-vs-change classification and the `on{Create,Change}`

@@ -28,8 +28,29 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
 }
 
 pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
+    // A quota 429's Retry-After is corrected below: the generic advisory `1`
+    // (MIN-8) is honest for a transient compute-budget 429 but not for a quota
+    // hit, where the rollover is knowable (windowed) or waiting won't help at
+    // all (lifetime caps, the storage dimension) — ADR-0057.
+    let quota_retry = match &e {
+        InvokeError::Quota(hit) => Some(hit.retry_after_secs),
+        _ => None,
+    };
     let (status, code, detail) = invoke_error_parts(e);
-    problem(status, &code, detail, verb)
+    let mut resp = problem(status, &code, detail, verb);
+    match quota_retry {
+        Some(Some(secs)) => {
+            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+            }
+        }
+        // Waiting won't help — don't promise a retry time at all.
+        Some(None) => {
+            resp.headers_mut().remove(axum::http::header::RETRY_AFTER);
+        }
+        None => {}
+    }
+    resp
 }
 
 /// Map an invocation failure to (HTTP status, restact_code, detail). Shared by
@@ -57,7 +78,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
-        Quota => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), "per-tenant quota exhausted".into()),
+        Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
         // A worker process already mapped the failure; honor it verbatim.
@@ -212,8 +233,10 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let (s, c, _) = invoke_error_parts(InvokeError::Quota);
+        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60) };
+        let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
+        assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
 
         let (s, c, _) = invoke_error_parts(InvokeError::NotFound);
         assert_eq!((s, c.as_str()), (StatusCode::NOT_FOUND, "not-found"));

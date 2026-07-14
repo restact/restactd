@@ -116,6 +116,19 @@ code "[quota] 1st blob (1000B, under 1500 cap) -> 204" 204 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
 code "[quota] 2nd blob (→2000B, over cap) -> 429" 429 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
+# ADR-0057 signaling: a STORAGE 429 is not a "wait and retry" condition (stored
+# bytes don't expire with time), so it names the dimension and carries NO
+# Retry-After — unlike a windowed fuel/calls 429.
+sresp="$(curl -gsi -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/c")"
+case "$sresp" in
+  *'per-tenant storage quota exhausted'*) ok "[quota] storage 429 names the storage dimension" ;;
+  *) bad "[quota] storage 429 detail: $(printf '%s' "$sresp" | tail -1)" ;;
+esac
+if printf '%s' "$sresp" | grep -qi '^retry-after:'; then
+  bad "[quota] storage 429 must not promise a Retry-After"
+else
+  ok "[quota] storage 429 carries no Retry-After (waiting never helps)"
+fi
 # A JSON PUT is unaffected by the storage cap (storage ≠ compute/calls).
 code "[quota] JSON PUT unaffected by storage cap -> 204" 204 \
      -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/store/json"

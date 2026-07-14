@@ -230,6 +230,32 @@ done
 # Shared cap=5: ~5 succeed cluster-wide, the rest 429. Per-node would be all 8 ok.
 { [ "$okc" -le 6 ] && [ "$den" -ge 2 ]; } && ok "quota is cluster-wide: $okc ok / $den denied of 8 (per-node would be 8/0)" || bad "quota not shared: $okc ok / $den denied of 8"
 
+# Windowed variant (ADR-0057): the rollover is judged by the DB clock, so a tenant
+# tripped cluster-wide recovers on EVERY node once the window elapses — no restart.
+# Uses its OWN subject: truncate_all is a no-op against a CI service container (no
+# docker exec), so reusing charlie would inherit Phase B's over-cap tally.
+say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dora')"
+truncate_all
+DORA=$(mint dora)
+start_two RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=3 || exit 2
+sleep 1
+w1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/v1/whoami:me")
+w2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/v1/whoami:me")
+w3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/v1/whoami:me")
+{ [ "$w1" = "200" ] && [ "$w2" = "200" ] && [ "$w3" = "429" ]; } \
+  && ok "windowed cap trips cluster-wide (A:$w1 A:$w2 B:$w3)" \
+  || bad "windowed trip: want 200/200/429, got A:$w1 A:$w2 B:$w3"
+# ADR-0057 signaling on PG: the 429's Retry-After is the DB-clock remaining window.
+wra=$(curl -si -m 10 -H "Authorization: Bearer $DORA" "$B/v1/whoami:me" | tr -d '\r' | awk -F': ' 'tolower($1)=="retry-after"{print $2}')
+case "$wra" in
+  1|2|3) ok "windowed 429 Retry-After is DB-clock window-aware ($wra s <= 3s window)" ;;
+  *) bad "windowed 429 Retry-After: want 1..3, got '$wra'" ;;
+esac
+sleep 4
+w4=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/v1/whoami:me")
+[ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
+  || bad "windowed recovery: want 200 on B after the window, got $w4"
+
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
 # A SINGLE node with RESTACT_ISOLATION=process and NO data dir: every invocation runs

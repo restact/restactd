@@ -162,7 +162,10 @@ refuse-on-mismatch behavior as the JS pin),
 `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm
 is present (ADR-0023), else skips,
 `RESTACT_SITE_DIR` (default `site`), `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` (per-tenant
-cumulative caps; enforced on both backends — fuel is debited under isolation too, ADR-0022),
+cumulative caps; enforced on both backends — fuel is debited under isolation too, ADR-0022) /
+`RESTACT_QUOTA_WINDOW_SECS` (ADR-0057: fuel/calls tallies expire this many seconds after their
+window opened — a per-window budget instead of a lifetime breaker; lazy reset, DB-clock rollover
+on PostgreSQL; unset/`0` → lifetime, and storage is never windowed),
 `RESTACT_MAX_VERB_FUEL` / `RESTACT_MAX_VERB_MEMORY_MB` / `RESTACT_MAX_VERB_WALL_MS` (M1: server
 ceiling each uploader-requested per-verb `?fuel=`/`?mem_mb=`/`?wall_ms=` is clamped to, so a malicious
 upload can't self-grant unbounded resources; defaults 100G fuel / 512 MiB / 30000 ms — the wall
@@ -381,7 +384,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0055); deferred work in `DEFERRED.md`. When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0057); deferred work in `DEFERRED.md`. When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

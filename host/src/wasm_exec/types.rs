@@ -380,8 +380,9 @@ pub enum InvokeError {
     Forbidden(String),
     /// A write to a `final` (write-once) data property that is already set → 409.
     PropertyFinal(String),
-    /// The caller's per-tenant quota is exhausted → 429.
-    Quota,
+    /// The caller's per-tenant quota is exhausted → 429. Carries which
+    /// dimension tripped + the window rollover for the response (ADR-0057).
+    Quota(crate::quota::QuotaHit),
     /// An object-data write exceeds a per-object size/key cap → 413 (ADR-0023).
     TooLarge(String),
     /// A `function` verb attempted a side effect — an object write
@@ -411,7 +412,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Unauthorized => write!(f, "authentication required"),
             InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
-            InvokeError::Quota => write!(f, "per-tenant quota exhausted"),
+            InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),

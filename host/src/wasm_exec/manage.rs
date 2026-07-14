@@ -260,8 +260,8 @@ impl WasmtimeExecutor {
 
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,
     /// e.g. the process-isolation backend that runs the verb in a worker).
-    pub fn quota_exceeded(&self, principal: &str) -> bool {
-        self.ctx.quotas.is_exceeded(principal)
+    pub fn quota_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
+        self.ctx.quotas.exceeded(principal)
     }
 
     /// Debit a tenant's quota by `fuel` compute units (and one invocation).
@@ -270,8 +270,8 @@ impl WasmtimeExecutor {
     }
 
     /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
-    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> bool {
-        self.ctx.quotas.is_storage_exceeded(principal, additional)
+    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
+        self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
     }
 
     /// Record `bytes` of stored blob against `principal`'s storage quota (ADR-0053).

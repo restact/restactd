@@ -146,6 +146,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 |---|---|---|
 | `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative **compute** (fuel) cap. Enforced on **both** backends — fuel is debited under process isolation too ([ADR-0022](../spec/decisions/0022-review-hardening-decisions.md)). |
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
+| `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting **window** for the fuel/calls quotas ([ADR-0057](../spec/decisions/0057-windowed-quota.md)): a tenant's tally expires this many seconds after its window opened, turning the lifetime circuit breaker into a per-window budget. `86400` gives each tenant a **rolling daily budget measured from its first debit** (each tenant rolls over independently — not a global midnight reset), and a full-budget burst at a window boundary can briefly reach ~2× the cap (the soft-cap overshoot semantics). Unset/`0` → lifetime cumulative (the prior behavior — a tripped tenant stays tripped until a restart or [admin reset](../spec/decisions/0047-admin-clean-reset.md)). The reset is **lazy** (an expired tally reads as zero; the next debit restarts the window) — no sweeper. On PostgreSQL the rollover is judged by the **DB clock**, so all nodes agree (enabling the window on an existing deployment starts every pre-existing tenant's window at migration time). **Storage is not windowed** — stored bytes are a level, not a rate. A windowed 429 carries an honest `Retry-After` (the tenant's actual remaining window) and a `detail` naming the tripped dimension; startup echoes the resolved posture and **warns if the value doesn't parse** (whole seconds only — `1h` is not accepted) instead of silently falling back to lifetime. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant cumulative **storage** cap for binary object values ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)). A separate dimension from fuel/calls — blobs live off the size-capped attribute map, so without this a loop of media `PUT`s is unmetered storage (denial-of-wallet). Checked **before** a blob `PUT` writes (an over-cap `PUT` → `429`, not a rollback); `RESTACT_MAX_BLOB_BYTES` separately bounds a *single* blob. **Note:** the tally is in-process **per node**, so on a PostgreSQL cluster the effective cap is N× the configured value (like the documented best-effort fuel/calls degradation under a DB error); cross-node-exact storage accounting is a follow-up. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
@@ -228,7 +229,8 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   invocation, on both executor backends.
 - **Authorization.** HS256 bearer auth + the MOO `owner`/`public` policy, runs-as-caller — a verb
   can never exceed the caller's authority ([ADR-0008](../spec/decisions/0008-execution-identity-runs-as-caller.md)).
-- **Quotas.** Per-tenant cumulative fuel/call caps, fail-closed.
+- **Quotas.** Per-tenant fuel/call caps, fail-closed — lifetime cumulative, or a per-window
+  budget with `RESTACT_QUOTA_WINDOW_SECS` ([ADR-0057](../spec/decisions/0057-windowed-quota.md)).
 - **Composition safety.** Declared call graph, single shared budget, depth/fan-out/cycle bounds,
   attenuation.
 - **Process isolation.** `RESTACT_ISOLATION=process` runs each request in a worker subprocess for
@@ -265,7 +267,9 @@ Before exposing a host beyond localhost:
       (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
 - [ ] **`RESTACT_DATA_DIR`** set (durable store; required for process isolation).
 - [ ] **`RESTACT_ISOLATION=process`** for cross-tenant memory isolation.
-- [ ] **`RESTACT_QUOTA_FUEL`** / **`RESTACT_QUOTA_CALLS`** set (denial-of-wallet defense).
+- [ ] **`RESTACT_QUOTA_FUEL`** / **`RESTACT_QUOTA_CALLS`** set (denial-of-wallet defense), plus
+      **`RESTACT_QUOTA_WINDOW_SECS`** on any long-running host — without it the caps are lifetime
+      cumulative and every active tenant eventually trips permanently (ADR-0057).
 - [ ] **`RESTACT_REQUEST_TIMEOUT_MS`** / **`RESTACT_MAX_INFLIGHT`** / **`RESTACT_WORKER_TIMEOUT_MS`**
       reviewed for your load.
 - [ ] **`RESTACT_BIND`** set deliberately, behind TLS termination.
@@ -292,7 +296,7 @@ RESTACT_BIND=0.0.0.0:8080 \
 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=/var/lib/restact \
 RESTACT_ISOLATION=process \
-RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SECS=86400 \
   cargo run -p restact-host --release
 
 # Behind an authenticating reverse proxy (vendor-neutral): trust the identity the
@@ -323,7 +327,7 @@ RESTACT_BIND=0.0.0.0:8080 \
 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATABASE_URL="postgres://user:pass@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem" \
 RESTACT_ISOLATION=process \
-RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
+RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SECS=86400 \
   cargo run -p restact-host --release --features postgres
 ```
 
@@ -342,7 +346,7 @@ The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080`
 docker run -d -p 8080:8080 \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ISOLATION=process \
-  -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 \
+  -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 -e RESTACT_QUOTA_WINDOW_SECS=86400 \
   -v restact-data:/data \
   ghcr.io/cognitivegears/restact:latest
 ```
