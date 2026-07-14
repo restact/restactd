@@ -1,8 +1,12 @@
 # Presentation verbs and the `application/vnd.restact.ui+json` media type
 
-*Companion sketch to the REST/ACT protocol. Status: draft, tracked by
-[ADR-0056](decisions/0056-presentation-verbs.md). Non-normative where marked; the reference
-implementation is [`demo/tabularasa`](../demo/tabularasa).*
+*This document specifies the `application/vnd.restact.ui+json` media type and the
+presentation-verb contract. Status: **normative**, tracked by
+[ADR-0056](decisions/0056-presentation-verbs.md) and ADR-0057. The key words "MUST", "MUST NOT",
+"SHOULD", "SHOULD NOT", and "MAY" are to be interpreted as described in
+[RFC 2119](https://www.rfc-editor.org/info/rfc2119) and
+[RFC 8174](https://www.rfc-editor.org/info/rfc8174) when, and only when, they appear in all
+capitals.*
 
 ## 1. Problem
 
@@ -27,7 +31,7 @@ Nothing else is special. A view verb links against only the already-frozen `obje
 interfaces; `wit/world.wit` is unchanged. It runs under the same sandbox, fuel/epoch/memory limits,
 and run-as-caller identity as any verb, so a view sees only what the caller may read.
 
-Naming convention (non-normative but used by the reference client):
+Naming convention (non-normative, but used by the reference implementations):
 
 - A **top-level view** binds a collection object and has no `{id}` template: `library:homeView`,
   `library:bySeriesView`. It becomes a navigation entry.
@@ -49,40 +53,33 @@ the browser never renders the payload; the trusted client fetches and interprets
 
 A UI document is a tree of **nodes**. Every node is a JSON object with a `type` field naming a catalog
 component; the remaining fields are that component's properties. **All string fields are plain text**
-(the client escapes them at render). There is **no node that carries raw HTML or script.** A client
-MUST render an unknown `type` as an inert placeholder (or omit it) — never as markup.
+(the client escapes them at render). There is **no node that carries raw HTML or script.**
 
-The root node MUST be a `page`. This is the MVP catalog (v0); it is intentionally small and additive.
+The node vocabulary is defined by the **REST/ACT UI Catalog Node Types registry**
+([`registries/ui-catalog-nodes.md`](registries/ui-catalog-nodes.md)). The registry is
+**additive-only**: a registered node type is never removed or redefined, and new capability enters
+the catalog only as new node types or new optional fields. Each registry entry states the fields a
+conforming client consumes and the client's obligation for each — including degradation for absent
+or malformed values; the registry owns that per-node detail, and where this document and the
+registry both speak, they agree.
 
-| `type` | Fields | Renders as |
-|---|---|---|
-| `page` | `title` (string), `blocks` (node[]) | The view root: a titled container of blocks. |
-| `section` | `title?` (string), `blocks` (node[]) | A titled vertical grouping. |
-| `grid` | `items` (node[]) | A responsive grid, typically of `card`s. |
-| `list` | `items` (node[]) | A vertical list, typically of `card`s/`text`. |
-| `card` | `title` (string), `subtitle?`, `badges?` (string[]), `fields?` (`field`[]), `link?` (`link`), `actions?` (`action`[]) | A summary tile; whole card activates `link` if present. |
-| `field` | `label` (string), `value` (string) | A labeled value (a `<dt>/<dd>` pair). |
-| `fieldList` | `fields` (`field`[]) | A definition list — the usual detail body. |
-| `table` | `columns` (string[]), `rows` (string[][]) | A data table (an alternate layout of a collection). |
-| `text` | `value` (string), `style?` (`"body"`\|`"muted"`\|`"heading"`) | A text block. |
-| `badge` | `label` (string) | A chip. |
-| `link` | `label` (string), `view` (string) | Client-side navigation to another view route. |
-| `action` | `label` (string), `verb` (string), `method` (`"POST"`), `input?` (object) | Invokes an **action** verb, then re-renders. |
-| `form` | `title?`, `fields` (`{name,label,placeholder?}`[]), `submit` (`{label,verb,method,extra?}`) | A form; submit invokes an action verb with the field values as input. |
-| `stat` | `label` (string), `value` (string), `hint?` (string) | A single metric tile. |
-| `barChart` | `title?` (string), `unit?` (string), `bars` (`{label,value}`[]) | A horizontal bar chart; `bars` are **leaf data** (not nodes), auto-scaled to the max. |
-| `columns` | `of` (node[][]) | A responsive multi-column layout; each inner array is one column of nodes. |
-| `divider` | `label?` (string) | A hairline rule, optionally labeled. |
-| `callout` | `style?` (`"info"`\|`"hero"`\|`"ok"`\|`"warn"`), `title?` (string), `value` (string) | An accented note; `hero` carries a page thesis. |
+### Conformance requirements
 
-The `stat`/`barChart`/`columns`/`divider`/`callout` components (catalog v0.1) compose into richer
-views such as a dashboard; see `library:dashboardView` in the reference demo. `barChart.bars` is the
-one place a container field holds **leaf data** rather than child nodes — a client renders it directly.
+- A client MUST create text content only via text nodes (no `innerHTML`-family API on any
+  catalog-rendering path).
+- A client MUST validate every verb route received in a UI document (`link.view`, `action.verb`,
+  `form.submit.verb`) against the route grammar **before** issuing any request, and MUST NOT
+  fetch an invalid or unresolvable route.
+- A client MUST render an unknown node `type` as an inert placeholder (or omit it); it MUST NOT
+  interpret unknown nodes as markup or skip-and-reparent their children.
+- A client MUST ignore unknown fields on known node types.
+- A client MUST restrict any URL-valued field to safe schemes.
+- The root node of a UI document MUST be a `page`.
+- A verb producing `application/vnd.restact.ui+json` MUST be `kind=function`.
 
 `link.view` and `action.verb`/`form.submit.verb` are **verb routes** the client resolves against the
-discovery document / data plane; a client SHOULD ignore a reference to a verb it cannot resolve. The
-`field` node is the unit of "add a field to the UI": a view that adds one `field` to a `fieldList`
-surfaces a new datum with no client change.
+discovery document / data plane. The `field` node is the unit of "add a field to the UI": a view
+that adds one `field` to a `fieldList` surfaces a new datum with no client change.
 
 ### Security model
 
@@ -90,16 +87,18 @@ The catalog is closed and the client is trusted; therefore:
 
 - An untrusted verb composes **only** from the catalog. It cannot emit `<script>`, inline event
   handlers, `javascript:` URLs, or arbitrary tags — there is no node for them.
-- The client **escapes every string** and **scheme-checks every URL** (`link`/image sources restricted
-  to safe schemes), exactly as [`render-html`](../examples/render-html) sanitizes its output.
+- The client **escapes every string** and **scheme-checks every URL** (any URL-valued field is
+  restricted to safe schemes), exactly as [`render-html`](../examples/render-html) sanitizes its
+  output.
 - Unknown node types are inert. A newer verb targeting a richer catalog degrades safely on an older
   client.
 - A view runs **run-as-caller**, so it can place in the document only data the caller may read; the
   document cannot become a data-exfiltration channel past the object ACLs.
 
-The authoritative catalog implementation is the reference client renderer
-([`demo/tabularasa/ui/app.js`](../demo/tabularasa/ui/app.js)); this table documents what a conforming
-client agrees to render.
+The **conformance reference implementation** is the tabularasa client (`cognitivegears/tabularasa`,
+`client/src/render.ts`); [`demo/tabularasa/ui/app.js`](../demo/tabularasa/ui/app.js) remains the
+minimal single-file example. The contract is this document plus the registry, not either
+implementation.
 
 ## 5. Discovery
 
@@ -123,19 +122,20 @@ edit.
   returning a *structured UI tree* a generic client composes, instead of a finished HTML page a
   browser renders — moving the trust boundary from "sanitize the verb's HTML" to "the verb never emits
   HTML."
-- **Accessor verbs ([ADR-0031](decisions/0031-object-policy-inheritance-accessors.md))**: a view may be
+- **Accessor verbs ([ADR-0031](decisions/0031-object-policy-inheritance-accessors.md))**: a view MAY be
   named `:get`/`:list` to serve the UI document from the bare-object path.
 - **Events/SSE ([ADR-0039](decisions/0039-lifecycle-hooks-and-events.md))**: a catalog-aware client can
   subscribe to an object over SSE and re-invoke the affected views to live-update.
 - **Native verbs + embedding ([ADR-0052](decisions/0052-native-verbs-and-embedding-api.md))**: the
-  reference client is served by an embedding binary; the demo's book data and views are seeded over the
+  demo client is served by an embedding binary; the demo's book data and views are seeded over the
   ordinary HTTP surface, so the whole demo is standard REST/ACT.
 
-## 7. Out of scope (this draft)
+## 7. Out of scope
 
 - `Accept`-negotiated representation from *uploaded* verbs (native-only today,
   [ADR-0053](decisions/0053-data-plane-enablers-query-negotiation-binary.md)); a gated `request` WIT
   interface is deferred.
-- A versioned, host-extensible catalog registry and a `catalogVersion` in discovery.
+- A `catalogVersion` field in discovery remains deferred. (The versioned catalog registry itself
+  now exists: [`registries/ui-catalog-nodes.md`](registries/ui-catalog-nodes.md).)
 - Structurally reshaping fixed third-party clients (e.g. stock Mastodon apps) — impossible without a
   client extension point; views target catalog-aware clients.

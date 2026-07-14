@@ -47,8 +47,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   back to the documented default, and the raw value MUST never reach a class name, attribute, or
   markup.
 - **Route rule.** A route-bearing field (`link.view`, `card.link.view`, `action.verb`,
-  `form.submit.verb`) is a **string** matching the route grammar
-  `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*`. A non-string value MUST fail validation without
+  `form.submit.verb`) is a **string** whose **entire value** matches the route grammar
+  `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
+  satisfy this rule). A non-string value MUST fail validation without
   coercion. Validation MUST happen **before any fetch or navigation is issued** — for rendered
   controls, at render time before any handler is wired; for `form.submit.verb`, at submit time
   before invocation. A control whose route is missing or fails validation renders inert
