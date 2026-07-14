@@ -5,7 +5,8 @@ A *catalog node* is one entry in the closed component vocabulary of the
 node type and whose remaining fields are that type's properties, as returned by a presentation
 verb and rendered by a trusted, generic client. The normative description of presentation verbs,
 the media type, and the document model is [`../presentation-verbs.md`](../presentation-verbs.md);
-the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md) and ADR-0057.
+the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md) and
+[ADR-0057](../decisions/0057-presentation-verbs-normative.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
