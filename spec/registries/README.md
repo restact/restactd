@@ -14,7 +14,7 @@ become the initial contents of the corresponding IANA registries.
 
 ## Registration policy
 
-All three registries use **Specification Required** ([RFC 8126](https://www.rfc-editor.org/info/rfc8126)):
+All registries use **Specification Required** ([RFC 8126](https://www.rfc-editor.org/info/rfc8126)):
 a registration must reference a stable, publicly available specification reviewed by a designated
 expert. Until the protocol is published, the change controller is the REST/ACT project; entries are
 added by pull request against these files with the reviewing rationale recorded in the PR.
