@@ -1249,7 +1249,7 @@ This document requests the following registrations (details to be completed in a
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
   discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
   `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
-  `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
+  `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
   `caller-identity`, `object-binding`, `lifecycle-hooks`, `event-subscriptions`,
