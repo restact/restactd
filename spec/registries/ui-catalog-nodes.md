@@ -125,7 +125,7 @@ The view root: a titled container of blocks.
 |---|---|---|---|
 | `title` | string | no | Rendered as the page heading, as text; heading omitted when absent (presence rule). |
 | `blocks` | node[] | no | Each entry rendered in order (node-position rule); non-array → `[]` (malformed-input rule). |
-| `refresh` | number | no | Consumed iff a finite number > 0: the client re-invokes the current view every `max(refresh, 5)` seconds — the ≥ 5 s clamp is normative — while the document is visible, and MUST pause the timer while the document is hidden, resuming on visibility. Re-render SHOULD preserve scroll position and focus. Absent or invalid → no auto-refresh. |
+| `refresh` | number | no | Consumed iff a finite number > 0: the client re-invokes the current view every `max(refresh, 5)` seconds — the ≥ 5 s clamp is normative — while the document is visible, and MUST pause the timer while the document is hidden, resuming on visibility. Re-render SHOULD preserve scroll position and focus. Absent or invalid → no auto-refresh. Each rendered document's own `refresh` governs the timer: a re-invocation that returns a document without a valid `refresh` stops the timer. A failed re-invocation (4xx/5xx/network) leaves the prior render in place and does **not** stop the timer — the next tick retries. |
 
 `refresh` is deliberately coarse polling, a stand-in for the deferred SSE-driven re-invalidation
 ([ADR-0039](../decisions/0039-lifecycle-hooks-and-events.md)); a later push transport is an
@@ -211,9 +211,9 @@ A data table (an alternate layout of a collection).
 |---|---|---|---|
 | `columns` | string[] | no | One header cell per entry, as text; a nullish entry renders as an empty cell, never the literal `"null"`; non-array → no header cells (malformed-input rule). |
 | `rows` | string[][] | no | One row per entry, one cell per row entry, as text; a nullish cell renders as empty text; a non-array row entry renders as an empty row; non-array → no rows (malformed-input rule). |
-| `sortable` | boolean | no | Consumed iff exactly `true`: column headers become sort controls, operable by pointer **and** by keyboard. Sorting is purely client-side over the delivered rows; it MUST NOT issue any request. The first activation of a header sorts ascending by that column; activating the same header again reverses; a different header restarts ascending. Initial render is document order. The sort MUST be stable (equal cells keep their prior order) and MUST use the comparison rule below. |
-| `pageSize` | integer | no | Consumed iff a finite integer ≥ 1: rows render in client-side pages of `pageSize` with previous/next controls and a position indicator; else ignored (all rows shown). When both apply, sorting applies to the full row set **before** pagination. Paging MUST NOT issue any request. |
-| `rowLinks` | (string \| null)[] | no | Parallel to `rows` by original index; the pairing is established once at render and survives sorting and pagination. An entry is consumed iff it passes the route rule (including discovery resolvability); then the whole row becomes the activation target with pointer **and** keyboard activation and link affordance, exactly as `card.link`. A `null`, missing, non-string, or invalid entry renders a plain row. Non-array → no row links (malformed-input rule). Routes are validated before any fetch (route rule). |
+| `sortable` | boolean | no | Consumed iff exactly `true`: column headers become sort controls, operable by pointer **and** by keyboard. Sorting is purely client-side over the delivered rows; it MUST NOT issue any request. The first activation of a header sorts ascending by that column; activating the same header again reverses; a different header restarts ascending. Initial render is document order. Every sort is computed from document order — stability is relative to document order, not to the currently displayed order — so the ascending sort MUST be stable (equal cells keep their document order) and MUST use the comparison rule below; descending is the stable sort under the mirrored comparator. |
+| `pageSize` | integer | no | Consumed iff a finite integer ≥ 1: rows render in client-side pages of `pageSize` with previous/next controls and a position indicator; else ignored (all rows shown). When both apply, sorting applies to the full row set **before** pagination, and activating a sort resets the view to the first page. Paging MUST NOT issue any request. |
+| `rowLinks` | (string \| null)[] | no | Parallel to `rows` by original index; the pairing is established once at render and survives sorting and pagination. An entry is consumed iff it passes the route rule; then the whole row becomes the activation target with pointer **and** keyboard activation and link affordance, exactly as `card.link`. A `null`, missing, non-string, or invalid entry renders a plain row. `rowLinks` entries with no corresponding row (an array longer than `rows`) are ignored. Non-array → no row links (malformed-input rule). Routes are validated before any fetch (route rule). |
 
 **Comparison rule (normative).** Let `norm(c)` be the cell stringified per the malformed-input
 rule (nullish → `""`), then trimmed of ASCII whitespace. A cell is **numeric** iff, after removing
@@ -297,7 +297,7 @@ A form; submit invokes an action verb with the field values as input.
 | `fields[].options` | string[] | no | Consumed only when `type` is `select`: one option per entry, rendered as text, submitted verbatim (value = label). A nullish entry is skipped. When `type` is `select` and `options` is absent, non-array, or empty after skipping, the field degrades to a `text` input. When `value` (prefill) equals an option string, that option is preselected; otherwise the first option is. Ignored for other types. |
 | `fields[].suggestions` | string[] | no | For the free-text types (`text`, `email`, `tel`): rendered as a datalist of autocomplete hints, as text; nullish entries skipped; non-array → ignored. Ignored for other types. Suggestions never constrain the submitted value. |
 | `fields[].required` | boolean | no | Advisory (advisory-validation rule). Consumed iff exactly `true`; any other value ignored. Marks the input required for native constraint validation and visible affordance. |
-| `fields[].min` / `fields[].max` | number \| string | no | Advisory (advisory-validation rule). For `type` `number`: consumed iff a finite number. For `type` `date`: consumed iff a string matching `YYYY-MM-DD`. For `type` `time`: consumed iff a string matching `HH:MM`. Otherwise ignored. Applied via the native input's min/max. |
+| `fields[].min` / `fields[].max` | number \| string | no | Advisory (advisory-validation rule). For `type` `number`: consumed iff a finite number. For `type` `date`: consumed iff a string matching the `YYYY-MM-DD` **shape** (`^\d{4}-\d{2}-\d{2}$`); calendar validity (e.g. rejecting `2026-02-31`) is the native date input's concern, not this shape check. For `type` `time`: consumed iff a string matching the `HH:MM` shape (`^\d{2}:\d{2}$`), 24-hour validity likewise deferred to the native input. Otherwise ignored. Applied via the native input's min/max. |
 | `fields[].step` | number | no | Advisory (advisory-validation rule). Consumed iff `type` is `number` and the value is a finite positive number; else ignored. |
 | `fields[].minLength` / `fields[].maxLength` | integer | no | Advisory (advisory-validation rule). Consumed for `type` `text`, `textarea`, `email`, `tel` iff a non-negative integer; else ignored. |
 | `submit` | `{label?, verb, extra?, confirm?}` | no | Absent → the form renders but is inert: it never invokes anything. |
@@ -309,7 +309,10 @@ A form; submit invokes an action verb with the field values as input.
 **Submit-payload encoding (normative).** All submitted values are strings, keyed by `name`, as
 today. A `checkbox` field submits `"true"` when checked and is **omitted from the payload
 entirely** when unchecked; its prefill is checked iff `value === "true"`. A `select` field submits
-the selected option string verbatim.
+the selected option string verbatim. `number`, `date`, and `time` fields submit the native input's
+own value string — never a reformatted or reparsed value: `number` submits the raw numeric string
+the control holds (which may be `""` when empty), `date` submits `YYYY-MM-DD`, and `time` submits
+`HH:MM` (24-hour). The server parses and validates these strings (advisory-validation rule).
 
 Submission never navigates the browser (default submit is prevented). In flight, the submit
 button is disabled; on failure it re-enables with an `err` notification; on success an `ok`
@@ -412,7 +415,7 @@ Determinate progress toward a known total (task completion, seats booked).
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | no | Rendered as text with the track; omitted when absent (presence rule). |
-| `value` | number (coerced) | no | Fill proportion = `clamp(value, 0, max) / max`. Non-numeric or negative → zero fill. |
+| `value` | number (coerced) | no | Consumed iff a finite number after coercion; else zero fill. Fill proportion = `clamp(value, 0, max) / max`; a negative value is likewise zero fill. |
 | `max` | number | no | Consumed iff a finite number > 0; absent or invalid → `100`. |
 
 The control MUST expose value/max to assistive technology as a progress semantic. The fill
@@ -429,7 +432,7 @@ A measurement against thresholds (e.g. budget consumed) — HTML-`<meter>`-shape
 | `label` | string | no | As `progress.label`. |
 | `value` | number (coerced) | no | As `progress.value`. |
 | `max` | number | no | As `progress.max` (default `100`). |
-| `warnAt` / `dangerAt` | number | no | **Absolute values on the same scale as `max`** (never fractions). Each is consumed independently iff a finite number; a non-numeric threshold is simply absent. Tier: `danger` iff `dangerAt` is present and `value ≥ dangerAt`; else `warn` iff `warnAt` is present and `value ≥ warnAt`; else `ok`. The tier selects presentation only and MUST NOT be conveyed by color alone (fill position carries the same information). |
+| `warnAt` / `dangerAt` | number | no | **Absolute values on the same scale as `max`** (never fractions). Each is consumed independently iff a finite number; a non-numeric threshold is simply absent. The tier comparison uses the **raw coerced `value`, not the clamped fill value** — thresholds are unclamped, and an over-target `value` greater than `max` is real (e.g. an over-budget expense), so it MUST reach the `danger` tier. Tier: `danger` iff `dangerAt` is present and (raw) `value ≥ dangerAt`; else `warn` iff `warnAt` is present and (raw) `value ≥ warnAt`; else `ok`. A non-finite `value` (zero fill) is `ok`. The tier selects presentation only and MUST NOT be conveyed by color alone (fill position carries the same information). |
 
 Since: v0.2. Status: provisional.
 
@@ -442,13 +445,13 @@ returns them with the stored `Content-Type`.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `src` | string (object path) | yes | MUST pass the **path rule** before any fetch; fetched same-origin from the data plane (`/v1/` + path), exactly one attempt per render. Missing or invalid → the node renders as an inert placeholder carrying the `alt` text, with no fetch. A failed fetch (4xx/5xx/network) degrades to the same alt-text placeholder. |
+| `src` | string (object path) | yes | MUST pass the **path rule** before any fetch; fetched same-origin from the data plane (`/v1/` + path), exactly one attempt per render. Missing or invalid → the node renders as an inert placeholder carrying the `alt` text, with no fetch. A failed fetch (4xx/5xx/network) degrades to the same alt-text placeholder. In either degraded case, `caption`, if present, still renders below the placeholder (it does not depend on the image bytes). |
 | `alt` | string | no | The image's alternative text; nullish → empty (a decorative image). |
 | `caption` | string | no | Rendered as text below the image; omitted when absent (presence rule). |
 | `rotate` | number | no | Consumed iff exactly one of `0`, `90`, `180`, `270`; any other value → `0`. Rendered as a quarter-turn transform; `90`/`270` MUST swap the layout box's aspect so the rotated image is fully contained. |
 | `crop` | `"original"` \| `"square"` \| `"wide"` | no (default `original`) | Strict whitelist; any other value → `original`; the raw value MUST never reach a class name, attribute, or style (text rule). `square` renders a 1:1 viewport, `wide` a 16:9 viewport, both via aspect-ratio + cover-fit; `original` renders the intrinsic aspect. |
 | `filters` | object | no | Whitelisted keys only: `grayscale`, `sepia` (each clamped to `[0, 1]`), `saturate`, `brightness`, `contrast` (each clamped to `[0.25, 2]`). A key is consumed iff its value is a finite number, then clamped to its range; non-finite/non-numeric values and unknown keys are ignored; non-object → no filters. The client serializes the CSS filter list itself from the clamped numbers — **no author-supplied string or unclamped number ever reaches a style property**, so untrusted values cannot produce hostile CSS. |
-| `link` | `{view: string}` | no | The image becomes the activation target **iff** `link.view` passes the route rule, identically to `card.link`: the clickable affordance and the activation handlers are applied together, activation MUST work by pointer **and** by keyboard (Enter/Space), and the route is validated before any fetch (route rule). An absent, non-string, or invalid `link.view` renders a plain, non-interactive image. The `alt` text SHOULD serve as the accessible name of the activation target. |
+| `link` | `{view: string}` | no | The image becomes the activation target **iff** `link.view` passes the route rule, identically to `card.link`: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, activation MUST work by pointer **and** by keyboard (Enter/Space), and the route is validated before any fetch (route rule). An absent, non-string, or invalid `link.view` renders a plain, non-interactive image. The `alt` text SHOULD serve as the accessible name of the activation target. |
 
 Since: v0.2. Status: provisional.
 
@@ -462,16 +465,18 @@ the capability is absent.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | yes | The control's visible label, as text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (as `action.label`). |
-| `pathPrefix` | string (object path) | yes | MUST pass the **path rule** (note: no trailing slash). The client forms the destination path as `pathPrefix + "/" + segment`, where `segment` is a client-generated unique token matching `[A-Za-z0-9_-]+`; the full path MUST itself satisfy the path rule. Missing or invalid → the control renders inert. |
+| `pathPrefix` | string (object path) | yes | MUST pass the **path rule** (note: no trailing slash). The client forms the destination path as `pathPrefix + "/" + segment`, where `segment` is a client-generated unique token matching `[A-Za-z0-9_-]+`; the full path MUST itself satisfy the path rule — including its ≤ 1024-character limit, so a `pathPrefix` long enough that the generated path exceeds 1024 characters renders the control inert. Missing or invalid → the control renders inert. |
 | `accept` | string | no | Split on `,`, trimmed; an entry is consumed iff it matches `^(image\|audio\|video\|text\|application)/([A-Za-z0-9.+\-]+\|\*)$` or `^\.[A-Za-z0-9]+$`; other entries are dropped. Surviving entries feed the file picker's filter; none surviving or absent → no filter. Advisory only — the picker filter is UX, not a control. |
 | `then` | `{verb, label?}` | yes | `then.verb` MUST pass the route rule **at render time**; missing or invalid → the whole control renders inert. `then.label`: the submit affordance's text; nullish → a default label (copy non-normative). |
 
-Behavior: on activation with a file selected, the client `PUT`s the raw bytes to `/v1/{path}`
-(same-origin) with `Content-Type` = the file's reported MIME type when it matches the `accept`
-grammar above, else `application/octet-stream`; on 2xx it invokes `then.verb` with input
-`{path}` (the string path, no leading `/v1/`), then follows the notification rule (`ok` +
-re-render / `err` + re-enable). A non-2xx `PUT` (including the host's size-cap 413) surfaces
-`err` and re-enables. In flight, the control is disabled. Exactly one file per activation.
+Behavior: activation with no file selected is a no-op (no `PUT`, no notification, control stays
+enabled). On activation with a file selected, the client `PUT`s the raw bytes to `/v1/{path}`
+(same-origin) with `Content-Type` = the file's reported MIME type when it is a well-formed media
+type matching `^(image|audio|video|text|application)/[A-Za-z0-9.+\-]+$`, else
+`application/octet-stream`; on 2xx it invokes `then.verb` with input `{path}` (the string path,
+no leading `/v1/`), then follows the notification rule (`ok` + re-render / `err` + re-enable). A
+non-2xx `PUT` (including the host's size-cap 413) surfaces `err` and re-enables. In flight, the
+control is disabled. Exactly one file per activation.
 
 Since: v0.2. Status: provisional.
 
@@ -482,7 +487,7 @@ including the declarative edit fields.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `images` | entry[] | no | Each entry is `{src, alt?, caption?, rotate?, crop?, filters?}`, every field under the **`image` node's field contract** (path rule on `src`; whitelists and clamps on `rotate`/`crop`/`filters`; `caption` as text). An entry with a missing or invalid `src` renders as an inert alt-text slide — never skipped. Non-array or empty → the node renders an inert empty frame with no controls (malformed-input rule). With ≥ 2 slides, previous/next controls MUST always be rendered. |
+| `images` | entry[] | no | Each entry is `{src, alt?, caption?, rotate?, crop?, filters?}`, every field under the **`image` node's field contract** (path rule on `src`; whitelists and clamps on `rotate`/`crop`/`filters`; `caption` as text). An entry with a missing or invalid `src` renders as an inert alt-text slide — never skipped. Non-array or empty → the node renders an inert empty frame with no controls (malformed-input rule). With ≥ 2 slides, previous/next controls MUST always be rendered, and navigation wraps: advancing past the last slide returns to the first, and going back before the first goes to the last (autoplay wraps the same way). |
 | `interval` | number | no | Consumed iff a finite number > 0 → autoplay advances every `max(interval, 3)` seconds (the ≥ 3 s clamp is normative). Absent or invalid → no autoplay (manual only). Autoplay MUST NOT run under `prefers-reduced-motion` and MUST pause while the document is hidden; manual controls always work. |
 
 Since: v0.2. Status: provisional.

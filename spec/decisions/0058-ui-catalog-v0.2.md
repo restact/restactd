@@ -105,4 +105,13 @@ on shipped with ADR-0053.
   (`client/src/render.ts`) implements v0.2 next; the single-file demo
   ([`../../demo/tabularasa/ui/app.js`](../../demo/tabularasa/ui/app.js)) remains a minimal example
   and does not track v0.2.
+- **Three behavior choices were pinned to their simplest deterministic option** during quality
+  review, each contract-visible and now normative in the registry: (a) activating a `table` sort
+  resets a paginated view to the first page (sort operates on the full set, so the prior page index
+  is meaningless afterward); (b) an `image` whose `src` is missing/invalid or whose fetch fails
+  still renders its `caption` below the alt-text placeholder (the caption does not depend on the
+  bytes, so nothing is gained by suppressing it); (c) `slideshow` navigation wraps in both
+  directions (past-last → first, before-first → last), matching how autoplay already advances. Each
+  is the least-surprising, fully-deterministic reading; alternatives (freeze the page index, drop
+  the caption, clamp at the ends) were rejected as either surprising or under-specified.
 - A `catalogVersion` field in discovery remains deferred (unchanged from ADR-0057).
