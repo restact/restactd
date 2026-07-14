@@ -68,9 +68,9 @@ registry both speak, they agree.
 
 - A client MUST create text content only via text nodes (no `innerHTML`-family API on any
   catalog-rendering path).
-- A client MUST validate every verb route received in a UI document (`link.view`, `action.verb`,
-  `form.submit.verb`) against the route grammar **before** issuing any request, and MUST NOT
-  fetch an invalid or unresolvable route.
+- A client MUST validate every verb route received in a UI document (`link.view`,
+  `card.link.view`, `action.verb`, `form.submit.verb`) against the route grammar **before**
+  issuing any request, and MUST NOT fetch an invalid or unresolvable route.
 - A client MUST render an unknown node `type` as an inert placeholder; it MUST NOT
   interpret unknown nodes as markup or skip-and-reparent their children.
 - A client MUST ignore unknown fields on known node types.
@@ -79,7 +79,8 @@ registry both speak, they agree.
 - A verb producing `application/vnd.restact.ui+json` MUST be `kind=function`.
 
 `link.view` and `action.verb`/`form.submit.verb` are **verb routes** the client resolves against the
-discovery document / data plane. The `field` node is the unit of "add a field to the UI": a view
+discovery document / data plane; a route is *unresolvable* when it cannot be resolved against that
+discovery document / data plane (§5). The `field` node is the unit of "add a field to the UI": a view
 that adds one `field` to a `fieldList` surfaces a new datum with no client change.
 
 ### Security model

@@ -208,7 +208,7 @@ Client-side navigation to another view route.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `view` | string (verb route) | yes | MUST pass the route rule (string, grammar-valid) before any handler is wired; validated before any fetch. Missing, non-string, or invalid → the control renders inert (non-interactive text) and navigation is unreachable. |
-| `label` | string | yes | Rendered as the link's text. A missing (nullish) or non-string label is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
+| `label` | string | yes | Rendered as the link's text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
 
 Since: v0. Status: provisional.
 
@@ -219,7 +219,7 @@ A button that invokes an action verb, then refreshes the view.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `verb` | string (verb route) | yes | MUST pass the route rule (string, grammar-valid) before any handler is wired; validated before any fetch. Missing, non-string, or invalid → the control renders inert (non-interactive text) and the invocation is unreachable. |
-| `label` | string | yes | Rendered as the button's text. A missing (nullish) or non-string label is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
+| `label` | string | yes | Rendered as the button's text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
 | `input` | object | no | Passed as the invocation payload; absent → `{}`. |
 
 On activation the client disables the control synchronously, then invokes the verb. On success it
