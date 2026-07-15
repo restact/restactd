@@ -6,8 +6,9 @@ node type and whose remaining fields are that type's properties, as returned by 
 verb and rendered by a trusted, generic client. The normative description of presentation verbs,
 the media type, and the document model is [`../presentation-verbs.md`](../presentation-verbs.md);
 the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md),
-[ADR-0057](../decisions/0057-presentation-verbs-normative.md), and
-[ADR-0058](../decisions/0058-ui-catalog-v0.2.md).
+[ADR-0057](../decisions/0057-presentation-verbs-normative.md),
+[ADR-0058](../decisions/0058-ui-catalog-v0.2.md), and
+[ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -59,7 +60,8 @@ These rules apply to every node type; per-node entries reference them rather tha
   (non-interactive text; a linked card renders as a plain card), and the navigation/invocation
   callback MUST be unreachable.
 - **Path rule (object paths).** An object-path field (`image.src`, `upload.pathPrefix`,
-  `slideshow.images[].src`) is a **string** whose **entire value** matches the path grammar
+  `slideshow.images[].src`, and each entry of `page.subscribe`) is a **string** whose **entire
+  value** matches the path grammar
   `[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*` (anchored at both ends — a substring match does not
   satisfy this rule), whose length is at most 1024 characters, and **no segment of which is `.` or
   `..`**. A non-string value MUST fail validation without coercion. By construction a valid path
@@ -126,12 +128,15 @@ The view root: a titled container of blocks.
 | `title` | string | no | Rendered as the page heading, as text; heading omitted when absent (presence rule). |
 | `blocks` | node[] | no | Each entry rendered in order (node-position rule); non-array → `[]` (malformed-input rule). |
 | `refresh` | number | no | Consumed iff a finite number > 0: the client re-invokes the current view every `max(refresh, 5)` seconds — the ≥ 5 s clamp is normative — while the document is visible, and MUST pause the timer while the document is hidden, resuming on visibility. Re-render SHOULD preserve scroll position and focus. Absent or invalid → no auto-refresh. Each rendered document's own `refresh` governs the timer: a re-invocation that returns a document without a valid `refresh` stops the timer. A failed re-invocation (4xx/5xx/network) leaves the prior render in place and does **not** stop the timer — the next tick retries. |
+| `subscribe` | string[] | no | Consumed iff discovery `service.features` contains `event-subscriptions`; when the token is absent the field is ignored entirely. Each entry is an object path validated against the path rule **before any stream is opened**; an entry that fails validation is dropped individually; a non-array value is treated as absent (malformed-input rule). For each honored entry the client subscribes to the topic's event stream (`GET /v1/<path>` with `Accept: text/event-stream`) and, on any data-plane lifecycle event (`onCreate`/`onChange`/`onDelete`) or a gap signal (`gap`), re-invokes the current view. The stream is strictly an invalidation signal: the client MUST NOT interpret or render event names or payloads beyond treating those names as the invalidation set. A client MAY cap the number of honored entries but MUST honor at least the first valid one. Each rendered document's own `subscribe` governs the page's subscriptions, exactly as `refresh` governs its timer. `subscribe` is independent of `refresh`: both may be declared, and neither disables the other. |
 
-`refresh` is deliberately coarse polling, a stand-in for the deferred SSE-driven re-invalidation
-([ADR-0039](../decisions/0039-lifecycle-hooks-and-events.md)); a later push transport is an
-additive upgrade, not a redesign.
+`refresh` and `subscribe` are complementary, not alternatives: `subscribe` is the push mechanism —
+the SSE-driven re-invalidation ([ADR-0039](../decisions/0039-lifecycle-hooks-and-events.md)) that
+`refresh` stood in for — and `refresh` is the time-based one, the verb's declared staleness budget
+and the working fallback on servers that do not advertise `event-subscriptions`. A view whose
+freshness matters everywhere declares both.
 
-Since: v0 (`refresh`: v0.2). Status: provisional.
+Since: v0 (`refresh`: v0.2; `subscribe`: v0.3). Status: provisional.
 
 ### `section`
 
