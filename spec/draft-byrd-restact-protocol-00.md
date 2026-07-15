@@ -1080,9 +1080,11 @@ client-addressable object path. Because publishing is an observable side effect,
 NOT publish** ({{taxonomy}}); a server MUST refuse a publish attempt by a function with `403`
 `forbidden-side-effect`. A server MAY additionally **auto-publish** a system event to an object's
 topic when that object is mutated through the data plane, so subscribers observe mutations without a
-guest hook. A server that supports the publish capability advertises it in discovery
-({{discovery}}); a deployment MAY disable eventing entirely, in which case the capability and the
-SSE surface ({{event-sse}}) are both withdrawn and the discovery token is omitted.
+guest hook. A server that auto-publishes these system events MUST name them after the corresponding
+lifecycle hooks: `onCreate`, `onChange`, and `onDelete`. A server that supports the publish
+capability advertises it in discovery ({{discovery}}); a deployment MAY disable eventing entirely,
+in which case the capability and the SSE surface ({{event-sse}}) are both withdrawn and the
+discovery token is omitted.
 
 ## Delivering events to clients (SSE) {#event-sse}
 

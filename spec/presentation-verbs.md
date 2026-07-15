@@ -73,8 +73,9 @@ registry both speak, they agree.
   each entry of `table.rowLinks`) against the route grammar **before** issuing any request, and
   MUST NOT fetch an invalid or unresolvable route.
 - A client MUST validate every object path received in a UI document (`image.src`,
-  `upload.pathPrefix`, `slideshow.images[].src`) against the registry's path grammar **before**
-  issuing any fetch, and MUST resolve a valid object path only against the **same-origin data
+  `upload.pathPrefix`, `slideshow.images[].src`, and each entry of `page.subscribe`) against the
+  registry's path grammar **before** issuing any fetch — for `page.subscribe`, before any event
+  stream is opened — and MUST resolve a valid object path only against the **same-origin data
   plane** (discovery base + `/v1/` + path). This is the sharpened form of the safe-schemes
   requirement for path-valued fields: a valid object path is scheme-free by construction, so
   external URLs and `data:` URIs are unrepresentable.
@@ -146,11 +147,27 @@ inert-with-notice when the token is absent — the node is known, the capability
   HTML."
 - **Accessor verbs ([ADR-0031](decisions/0031-object-policy-inheritance-accessors.md))**: a view MAY be
   named `:get`/`:list` to serve the UI document from the bare-object path.
-- **Events/SSE ([ADR-0039](decisions/0039-lifecycle-hooks-and-events.md))**: a catalog-aware client can
-  subscribe to an object over SSE and re-invoke the affected views to live-update. Until a client
-  does, `page.refresh` (registry, v0.2) is the deliberately coarse polling stand-in: client-side
-  re-invocation of the current view on a fixed interval with a normative ≥ 5 s floor, paused
-  while the document is hidden. A later push transport is an additive upgrade, not a redesign.
+- **Events/SSE ([ADR-0039](decisions/0039-lifecycle-hooks-and-events.md))**: `page.subscribe`
+  (registry, v0.3) is the push mechanism. The view declares the object paths whose events
+  should invalidate the rendered document; a client that consumes the field (gated on the
+  `event-subscriptions` discovery token, ignored entirely when absent) subscribes to each
+  path's SSE stream and, on any data-plane lifecycle event (`onCreate`/`onChange`/`onDelete`)
+  or `gap`, re-invokes the current view. It is an invalidation signal only: event names and
+  payloads MUST NOT be interpreted or rendered. `page.refresh` (registry, v0.2) remains the
+  time-based mechanism — client-side re-invocation on a fixed interval with a normative ≥ 5 s
+  floor, paused while the document is hidden — and is the working fallback on servers that do
+  not advertise `event-subscriptions`; the two fields are independent, and a view wanting live
+  updates everywhere declares both.
+  Authoring guidance: event topics are exact-match object paths, so a collection view cannot
+  hear member writes directly. Designate a seeded **anchor object** for the collection, declare
+  `subscribe` with the anchor's path, and have the application's action verbs — granted the
+  `event.publish` capability — publish an event named `onChange` to the anchor topic after
+  mutating any member (a detail view needs no pattern: subscribing to the object itself hears
+  the auto-published lifecycle events directly). Publishing under a lifecycle name is an
+  ordinary use of the arbitrary-name publish capability; it never fires the object's lifecycle
+  hooks (hooks fire on data-plane mutation, not on published events). Like any published
+  event, it is delivered to any registered topic subscription bound to the anchor, under the
+  server's existing rate-limit and quota bounds.
 - **Native verbs + embedding ([ADR-0052](decisions/0052-native-verbs-and-embedding-api.md))**: the
   demo client is served by an embedding binary; the demo's book data and views are seeded over the
   ordinary HTTP surface, so the whole demo is standard REST/ACT.
