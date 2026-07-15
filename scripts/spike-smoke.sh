@@ -169,6 +169,12 @@ check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:suc
 say "Upload pipeline (untrusted code)"
 check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc"
 check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# ADR-0060 regression guard: on an anonymous-open host, re-deploying an already
+# registered route as the SAME (anonymous) caller stays unchanged — anonymous
+# matches the existing registration's owner, so redeploy succeeds and `exec=`
+# is honored exactly as a fresh deploy.
+check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner"
+check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
 
 say "Routing & method taxonomy (function=GET, action=POST)"

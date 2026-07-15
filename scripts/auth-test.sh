@@ -165,6 +165,17 @@ code "anonymous GET code (read public) -> 200" 200 -X GET "$B/v1/secret:op/code"
 code "anonymous PUT code -> 401"    401 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
+
+say "Redeploy honors the write ACL (ADR-0060)"
+code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
+code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
+code "alice opens write to sub:bob -> 204" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/redeploy:op/policy"
+code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
+body "policy GET still owner alice"  "\"owner\":\"alice\"" -X GET "$B/v1/redeploy:op/policy"
+code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"execute":"public"}' "$B/v1/redeploy:op/policy"
+code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B/v1/redeploy:op/code"
 stop_host
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
