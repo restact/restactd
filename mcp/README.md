@@ -23,6 +23,7 @@ service's verbs appear as MCP tools.
 | `resources/list` / `resources/read` | the object data plane (`GET /v1`, `GET /v1/<obj>`) |
 | `deploy_verb` (built-in tool) | `POST /v1/modules` for a brand-new route / `PUT /v1/<obj>:<verb>/code` to redeploy an existing one (`Content-Type` = source language; JS/Python tiers need no toolchain) |
 | `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `invoke_verb` (built-in tool) | invoke ANY verb by its raw route (function → `GET /v1/<route>`, action → `POST /v1/<route>`), kind resolved from discovery with a one-shot re-discovery for a route the bridge hasn't seen yet — the always-present escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool |
 | `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`) |
 | `get_object` (built-in tool) | `GET /v1/<path>` |
 | `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge; gated by `VERBSMITH_ALLOW_DATA_WRITES`) |
@@ -83,12 +84,14 @@ All milestones landed — the bridge core, the object data plane, the forge (`de
 per-request bearer passthrough + multi-host, cold-start agent affordances (OpenAPI-enriched
 schemas, tool annotations, an embedded authoring guide, resource templates, and — per the M5-R2
 field-run follow-up — the resolved OpenAPI doc exposed as its own `verbsmith:spec/openapi`
-resource), self-discovered OpenAPI resolution (ADR-0054), and data-plane built-in tools +
-spec-first server instructions all work against the reference host
-(275 unit tests; black-box: 19 assertions in `scripts/m0-bridge.sh`, 12 in
+resource), self-discovered OpenAPI resolution (ADR-0054), data-plane built-in tools +
+spec-first server instructions, and the static generic invoker (`invoke_verb`) all work against
+the reference host
+(295 unit tests; black-box: 19 assertions in `scripts/m0-bridge.sh`, 12 in
 `scripts/m1-resources.sh`, 15 in `scripts/m2-forge.sh`, 11 in `scripts/m3-demo.sh`, 30 in
 `scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`, 9 in
-`scripts/m6-advertised-openapi.sh`, 18 in `scripts/m7-data-tools.sh`). Milestones (black-box suites
+`scripts/m6-advertised-openapi.sh`, 18 in `scripts/m7-data-tools.sh`, 10 in
+`scripts/m8-invoke.sh`). Milestones (black-box suites
 `scripts/m<N>-*.sh`, one per milestone, mirroring the sigilverse/REST/ACT convention):
 
 | Milestone | What |
@@ -101,6 +104,7 @@ spec-first server instructions all work against the reference host
 | ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`VERBSMITH_OPENAPI`), MCP tool annotations, an embedded `verbsmith:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `verbsmith:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
 | ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `VERBSMITH_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
 | ✅ M7 — data-plane tools + spec-first instructions | four built-in tools bridging `GET /v1`/`GET`/`PUT`/`DELETE /v1/<path>` (`list_objects`/`get_object`/`put_object`/`delete_object`; the two writes gated by `VERBSMITH_ALLOW_DATA_WRITES`), plus `initialize`'s instructions rewritten into a spec-first numbered recipe (demo feedback: agents were curling the data plane and never reading the OpenAPI spec resource) |
+| ✅ M8 — static generic invocation | the always-present `invoke_verb` built-in: invoke any verb by raw route (function → GET, action → POST, kind resolved from the discovery snapshot with a one-shot re-discovery for unknown routes), ungated by `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES` — the server-side defense against MCP clients that cache `tools/list` at connect time and therefore never see a just-forged verb's dynamic tool, the exact failure a live Claude Agent SDK session hit downstream (tabularasa M4; see DESIGN.md's M8 section) |
 
 ## Build & test
 
@@ -123,7 +127,7 @@ a real ~215-record book library.
 ### Local test prerequisites
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
-`mcp/scripts/m0-bridge.sh` … `m7-data-tools.sh`) are shell scripts that assert over MCP, so
+`mcp/scripts/m0-bridge.sh` … `m8-invoke.sh`) are shell scripts that assert over MCP, so
 they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
 JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
 unit tests and needs none of that.)
@@ -220,7 +224,7 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 |---|---|
 | `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
-| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m6-advertised-openapi.sh`) + `fixtures/` |
+| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m8-invoke.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |
 | `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
 | `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |

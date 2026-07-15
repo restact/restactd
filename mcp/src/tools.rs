@@ -119,13 +119,23 @@ pub(crate) const GET_OBJECT_TOOL_NAME: &str = "get_object";
 pub(crate) const PUT_OBJECT_TOOL_NAME: &str = "put_object";
 pub(crate) const DELETE_OBJECT_TOOL_NAME: &str = "delete_object";
 
-const RESERVED_NAMES: [&str; 6] = [
+/// The static generic invoker (M8) — invoke ANY verb by its raw REST/ACT route
+/// (function → GET, action → POST), independent of whether the route currently has a
+/// dynamic tool in the caller's `tools/list`. Exists because the bridge cannot control
+/// CLIENT-side tool-list caching: an MCP client that snapshots `tools/list` at connect
+/// time never surfaces a dynamic tool registered after `deploy_verb`, no matter how
+/// promptly the bridge refreshes its catalog and emits
+/// `notifications/tools/list_changed` — see DESIGN.md's M8 section.
+pub(crate) const INVOKE_VERB_TOOL_NAME: &str = "invoke_verb";
+
+const RESERVED_NAMES: [&str; 7] = [
     DEPLOY_VERB_TOOL_NAME,
     DELETE_VERB_TOOL_NAME,
     LIST_OBJECTS_TOOL_NAME,
     GET_OBJECT_TOOL_NAME,
     PUT_OBJECT_TOOL_NAME,
     DELETE_OBJECT_TOOL_NAME,
+    INVOKE_VERB_TOOL_NAME,
 ];
 
 #[derive(Debug, Clone)]
@@ -139,6 +149,21 @@ pub struct CatalogEntry {
 pub struct Catalog {
     pub tools: Vec<Tool>,
     pub by_name: HashMap<String, CatalogEntry>,
+}
+
+impl Catalog {
+    /// Resolve a raw REST/ACT route (exactly as discovery spells it, e.g.
+    /// `tasks:addTask` or `task/3:detailView`) to its verb kind on the given host —
+    /// `invoke_verb`'s kind lookup (M8). A linear scan over `by_name`'s values rather
+    /// than a second route-keyed map: the catalog is rebuilt from scratch on every
+    /// `tools/list` and holds at most a few hundred entries, so a parallel index would
+    /// be bookkeeping without a measurable win.
+    pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
+        self.by_name
+            .values()
+            .find(|entry| entry.host == host && entry.route == route)
+            .map(|entry| entry.kind)
+    }
 }
 
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
@@ -259,7 +284,7 @@ pub fn build_catalog(
     let host_names: Vec<&str> = docs.iter().map(|hd| hd.name).collect();
 
     // Not inserted into `by_name`, for every built-in pushed below: `bridge::call_tool`
-    // dispatches all six by literal name BEFORE ever consulting the catalog (see
+    // dispatches all seven by literal name BEFORE ever consulting the catalog (see
     // `RESERVED_NAMES`'s doc comment) — a `by_name` entry would be dead weight, since a
     // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
     // that decides its own host call per-request.
@@ -267,6 +292,15 @@ pub fn build_catalog(
         tools.push(deploy_verb_tool(multi_host, &host_names));
         tools.push(delete_verb_tool(multi_host, &host_names));
     }
+
+    // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
+    // NOR `allow_data_writes`. It grants nothing the dynamic verb tools don't already
+    // grant (invocation with the caller's own forwarded authority; the host's own
+    // execute policy still decides every call), and its whole reason to exist is
+    // clients the bridge cannot fix from this side: an MCP client that caches
+    // `tools/list` at connect time never sees a post-connect dynamic tool, however
+    // promptly the bridge emits `notifications/tools/list_changed` (advisory only).
+    tools.push(invoke_verb_tool(multi_host, &host_names));
 
     // M7 data-plane built-ins: `list_objects`/`get_object` are reads, always present;
     // `put_object`/`delete_object` are gated by `allow_data_writes` (layer one — see
@@ -446,6 +480,59 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         exact_schema(properties, &["object", "verb"]),
     )
     .annotate(forge_tool_annotations())
+}
+
+/// `invoke_verb`'s input schema and description (M8) — see `exact_schema`'s doc
+/// comment for why this is a real (not permissive) schema, and `deploy_verb_tool`'s
+/// for `multi_host`/`host_names`.
+///
+/// No `.annotations` at all, deliberately — the discovered-ACTION posture (M5 D5): the
+/// bridge can't know until call time whether the named route resolves to a function or
+/// an action, and a tool spanning both may only honestly advertise its most dangerous
+/// branch's hints — an action's, which is none (this is also M7 D13's argument, read
+/// in the other direction: there the per-kind annotation loss was a reason to SPLIT
+/// tools; here the split already exists as the dynamic per-verb tools, and this one
+/// tool is the deliberate catch-all for clients whose cached list can't see them).
+fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "route".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The verb's route exactly as the host's discovery document \
+                advertises it, e.g. \"tasks:addTask\" or \"task/3:detailView\" — \
+                <object>:<verb>, where <object> may itself contain '/' (or be empty for \
+                an unbound verb, e.g. \":bulkImport\")."
+        }),
+    );
+    properties.insert(
+        "input".to_string(),
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The verb's JSON input object — sent as the request body, \
+                exactly what calling the verb's own tool with these arguments would \
+                send. Omit for no input."
+        }),
+    );
+    if multi_host {
+        insert_host_property(&mut properties, host_names);
+    }
+
+    Tool::new(
+        INVOKE_VERB_TOOL_NAME,
+        format!(
+            "Invokes any REST/ACT verb on the host by its route, with the correct \
+             method for its kind (function \u{2192} GET, action \u{2192} POST), resolved from the \
+             host's current discovery document — re-discovering first when the route \
+             isn't in the bridge's catalog yet, so a verb deployed moments ago with \
+             {DEPLOY_VERB_TOOL_NAME} is callable IMMEDIATELY, with no tools/list \
+             round-trip. Reach for this whenever a verb has no tool in your tool list \
+             (tool lists are often cached at connect time and never refreshed) — \
+             results and errors are identical to calling the verb's own tool."
+        ),
+        exact_schema(properties, &["route"]),
+    )
 }
 
 // --- M7: data-plane built-in tools (list_objects/get_object/put_object/delete_object) --
@@ -640,6 +727,18 @@ pub struct PutObjectArgs {
     pub value: Value,
 }
 
+/// `invoke_verb`'s arguments (M8). `input` is a `JsonObject` (not a bare `Value`) so
+/// the schema's `"type": "object"` promise and what the code accepts can't drift —
+/// the invocation body is then exactly what the route's own dynamic tool would send
+/// for the same object. `host` (multi-host only) is read directly off the raw
+/// arguments by `bridge::call_invoke_verb_impl`, same as every other built-in.
+#[derive(Debug, Deserialize)]
+pub struct InvokeVerbArgs {
+    pub route: String,
+    #[serde(default)]
+    pub input: Option<JsonObject>,
+}
+
 /// Parse a `list_objects` `tools/call` argument object — see `forge::deserialize_args`.
 /// Every field is optional, so a missing/empty `arguments` object is valid (lists the
 /// first page of everything).
@@ -665,13 +764,25 @@ pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectA
     Ok(args)
 }
 
-/// Shape a successful data-plane READ (`list_objects`/`get_object`) the same way
-/// `bridge::call_tool` shapes a successful discovered-verb invocation: pretty-printed
-/// JSON text plus the raw body as `structured_content`. `put_object`/`delete_object`
-/// don't use this — their host response is always an empty 204 (see
-/// `put_object_success_result`/`delete_object_success_result` below), so their own
-/// success result instead names the object path that was written/deleted.
-fn data_read_result(body: Value) -> CallToolResult {
+/// Parse an `invoke_verb` `tools/call` argument object (M8). Only `route` is
+/// validated bridge-side (non-empty) — whether the route actually EXISTS is decided
+/// against the host's discovery document in `bridge::call_invoke_verb_impl`, the
+/// authoritative source, not by any bridge-side route-grammar shadow check.
+pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVerbArgs, McpError> {
+    let args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
+    require_non_empty("route", &args.route)?;
+    Ok(args)
+}
+
+/// Shape a successful host response body into a tool result: pretty-printed JSON text
+/// plus the raw body as `structured_content` — THE one success shape shared by a
+/// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
+/// invocation surface by construction), and the data-plane reads
+/// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
+/// host response is always an empty 204 (see `put_object_success_result`/
+/// `delete_object_success_result` below), so their own success result instead names
+/// the object path that was written/deleted.
+pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     let pretty = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
     let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
     result.structured_content = Some(body);
@@ -697,7 +808,7 @@ pub async fn list_objects_impl(
             if let Some(prefix) = args.prefix.as_deref() {
                 filter_objects_by_prefix(&mut body, prefix);
             }
-            Ok(data_read_result(body))
+            Ok(json_success_result(body))
         }
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
     }
@@ -736,7 +847,7 @@ pub async fn get_object_impl(
         .await
         .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
     match invocation {
-        Invocation::Ok { body, .. } => Ok(data_read_result(body)),
+        Invocation::Ok { body, .. } => Ok(json_success_result(body)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
     }
 }
@@ -1560,7 +1671,10 @@ mod tests {
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, false);
 
-        assert!(catalog.tools.iter().any(|t| t.name == LIST_OBJECTS_TOOL_NAME));
+        assert!(catalog
+            .tools
+            .iter()
+            .any(|t| t.name == LIST_OBJECTS_TOOL_NAME));
         assert!(catalog.tools.iter().any(|t| t.name == GET_OBJECT_TOOL_NAME));
         assert!(!catalog.tools.iter().any(|t| t.name == PUT_OBJECT_TOOL_NAME));
         assert!(!catalog
@@ -1583,7 +1697,10 @@ mod tests {
             PUT_OBJECT_TOOL_NAME,
             DELETE_OBJECT_TOOL_NAME,
         ] {
-            assert!(catalog.tools.iter().any(|t| t.name == name), "{name} missing");
+            assert!(
+                catalog.tools.iter().any(|t| t.name == name),
+                "{name} missing"
+            );
         }
     }
 
@@ -1833,9 +1950,11 @@ mod tests {
 
     #[test]
     fn get_object_args_parses_path() {
-        let args =
-            parse_object_path_args(args_map(json!({"path": "library/book/1"})), GET_OBJECT_TOOL_NAME)
-                .unwrap();
+        let args = parse_object_path_args(
+            args_map(json!({"path": "library/book/1"})),
+            GET_OBJECT_TOOL_NAME,
+        )
+        .unwrap();
         assert_eq!(args.path, "library/book/1");
     }
 
@@ -2039,5 +2158,167 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.is_error, Some(true));
+    }
+
+    // --- M8: invoke_verb (static generic invocation built-in) --------------------------
+
+    /// `invoke_verb` is ALWAYS in the catalog — independent of BOTH the deploy gate and
+    /// the data-write gate. It grants nothing the dynamic verb tools don't already
+    /// grant (invocation with the caller's own authority), and its whole reason to
+    /// exist is MCP clients that cache `tools/list` at connect time and never surface
+    /// post-connect dynamic tools (see DESIGN.md's M8 section).
+    #[test]
+    fn invoke_verb_present_even_when_deploy_and_data_writes_disabled() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, false, false);
+        assert!(catalog
+            .tools
+            .iter()
+            .any(|t| t.name == INVOKE_VERB_TOOL_NAME));
+        // Like every built-in: dispatched by literal name, never via `by_name`.
+        assert!(!catalog.by_name.contains_key(INVOKE_VERB_TOOL_NAME));
+    }
+
+    #[test]
+    fn invoke_verb_schema_requires_route_only_and_forbids_extras() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == INVOKE_VERB_TOOL_NAME)
+            .unwrap();
+        assert_eq!(
+            tool.input_schema.get("type"),
+            Some(&Value::String("object".to_string()))
+        );
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            tool.input_schema.get("required"),
+            Some(&serde_json::json!(["route"]))
+        );
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(properties.contains_key("route"));
+        assert!(properties.contains_key("input"));
+        assert!(
+            !properties.contains_key("host"),
+            "single-host mode must not offer a host property"
+        );
+    }
+
+    #[test]
+    fn multi_host_invoke_verb_schema_gains_a_host_property_like_the_other_builtins() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "alpha", &doc), hd(1, "beta", &doc)];
+        let catalog = build_catalog(&docs, true, true, true);
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == INVOKE_VERB_TOOL_NAME)
+            .unwrap();
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(
+            properties.get("host").unwrap().get("enum"),
+            Some(&serde_json::json!(["alpha", "beta"]))
+        );
+        // `host` stays optional (defaults to the first host) — never in `required`.
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(!required.iter().any(|v| v == "host"));
+    }
+
+    /// No annotations at all — mirrors the discovered-ACTION posture (M5 D5): the
+    /// bridge can't know until call time whether the named route is a function or an
+    /// action, and a tool spanning both may only honestly advertise its most dangerous
+    /// branch's hints — an action's, which is none.
+    #[test]
+    fn invoke_verb_tool_has_no_annotations() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == INVOKE_VERB_TOOL_NAME)
+            .unwrap();
+        assert!(tool.annotations.is_none());
+    }
+
+    /// The description must teach the one workflow the tool exists for: calling a verb
+    /// (especially a just-deployed one) that a client's cached tool list doesn't show.
+    #[test]
+    fn invoke_verb_description_names_the_just_deployed_and_cached_list_cases() {
+        let doc = doc_with_routes(&[]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == INVOKE_VERB_TOOL_NAME)
+            .unwrap();
+        let description = tool.description.as_deref().unwrap();
+        assert!(description.contains(DEPLOY_VERB_TOOL_NAME));
+        assert!(description.contains("GET"));
+        assert!(description.contains("POST"));
+        assert!(description.contains("tool list"));
+    }
+
+    #[test]
+    fn kind_for_route_resolves_per_host_and_misses_cleanly() {
+        let routes_a: Vec<(&str, VerbKind)> = vec![("demo:shout", VerbKind::Function)];
+        let routes_b: Vec<(&str, VerbKind)> = vec![("demo:shout", VerbKind::Action)];
+        let doc_a = doc_with_routes(&routes_a);
+        let doc_b = doc_with_routes(&routes_b);
+        let docs = vec![hd(0, "alpha", &doc_a), hd(1, "beta", &doc_b)];
+        let catalog = build_catalog(&docs, true, true, true);
+        assert_eq!(
+            catalog.kind_for_route(0, "demo:shout"),
+            Some(VerbKind::Function)
+        );
+        assert_eq!(
+            catalog.kind_for_route(1, "demo:shout"),
+            Some(VerbKind::Action)
+        );
+        assert_eq!(catalog.kind_for_route(0, "demo:missing"), None);
+    }
+
+    #[test]
+    fn parse_invoke_verb_args_missing_route_is_invalid_params() {
+        let err = parse_invoke_verb_args(Some(serde_json::Map::new())).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn parse_invoke_verb_args_empty_route_is_invalid_params() {
+        let mut map = serde_json::Map::new();
+        map.insert("route".to_string(), json!("  "));
+        let err = parse_invoke_verb_args(Some(map)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("route"));
+    }
+
+    #[test]
+    fn parse_invoke_verb_args_input_is_optional() {
+        let mut map = serde_json::Map::new();
+        map.insert("route".to_string(), json!("demo:shout"));
+        let args = parse_invoke_verb_args(Some(map)).unwrap();
+        assert_eq!(args.route, "demo:shout");
+        assert!(args.input.is_none());
     }
 }

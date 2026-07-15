@@ -234,9 +234,17 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 }
 
 fn deploy_success_result(route: &str, tool_name: &str, host_body: Value) -> CallToolResult {
+    // M8: the success text hands the agent BOTH call paths — the dynamic tool name
+    // (for clients that honor tools/list_changed and re-list) and an immediate
+    // invoke_verb recipe (for clients whose tool list was cached at connect time and
+    // will never show the new tool; the tabularasa M4 field failure — see DESIGN.md's
+    // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
+    // into a one-call self-verification for a caching client.
     let text = format!(
         "Deployed '{route}' to the REST/ACT host. It is now callable as MCP tool \
-         '{tool_name}' once tools/list_changed has been picked up."
+         '{tool_name}' once tools/list_changed has been picked up — or immediately \
+         via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+         needed; use that if '{tool_name}' does not appear in your tool list)."
     );
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
@@ -758,5 +766,48 @@ mod tests {
         assert!(changed);
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["host"], json!({"id": "mod-123"}));
+    }
+
+    // --- M8: deploy success points at invoke_verb ---------------------------------------
+
+    /// The success text must name `invoke_verb` as the immediate-call path: a client
+    /// that caches `tools/list` at connect time never surfaces the just-deployed
+    /// dynamic tool (the tabularasa M4 field failure — see DESIGN.md's M8 section), so
+    /// the deploy result itself has to hand the agent a way to call the verb that
+    /// doesn't depend on a re-list.
+    #[tokio::test]
+    async fn deploy_success_text_points_at_invoke_verb_for_clients_with_a_cached_tool_list() {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (200, "content-type: application/json\r\n".to_string(), b"{}"),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Function,
+            language: "text/javascript".to_string(),
+            source: "return 1;".to_string(),
+            calls: None,
+            produces: None,
+        };
+
+        let (result, _changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
+            .await
+            .unwrap();
+        let text = hint_text(&result);
+        assert!(
+            text.contains("invoke_verb"),
+            "success text should point at invoke_verb: {text}"
+        );
+        assert!(
+            text.contains("demo:shout"),
+            "success text should still name the route: {text}"
+        );
     }
 }
