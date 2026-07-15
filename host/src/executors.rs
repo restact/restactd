@@ -27,6 +27,26 @@ pub enum ObjectRepr {
     Absent,
 }
 
+/// A verb registration found at an EXACT `(object-path-pattern, verb)` key — no
+/// ancestor walk (ADR-0060 D1). Backs the redeploy write-ACL gate: replacing a
+/// verb at an already-registered exact key must satisfy THAT registration's own
+/// policy, not some ancestor's (mirrors `PUT :verb/code`, which resolves the same
+/// way property access already does).
+pub struct ExactRegistration {
+    /// The registration's authorization policy — `write` gates the replacement
+    /// (D1); a non-owner replacement preserves this verbatim (D2).
+    pub policy: Policy,
+    /// Whether the registration executes with its OWNER's authority (ADR-0044).
+    /// A non-owner may never replace a runs-as-owner registration's code, and
+    /// may never set `runs_as=owner` on a replacement (D2).
+    pub runs_as_owner: bool,
+    /// Whether the registration found is a NATIVE default (ADR-0052) rather than
+    /// a previously uploaded verb. Informational — the write-ACL gate applies
+    /// identically either way (stock natives ship anonymous-owned, so they are
+    /// unshadowable on an auth host unless the embedder opens `write`).
+    pub is_native: bool,
+}
+
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
 /// (with the method/kind, authorization, attenuation, limits, and quota the
 /// implementation enforces), and the verb-property management plane.
@@ -84,6 +104,13 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's authorization policy (`policy` property).
     fn verb_policy(&self, route: &str) -> Option<Policy>;
+
+    /// The verb registered EXACTLY at `route` (no ancestor walk) — `None` if the
+    /// exact key has no registration (a fresh deploy target; ADR-0060 D1). Backs
+    /// the `POST /v1/modules` redeploy gate: a route this DOES resolve is a
+    /// replacement of existing ACL-protected data, gated on its own `write`, not
+    /// on a route this resolves to via ancestry (that stays first-deployer-owns).
+    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
 
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;

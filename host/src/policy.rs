@@ -13,12 +13,19 @@
 use crate::auth::Principal;
 
 /// An action governed by policy. `Execute` is enforced on invoke; `Read`/`Write`
-/// gate the verb-property management plane (read-code/write-code, Milestone F-1).
+/// gate the verb-property management plane (read-code/write-code, Milestone F-1);
+/// `Manage` gates policy replacement and verb deletion (ADR-0060 D3).
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     Read,
     Execute,
     Write,
+    /// Owner-authority actions: `PUT :verb/policy` and `DELETE :verb/code`
+    /// (ADR-0060 D3). Evaluated as the implicit matcher list `[Subject::Owner]` —
+    /// there is no stored `manage` field to parse (the canonical policy profile
+    /// has no `manage` dimension; a future canonical-policy `manage` rule list is
+    /// out of scope here).
+    Manage,
 }
 
 /// Server-wide policy for how deploying a verb relates to the existence of the
@@ -95,14 +102,21 @@ impl Policy {
             Action::Read => &self.read,
             Action::Execute => &self.execute,
             Action::Write => &self.write,
+            // `Manage` has no stored matcher list — `allows` special-cases it
+            // below before ever reaching here; this arm is unreachable.
+            Action::Manage => &[],
         }
     }
 
     /// Default-deny: granted only if some matcher in the action's list admits
     /// `p`. An empty list admits no one. The `owner` matcher resolves against
-    /// this policy's `owner`.
+    /// this policy's `owner`. `Manage` (ADR-0060 D3) is the implicit owner-only
+    /// matcher — never stored, never parsed from a policy body.
     pub fn allows(&self, action: Action, p: &Principal) -> bool {
-        self.list(action).iter().any(|s| s.matches(p, &self.owner))
+        match action {
+            Action::Manage => Subject::Owner.matches(p, &self.owner),
+            _ => self.list(action).iter().any(|s| s.matches(p, &self.owner)),
+        }
     }
 }
 
@@ -510,6 +524,26 @@ mod tests {
             write: vec![],
         };
         assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[])));
+    }
+
+    #[test]
+    fn manage_action_is_implicit_owner_only_ignoring_write_grants() {
+        // ADR-0060 D3: `Manage` is NOT a stored matcher list — it is the implicit
+        // `[owner]` rule, so opening `write` to a grantee (even `public`) never
+        // admits them to `Manage`.
+        let pol = Policy {
+            owner: "alice".to_string(),
+            read: vec![Subject::Public],
+            execute: vec![Subject::Public],
+            write: vec![Subject::Public],
+        };
+        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Manage, &anon()));
+        // An anonymous-owned verb still admits an anonymous caller to Manage
+        // (mirrors the `Owner` matcher's anonymous-owner special case).
+        let anon_owned = Policy::default_for("anonymous");
+        assert!(anon_owned.allows(Action::Manage, &anon()));
     }
 
     #[test]

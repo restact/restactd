@@ -16,6 +16,16 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(op, v).map(|dv| dv.policy.clone())
     }
 
+    /// The verb registered EXACTLY at `route` — no ancestor walk (ADR-0060 D1).
+    pub fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve_exact(op, v).map(|dv| crate::executors::ExactRegistration {
+            policy: dv.policy.clone(),
+            runs_as_owner: dv.runs_as_owner,
+            is_native: dv.native.is_some(),
+        })
+    }
+
     /// The resolved verb's component bytes + content hash (the `code` property).
     pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         let (op, v) = split_route(route);

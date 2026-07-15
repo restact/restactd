@@ -338,6 +338,32 @@ async fn upload_as(
     (s, String::from_utf8_lossy(&b).to_string())
 }
 
+/// DELETE with a bearer token; returns the status (ADR-0060: `DELETE :code` /
+/// data-plane deletes as a specific authenticated principal).
+async fn delete_as(state: &Arc<AppState>, uri: &str, token: &str) -> StatusCode {
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    send(state, req).await.0
+}
+
+/// `PUT :verb/code` with a wasm body, as a bearer principal. Returns the status
+/// (ADR-0060: exercising the write-ACL / runs-as-owner gate on the code-replace
+/// property path).
+async fn put_code_as(state: &Arc<AppState>, uri: &str, token: &str, wasm: &[u8]) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(wasm.to_vec()))
+        .unwrap();
+    send(state, req).await.0
+}
+
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
 fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
@@ -1176,6 +1202,353 @@ async fn anonymous_mutations_blocked_when_auth_configured() {
         s,
         StatusCode::OK,
         "public action invokable anonymously: {b}"
+    );
+}
+
+// =========================================================================
+// ADR-0060 — verb redeploy honors the write ACL; policy/deletion are `manage`
+// =========================================================================
+
+/// D1 — replacing an EXISTING exact-key registration through `POST /v1/modules`
+/// is the same operation `PUT :verb/code` performs through a different
+/// interface, and must satisfy the SAME `write` ACL: bob may not hijack alice's
+/// verb by re-`POST`ing over it. Neither the ownership nor the code changes.
+#[tokio::test]
+async fn redeploy_existing_route_requires_write_acl() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=acl:hij", &alice, &demo).await;
+
+    let code_before = {
+        let (s, h, _) = send(
+            &st,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/acl:hij/code")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        h.get(header::ETAG).cloned().expect("code carries an ETag")
+    };
+
+    // bob has no write grant on alice's verb -> 403 forbidden.
+    let (s, body) = upload_as(&st, "verb=acl:hij", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("\"restact_code\":\"forbidden\""),
+        "body: {body}"
+    );
+
+    // Ownership is untouched: `:policy` (read is public by default) still names
+    // alice as owner.
+    let (_, pol) = get(&st, "/v1/acl:hij/policy").await;
+    assert!(
+        pol.contains("\"owner\":\"alice\""),
+        "owner must be unchanged: {pol}"
+    );
+
+    // The code was NOT replaced: same ETag as before bob's attempt.
+    let (_, h_after, _) = send(
+        &st,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/acl:hij/code")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        h_after.get(header::ETAG),
+        Some(&code_before),
+        "code must not be replaced by a rejected redeploy"
+    );
+}
+
+/// D1/D2 (owner branch) — the owner re-`POST`ing her own verb is UNCHANGED:
+/// today's fresh-deploy semantics apply verbatim, including honoring `exec=`.
+#[tokio::test]
+async fn redeploy_by_owner_allowed() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=own:red", &alice, &demo).await;
+
+    // alice re-deploys her own route with `exec=owner` -> 201, new sha reported.
+    let (s, body) = upload_as(&st, "verb=own:red&exec=owner", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v.get("sha256").is_some(), "{body}");
+
+    // `exec=owner` took effect: bob (not owner) may no longer invoke.
+    let (s, _) = post_as(&st, "/v1/own:red", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "exec=owner honored on owner redeploy");
+    let (s, _) = post_as(&st, "/v1/own:red", &alice, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+/// D2 — an authorized non-owner (write-grantee) MAY redeploy, and the
+/// replacement preserves the existing policy verbatim (owner + matcher lists
+/// unchanged) — a write grant is a code grant, never an ownership transfer.
+#[tokio::test]
+async fn redeploy_by_write_grantee_allowed_and_preserves_policy() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=grant:red", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/grant:red/policy",
+            &alice,
+            br#"{"write":["owner","sub:bob"]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, body) = upload_as(&st, "verb=grant:red", &bob, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    // Policy is preserved verbatim: owner is still alice, write still lists both.
+    let (_, pol) = get(&st, "/v1/grant:red/policy").await;
+    assert!(pol.contains("\"owner\":\"alice\""), "{pol}");
+    assert!(pol.contains("sub:bob"), "write grant preserved: {pol}");
+
+    // The invocation now serves bob's freshly-deployed code (still runs).
+    let (s, body) = post(&st, "/v1/grant:red", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+/// D2 — a non-owner write-grantee may not use a redeploy to shape policy or
+/// borrow the owner's execution authority: `exec=` is refused (400
+/// invalid-input, a fail-loud rejection of a parameter that would otherwise be
+/// silently ignored) and `runs_as=owner` is refused (403 forbidden).
+#[tokio::test]
+async fn redeploy_grantee_may_not_shape_policy_or_authority() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=grant:shape", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/grant:shape/policy",
+            &alice,
+            br#"{"write":["owner","sub:bob"]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, body) = upload_as(&st, "verb=grant:shape&exec=owner", &bob, &demo).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("\"restact_code\":\"invalid-input\""), "{body}");
+
+    let (s, body) = upload_as(&st, "verb=grant:shape&runs_as=owner", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
+}
+
+/// D2 — a verb deployed runs-as-owner is replaceable only by its OWNER: a
+/// write-grantee may not swap the program under a preserved setuid bit, on
+/// EITHER the `POST` redeploy path or `PUT :verb/code`.
+#[tokio::test]
+async fn runs_as_owner_verb_replaceable_only_by_owner() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rao:op&runs_as=owner", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/rao:op/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    // bob (write-grantee) may not replace it via either interface.
+    let (s, body) = upload_as(&st, "verb=rao:op", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(put_code_as(&st, "/v1/rao:op/code", &bob, &demo).await, StatusCode::FORBIDDEN);
+
+    // alice (owner) may replace it via either interface.
+    let (s, body) = upload_as(&st, "verb=rao:op&runs_as=owner", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(put_code_as(&st, "/v1/rao:op/code", &alice, &demo).await, StatusCode::NO_CONTENT);
+}
+
+/// D3 — `PUT :verb/policy` is `manage` (owner-only): a `write`-grantee may not
+/// touch policy at all — including reassigning `owner` — even though they may
+/// redeploy code.
+#[tokio::test]
+async fn policy_put_is_manage_owner_only() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=mng:pol", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/mng:pol/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    // bob has `write` but not `manage` — every policy PUT is refused, including
+    // an attempt to reassign `owner` to himself.
+    assert_eq!(
+        put_json_as(&st, "/v1/mng:pol/policy", &bob, br#"{"execute":"public"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/mng:pol/policy", &bob, br#"{"owner":"bob"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    let (_, pol) = get(&st, "/v1/mng:pol/policy").await;
+    assert!(pol.contains("\"owner\":\"alice\""), "owner unchanged: {pol}");
+
+    // alice (owner) may still PUT policy.
+    assert_eq!(
+        put_json_as(&st, "/v1/mng:pol/policy", &alice, br#"{"execute":"public"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// D3 — `DELETE :verb/code` is `manage` (owner-only): leaving deletion under
+/// `write` would leave a delete-then-recreate seizure open (a grantee deletes,
+/// then re-`POST`s as a fresh key and becomes the new owner).
+#[tokio::test]
+async fn code_delete_is_manage_owner_only() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=mng:del", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/mng:del/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    assert_eq!(delete_as(&st, "/v1/mng:del/code", &bob).await, StatusCode::FORBIDDEN);
+    assert_eq!(delete_as(&st, "/v1/mng:del/code", &alice).await, StatusCode::NO_CONTENT);
+}
+
+/// Compatibility — an anonymous-open (no-auth) host is UNAFFECTED: every
+/// registration is anonymous-owned, so an anonymous redeploy always hits the
+/// owner branch and `exec=` is honored exactly as before this ADR (regression
+/// guard for CI / dev-loop idempotent re-deploy scripts).
+#[tokio::test]
+async fn anonymous_open_redeploy_unchanged() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state(); // no auth configured -> anonymous-open
+    deploy_demo(&st, "verb=anon:red", &demo).await;
+    let (s, body) = upload(&st, "verb=anon:red&exec=owner", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (_, pol) = get(&st, "/v1/anon:red/policy").await;
+    assert!(pol.contains("\"owner\":\"anonymous\""), "{pol}");
+    assert!(pol.contains("\"execute\":\"owner\""), "exec=owner reset applied: {pol}");
+    // The anonymous caller (who matches the anonymous owner) may still invoke.
+    let (s, _) = post(&st, "/v1/anon:red", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+/// D1 — a native (host-implemented) verb's registration counts too: shadowing a
+/// stock native (anonymous-owned, so unshadowable by a named caller on an auth
+/// host) is refused, but an embedder-opened native (`write: public`) accepts a
+/// shadow from ANY caller.
+///
+/// NOTE on the ADR's test-plan wording ("DELETE :code as alice, now the
+/// upload's owner, re-exposes the native"): that phrasing is inconsistent with
+/// D2, which the ADR's own Decision text pins as load-bearing — "a redeploy
+/// grant is a code grant, never an ownership transfer" — so a write-grantee's
+/// shadow of an anonymous-owned native stays anonymous-owned (D2's non-owner
+/// branch), and alice (not anonymous) can never manage it (D3, manage=owner-only)
+/// on an auth-configured host — where anonymous itself may not mutate at all
+/// (M3's `deny_anonymous_mutation`). This is the documented residual ("stock
+/// natives and bootstrapped verbs are user-immutable on auth hosts... until an
+/// embedder or operator opens their policies") applied to a shadowed native, not
+/// a gap: implementing the literal wording would require VIOLATING D2. This test
+/// asserts the D2-consistent behavior, then separately confirms the underlying
+/// upload/native coexistence + re-exposure mechanic (ADR-0052) still works when
+/// the deploying/removing caller genuinely matches the native's owner.
+#[tokio::test]
+async fn native_shadow_requires_native_write_acl() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let noop_handler = || -> crate::wasm_exec::NativeHandler { std::sync::Arc::new(|_ctx| Ok(Vec::new())) };
+
+    // ---- D1 gates a native's exact key exactly like an uploaded one ---------
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    // A stock native, anonymous-owned — mirrors `sys:objects`'s real registration
+    // (`RESTACT_DEMO_NATIVE=1`, lib.rs) without needing a full process bootstrap.
+    exec.register_native_verb(
+        "sys:objects",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        noop_handler(),
+    );
+    // An embedder-opened native: `write` is `public`, so any caller may shadow it
+    // (D1's "an embedder that wants shadowable natives registers them with an
+    // open write" — the native itself stays anonymous-OWNED; only `write` opens).
+    exec.register_native_verb(
+        "pub:native",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy {
+                owner: "anonymous".to_string(),
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Public],
+                write: vec![crate::policy::Subject::Public],
+            },
+        ),
+        noop_handler(),
+    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // The stock native's write is owner-only ("anonymous") — alice doesn't match.
+    let (s, body) = upload_as(&st, "verb=sys:objects", &alice, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+
+    // The write-open native accepts her shadow.
+    deploy_demo_as(&st, "verb=pub:native", &alice, &demo).await;
+
+    // D2: her shadow is a CODE grant only — ownership is preserved verbatim (the
+    // native's original "anonymous"), never transferred to the grantee.
+    let (_, pol) = get(&st, "/v1/pub:native/policy").await;
+    assert!(
+        pol.contains("\"owner\":\"anonymous\""),
+        "D2: a non-owner shadow must not transfer ownership: {pol}"
+    );
+    // Consequently alice — a non-owner grantee — may never manage (delete) what
+    // she shadowed (D3, manage=owner-only); this is the documented residual.
+    assert_eq!(delete_as(&st, "/v1/pub:native/code", &alice).await, StatusCode::FORBIDDEN);
+
+    // ---- The underlying upload/native coexistence + re-exposure mechanic still
+    // works (ADR-0052) when the deploying/removing caller genuinely matches the
+    // native's owner (an anonymous-open host, where D1 is transparent) --------
+    let store2 = Arc::new(MemStore::new());
+    let exec2 = WasmtimeExecutor::new(store2).expect("build executor");
+    exec2.register_native_verb(
+        "pub:native",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        noop_handler(),
+    );
+    let st2 = mk_state(Arc::new(exec2), None, Default::default()); // anonymous-open
+    deploy_demo(&st2, "verb=pub:native", &demo).await; // anonymous matches the native's owner
+    assert_eq!(delete(&st2, "/v1/pub:native/code").await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        st2.exec.resolve_kind("pub:native"),
+        Some(crate::wasm_exec::VerbKind::Function),
+        "native default re-exposed after the shadow is removed"
     );
 }
 

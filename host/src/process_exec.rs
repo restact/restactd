@@ -295,6 +295,9 @@ impl Executor for ProcessExecutor {
     fn verb_policy(&self, route: &str) -> Option<Policy> {
         self.inner.verb_policy(route)
     }
+    fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
+        self.inner.verb_registration_at(route)
+    }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         self.inner.verb_code(route)
     }

@@ -309,7 +309,75 @@ pub(crate) async fn upload_module(
     let who = principal.clone();
     let tenant = principal.label().to_string();
     let binding = state.object_binding;
+    // ADR-0060 D2: the `exec` upload param is a policy shorthand; a non-owner
+    // replacement must refuse it rather than silently ignore it (fail loud).
+    let exec_param_present = p.exec.is_some();
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+        // `opts` may need to be overridden below (D2's non-owner branch preserves
+        // the existing policy verbatim rather than the fresh default this closure
+        // was built with).
+        let mut opts = opts;
+        // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
+        // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
+        // performs through a different interface — and must satisfy that
+        // registration's own `write` policy. A fresh exact key (no registration)
+        // is unaffected: first-deployer-owns, exactly as today. This is an
+        // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
+        // registry::resolve_exact's doc comment for why.
+        if let Some(reg) = exec.verb_registration_at(&verb) {
+            if !reg.policy.allows(policy::Action::Write, &who) {
+                return Err(GateOrDeploy::Gate {
+                    status: if who.is_anonymous() {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    code: if who.is_anonymous() { "unauthorized" } else { "forbidden" },
+                    detail: format!(
+                        "'{}' may not replace the verb registered at '{verb}'",
+                        who.label()
+                    ),
+                });
+            }
+            // D2: an authorized non-owner replacement is a CODE grant, never an
+            // ownership transfer, a policy reset, or a loan of the owner's
+            // execution authority. The owner branch keeps today's semantics
+            // unchanged (including anonymous callers replacing an
+            // anonymous-owned verb on a no-auth host).
+            if !Subject::Owner.matches(&who, &reg.policy.owner) {
+                if exec_param_present {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "invalid-input",
+                        detail: "exec is a policy shorthand; a non-owner redeploy may not \
+                                 change policy this way (use PUT :verb/policy, which \
+                                 requires manage authority)"
+                            .to_string(),
+                    });
+                }
+                if opts.runs_as_owner {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: "runs_as=owner lends the owner's execution authority; only \
+                                 the owner may set it"
+                            .to_string(),
+                    });
+                }
+                if reg.runs_as_owner {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: format!(
+                            "'{verb}' runs as its owner; only the owner may replace its code"
+                        ),
+                    });
+                }
+                // Preserve the existing registration's policy VERBATIM — write
+                // access is a code grant, not license to reassign owner/policy.
+                opts.policy = reg.policy.clone();
+            }
+        }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb) {
             GateDecision::Reject { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
@@ -512,6 +580,22 @@ pub(crate) fn property_op(
             if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
                 return r;
             }
+            // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
+            // lending the owner's execution authority to code the owner never
+            // saw — a `write`-grantee may not do that even though `write` covers
+            // ordinary code replacement. `verb_info` is the same ancestor-resolved
+            // lookup `policy` above came from, so an inherited route's own
+            // override (not some ancestor's) governs, exactly as `write` already does.
+            let resolved_runs_as_owner =
+                state.exec.verb_info(route).map(|i| i.runs_as_owner).unwrap_or(false);
+            if resolved_runs_as_owner && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' runs as its owner; only the owner may replace its code"),
+                    route,
+                );
+            }
             // Content negotiation (ADR-0010): `application/wasm` (or no type) is a
             // component, replaced directly; any other media type is SOURCE for a
             // host runtime (ADR-0024) — `replace_source`, which 415s if the
@@ -608,7 +692,12 @@ pub(crate) fn property_op(
             }
         }
         ("code", &Method::DELETE) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            // ADR-0060 D3: deletion is registration-lifecycle, not content —
+            // leaving it under `write` would leave the delete-then-recreate
+            // seizure open (a grantee deletes, then re-`POST`s as a fresh key and
+            // becomes the new owner), making D1 pointless against a patient
+            // attacker. Owner-only (`manage`).
+            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
                 return r;
             }
             if state.exec.remove(route) {
@@ -624,7 +713,12 @@ pub(crate) fn property_op(
             json_response(StatusCode::OK, policy_json(&policy))
         }
         ("policy", &Method::PUT) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            // ADR-0060 D3: policy replacement is `manage` (owner-only) — aligns
+            // the host with its own registry (the `policy` property row already
+            // reads `read, manage`) and closes the owner-reassignment /
+            // owner-lockout hole a `write`-grantee would otherwise have via the
+            // body's `owner` field (`parse_policy_body` below).
+            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
                 return r;
             }
             let np = match parse_policy_body(&body, &policy) {

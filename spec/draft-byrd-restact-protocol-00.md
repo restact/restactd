@@ -590,6 +590,19 @@ granted import), `produces`, and the source `lang` — alongside the code body; 
 equivalent manifest form, but MUST document a profile through which every declaration above is
 expressible, so a verb's deployment is portable rather than reference-only.
 
+**Replacement.** A route on which a verb is already defined (on the same path pattern)
+identifies an existing resource: registering a verb at it through any deployment interface
+**replaces** that verb, and a server MUST authorize the replacement against the existing
+verb's `write` action exactly as for `PUT …:verb/code` ({{verb-properties}}) — they are one
+operation through two interfaces. A replacement MUST NOT change the verb's owner, and MUST NOT
+change its policy unless the deployer is separately authorized for the `manage` action; a
+deployment interface that cannot express that distinction MUST leave the existing policy
+intact when the deployer is not so authorized. Replacing the code of a verb deployed
+runs-as-owner — or setting `runs_as=owner` on a replacement — is making the owner's opt-in
+({{exec-identity}}) and MUST be performed by the owner. Registering at a route with no
+existing definition on that exact path pattern creates the verb; the deployer becomes its
+owner ({{authz}}).
+
 # Capability Model {#capabilities}
 
 A verb executes as a WebAssembly component {{WASI}} whose interface declares exactly the host
@@ -1230,6 +1243,12 @@ part of the trusted computing base and adopt defense in depth.
   trusted only if the server itself produced it and its integrity is verified (e.g. by content
   hash) before use; precompiled artifacts received from clients MUST NOT be executed as native
   code.
+* **Verb seizure (route hijack).** A verb's program, policy, and registration are
+  ACL-protected data. A deployment or management interface that registers over an existing
+  route without evaluating the existing verb's policy lets any principal replace another's
+  code — which subsequent callers then execute with *their own* authority
+  ({{exec-identity}}) — or reopen its policy. Servers MUST apply the replacement rule of
+  {{deployment}} on every such interface, including bulk or out-of-band deployment tooling.
 
 Authentication and authorization are as described in {{authz}}; transport MUST be protected with
 TLS.

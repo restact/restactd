@@ -281,6 +281,21 @@ impl Registry {
             .collect()
     }
 
+    /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
+    /// walk (ADR-0060 D1: a redeploy over an existing registration is gated on
+    /// THAT registration's own policy, never an ancestor's). If an uploaded entry
+    /// and a native default coexist at the same key (ADR-0052), the uploaded one
+    /// wins — same ranking `most_specific` applies, restricted to this one key
+    /// (a native default still counts as a registration when nothing shadows it).
+    pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
+        let pattern = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.iter()
+            .filter(|e| e.verb == verb && e.path == pattern)
+            .max_by_key(|e| usize::from(!e.is_native))
+            .map(|e| e.dv.clone())
+    }
+
     /// Every verb defined EXACTLY on `object_path` (its pattern equals
     /// `parse_pattern(object_path)`), as full route ids. Unlike `resolve`, this is
     /// not an ancestor walk and does NOT include verbs inherited from an ancestor
@@ -610,6 +625,46 @@ mod tests {
         r.insert("counters/{id}", "inc", dv(VerbKind::Action));
         let (_dv, def) = r.resolve_def("counters/42", "inc").unwrap();
         assert_eq!(def, "counters/{id}"); // shared-state key target
+    }
+
+    #[test]
+    fn resolve_exact_is_literal_no_ancestor_walk() {
+        // ADR-0060 D1: resolve_exact answers ONLY the exact key — an ancestor
+        // definition never satisfies it (unlike `resolve`).
+        let r = Registry::new();
+        r.insert("docs", "ping", dv(VerbKind::Function));
+        assert!(r.resolve_exact("docs", "ping").is_some());
+        // A concrete descendant sees `ping` via `resolve`'s ancestor walk, but
+        // NOT via `resolve_exact` — no registration exists at that precise key.
+        assert!(r.resolve("docs/123", "ping").is_some());
+        assert!(r.resolve_exact("docs/123", "ping").is_none());
+        assert!(r.resolve_exact("docs", "nope").is_none());
+    }
+
+    #[test]
+    fn resolve_exact_prefers_uploaded_over_coexisting_native() {
+        // ADR-0060 D1: when an upload and a native default coexist at the same
+        // key, resolve_exact answers with the uploaded entry (same precedence as
+        // `most_specific`/`resolve`) — but a BARE native default still resolves
+        // (natives count as registrations).
+        for native_first in [true, false] {
+            let r = Registry::new();
+            if native_first {
+                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+                r.insert("feed/{id}", "list", dv(VerbKind::Action));
+            } else {
+                r.insert("feed/{id}", "list", dv(VerbKind::Action));
+                r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+            }
+            let e = r.resolve_exact("feed/{id}", "list").unwrap();
+            assert!(e.native.is_none(), "uploaded entry wins");
+            assert_eq!(e.kind, VerbKind::Action);
+        }
+        // A bare native default (no upload) still resolves exactly.
+        let r2 = Registry::new();
+        r2.insert("sys", "objects", dv_native(VerbKind::Function));
+        let e = r2.resolve_exact("sys", "objects").unwrap();
+        assert!(e.native.is_some());
     }
 
     #[test]
