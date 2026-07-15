@@ -9,7 +9,7 @@ nothing and granting nothing. Its whole authority is the bearer token it forward
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
 This file records the decisions behind that translation. Sections are dated to the milestone that
-landed them — M0 through M5, all landed (see the README milestone table).
+landed them — M0 through M8, all landed (see the README milestone table).
 
 ## M0 — bridge core (landed)
 
@@ -1221,3 +1221,128 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
   problem→tool-error mapping every other built-in already uses. This matches `deploy_verb`/
   `delete_verb`'s own existing posture (neither checks for a "management" feature either) rather
   than introducing a new, asymmetric gating rule just for these four.
+
+## M8 — static generic invocation: `invoke_verb` (landed, 2026-07-14)
+
+### Why: a live field failure the bridge could not see
+
+A downstream field run (tabularasa's M4 live build: a Claude Agent SDK session connected to
+verbsmith against a blank host) deployed seven verbs through `deploy_verb`, then needed to invoke
+its own freshly deployed verbs for self-verification — and could not find any way to do so through
+its MCP tools. It flailed (scratch "test" deploys, `ListMcpResources`) and fell back to code
+review.
+
+The bridge's own post-deploy machinery was working exactly as designed the whole time, which is
+what makes this milestone's diagnosis worth recording:
+
+- after every successful `deploy_verb`/`delete_verb`, `bridge::call_tool` refreshes the catalog
+  and fires `notifications/tools/list_changed` on the same session (M2);
+- registration of dynamic verb tools is UNCONDITIONAL — no allowlist, no kind restriction, and
+  neither `VERBSMITH_ALLOW_DEPLOY` nor `VERBSMITH_ALLOW_DATA_WRITES` ever gates a discovered
+  verb's tool out of the catalog;
+- even a *stale* catalog self-heals: `call_tool` on an unknown name refreshes once and retries
+  before failing (M0's refresh policy).
+
+The operative failure was therefore entirely CLIENT-side: the SDK client snapshots `tools/list`
+at connect time, does not re-list on `tools/list_changed` (the notification is advisory — MCP
+clients MAY ignore it), and rejects a call to any tool name absent from its cached list *before
+the request ever reaches the bridge* — so the bridge's own refresh-and-retry never got a chance
+to run. Nothing the bridge emits can fix a client that never asks again. The defense has to be a
+tool that is ALREADY in the list the client cached at connect time: a static, always-present
+generic invoker.
+
+### The mapping (new surface; M0–M7's mapping is otherwise unchanged)
+
+| MCP surface | ← REST/ACT surface |
+|---|---|
+| `invoke_verb` (built-in tool) | `GET /v1/<route>` (route resolves to a `function`) / `POST /v1/<route>` (route resolves to an `action`) — the identical invocation surface the route's own dynamic tool uses (`HostClient::invoke`) |
+
+### D18 — arguments: the RAW route, exactly as discovery spells it
+
+`invoke_verb` takes `{route, input?}` (plus the shared multi-host `host?` — see D21). `route` is
+the verb's address exactly as the discovery document advertises it (`tasks:addTask`,
+`task/3:detailView`, `:bulkImport`) — NOT the M0-encoded MCP tool name. Two reasons: the route is
+the identifier space REST/ACT itself declares stable (M0's own collision residual says encoded
+tool names are not), and it's the string every other surface hands the agent verbatim —
+`deploy_verb`'s success result (`structuredContent.route`), the OpenAPI spec resource's paths,
+the authoring guide. Requiring the encoded name here would re-import the one-way-encoding
+problem (`_` is ambiguous) this tool exists to route around. `input` is an optional JSON object
+sent as the request body — the same body shape the dynamic tool's own `arguments` become, so the
+verb cannot tell which surface called it.
+
+### D19 — kind resolution: catalog snapshot first, ONE re-discovery, then refuse — never guess
+
+The method is derived from the verb's kind, and the kind comes from discovery — the same
+authority everything else trusts. Resolution order (`bridge::call_invoke_verb_impl`): the current
+catalog snapshot (`Catalog::kind_for_route` — no per-call discovery tax on the common path), then
+one `refresh_catalog` and a retry (the just-deployed case: a route forged seconds ago, by this
+session or any other channel entirely, resolves without a session restart), then a clean
+`invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
+HTTP call with a guessed method: a route discovery doesn't list has no authoritative kind, and
+"try GET, then POST on 405" would both invent protocol behavior the bridge exists to relay and
+turn a typo into a potentially side-effecting POST.
+
+### D20 — ungated by design: invocation is not a write knob
+
+`invoke_verb` is present regardless of `VERBSMITH_ALLOW_DEPLOY` and `VERBSMITH_ALLOW_DATA_WRITES`
+(and dispatchable at the call layer regardless too — there is no gate to enforce in layer two).
+It grants nothing the dynamic verb tools don't already grant: invocation under the caller's own
+forwarded bearer, with the host's execute policy deciding every call — and no existing knob has
+ever gated the dynamic tools. Gating it on either write flag would also break its reason to
+exist: a read-only bridge (`ALLOW_DEPLOY=false`) pointed at a host whose verbs change underneath
+it is EXACTLY the deployment where a cached tool list goes stale.
+
+### D21 — everything else mirrors the established built-ins
+
+Multi-host addressing is `deploy_verb`'s convention verbatim: an optional `host` property
+(enum-constrained, defaults to the first configured host) that only exists in multi-host mode,
+resolved by the same `resolve_host` with the same invalid-params-naming-valid-hosts refusal.
+Bearer propagation is the same `with_bearer` threading every host call gets. Success and problem
+shaping are byte-identical to the dynamic tools — the success path now shares one helper
+(`tools::json_success_result`, the renamed M7 `data_read_result`) with `call_tool`'s dynamic arm
+and the data-plane reads, and a REST/ACT problem becomes the same `isError: true` tool error with
+the problem document as structured content (status included), per M0's posture. Annotations:
+NONE, mirroring the discovered-action posture (D5) — until call time the bridge can't know
+whether the route is a function or an action, and a tool spanning both may only honestly
+advertise its most dangerous branch's hints, which for an action is none (D13's argument read in
+reverse: there the annotation loss justified splitting tools; here the split already exists as
+the dynamic tools, and this is the deliberate catch-all).
+
+Affordances updated alongside: `initialize`'s instructions (step 3, plus the forge step) teach
+when to reach for `invoke_verb` (any verb missing from a possibly-cached tool list; a
+just-deployed verb when the client never re-lists), and `deploy_verb`'s success text now hands
+the agent both call paths — the dynamic tool name AND an immediate `invoke_verb` recipe naming
+the route — so the exact session shape that failed in the field gets its next step from the
+deploy result itself.
+
+### Request-flow trace: the field failure, replayed with the fix
+
+```
+agent:  tools/call {"name":"deploy_verb","arguments":{"object":"expenses","verb":"addExpense","kind":"action","source":"..."}}
+bridge: 201 Created -> "Deployed 'expenses:addExpense' ... callable as MCP tool
+        'expenses__addExpense' once tools/list_changed has been picked up — or immediately via
+        the invoke_verb tool with route 'expenses:addExpense' ..."
+bridge: refreshes catalog, emits notifications/tools/list_changed   -- client ignores it (cached list)
+agent:  tools/call {"name":"invoke_verb","arguments":{"route":"expenses:addExpense","input":{"amount":"12.50"}}}
+bridge: catalog lookup expenses:addExpense -> kind action -> POST /v1/expenses:addExpense
+host:   200 OK   {"id":"3"}
+bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- same shape as the dynamic tool
+```
+
+### Recorded residuals
+
+- **The route string must match discovery exactly.** `invoke_verb` does no fuzzy matching, no
+  encoded-name acceptance, no `{id}`-template instantiation help — a caller invoking an
+  entity-bound verb passes the concrete route (`task/3:detailView`), and a typo'd route is an
+  unknown-route refusal (with one wasted re-discovery), not a correction. Deliberate: the
+  catalog, built from discovery, is the only source of truth for the reverse mapping (M0), and
+  guessing is exactly what D19 rules out.
+- **The unknown-route path costs one full multi-host refresh.** `refresh_catalog` re-discovers
+  EVERY configured host (it is the same call `tools/list` makes), not just the one the route
+  targets — acceptable because the miss path is rare and the code reuse keeps one refresh
+  semantics, but a many-host deployment with a chatty mistyping agent would feel it.
+- **A same-name function/action ambiguity is theoretically unrepresentable.** `kind_for_route`
+  returns the single entry for `(host, route)`; REST/ACT itself keys a deployment on the route,
+  so one route cannot be both kinds — recorded only because `SchemaIndex` (M5) chose a
+  `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
+  an oversight.

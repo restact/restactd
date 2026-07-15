@@ -4,15 +4,15 @@
 //! express, since they expect a fixed set of Rust-defined tool functions.
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, Implementation,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ResourceTemplate,
-    ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResult, Implementation, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
+use crate::discovery::VerbKind;
 use crate::forge;
 use crate::guide;
 use crate::host::{self, HostClient, Invocation};
@@ -720,6 +720,91 @@ impl VerbsmithServer {
             tools::delete_object_impl(&call, args).await
         }
     }
+
+    /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
+    /// at all — `call_invoke_verb_impl`'s cheap first look before it pays for a fresh
+    /// discovery fetch.
+    async fn route_kind(&self, host_idx: usize, route: &str) -> Option<VerbKind> {
+        let guard = self.catalog.read().await;
+        guard
+            .as_ref()
+            .and_then(|catalog| catalog.kind_for_route(host_idx, route))
+    }
+
+    /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
+    /// `call_tool` BEFORE it ever consults the discovered-verb catalog — same reserved-
+    /// name posture as every other built-in (see `tools::RESERVED_NAMES`). Ungated by
+    /// BOTH `allow_deploy` and `allow_data_writes`: this tool grants nothing the
+    /// dynamic verb tools don't already grant (invocation under the caller's own
+    /// forwarded authority; the host's execute policy still decides every call), so
+    /// gating it on either write knob would break the one client this tool exists for
+    /// — an MCP client whose cached `tools/list` predates a `deploy_verb` and will
+    /// never show the new dynamic tool (see DESIGN.md's M8 section).
+    ///
+    /// Kind resolution mirrors `call_tool`'s own stale-catalog policy: the current
+    /// catalog snapshot first (no per-call discovery tax on the common path), then ONE
+    /// `refresh_catalog` retry — so a verb deployed seconds ago, by this session or
+    /// any other channel, resolves without a session restart — and only then a clean
+    /// `invalid_params` naming the route and the discovery state. Never a blind HTTP
+    /// call with a guessed method: a route discovery doesn't list has no
+    /// authoritative kind, and guessing GET-vs-POST would invent protocol behavior
+    /// the bridge exists to relay, not define.
+    async fn call_invoke_verb_impl(
+        &self,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        let requested_host = arguments
+            .as_ref()
+            .and_then(|args| args.get("host"))
+            .and_then(serde_json::Value::as_str);
+        let host_idx = self.resolve_host(requested_host)?;
+        let args = tools::parse_invoke_verb_args(arguments)?;
+        let host = self
+            .hosts
+            .get(host_idx)
+            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+
+        let kind = match self.route_kind(host_idx, &args.route).await {
+            Some(kind) => kind,
+            None => {
+                self.refresh_catalog(bearer).await?;
+                match self.route_kind(host_idx, &args.route).await {
+                    Some(kind) => kind,
+                    None => {
+                        return Err(McpError::invalid_params(
+                            format!(
+                                "unknown route '{}' on host '{}': not present in the host's \
+                                 discovery document (/.well-known/restact) even after \
+                                 re-discovery — check the spelling (\"<object>:<verb>\", exactly \
+                                 as discovery advertises it), or deploy it first",
+                                args.route, self.host_names[host_idx]
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+        };
+
+        let input = args.input.map(serde_json::Value::Object);
+        match host
+            .with_bearer(bearer)
+            .invoke(&args.route, kind, input.as_ref())
+            .await
+        {
+            // Identical success/problem shaping to a discovered verb's own tool
+            // (`call_tool`'s dynamic path) — same `json_success_result`, same
+            // problem-to-tool-error mapping — so an agent switching between the two
+            // surfaces sees byte-identical result shapes.
+            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Err(err) => Err(McpError::internal_error(
+                format!("host call failed: {err}"),
+                None,
+            )),
+        }
+    }
 }
 
 impl ServerHandler for VerbsmithServer {
@@ -757,7 +842,12 @@ impl ServerHandler for VerbsmithServer {
              2) read and write object data with {data_tools} rather than guessing at a \
              raw HTTP call; \
              3) invoke domain logic through the discovered verb tools, each a REST/ACT \
-             function (GET, side-effect-free) or action (POST); \
+             function (GET, side-effect-free) or action (POST) — and whenever a verb \
+             is MISSING from your tool list (tool lists are often cached at connect \
+             time), call it anyway with the always-present invoke_verb tool, passing \
+             its route (e.g. \"tasks:addTask\") and optional input: invoke_verb \
+             re-reads discovery on an unknown route, so it reaches verbs your cached \
+             list has never heard of; \
              4) read {} before writing or deploying a verb, for the input/output \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -767,8 +857,10 @@ impl ServerHandler for VerbsmithServer {
                 " 5) when no tool answers a request (e.g. an aggregate over many \
                  objects), forge one with deploy_verb — once the resulting \
                  notifications/tools/list_changed notification arrives, call \
-                 tools/list again to see it as a callable tool, then call it. \
-                 delete_verb removes a verb's code the same way, again followed by \
+                 tools/list again to see it as a callable tool, then call it; if \
+                 your client never surfaces the new tool, skip the re-list and call \
+                 the verb through invoke_verb with its route directly. delete_verb \
+                 removes a verb's code the same way, again followed by \
                  tools/list_changed.",
             );
         }
@@ -861,6 +953,15 @@ impl ServerHandler for VerbsmithServer {
                 .await;
         }
 
+        // M8: the static generic invoker — reserved name, dispatched before the
+        // catalog like every other built-in. No refresh/notify afterward: invoking a
+        // verb never changes the route set (the refresh `call_invoke_verb_impl` may do
+        // INTERNALLY is kind resolution for its own call, not a catalog change to
+        // announce).
+        if name == tools::INVOKE_VERB_TOOL_NAME {
+            return self.call_invoke_verb_impl(params.arguments, bearer).await;
+        }
+
         let entry = {
             let guard = self.catalog.read().await;
             guard.as_ref().and_then(|c| c.by_name.get(name).cloned())
@@ -895,13 +996,9 @@ impl ServerHandler for VerbsmithServer {
             .invoke(&entry.route, entry.kind, input.as_ref())
             .await
         {
-            Ok(Invocation::Ok { body, .. }) => {
-                let pretty =
-                    serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
-                let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
-                result.structured_content = Some(body);
-                Ok(result)
-            }
+            // Shared with `invoke_verb` (M8) and the data-plane reads — the one
+            // success shape for a JSON host response (see `tools::json_success_result`).
+            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             // A REST/ACT problem is the tool having run and failed — a tool-level
             // error the caller should see, not a protocol error (see the
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
@@ -963,7 +1060,7 @@ mod tests {
     use super::*;
     use crate::host::mock::{mock_once, mock_sequence};
     use crate::openapi::{DocFormat, SchemaIndex};
-    use rmcp::model::ErrorCode;
+    use rmcp::model::{ContentBlock, ErrorCode};
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
@@ -2287,5 +2384,338 @@ mod tests {
             err.message
         );
         assert!(err.message.contains("beta"), "message was: {}", err.message);
+    }
+
+    // --- M8: invoke_verb (static generic invocation) -----------------------------------
+
+    const DISCOVERY_DEMO_SHOUT_FN: &[u8] = br#"{"service": {}, "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]}"#;
+    const DISCOVERY_DEMO_SAVE_ACTION: &[u8] = br#"{"service": {}, "verbs": [{"route": "demo:save", "verb": {"name": "save", "kind": "action"}}]}"#;
+
+    fn invoke_args(
+        route: &str,
+        extra: Option<(&str, serde_json::Value)>,
+    ) -> Option<rmcp::model::JsonObject> {
+        let mut map = serde_json::Map::new();
+        map.insert("route".to_string(), serde_json::json!(route));
+        if let Some((key, value)) = extra {
+            map.insert(key.to_string(), value);
+        }
+        Some(map)
+    }
+
+    /// Cold catalog (nothing has listed tools this session — exactly the state a
+    /// freshly-connected caching client leaves the bridge in): `invoke_verb` refreshes
+    /// once, resolves the route's kind (function -> GET), forwards `input` as the JSON
+    /// body, and shapes success exactly like the route's own dynamic tool would.
+    #[tokio::test]
+    async fn invoke_verb_function_route_uses_get_with_input_and_shapes_the_result() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "FORGE!"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(
+                invoke_args(
+                    "demo:shout",
+                    Some(("input", serde_json::json!({"name": "forge"}))),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"shout": "FORGE!"}))
+        );
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "GET");
+        assert_eq!(captured[1].path, "/v1/demo:shout");
+        let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
+        assert_eq!(sent, serde_json::json!({"name": "forge"}));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_action_route_uses_post() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SAVE_ACTION,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"saved": true}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:save", None), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "POST");
+        assert_eq!(captured[1].path, "/v1/demo:save");
+    }
+
+    /// A route already in the current catalog snapshot is invoked WITHOUT a fresh
+    /// discovery fetch — the refresh is a miss-path fallback, not a per-call tax. Two
+    /// queued responses total: the explicit `refresh_catalog` below, then the
+    /// invocation; a third request would hit a dead listener and fail the call.
+    #[tokio::test]
+    async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "HI!"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        server.refresh_catalog(None).await.unwrap();
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].path, "/v1/demo:shout");
+    }
+
+    /// A route the host's discovery doesn't list even after re-discovery is a clean
+    /// `invalid_params` naming the route and the discovery state — never a blind HTTP
+    /// call with a guessed method, never a panic.
+    #[tokio::test]
+    async fn invoke_verb_unknown_route_after_refresh_is_invalid_params_naming_route_and_discovery()
+    {
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_NO_FEATURES,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let err = server
+            .call_invoke_verb_impl(invoke_args("demo:missing", None), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("demo:missing"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("discovery"),
+            "message was: {}",
+            err.message
+        );
+    }
+
+    /// A REST/ACT problem response surfaces exactly as it would from the route's own
+    /// dynamic tool: a tool error (`isError: true`) carrying the problem document as
+    /// structured content, with the bridge session staying healthy.
+    #[tokio::test]
+    async fn invoke_verb_problem_response_becomes_tool_error_with_status_and_code() {
+        let problem_body: &'static [u8] =
+            br#"{"status":403,"restact_code":"forbidden","detail":"execute denied"}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SAVE_ACTION,
+            ),
+            (
+                403,
+                "content-type: application/problem+json\r\n".to_string(),
+                problem_body,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:save", None), None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["status"], 403);
+        assert_eq!(structured["restact_code"], "forbidden");
+    }
+
+    /// Deploy-disallowed (and data-write-disallowed) configs must NOT affect
+    /// `invoke_verb` — invocation is what the dynamic tools already grant, and neither
+    /// gate has ever gated those.
+    #[tokio::test]
+    async fn invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled() {
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "OPEN!"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server_full(host, false, false, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+    }
+
+    /// The env-configured bearer reaches the wire on the invocation itself, same as a
+    /// dynamic verb tool's call would carry it.
+    #[tokio::test]
+    async fn invoke_verb_forwards_the_configured_bearer_on_the_invocation() {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "HI!"}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, Some("env-token".to_string())).unwrap();
+        let server = single_host_server(host, true, None);
+
+        server
+            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
+            .await
+            .unwrap();
+
+        let captured = handle.await.unwrap();
+        assert_eq!(
+            captured[1].header("authorization"),
+            Some("Bearer env-token")
+        );
+    }
+
+    /// Multi-host: the optional `host` argument routes the invocation exactly the way
+    /// `deploy_verb`'s does. Alpha still answers ONE discovery (refresh_catalog fans
+    /// out to every host) but must never see the invocation itself.
+    #[tokio::test]
+    async fn multi_host_invoke_verb_explicit_host_arg_routes_there() {
+        let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
+        let (url_a, handle_a) = mock_sequence(vec![(
+            200,
+            "content-type: application/json\r\n".to_string(),
+            discovery_empty,
+        )])
+        .await;
+        let (url_b, handle_b) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_DEMO_SHOUT_FN,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"shout": "B!"}"#,
+            ),
+        ])
+        .await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let result = server
+            .call_invoke_verb_impl(
+                invoke_args("demo:shout", Some(("host", serde_json::json!("beta")))),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        handle_a.await.unwrap();
+        let captured_b = handle_b.await.unwrap();
+        assert_eq!(captured_b[1].path, "/v1/demo:shout");
+    }
+
+    #[tokio::test]
+    async fn multi_host_invoke_verb_unknown_host_is_invalid_params_naming_valid_hosts() {
+        let (url_a, _handle_a) = mock_sequence(vec![]).await;
+        let (url_b, _handle_b) = mock_sequence(vec![]).await;
+        let host_a = HostClient::new(&url_a, None).unwrap();
+        let host_b = HostClient::new(&url_b, None).unwrap();
+        let server = multi_host_server(host_a, host_b);
+
+        let err = server
+            .call_invoke_verb_impl(
+                invoke_args("demo:shout", Some(("host", serde_json::json!("nope")))),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("alpha"),
+            "message was: {}",
+            err.message
+        );
+        assert!(err.message.contains("beta"), "message was: {}", err.message);
+    }
+
+    /// `initialize` instructions must teach `invoke_verb` regardless of the deploy
+    /// gate — the cached-tool-list failure mode it defends against isn't deploy-
+    /// specific (any verb missing from a stale list qualifies).
+    #[tokio::test]
+    async fn get_info_instructions_name_invoke_verb_with_and_without_deploy() {
+        for allow_deploy in [true, false] {
+            let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+            let server = single_host_server(host, allow_deploy, None);
+            let instructions = server.get_info().instructions.unwrap();
+            assert!(
+                instructions.contains(tools::INVOKE_VERB_TOOL_NAME),
+                "allow_deploy={allow_deploy}: {instructions}"
+            );
+        }
     }
 }

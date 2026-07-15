@@ -14,9 +14,10 @@ forwards (runs-as-caller end to end). The mapping it implements:
 - MCP `tools/call` ← `GET /v1/<obj>:<fn>` (pure functions) / `POST /v1/<obj>:<action>`
 - MCP `resources/list` / `resources/read` ← the object data plane (`GET /v1`, `GET /v1/<obj>`)
 - Built-in `deploy_verb` / `delete_verb` tools ← `PUT`/`DELETE /v1/<obj>:<verb>/code`, followed by `notifications/tools/list_changed` — this powers the "forge loop" demo where an agent writes, deploys, and immediately uses a new verb
+- Built-in `invoke_verb` tool ← invoke ANY verb by its raw route (function → GET, action → POST; kind resolved from the discovery snapshot, one-shot re-discovery for a route the bridge hasn't seen) — the always-present, ungated escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool (M8)
 - RFC 9457 problem responses from the host become MCP tool errors
 
-**Current state: all milestones landed** (M0 bridge core → M1 resources → M2 deploy/delete → M3 end-to-end demo → M4 Streamable HTTP transport + auth passthrough + multi-host → M5 cold-start agent affordances → M6 self-discovered OpenAPI resolution, ADR-0054); see the README milestone table and DESIGN.md's per-milestone sections for how each landed. verbsmith moved into this workspace at `mcp/` as a behavior-preserving vendoring (no bridge behavior changed by the move) so it can evolve alongside the host and ship in the Claude Code plugin; its former standalone repo's demo-only artifacts (`DEMO.md`, `demo.openapi.yaml`, `scripts/seed-demo.sh`, its own `Makefile`/`.mcp.json`/`Cargo.lock`/`rust-toolchain.toml`) were dropped in the move — they live on in that repo's git history, and the human-runnable demo has since been rebuilt at the repo root (`DEMO.md` + `scripts/seed-demo.sh`, a book API against the host's own advertised `/openapi.json`) — and `scripts/m3-demo.sh`'s seed step was inlined (see the script) since it keeps its own small self-contained seed.
+**Current state: all milestones landed** (M0 bridge core → M1 resources → M2 deploy/delete → M3 end-to-end demo → M4 Streamable HTTP transport + auth passthrough + multi-host → M5 cold-start agent affordances → M6 self-discovered OpenAPI resolution, ADR-0054 → M7 data-plane built-in tools + spec-first instructions → M8 static generic invocation, `invoke_verb`); see the README milestone table and DESIGN.md's per-milestone sections for how each landed. verbsmith moved into this workspace at `mcp/` as a behavior-preserving vendoring (no bridge behavior changed by the move) so it can evolve alongside the host and ship in the Claude Code plugin; its former standalone repo's demo-only artifacts (`DEMO.md`, `demo.openapi.yaml`, `scripts/seed-demo.sh`, its own `Makefile`/`.mcp.json`/`Cargo.lock`/`rust-toolchain.toml`) were dropped in the move — they live on in that repo's git history, and the human-runnable demo has since been rebuilt at the repo root (`DEMO.md` + `scripts/seed-demo.sh`, a book API against the host's own advertised `/openapi.json`) — and `scripts/m3-demo.sh`'s seed step was inlined (see the script) since it keeps its own small self-contained seed.
 
 ## The standard — verbsmith must stay compliant
 
@@ -40,7 +41,7 @@ Run from the **workspace root** unless noted:
 
 - `cargo build -p verbsmith` — build the bridge (or `cargo build --workspace` for everything)
 - `cargo test -p verbsmith` — unit tests (run a single test with `cargo test -p verbsmith <name>`)
-- `make mcp-black-box` — the eight milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge`, `m1-resources`, `m2-forge`, `m3-demo`, `m4-transport`, `m5-affordances`, `m6-advertised-openapi`, `m7-data-tools`); folded into `make suites`
+- `make mcp-black-box` — the nine milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge`, `m1-resources`, `m2-forge`, `m3-demo`, `m4-transport`, `m5-affordances`, `m6-advertised-openapi`, `m7-data-tools`, `m8-invoke`); folded into `make suites`
 - `cargo clippy -p verbsmith --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace)
 - `cargo run -p verbsmith` — start the bridge on stdio against `$VERBSMITH_HOST_URL`
 
