@@ -20,6 +20,7 @@ These docs are the *how*.
 | [HTTP API](http-api.md) | Use the wire surface: invocation plane, management plane, the data plane (incl. binary values + object collections), discovery, errors, conditional/idempotent/async requests. |
 | [Configuration](configuration.md) | Configure and secure a host: every environment variable, the security posture, production checklist. |
 | [Development](development.md) | Build, run, and test the project; toolchain gotchas; conventions; how to extend it. |
+| [Formal Verification](formal-verification.md) | Evaluate formally verifying the host's core security guarantees (C1/C2/C3): a 2026 research report on AI-assisted Rust verification, the host's verification surface, and a tiered feasibility read — future consideration, not started. |
 
 ## See also
 
