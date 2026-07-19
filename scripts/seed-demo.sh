@@ -65,13 +65,18 @@ put() {
   esac
 }
 
+# Dedup/lookup state is kept bash-3.2 compatible (stock macOS bash has no
+# `declare -A`): "seen" sets are space-delimited slug strings matched with
+# `case`, and the series→author map is the parallel arrays
+# series_slugs/series_authors (same index as series_names).
 books_count=0
 total_pages=0
-declare -a author_names=()
-declare -A author_seen=()
-declare -a series_names=()
-declare -A series_author=()
-declare -A series_seen=()
+author_names=()
+author_seen=" "
+series_names=()
+series_slugs=()
+series_authors=()
+series_seen=" "
 
 # Pass 1: read the TSV once, PUT each book, and accumulate the derived
 # author/series sets + running totals — all in one linear pass over the file.
@@ -82,19 +87,26 @@ while IFS=$'\t' read -r title pages author series; do
   n=$((n + 1))
 
   author_slug="$(slugify "$author")"
-  if [ -z "${author_seen[$author_slug]:-}" ]; then
-    author_seen[$author_slug]=1
-    author_names+=("$author")
-  fi
+  case "$author_seen" in
+    *" $author_slug "*) ;;
+    *)
+      author_seen="$author_seen$author_slug "
+      author_names+=("$author")
+      ;;
+  esac
 
   series_slug=""
   if [ -n "$series" ]; then
     series_slug="$(slugify "$series")"
-    if [ -z "${series_seen[$series_slug]:-}" ]; then
-      series_seen[$series_slug]=1
-      series_names+=("$series")
-      series_author[$series_slug]="$author_slug"
-    fi
+    case "$series_seen" in
+      *" $series_slug "*) ;;
+      *)
+        series_seen="$series_seen$series_slug "
+        series_names+=("$series")
+        series_slugs+=("$series_slug")
+        series_authors+=("$author_slug")
+        ;;
+    esac
   fi
 
   book_json="$(jq -nc --arg title "$title" --arg pages "$pages" \
@@ -114,11 +126,10 @@ for name in "${author_names[@]}"; do
 done
 
 # Pass 3: PUT the derived series (author = the author of that series' first row).
-for name in "${series_names[@]}"; do
-  slug="$(slugify "$name")"
-  series_json="$(jq -nc --arg name "$name" --arg author "${series_author[$slug]}" \
+for i in "${!series_names[@]}"; do
+  series_json="$(jq -nc --arg name "${series_names[$i]}" --arg author "${series_authors[$i]}" \
     '{name: $name, author: $author}')"
-  put "library/series/$slug" "$series_json"
+  put "library/series/${series_slugs[$i]}" "$series_json"
 done
 
 authors_count=${#author_names[@]}

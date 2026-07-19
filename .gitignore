@@ -43,3 +43,6 @@ node_modules/
 # Coverage instrumentation output (cargo-llvm-cov / -C instrument-coverage)
 *.profraw
 *.profdata
+
+# Business brainstorm dossiers (local-only)
+/ideas/
