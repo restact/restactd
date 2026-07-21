@@ -193,11 +193,16 @@ pub trait Executor: Send + Sync {
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
+    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
+    /// against the object's caller-readable ETag INSIDE the write lock (ADR-0061,
+    /// feature `atomic-conditional`) so two racing conditional writers resolve to
+    /// exactly one success + one `PreconditionFailed` (412). `None` = unconditional.
     fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
+        if_match: Option<&str>,
     ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
@@ -283,11 +288,15 @@ pub trait Executor: Send + Sync {
     /// exactly to this object and their shared state — but ONLY if `principal` may
     /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
     /// an authority escalation past the per-verb `:code` DELETE.
+    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
+    /// against the object's caller-readable ETag INSIDE the delete lock (ADR-0061)
+    /// so a conditional delete and a racing conditional write can't both win.
     fn object_delete(
         &self,
         object_path: &str,
         principal: &Principal,
         cascade: bool,
+        if_match: Option<&str>,
     ) -> Result<(), InvokeError>;
 
     /// `Some(hit)` when `tenant` is over its per-tenant quota (for metering

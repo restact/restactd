@@ -380,6 +380,11 @@ pub enum InvokeError {
     Forbidden(String),
     /// A write to a `final` (write-once) data property that is already set → 409.
     PropertyFinal(String),
+    /// An `If-Match` (data plane) or `set-at-if` compare-and-swap (verb tier,
+    /// ADR-0061) precondition did not match the object's current committed state →
+    /// 412 `precondition-failed`. Evaluated INSIDE the object's write lock, so the
+    /// check-and-write is one atomic step (feature `atomic-conditional`).
+    PreconditionFailed(String),
     /// The caller's per-tenant quota is exhausted → 429. Carries which
     /// dimension tripped + the window rollover for the response (ADR-0057).
     Quota(crate::quota::QuotaHit),
@@ -412,6 +417,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Unauthorized => write!(f, "authentication required"),
             InvokeError::Forbidden(m) => write!(f, "forbidden: {m}"),
             InvokeError::PropertyFinal(m) => write!(f, "property-final: {m}"),
+            InvokeError::PreconditionFailed(m) => write!(f, "precondition-failed: {m}"),
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),

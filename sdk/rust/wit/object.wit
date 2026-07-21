@@ -55,6 +55,30 @@ interface object {
     /// reserved `@`/`$` namespaces and `shared`-scoped properties.
     set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
 
+    /// Conditional write — a per-property compare-and-swap (ADR-0061, feature
+    /// `object-cas`). Write property `name` on the object at `path` to `value`
+    /// ONLY IF its current committed value (exactly what `get-at` would return for
+    /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
+    /// property is currently absent" (a create-if-absent). Fails with the
+    /// `precondition-failed` code on a mismatch — the guest's signal to re-read and
+    /// retry, so a verb can run a bounded read-modify-write loop over a JSON-encoded
+    /// collection with NO lost updates.
+    ///
+    /// The compare + write are ONE atomic step under the target object's write lock
+    /// (the same lock `set-at`/`PUT` take), so two racing CAS writers can never both
+    /// succeed. It ALWAYS commits SYNCHRONOUSLY — a CAS against committed state is
+    /// meaningless if buffered — so, unlike the bound-object `set` and unlike a
+    /// foreign `set-at` under the `atomic-invocation` level (both buffered), it is an
+    /// explicit external effect even when `path` is the verb's OWN bound object, and
+    /// it is NOT part of the invocation's atomic write set (it is not rolled back if
+    /// the invocation later traps). Same authorization core as `set-at` — the
+    /// cross-object write-policy intersection, the target property's write ACL +
+    /// `final`, the object `$policy.write`, first-writer-owns, and the per-object
+    /// size caps — so it never writes what the caller could not. Rejects the reserved
+    /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
+    set-at-if: func(path: string, name: string, value: string,
+                    expected: option<string>) -> result<_, invocation-error>;
+
     /// The shape of an object as visible to this verb: the data property names it
     /// may read, the direct child object paths it may read, and the verb names
     /// invokable on it. See `shape`/`shape-at` (`list` is a reserved WIT keyword).

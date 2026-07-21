@@ -981,7 +981,16 @@ claim a level it does not provide. From weakest to strongest:
   in `412`. At this level the precondition is **best-effort**: the check and the write are not
   guaranteed to be one atomic compare-and-swap, so two concurrent writers MAY both pass `If-Match` and
   the later write wins (last-writer-wins under the precondition). A guaranteed atomic CAS — where at
-  most one of two concurrent conditional writers succeeds — requires the **transactional** level.
+  most one of two concurrent conditional writers succeeds — otherwise requires the **transactional**
+  level, **unless the server advertises the `atomic-conditional` feature** ({{discovery}}): a server
+  advertising that token guarantees that a single-resource `If-Match` check-and-write is performed as
+  one atomic compare-and-swap, so at most one of two concurrent conditional writers to the same
+  resource succeeds (the other receives `412`) even at the `conditional` level. A server that also
+  advertises the `object-cas` feature additionally exposes this guarantee to verb code as a
+  per-property compare-and-swap on the object capability (a write conditioned on the property's
+  current value), letting a verb run a lost-update-free read-modify-write loop; both features are
+  optional and advertised, so a server that omits them remains conformant at the best-effort behavior
+  described above.
 * **atomic-invocation** — additionally, all data a single verb invocation mutates is atomic: it
   commits on normal return and is discarded on trap or limit failure.
 * **transactional** — additionally, a same-server composition tree ({{composition}}) executes as one
@@ -1272,9 +1281,9 @@ This document requests the following registrations (details to be completed in a
   `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
   `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
-  `bare-path-accessor-dispatch`, `conditional-requests`, `async-operations`, `query-input`,
-  `caller-identity`, `object-binding`, `lifecycle-hooks`, `event-subscriptions`,
-  `presentation-verbs`, and `openapi-document`.
+  `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
+  `async-operations`, `query-input`, `caller-identity`, `object-binding`, `lifecycle-hooks`,
+  `event-subscriptions`, `presentation-verbs`, and `openapi-document`.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/

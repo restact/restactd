@@ -376,8 +376,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
+        if_match: Option<&str>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming)
+        self.inner.object_put(object_path, principal, incoming, if_match)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -429,8 +430,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
+        if_match: Option<&str>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, cascade)
+        self.inner.object_delete(object_path, principal, cascade, if_match)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -600,7 +602,7 @@ mod tests {
         let mut attrs = BTreeMap::new();
         attrs.insert("greeting".to_string(), "hi".to_string());
         let anon = Principal::anonymous();
-        pe.object_put("peobj/1", &anon, attrs).expect("object_put");
+        pe.object_put("peobj/1", &anon, attrs, None).expect("object_put");
         let got = pe.object_get("peobj/1", &anon).expect("object_get");
         assert_eq!(got.get("greeting").map(String::as_str), Some("hi"));
 

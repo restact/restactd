@@ -49,6 +49,23 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "composition",
         "code-management",
         "conditional-requests",
+        // Guaranteed atomic single-resource conditional writes (ADR-0061): the
+        // reference host evaluates a data-plane `If-Match` INSIDE the object's write
+        // lock, so the check and the write are one compare-and-swap — at most one of
+        // two racing conditional writers succeeds, the other gets 412. This is
+        // STRONGER than the base `conditional` level's best-effort precondition
+        // (which permits last-writer-wins); a client may rely on lost-update-free
+        // optimistic concurrency only when this token is present. Unconditional here
+        // because the reference host always locks (per-key in-process, or a
+        // `pg_advisory_lock` on PostgreSQL) on every backend.
+        "atomic-conditional",
+        // Verb-tier per-property compare-and-swap (ADR-0061): the `object.set-at-if`
+        // capability method (and its `obj.setAtIf` script binding) — write iff the
+        // property's current committed value equals the expected value, atomic under
+        // the object write lock, `precondition-failed` on mismatch. A SEPARATE token
+        // from `atomic-conditional` because a component importing `set-at-if` cannot
+        // link on an older host (the `object-binary` precedent).
+        "object-cas",
         "async-operations",
         "data-properties",
         "object-data-access",

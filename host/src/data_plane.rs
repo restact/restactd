@@ -42,7 +42,7 @@ fn is_script_capable_media_type(ct: &str) -> bool {
 /// (BTreeMap-ordered) JSON. Stable for a given stored state + caller view, so it
 /// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
 /// concurrency on the data plane (ADR-0013 `conditional` level).
-fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
+pub(crate) fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
     let canonical = serde_json::to_vec(attrs).unwrap_or_default();
     format!("\"{}\"", crate::store::sha256_hex(&canonical))
 }
@@ -51,7 +51,7 @@ fn object_etag(attrs: &std::collections::BTreeMap<String, String>) -> String {
 /// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
-fn if_match_satisfied(
+pub(crate) fn if_match_satisfied(
     current: &Option<std::collections::BTreeMap<String, String>>,
     want: &str,
 ) -> bool {
@@ -298,23 +298,14 @@ pub(crate) fn data_plane_op(
                     }
                 }
             }
-            // Conditional PUT (ADR-0013 `conditional`): `If-Match` is optimistic
-            // concurrency — the write proceeds only if the caller's ETag still
-            // matches the current representation, else 412 (someone else changed
-            // it). `If-Match: *` requires the object to already exist. The
-            // check→write window is not locked (last-writer-wins underneath), which
-            // is honest for the advertised `conditional` level.
-            if let Some(want) = if_match.as_deref() {
-                let current = state.exec.object_get(object_path, principal);
-                if !if_match_satisfied(&current, want) {
-                    return problem(
-                        StatusCode::PRECONDITION_FAILED,
-                        "precondition-failed",
-                        format!("If-Match did not match the current state of /v1/{object_path}"),
-                        object_path,
-                    );
-                }
-            }
+            // Conditional PUT: `If-Match` is optimistic concurrency — the write
+            // proceeds only if the caller's ETag still matches the current
+            // representation, else 412. `If-Match: *` requires the object to already
+            // exist. ADR-0061 (feature `atomic-conditional`): the check is now
+            // evaluated INSIDE the object's write lock (threaded into `object_put` as
+            // `if_match`), so the compare and the write are one atomic step — two
+            // racing conditional PUTs resolve to exactly one 204 and one 412, not the
+            // old best-effort last-writer-wins window.
             // Meter client data-plane writes against the per-tenant quota so an
             // unauthenticated caller can't fill the store unbounded (review
             // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put
@@ -323,7 +314,7 @@ pub(crate) fn data_plane_op(
             if let Some(hit) = state.exec.quota_exceeded(tenant) {
                 return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
             }
-            match state.exec.object_put(object_path, principal, incoming) {
+            match state.exec.object_put(object_path, principal, incoming, if_match.as_deref()) {
                 // The create-vs-change classification and the `on{Create,Change}`
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
@@ -338,23 +329,12 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::DELETE => {
-            // MOD-C3: honor a conditional DELETE (`If-Match`). Compute the ETag the
-            // same way GET does (over the caller-readable representation) and `412`
-            // on mismatch, so a client can refuse to delete an object that changed
-            // since it last read it. Best-effort like the PUT path (the check→delete
-            // window is not locked at the advertised `conditional` level); the
-            // delete's existence/policy gate stays atomic inside `object_delete`.
-            if let Some(want) = if_match.as_deref() {
-                let current = state.exec.object_get(object_path, principal);
-                if !if_match_satisfied(&current, want) {
-                    return problem(
-                        StatusCode::PRECONDITION_FAILED,
-                        "precondition-failed",
-                        format!("If-Match did not match the current state of /v1/{object_path}"),
-                        object_path,
-                    );
-                }
-            }
+            // MOD-C3: honor a conditional DELETE (`If-Match`) — refuse to delete an
+            // object that changed since the client last read it, `412` on mismatch.
+            // ADR-0061 (feature `atomic-conditional`): the ETag check is now threaded
+            // into `object_delete` (as `if_match`) and evaluated INSIDE the same lock
+            // as the existence/policy gate, so a conditional delete and a racing
+            // conditional write can't both win.
             // Existence (404) and the object-level delete gate (403, default
             // owner-only via `$policy.delete`; ADR-0031) are enforced inside
             // `object_delete` under the object lock — atomic with the delete, so the
@@ -364,7 +344,7 @@ pub(crate) fn data_plane_op(
             // the verbs bound exactly here plus their shared state, fail-closed if any
             // is foreign-owned; `implicit` deletes only data.
             let cascade = state.object_binding.is_coupled();
-            match state.exec.object_delete(object_path, principal, cascade) {
+            match state.exec.object_delete(object_path, principal, cascade, if_match.as_deref()) {
                 // The `onDelete` hook (registrant authority + event auto-publish,
                 // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
                 // coupled-mode cascade) commits — so a hook bound EXACTLY to a

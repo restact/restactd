@@ -78,6 +78,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into(), "authentication required".into()),
         Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden".into(), m),
         PropertyFinal(m) => (StatusCode::CONFLICT, "property-final".into(), m),
+        PreconditionFailed(m) => (StatusCode::PRECONDITION_FAILED, "precondition-failed".into(), m),
         Quota(hit) => (StatusCode::TOO_MANY_REQUESTS, "quota".into(), hit.detail()),
         TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, "object-too-large".into(), m),
         FunctionSideEffect(m) => (StatusCode::FORBIDDEN, "forbidden-side-effect".into(), m),
