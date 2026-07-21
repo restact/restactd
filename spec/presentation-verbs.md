@@ -69,16 +69,33 @@ registry both speak, they agree.
 - A client MUST create text content only via text nodes (no `innerHTML`-family API on any
   catalog-rendering path).
 - A client MUST validate every verb route received in a UI document (`link.view`,
-  `card.link.view`, `image.link.view`, `action.verb`, `form.submit.verb`, `upload.then.verb`, and
-  each entry of `table.rowLinks`) against the route grammar **before** issuing any request, and
-  MUST NOT fetch an invalid or unresolvable route.
+  `card.link.view`, `image.link.view`, `action.verb`, `form.submit.verb`, `upload.then.verb`,
+  each entry of `table.rowLinks`, the facet routes — `edit.verb`/`edit.split`/`edit.merge`,
+  `compose.verb`, `move.verb`, `remove.verb` — and each text-run entry's `view`) against the
+  route grammar **before** issuing any request — for facet routes, before any editing affordance
+  is wired — and MUST NOT fetch an invalid or unresolvable route. A facet whose route fails
+  validation is ignored: the node renders read-only, never inert.
 - A client MUST validate every object path received in a UI document (`image.src`,
-  `upload.pathPrefix`, `slideshow.images[].src`, and each entry of `page.subscribe`) against the
+  `upload.pathPrefix`, `slideshow.images[].src`, each entry of `page.subscribe`, and every facet
+  `target`) against the
   registry's path grammar **before** issuing any fetch — for `page.subscribe`, before any event
   stream is opened — and MUST resolve a valid object path only against the **same-origin data
   plane** (discovery base + `/v1/` + path). This is the sharpened form of the safe-schemes
   requirement for path-valued fields: a valid object path is scheme-free by construction, so
-  external URLs and `data:` URIs are unrepresentable.
+  external URLs and `data:` URIs are unrepresentable. A facet `target` is never fetched by the
+  client — it travels only as commit input — but is validated identically before the facet is
+  honored.
+- Inline editing (the registry's v0.4 facet contracts) MUST capture edited content only as
+  plain text: pasted or composed input enters the edited value as a plain string (or a checkbox
+  boolean), never as markup, and an edited or optimistically echoed value MUST reach the DOM
+  only as a form-control value or a text node. A client MUST NOT parse or serialize any markup
+  shorthand — rich text reaches the client only as the registry's `runs` data model (a closed
+  mark whitelist over text; run text is never interpreted as markup), and any shorthand-to-runs
+  parsing is the **verb's** job, server-side.
+- Facet commits follow the registry's notification-rule deviation: success is silent (no `ok`
+  notification — the clearing of the pending affordance is the signal); failure surfaces `err`
+  and reverts any optimistic echo. Servers SHOULD return problem-detail text on a failed facet
+  commit; clients SHOULD display it.
 - Declared client-side constraints and confirm prompts (the registry's advisory-validation rule)
   are advisory UX, never a security control: a client MAY decline to submit while a declared
   constraint fails, but a server MUST validate all input regardless of what the document declared.
@@ -95,6 +112,11 @@ registry both speak, they agree.
 discovery document / data plane; a route is *unresolvable* when it cannot be resolved against that
 discovery document / data plane (§5). The `field` node is the unit of "add a field to the UI": a view
 that adds one `field` to a `fieldList` surfaces a new datum with no client change.
+
+Authoring note (v0.4 rich text): a view emitting `runs` on a `text`/`heading`/`quote` node SHOULD
+also emit the node's `value` as the plain-text flattening — a pre-v0.4 client ignores `runs` and
+renders `value`, so the words never disappear; a v0.4 client ignores `value` when `runs` is
+consumed.
 
 ### Security model
 

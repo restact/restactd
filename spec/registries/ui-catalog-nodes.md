@@ -7,8 +7,9 @@ verb and rendered by a trusted, generic client. The normative description of pre
 the media type, and the document model is [`../presentation-verbs.md`](../presentation-verbs.md);
 the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md),
 [ADR-0057](../decisions/0057-presentation-verbs-normative.md),
-[ADR-0058](../decisions/0058-ui-catalog-v0.2.md), and
-[ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md).
+[ADR-0058](../decisions/0058-ui-catalog-v0.2.md),
+[ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md), and
+[ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -50,7 +51,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   back to the documented default, and the raw value MUST never reach a class name, attribute, or
   markup.
 - **Route rule.** A route-bearing field (`link.view`, `card.link.view`, `image.link.view`,
-  `action.verb`, `form.submit.verb`, `upload.then.verb`, and each entry of `table.rowLinks`) is a
+  `action.verb`, `form.submit.verb`, `upload.then.verb`, each entry of `table.rowLinks`, the
+  facet routes `edit.verb`/`edit.split`/`edit.merge`, `compose.verb`, `move.verb`, and
+  `remove.verb` — see the facet contracts below — and each text-run entry's `view` (`runs[].view`
+  on `text`, `heading`, and `quote`)) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
   satisfy this rule). A non-string value MUST fail validation without
@@ -60,7 +64,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   (non-interactive text; a linked card renders as a plain card), and the navigation/invocation
   callback MUST be unreachable.
 - **Path rule (object paths).** An object-path field (`image.src`, `upload.pathPrefix`,
-  `slideshow.images[].src`, and each entry of `page.subscribe`) is a **string** whose **entire
+  `slideshow.images[].src`, each entry of `page.subscribe`, and each facet's `target` —
+  `edit.target`, `move.target`, `remove.target`, validated identically although the client never
+  fetches a facet target: it travels only as commit input) is a **string** whose **entire
   value** matches the path grammar
   `[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*` (anchored at both ends — a substring match does not
   satisfy this rule), whose length is at most 1024 characters, and **no segment of which is `.` or
@@ -83,9 +89,126 @@ These rules apply to every node type; per-node entries reference them rather tha
 - **Notification rule.** For invoking nodes (`action`, `form`): a successful invocation surfaces
   a notification of kind `ok`; a failed invocation surfaces a notification of kind `err` and
   re-enables the control; an invalid route never invokes (route rule). Notification copy is
-  non-normative. Post-success navigation is app-level and non-normative.
+  non-normative. Post-success navigation is app-level and non-normative. **Facet commits (the
+  edit/compose/move/remove contracts below, Since v0.4) deviate on the success half only:** a
+  successful facet commit surfaces **no** `ok` notification — commits are frequent (every blur)
+  and the clearing of the pending affordance is the success signal; the `err` half applies
+  unchanged, and servers SHOULD supply problem-detail text that clients SHOULD display.
 
 The document root MUST be a `page` ([`../presentation-verbs.md`](../presentation-verbs.md) §4).
+
+## Facet contracts
+
+Since v0.4 the registry defines three shared, optional **facet contracts** — `edit`, `compose`,
+and the `move`/`remove` pair — carried as fields by the node entries that declare them. A facet
+is not a node: it never appears as a `type`, and it is consumed only on the nodes whose contracts
+list it. Per the unknown-field rule, a facet on any other node is ignored. Two carrier sets are
+used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`);
+**block-capable** = `text`, `heading`, `todo`, `quote`, `code`, `image`, `callout`, `divider`.
+
+Facet routes and targets are server-authored data: every facet route MUST pass the route rule and
+every facet `target` MUST pass the path rule **before any affordance is wired**; a facet whose
+required members are missing or invalid is **ignored** — the node renders exactly as if the facet
+were absent (read-only), never inert. Facet commits follow the notification rule's facet
+deviation (silent `ok`; `err` unchanged).
+
+### The `edit` facet (inline editing)
+
+An edit-capable node may carry `edit`:
+`{verb, target, field, kind, value?, split?, merge?}`.
+
+| Member | Type | Required | Client obligation |
+|---|---|---|---|
+| `verb` | string (verb route) | yes | MUST pass the route rule before any editing affordance is wired; missing or invalid → the facet is ignored. |
+| `target` | string (object path) | yes | MUST pass the path rule; missing or invalid → facet ignored. Sent verbatim as commit input; the client never fetches it. |
+| `field` | string | yes | Consumed iff a non-empty string; else the facet is ignored. Sent verbatim as commit input; MUST never reach a class name, attribute, or markup (it is data and is never displayed). |
+| `kind` | `"line"` \| `"multiline"` \| `"check"` | yes | Strict whitelist. Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients. The raw value MUST never reach a class name or attribute (text rule). |
+| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `split` / `merge` | string (verb route) | no | Each consumed independently iff it passes the route rule; an invalid entry disables only that behavior, never the whole facet. Semantics below. |
+
+**Editing behavior.** A node with a consumed `edit` facet is activate-to-edit: on
+activation (pointer, or keyboard on the focused node) the client swaps in a **plain-text input
+control** seeded per `value` — `kind:"line"` a single-line text input, `"multiline"` a multi-line
+text area, `"check"` a checkbox reflecting the carrier's checked state (no text control). Edited
+content MUST be captured only as a plain-text string (or the checkbox boolean): pasted or
+composed input MUST enter the edited value as plain text, never as markup, and the edited value
+MUST reach the DOM only as a control value or text node.
+
+**Commit contract.** A commit `POST`s to `verb` with input `{target, field, value}` — all three
+strings, `value` the control's current text (for `"check"`: `"true"` or `"false"`). Commit
+triggers: loss of focus (blur); Enter for `kind:"line"` (superseded by `split` when declared, see
+below); activation for `"check"`. The client MAY additionally commit on an idle debounce while
+typing, but MUST NOT commit per keystroke and MUST NOT have more than one commit in flight per
+`(target, field)` (a newer value queues and supersedes). On a 2xx response the commit is
+committed — the response body is not interpreted — and the client re-invokes the current view
+(as after an `action`). On failure the client MUST revert any locally echoed value to the last
+server-rendered value and surface an `err` notification (notification rule's facet deviation).
+
+**Echo, pending, and repaints.** The client SHOULD echo the committed value into the rendered
+node immediately (the echoed string reaching the DOM as text nodes only) and MUST indicate a
+pending state until a subsequent render reflects server truth. A repaint (poll, `refresh`, or
+`subscribe` invalidation) MUST NOT discard an active editor's uncommitted content: the client
+either preserves the active control across the repaint (keyed by `(target, field)`) or defers
+the repaint while the editor is active and reconciles after — which posture is implementation
+choice; losing user input is not.
+
+**`split` / `merge` semantics.** For `kind:"line"`/`"multiline"` with `split` consumed: Enter
+(superseding the plain Enter-commit for `"line"`; for `"multiline"`: Enter, with Shift+Enter
+inserting a literal newline) commits a split — `POST` to `split` with
+`{target, field, before, after}`, the text before and after the caret. With `merge` consumed:
+Backspace with the caret at offset 0 commits a merge — `POST` to `merge` with
+`{target, field, value}`, the control's full current text (so uncommitted edits survive into the
+merged block). Both are structural: the client MUST NOT echo them optimistically; it marks the
+block pending and awaits the re-invoked view. After a split the client SHOULD move focus to the
+next editable block once the repaint arrives (the new block's identity is server-assigned and
+unknown until then; this heuristic is deliberately non-normative). Without a declared
+`split`/`merge`, Enter in `"multiline"` inserts a newline and Backspace at offset 0 does nothing
+structural.
+
+Old-client degradation: `edit` (and `split`/`merge`) are ignored fields → the node renders
+read-only.
+
+### The `compose` facet (insertion)
+
+A compose-capable container (v0.4: `page` only) may carry `compose`:
+`{verb, types: [{type, label}, ...]}`.
+
+| Member | Type | Required | Client obligation |
+|---|---|---|---|
+| `verb` | string (verb route) | yes | Route rule before any affordance is wired; missing or invalid → facet ignored (no insertion UI). |
+| `types` | entry[] | yes | One menu entry per valid entry, in order. `type`: consumed iff a non-empty string; an application-defined token submitted verbatim as data — never displayed, and it MUST never reach a class name, attribute, or markup. `label`: the entry's visible text, as text (text rule). An entry with a missing/empty `type` or `label` is dropped individually. Non-array, or empty after dropping → facet ignored. |
+
+**Behavior.** With a consumed facet the client renders an insertion affordance for the container
+offering the `types` menu; selecting an entry `POST`s to `verb` with input `{type}` or
+`{type, after}` — `after`, when the insertion was invoked from a specific block's context, is
+that sibling block's declared `target` (taken **only** from the sibling's own
+`edit.target`/`move.target`/`remove.target`, i.e. an already-path-validated server-authored
+value; the client never synthesizes paths). Success/failure follows the `edit` commit contract
+(silent `ok` + re-invoke view; `err` on failure). A client MAY additionally open the same menu
+from within an active editor (the slash-menu idiom); that surface is optional UX — the insertion
+affordance is the contract.
+
+Old-client degradation: ignored field → no insertion UI.
+
+### The `move` and `remove` facets (reorder, delete)
+
+A block-capable node may carry `move` and `remove`, each of shape `{verb, target}`:
+
+| Member | Type | Required | Client obligation |
+|---|---|---|---|
+| `verb` | string (verb route) | yes | Route rule before wiring; invalid → that facet ignored. |
+| `target` | string (object path) | yes | Path rule; invalid → that facet ignored. Sent verbatim as input; never fetched. |
+
+**Behavior.** `move`: the client renders move-up and move-down affordances, operable by pointer
+**and** keyboard; activation `POST`s to `verb` with `{target, dir}` where `dir` is exactly
+`"up"` or `"down"` (a closed, client-authored value set — a client adding drag reorder as
+progressive polish MUST commit through this same contract or not at all). `remove`: a single
+delete affordance; activation `POST`s `{target}`. Both follow the `edit` commit contract with no
+optimistic echo (structural ops: pending + await the re-invoked view; silent `ok`; `err` on
+failure). Move affordances at a boundary (first/last block) still render; the server rejects or
+no-ops an impossible move — order is server truth, and the client does not know its position.
+
+Old-client degradation: ignored fields → no reorder/delete UI.
 
 ## Registered node types
 
@@ -116,6 +239,10 @@ The document root MUST be a `page` ([`../presentation-verbs.md`](../presentation
 | `image` | v0.2 | provisional |
 | `upload` | v0.2 | provisional |
 | `slideshow` | v0.2 | provisional |
+| `heading` | v0.4 | provisional |
+| `todo` | v0.4 | provisional |
+| `quote` | v0.4 | provisional |
+| `code` | v0.4 | provisional |
 
 ## Node contracts
 
@@ -129,6 +256,8 @@ The view root: a titled container of blocks.
 | `blocks` | node[] | no | Each entry rendered in order (node-position rule); non-array → `[]` (malformed-input rule). |
 | `refresh` | number | no | Consumed iff a finite number > 0: the client re-invokes the current view every `max(refresh, 5)` seconds — the ≥ 5 s clamp is normative — while the document is visible, and MUST pause the timer while the document is hidden, resuming on visibility. Re-render SHOULD preserve scroll position and focus. Absent or invalid → no auto-refresh. Each rendered document's own `refresh` governs the timer: a re-invocation that returns a document without a valid `refresh` stops the timer. A failed re-invocation (4xx/5xx/network) leaves the prior render in place and does **not** stop the timer — the next tick retries. |
 | `subscribe` | string[] | no | Consumed iff discovery `service.features` contains `event-subscriptions`; when the token is absent the field is ignored entirely. Each entry is an object path validated against the path rule **before any stream is opened**; an entry that fails validation is dropped individually; a non-array value is treated as absent (malformed-input rule). For each honored entry the client subscribes to the topic's event stream (`GET /v1/<path>` with `Accept: text/event-stream`) and, on any data-plane lifecycle event (`onCreate`/`onChange`/`onDelete`) or a gap signal (`gap`), re-invokes the current view. The stream is strictly an invalidation signal: the client MUST NOT interpret or render event names or payloads beyond treating those names as the invalidation set. A client MAY cap the number of honored entries but MUST honor at least the first valid one. Each rendered document's own `subscribe` governs the page's subscriptions, exactly as `refresh` governs its timer. `subscribe` is independent of `refresh`: both may be declared, and neither disables the other. |
+| `compose` | compose facet | no | Per the **`compose` facet contract** — the page-level insertion affordance and type menu. |
+| `titleEdit` | edit facet | no | Per the **`edit` facet contract**, governing the rendered page heading; consumed iff its `kind` is `"line"` (any other kind → ignored). `value` defaults to `page.title`. This is the rename-the-page affordance — the title is a `page` field, not a node, so it needs its own attachment point. |
 
 `refresh` and `subscribe` are complementary, not alternatives: `subscribe` is the push mechanism —
 the SSE-driven re-invalidation ([ADR-0039](../decisions/0039-lifecycle-hooks-and-events.md)) that
@@ -136,7 +265,7 @@ the SSE-driven re-invalidation ([ADR-0039](../decisions/0039-lifecycle-hooks-and
 and the working fallback on servers that do not advertise `event-subscriptions`. A view whose
 freshness matters everywhere declares both.
 
-Since: v0 (`refresh`: v0.2; `subscribe`: v0.3). Status: provisional.
+Since: v0 (`refresh`: v0.2; `subscribe`: v0.3; `compose`, `titleEdit`: v0.4). Status: provisional.
 
 ### `section`
 
@@ -169,8 +298,9 @@ A vertical list, typically of `card`s or `text`.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `items` | node[] | no | Each entry rendered in order (node-position rule); non-array → `[]` (malformed-input rule). |
+| `style` | `"plain"` \| `"bullet"` \| `"number"` | no (default `plain`) | Strict whitelist; any other value → `plain`; the raw value MUST never reach a class name or attribute (text rule). `bullet`/`number` render items with list markers (numbering is display order, client-assigned). `plain` is the unmarked vertical stack. A bulleted/numbered document list is a `list` whose `items` are ordinary nodes (typically `text`) each carrying their own facets — there is no separate list-item node. |
 
-Since: v0. Status: provisional.
+Since: v0 (`style`: v0.4). Status: provisional.
 
 ### `card`
 
@@ -242,9 +372,16 @@ A block of body text.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `value` | string | no | Rendered as text; nullish → empty text (malformed-input rule). |
-| `style` | `"body"` \| `"muted"` \| `"heading"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). |
+| `style` | `"body"` \| `"muted"` \| `"heading"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). Unchanged in v0.4: `heading` remains a presentation style; document headings are the dedicated `heading` node. |
+| `runs` | entry[] | no | Inline rich text. Each entry is `{text, marks?, view?}`. Present and non-empty **after per-entry validation** → `runs` supersedes `value` for display; otherwise the node renders `value` as above. Per entry: `text` — the run's content, as text (text rule; a nullish `text` drops the entry); `marks` — array of mark tokens from the closed set `"b"` \| `"i"` \| `"code"` \| `"link"`, each consumed iff exactly a member (strict whitelist; unknown or non-string tokens are ignored individually and MUST never reach a class name, attribute, or markup; non-array → no marks); `view` — consumed iff the entry's marks include `link` **and** it passes the route rule, making the run an activation target exactly like a `link` node (pointer + keyboard activation, validated before any fetch); a `link` mark without a valid `view` renders the run as plain text (inert). Marks compose (a run may be bold **and** code). **Nothing in a run is ever parsed as markup** — a run's `text` containing `**` or `<b>` renders those characters literally. Non-array `runs` → absent (malformed-input rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0. Status: provisional.
+Authoring guidance: a verb emitting `runs` SHOULD also emit `value` as the plain-text flattening —
+pre-v0.4 clients ignore `runs` and render `value`, so the words never disappear; a v0.4 client
+ignores `value` when `runs` is consumed.
+
+Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4). Status: provisional.
 
 ### `badge`
 
@@ -373,8 +510,9 @@ A hairline rule, optionally labeled.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | no | Present (presence rule) → a labeled rule carrying the label as text; absent → a bare rule with no label element. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1. Status: provisional.
+Since: v0.1 (`move`, `remove`: v0.4). Status: provisional.
 
 ### `callout`
 
@@ -385,8 +523,9 @@ An accented note; `hero` carries a page thesis.
 | `style` | `"info"` \| `"hero"` \| `"ok"` \| `"warn"` | no (default `info`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `info`, and the raw value MUST never reach a class name or attribute (text rule). |
 | `title` | string | no | Rendered as the callout's title, as text; omitted when absent (presence rule). |
 | `value` | string | no | The callout's body, always rendered, as text; nullish → empty text (malformed-input rule). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1. Status: provisional.
+Since: v0.1 (`move`, `remove`: v0.4). Status: provisional.
 
 ### `tabs`
 
@@ -457,8 +596,9 @@ returns them with the stored `Content-Type`.
 | `crop` | `"original"` \| `"square"` \| `"wide"` | no (default `original`) | Strict whitelist; any other value → `original`; the raw value MUST never reach a class name, attribute, or style (text rule). `square` renders a 1:1 viewport, `wide` a 16:9 viewport, both via aspect-ratio + cover-fit; `original` renders the intrinsic aspect. |
 | `filters` | object | no | Whitelisted keys only: `grayscale`, `sepia` (each clamped to `[0, 1]`), `saturate`, `brightness`, `contrast` (each clamped to `[0.25, 2]`). A key is consumed iff its value is a finite number, then clamped to its range; non-finite/non-numeric values and unknown keys are ignored; non-object → no filters. The client serializes the CSS filter list itself from the clamped numbers — **no author-supplied string or unclamped number ever reaches a style property**, so untrusted values cannot produce hostile CSS. |
 | `link` | `{view: string}` | no | The image becomes the activation target **iff** `link.view` passes the route rule, identically to `card.link`: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, activation MUST work by pointer **and** by keyboard (Enter/Space), and the route is validated before any fetch (route rule). An absent, non-string, or invalid `link.view` renders a plain, non-interactive image. The `alt` text SHOULD serve as the accessible name of the activation target. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`move`, `remove`: v0.4). Status: provisional.
 
 ### `upload`
 
@@ -496,3 +636,74 @@ including the declarative edit fields.
 | `interval` | number | no | Consumed iff a finite number > 0 → autoplay advances every `max(interval, 3)` seconds (the ≥ 3 s clamp is normative). Absent or invalid → no autoplay (manual only). Autoplay MUST NOT run under `prefers-reduced-motion` and MUST pause while the document is hidden; manual controls always work. |
 
 Since: v0.2. Status: provisional.
+
+### `heading`
+
+A document heading (a dedicated node, not a `text.style` variant — `text.style`'s `heading`
+member remains a presentation style and is unchanged).
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `value` | string | yes | The heading text, as text; nullish → empty text (malformed-input rule). |
+| `level` | number | no (default `1`) | Consumed iff exactly one of `1`, `2`, `3`; any other value → `1`. Selects the heading's visual rank and its accessibility semantic (the client maps it to a real heading level, ranked below the page title's own); the raw value MUST never reach a class name or attribute (text rule). |
+| `runs` | entry[] | no | Identical contract to `text.runs`, by reference — supersedes `value` for display when consumed. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; `kind` MUST be `"line"` (a heading is single-line; any other kind → facet ignored). With `split` declared, Enter at the caret splits per the facet contract — the heading-then-paragraph idiom. `value` defaults to this node's `value` (or the stored rich-text source when the verb renders `runs`). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+
+Old-client degradation: inert placeholder naming the type — the heading text does **not** survive
+on a pre-v0.4 client (unlike a `text` node). Authors targeting mixed-version deployments should
+weigh this; the registering consumer ships client and server in lockstep, where the degradation
+carries no weight.
+
+Since: v0.4. Status: provisional.
+
+### `todo`
+
+A checkable to-do row.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The item's text, as text; nullish → empty text (malformed-input rule). |
+| `checked` | boolean | no | Consumed iff exactly `true` → rendered checked, with a done affordance that MUST NOT be conveyed by color alone; any other value → unchecked. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**, governing the label; `kind` MUST be `"line"` or `"multiline"` (a `"check"` kind here is unrecognized for this carrier → facet ignored). |
+| `toggle` | edit facet | no | Per the **`edit` facet contract**, governing the checkbox: consumed iff its `kind` is `"check"` (any other kind → ignored). The rendered checkbox is interactive iff `toggle` is consumed; commit value `"true"`/`"false"` per the facet contract. Without a consumed `toggle`, the checkbox renders as a static indicator. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+
+Deliberately minimal in v0.4: no `runs` on `todo` (plain label; rich to-do text is additive later
+if an application exercises it).
+
+Old-client degradation: inert placeholder.
+
+Since: v0.4. Status: provisional.
+
+### `quote`
+
+A block quotation.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `value` | string | yes | The quotation, as text; nullish → empty text (malformed-input rule). |
+| `runs` | entry[] | no | Identical contract to `text.runs`, by reference — one shared inline data model, not a second one. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+
+Old-client degradation: inert placeholder.
+
+Since: v0.4. Status: provisional.
+
+### `code`
+
+A verbatim monospace block. **No syntax highlighting**: highlighting is client-side
+interpretation of untrusted content (a tokenizer at the trust boundary) and is deliberately
+outside the contract; a conforming client renders the value as plain monospace text.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `value` | string | yes | The code, as text — rendered whitespace-preserving and monospace; nullish → empty text (malformed-input rule). Never parsed, tokenized, or executed. |
+| `language` | string | no | Rendered as a small text label on the block (presence rule); it MUST never reach a class name or attribute (text rule — the `class="language-x"` idiom is exactly what this forbids). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; `kind` is expected to be `"multiline"`. No shorthand exists for code — `edit.value` defaults to this node's `value`. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+
+Old-client degradation: inert placeholder.
+
+Since: v0.4. Status: provisional.
