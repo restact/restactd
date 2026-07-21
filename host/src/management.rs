@@ -405,7 +405,7 @@ pub(crate) async fn upload_module(
         })
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
-            if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new()) {
+            if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
                 eprintln!("warning: auto-create object '{obj}' failed: {e}");
             }
         }

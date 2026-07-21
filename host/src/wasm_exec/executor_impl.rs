@@ -139,8 +139,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
+        if_match: Option<&str>,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put(self, object_path, principal, incoming)
+        WasmtimeExecutor::object_put(self, object_path, principal, incoming, if_match)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -189,8 +190,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
+        if_match: Option<&str>,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade)
+        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, if_match)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)

@@ -1116,6 +1116,43 @@ impl rest_act::plugin::object::Host for HostState {
             .map_err(invoke_error_to_ie)
     }
 
+    fn set_at_if(
+        &mut self,
+        path: String,
+        name: String,
+        value: String,
+        expected: Option<String>,
+    ) -> std::result::Result<(), InvocationError> {
+        // Attenuation + deny-by-default, same as get/set/get-at/set-at.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2): a compare-and-swap is a write; a `function` may not
+        // mutate observable state, so a `GET` stays safe/cacheable.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // ADR-0061: `set-at-if` ALWAYS commits synchronously, even for the verb's OWN
+        // bound object and even under the `atomic-invocation` level — a CAS against
+        // committed state is meaningless if buffered. So, unlike `set-at`, there is no
+        // bound-object → buffered-`set` reroute and no atomic-invocation buffering: the
+        // compare + write happen as one atomic step under the target's write lock, an
+        // explicit external effect that is not rolled back if the invocation later
+        // traps. Gated exactly as `set-at` (cross-object write-policy intersection).
+        self.ctx
+            .object_set_at_if(&path, &name, value, expected, &self.principal)
+            .map_err(invoke_error_to_ie)
+    }
+
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
         if !self.effective.data {
             return empty_object_shape();
@@ -1252,6 +1289,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         ),
         InvokeError::Forbidden(m) => ie("forbidden", m),
         InvokeError::PropertyFinal(m) => ie("property-final", m),
+        // A `set-at-if` CAS mismatch surfaces to the guest as `precondition-failed`
+        // (ADR-0061) — the retry signal for its read-modify-write loop.
+        InvokeError::PreconditionFailed(m) => ie("precondition-failed", m),
         InvokeError::Quota(hit) => ie("quota", hit.detail()),
         InvokeError::TooLarge(m) => ie("object-too-large", m),
         InvokeError::FunctionSideEffect(m) => ie("forbidden-side-effect", m),

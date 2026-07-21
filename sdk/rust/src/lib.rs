@@ -262,6 +262,20 @@ pub mod object {
     pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), Error> {
         raw::set_at(path, name, value)
     }
+    /// Conditional write — a per-property compare-and-swap (ADR-0061). Write `value`
+    /// to property `name` on `path` iff its current committed value equals `expected`
+    /// (`None` = iff absent); returns `Err` with code `precondition-failed` on a
+    /// mismatch. Atomic under the object's write lock and always a synchronous commit,
+    /// so a verb can run a bounded read-modify-write retry loop over JSON-encoded
+    /// collection state with no lost updates. Advertised as the `object-cas` feature.
+    pub fn set_at_if(
+        path: &str,
+        name: &str,
+        value: &str,
+        expected: Option<&str>,
+    ) -> Result<(), Error> {
+        raw::set_at_if(path, name, value, expected)
+    }
     /// The shape of the bound object `this` (readable properties + children + verbs).
     pub fn shape() -> ObjectShape {
         raw::shape()

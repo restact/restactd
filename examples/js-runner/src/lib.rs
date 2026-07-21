@@ -193,6 +193,32 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             },
         )?,
     )?;
+    // obj.setAtIf → the ADR-0061 per-property compare-and-swap: write iff the
+    // property's current committed value equals `expected` (omit / `null` /
+    // `undefined` → iff absent). Atomic under the target's write lock, always a
+    // synchronous commit; throws `precondition-failed` on a mismatch so a verb can
+    // run a bounded read-modify-write retry loop over JSON-encoded state with no
+    // lost updates (feature `object-cas`).
+    obj.set(
+        "setAtIf",
+        Function::new(
+            ctx.clone(),
+            // `expected` is `Option<String>` (NOT `Opt`): a caller-passed `null`/
+            // `undefined` maps to `None` = "iff the property is absent" — the exact
+            // create-if-absent encoding, and what a `getAt` of an absent property
+            // yields in the retry-loop pattern. `Opt` only elides a MISSING trailing
+            // arg and would reject an explicit `undefined`.
+            |ctx: Ctx,
+             path: String,
+             key: String,
+             val: String,
+             expected: Option<String>|
+             -> rquickjs::Result<()> {
+                object::set_at_if(&path, &key, &val, expected.as_deref())
+                    .map_err(|e| throw(&ctx, &e.code, &e.message))
+            },
+        )?,
+    )?;
     obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
     obj.set(
         "shapeAt",

@@ -260,7 +260,9 @@ impl RouteExecutor {
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put(path, principal, incoming)
+        // Host-side embedding seam (RouteExecutor): unconditional writes only —
+        // conditional `If-Match` is a client/data-plane concern (ADR-0061).
+        self.inner.object_put(path, principal, incoming, None)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     pub fn object_get_blob(&self, path: &str, principal: &Principal) -> Option<(String, Vec<u8>)> {

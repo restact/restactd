@@ -105,11 +105,19 @@ impl WasmtimeExecutor {
     /// property's write ACL, `final`, and scope, plus per-object size caps and
     /// the caller's quota. Held under the object's per-key lock so the
     /// read-modify-write is atomic.
+    ///
+    /// `if_match` is the optional data-plane `If-Match` precondition (a `*` or a
+    /// comma-list of ETag validators, RFC 9110 §13.1.1): when present it is
+    /// evaluated against the object's caller-readable representation INSIDE the
+    /// write lock (ADR-0061), so a matching-ETag write and the check that gated it
+    /// are one atomic compare-and-swap — two racing conditional PUTs resolve to one
+    /// `NO_CONTENT` and one `PreconditionFailed` (412), never two silent successes.
     pub fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
+        if_match: Option<&str>,
     ) -> std::result::Result<bool, InvokeError> {
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
@@ -123,8 +131,9 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`bootstrap_docs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
+        let pre = if_match.map(|w| WritePrecondition::IfMatch(w.to_string()));
         self.ctx
-            .write_object_props(object_path, principal, incoming)
+            .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
@@ -213,6 +222,7 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
+        if_match: Option<&str>,
     ) -> std::result::Result<(), InvokeError> {
         // Reserved internal keys are not client-addressable objects (a
         // `DELETE /v1/@shared/<def>` would forge component-private state, review C1).
@@ -230,6 +240,20 @@ impl WasmtimeExecutor {
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+            // Atomic conditional DELETE (ADR-0061): the `If-Match` is now checked
+            // INSIDE the lock against the same reloaded state the delete gate reads,
+            // so a conditional delete and a racing conditional write can't both win.
+            // Evaluated before the existence/policy gate — an `If-Match` on an absent
+            // object is a 412 (it satisfies no validator), matching the prior
+            // handler-level ordering (412 takes precedence over 404).
+            if let Some(want) = if_match {
+                self.ctx.check_precondition(
+                    object_path,
+                    principal,
+                    &attrs,
+                    &WritePrecondition::IfMatch(want.to_string()),
+                )?;
+            }
             if attrs.is_empty() {
                 return Err(InvokeError::NotFound);
             }
@@ -598,6 +622,25 @@ impl ExecCtx {
         principal: &Principal,
         incoming: BTreeMap<String, String>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_pre(object_path, principal, incoming, None)
+    }
+
+    /// [`write_object_props`](Self::write_object_props) with an optional
+    /// **precondition** evaluated INSIDE the object's write lock, so the
+    /// check-and-write is one atomic compare-and-swap (ADR-0061, feature
+    /// `atomic-conditional`): a data-plane `If-Match` (the whole-object ETag) or a
+    /// verb-tier `set-at-if` per-property CAS. Relocating the check from the HTTP
+    /// handler into this critical section is what makes two racing conditional
+    /// writers resolve to exactly one success + one `412`, on every backend and
+    /// under process isolation (the data plane runs in the parent, so the parent's
+    /// per-key lock — or the PostgreSQL advisory lock — serializes the compare+write).
+    pub(crate) fn write_object_props_pre(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        precondition: Option<WritePrecondition>,
+    ) -> std::result::Result<bool, InvokeError> {
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
@@ -629,6 +672,13 @@ impl ExecCtx {
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             was_created = fresh.is_empty();
+            // Atomic precondition (ADR-0061): evaluated against the freshly-reloaded
+            // committed state UNDER this lock — so an `If-Match` / `set-at-if` CAS
+            // check and the write it guards are one indivisible compare-and-swap, not
+            // the old best-effort HTTP-handler pre-check with an unlocked window.
+            if let Some(pre) = &precondition {
+                self.check_precondition(object_path, principal, &fresh, pre)?;
+            }
             check_object_write(&self.registry, object_path, principal, &fresh, &incoming)?;
             for (name, value) in &incoming {
                 fresh.insert(name.clone(), value.clone());
@@ -1102,6 +1152,108 @@ impl ExecCtx {
         self.write_object_props(path, principal, incoming)
             .map(|_| ())
     }
+
+    /// `object.set-at-if` (ADR-0061, feature `object-cas`): a per-property
+    /// compare-and-swap. Write `value` to property `name` on `path` ONLY IF the
+    /// property's current committed value (exactly what `get-at` would return for
+    /// this caller) equals `expected` — `None` meaning "iff absent". The compare and
+    /// the write are one atomic step under the object's write lock, so two racing
+    /// CAS writers can never both succeed (the loser gets `PreconditionFailed`),
+    /// giving verbs a lost-update-free read-modify-write retry loop over JSON-encoded
+    /// collection state. Gated exactly as [`object_set_at`](Self::object_set_at)
+    /// (cross-object write-policy intersection, reserved-name + `shared`-scope
+    /// refusal), and — like a foreign `set-at` — always commits synchronously (a CAS
+    /// against committed state is meaningless if buffered).
+    pub(crate) fn object_set_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: String,
+        expected: Option<String>,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        if is_reserved_property(name) {
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is a reserved system field"
+            )));
+        }
+        let mut incoming = BTreeMap::new();
+        incoming.insert(name.to_string(), value);
+        self.write_object_props_pre(
+            path,
+            principal,
+            incoming,
+            Some(WritePrecondition::Cas {
+                name: name.to_string(),
+                expected,
+            }),
+        )
+        .map(|_| ())
+    }
+
+    /// Evaluate an atomic write [`WritePrecondition`](WritePrecondition) against the
+    /// object's freshly-reloaded committed `current` attrs. Called ONLY from inside
+    /// the object's write lock (`write_object_props_pre` / `object_delete`), which is
+    /// what makes the check-and-write one indivisible compare-and-swap (ADR-0061).
+    /// Pure over `current` (its own ancestor reads for inheritance/ETag are lock-free
+    /// `get_attrs` snapshots — the same discipline value inheritance already uses —
+    /// so the deadlock-safety rule "never a nested lock" is preserved).
+    pub(crate) fn check_precondition(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        pre: &WritePrecondition,
+    ) -> std::result::Result<(), InvokeError> {
+        match pre {
+            WritePrecondition::IfMatch(want) => {
+                // The ETag is over the CALLER-READABLE representation (the same view
+                // `GET`/`object_get` serves), so `If-Match` here means exactly what it
+                // meant in the old handler-level check — just now under the lock.
+                let readable = self.read_object_from_attrs(object_path, current, principal);
+                if !crate::data_plane::if_match_satisfied(&readable, want) {
+                    return Err(InvokeError::PreconditionFailed(format!(
+                        "If-Match did not match the current state of /v1/{object_path}"
+                    )));
+                }
+                Ok(())
+            }
+            WritePrecondition::Cas { name, expected } => {
+                // Compare against precisely what a `get-at` would return for this
+                // caller (ACL- and inheritance-consistent), so the verb's retry loop
+                // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
+                // "iff the property is absent" (a create-if-absent).
+                let observed = self.object_get_at_in(object_path, name, principal, current);
+                if &observed != expected {
+                    return Err(InvokeError::PreconditionFailed(format!(
+                        "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// An atomic write precondition (ADR-0061), evaluated inside the object's write
+/// lock so the check and the write it guards are one compare-and-swap.
+pub(crate) enum WritePrecondition {
+    /// Data-plane `If-Match`: the object's caller-readable-representation ETag must
+    /// satisfy `want` (a `*`, or a comma-list of validators — RFC 9110 §13.1.1).
+    /// An absent (or read-denied) object satisfies no validator → `PreconditionFailed`.
+    IfMatch(String),
+    /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
+    /// value (as `get-at` returns) must equal `expected` (`None` = the property is
+    /// currently absent).
+    Cas {
+        name: String,
+        expected: Option<String>,
+    },
 }
 
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
@@ -1368,7 +1520,7 @@ mod tests {
         // unset declared property with the default.
         let mut attrs = BTreeMap::new();
         attrs.insert("note".to_string(), "n".to_string());
-        exec.object_put("things/real", &anon, attrs).expect("put");
+        exec.object_put("things/real", &anon, attrs, None).expect("put");
         let repr = exec
             .object_get("things/real", &anon)
             .expect("existing object is readable");
@@ -1400,7 +1552,7 @@ mod tests {
 
         let mut attrs = BTreeMap::new();
         attrs.insert("aura".to_string(), "a haunting chill.".to_string());
-        exec.object_put("things/haunted", &anon, attrs)
+        exec.object_put("things/haunted", &anon, attrs, None)
             .expect("put");
         let repr = exec.object_get("things/haunted", &anon).expect("exists");
         assert_eq!(
@@ -1836,5 +1988,229 @@ mod tests {
         node_b.reload_all();
         assert_eq!(node_b.resolve_kind("gadgets:run"), Some(VerbKind::Action), "reload_all adds");
         assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
+    }
+
+    // ---- ADR-0061: atomic conditional writes (If-Match) + per-property CAS -------
+
+    /// The whole-object ETag over the caller-readable representation — the same value
+    /// `data_plane`'s `If-Match` compares against — so a test can supply a valid /
+    /// stale validator.
+    fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
+        let readable = exec.object_get(path, who).unwrap_or_default();
+        crate::data_plane::object_etag(&readable)
+    }
+
+    /// A matching `If-Match` commits; a stale one is refused with `PreconditionFailed`
+    /// (412), evaluated under the write lock — the atomic-conditional guarantee.
+    #[test]
+    fn object_put_if_match_atomic_matches_and_refuses_stale() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        let mut a = BTreeMap::new();
+        a.insert("v".to_string(), "1".to_string());
+        exec.object_put("box/1", &anon, a, None).expect("initial put");
+        let good = etag_of(&exec, "box/1", &anon);
+
+        // A matching validator commits.
+        let mut b = BTreeMap::new();
+        b.insert("v".to_string(), "2".to_string());
+        exec.object_put("box/1", &anon, b, Some(&good))
+            .expect("matching If-Match commits");
+        assert_eq!(
+            exec.object_get("box/1", &anon).unwrap().get("v").map(String::as_str),
+            Some("2")
+        );
+
+        // The old validator is now stale → 412, and the write is NOT applied.
+        let mut c = BTreeMap::new();
+        c.insert("v".to_string(), "3".to_string());
+        let err = exec.object_put("box/1", &anon, c, Some(&good)).unwrap_err();
+        assert!(
+            matches!(err, InvokeError::PreconditionFailed(_)),
+            "stale If-Match → PreconditionFailed, got {err:?}"
+        );
+        assert_eq!(
+            exec.object_get("box/1", &anon).unwrap().get("v").map(String::as_str),
+            Some("2"),
+            "the refused conditional write left state untouched"
+        );
+
+        // `If-Match: *` on an existing object succeeds; on an absent one → 412.
+        let mut d = BTreeMap::new();
+        d.insert("v".to_string(), "4".to_string());
+        exec.object_put("box/1", &anon, d, Some("*")).expect("* matches existing");
+        let mut e = BTreeMap::new();
+        e.insert("v".to_string(), "x".to_string());
+        let err = exec.object_put("absent/1", &anon, e, Some("*")).unwrap_err();
+        assert!(matches!(err, InvokeError::PreconditionFailed(_)), "* on absent → 412");
+    }
+
+    /// `set-at-if` is a per-property compare-and-swap: matching `expected` commits,
+    /// a mismatch is `PreconditionFailed`, and `expected=None` is create-if-absent.
+    #[test]
+    fn set_at_if_cas_semantics() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+
+        // Create-if-absent: expected=None writes only when the property is absent.
+        exec.ctx
+            .object_set_at_if("list/1", "items", "[\"a\"]".into(), None, &anon)
+            .expect("create-if-absent commits on an absent property");
+        // A second create-if-absent now conflicts (the property exists).
+        let err = exec
+            .ctx
+            .object_set_at_if("list/1", "items", "[\"z\"]".into(), None, &anon)
+            .unwrap_err();
+        assert!(
+            matches!(err, InvokeError::PreconditionFailed(_)),
+            "expected=None on a present property → 412, got {err:?}"
+        );
+
+        // Matching expected commits the swap.
+        exec.ctx
+            .object_set_at_if("list/1", "items", "[\"a\",\"b\"]".into(), Some("[\"a\"]".into()), &anon)
+            .expect("matching expected commits");
+        assert_eq!(
+            exec.ctx.object_get_at("list/1", "items", &anon).as_deref(),
+            Some("[\"a\",\"b\"]")
+        );
+
+        // A stale expected is refused and leaves the value untouched.
+        let err = exec
+            .ctx
+            .object_set_at_if("list/1", "items", "[\"a\",\"b\",\"c\"]".into(), Some("[\"a\"]".into()), &anon)
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::PreconditionFailed(_)), "stale CAS → 412");
+        assert_eq!(
+            exec.ctx.object_get_at("list/1", "items", &anon).as_deref(),
+            Some("[\"a\",\"b\"]"),
+            "the refused CAS left the value untouched"
+        );
+
+        // Reserved names are rejected exactly as `set-at`.
+        let err = exec
+            .ctx
+            .object_set_at_if("list/1", "$policy", "{}".into(), None, &anon)
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
+    }
+
+    /// Acceptance criterion #1 (verb-tier CAS leg): many threads each append a
+    /// distinct element to ONE JSON-array property via the bounded read-modify-write
+    /// retry loop `set-at-if` is built for — zero lost updates. The atomic
+    /// compare-and-swap under the object write lock is what makes this hold; the old
+    /// unlocked read→write span would drop peers' appends.
+    #[test]
+    fn set_at_if_retry_loop_has_no_lost_updates_under_contention() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
+        let anon = Principal::anonymous();
+        // Seed the collection property as an empty JSON array.
+        exec.ctx
+            .object_set_at_if("coll/1", "ids", "[]".into(), None, &anon)
+            .expect("seed empty list");
+
+        const WRITERS: usize = 8;
+        const PER_WRITER: usize = 25;
+        let mut handles = Vec::new();
+        for w in 0..WRITERS {
+            let exec = Arc::clone(&exec);
+            handles.push(std::thread::spawn(move || {
+                let who = Principal::anonymous();
+                for i in 0..PER_WRITER {
+                    let id = format!("{w}-{i}");
+                    // Bounded retry: re-read committed, splice, CAS; loop on 412.
+                    loop {
+                        let prev = exec.ctx.object_get_at("coll/1", "ids", &who);
+                        let mut list: Vec<String> =
+                            serde_json::from_str(prev.as_deref().unwrap_or("[]")).unwrap();
+                        list.push(id.clone());
+                        let next = serde_json::to_string(&list).unwrap();
+                        match exec.ctx.object_set_at_if(
+                            "coll/1",
+                            "ids",
+                            next,
+                            prev.clone(),
+                            &who,
+                        ) {
+                            Ok(()) => break,
+                            Err(InvokeError::PreconditionFailed(_)) => continue,
+                            Err(e) => panic!("unexpected error: {e:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let final_list: Vec<String> = serde_json::from_str(
+            exec.ctx.object_get_at("coll/1", "ids", &anon).as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            final_list.len(),
+            WRITERS * PER_WRITER,
+            "every append landed — no lost updates under the CAS retry loop"
+        );
+        // Every unique id is present exactly once.
+        let uniq: std::collections::HashSet<&String> = final_list.iter().collect();
+        assert_eq!(uniq.len(), WRITERS * PER_WRITER, "no duplicates, no drops");
+    }
+
+    /// Acceptance criterion #1 (data-plane If-Match leg): many threads each do a
+    /// read → conditional `object_put` (If-Match) retry against ONE object, each
+    /// bumping a numeric counter property. With the check-and-write atomic under the
+    /// lock, exactly every increment lands (final == total attempts); a lost update
+    /// would leave the counter short.
+    #[test]
+    fn if_match_retry_loop_has_no_lost_updates_under_contention() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
+        let anon = Principal::anonymous();
+        let mut seed = BTreeMap::new();
+        seed.insert("n".to_string(), "0".to_string());
+        exec.object_put("ctr/1", &anon, seed, None).expect("seed");
+
+        const WRITERS: usize = 8;
+        const PER_WRITER: usize = 25;
+        let mut handles = Vec::new();
+        for _ in 0..WRITERS {
+            let exec = Arc::clone(&exec);
+            handles.push(std::thread::spawn(move || {
+                let who = Principal::anonymous();
+                for _ in 0..PER_WRITER {
+                    loop {
+                        let cur = exec.object_get("ctr/1", &who).unwrap();
+                        let n: u64 = cur.get("n").unwrap().parse().unwrap();
+                        let tag = crate::data_plane::object_etag(&cur);
+                        let mut next = BTreeMap::new();
+                        next.insert("n".to_string(), (n + 1).to_string());
+                        match exec.object_put("ctr/1", &who, next, Some(&tag)) {
+                            Ok(_) => break,
+                            Err(InvokeError::PreconditionFailed(_)) => continue,
+                            Err(e) => panic!("unexpected error: {e:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let final_n: u64 = exec
+            .object_get("ctr/1", &anon)
+            .unwrap()
+            .get("n")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            final_n,
+            (WRITERS * PER_WRITER) as u64,
+            "every conditional increment landed — no lost updates under If-Match"
+        );
     }
 }

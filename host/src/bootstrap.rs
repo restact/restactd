@@ -44,6 +44,7 @@ fn ensure_backing_object(state: &AppState, route: &str) {
                 &obj,
                 &Principal::anonymous(),
                 std::collections::BTreeMap::new(),
+                None,
             );
         }
     }
@@ -316,7 +317,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
         let title = doc_title(&content, &stem);
         attrs.insert("document".to_string(), content);
         attrs.insert("title".to_string(), title);
-        match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs) {
+        match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs, None) {
             Ok(_) => loaded.push(stem),
             Err(e) => eprintln!("warning: could not seed docs/{stem}: {e:?}"),
         }

@@ -512,6 +512,31 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
     });
 
+    // Atomic conditional writes (draft §Consistency, ADR-0061): a server advertising
+    // `atomic-conditional` guarantees a single-resource `If-Match` check-and-write is
+    // one atomic compare-and-swap. Observable single-writer guarantees: a matching
+    // ETag commits, a stale one 412s and leaves state untouched, `If-Match: *` on an
+    // absent object 412s. (The two-racing-writers guarantee is exercised in the
+    // host's black-box `cas-test.sh` + unit suite; here we assert the discoverable
+    // per-request behavior any compliant `atomic-conditional` server must show.)
+    r.run("OPT/ATOMICCOND-01", "§Consistency", Optional("atomic-conditional"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/conf-cas/1", j, Some(br#"{"v":"1"}"#))?, 204)?;
+        let g = c.send("GET", "/v1/conf-cas/1", &[], None)?;
+        let etag = g.etag.ok_or("no ETag on object")?;
+        // A matching If-Match commits.
+        let hm: &[(&str, &str)] = &[("content-type", "application/json"), ("if-match", &etag)];
+        status(&c.send("PUT", "/v1/conf-cas/1", hm, Some(br#"{"v":"2"}"#))?, 204)?;
+        // The now-stale validator is refused, and the refused write left state.
+        status(&c.send("PUT", "/v1/conf-cas/1", hm, Some(br#"{"v":"3"}"#))?, 412)?;
+        let after = c.send("GET", "/v1/conf-cas/1", &[], None)?;
+        status(&after, 200).and_then(|_| contains(&after.body, "\"v\":\"2\""))
+    });
+    r.run("OPT/ATOMICCOND-02", "§Consistency", Optional("atomic-conditional"), |c| {
+        let h = &[("content-type", "application/json"), ("if-match", "*")];
+        status(&c.send("PUT", "/v1/conf-cas/absent", h, Some(br#"{"v":"x"}"#))?, 412)
+    });
+
     r.run("OPT/ASYNC-01", "§Async Operations", Optional("async-operations"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
         status(&r, 202).and_then(|_| {

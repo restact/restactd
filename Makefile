@@ -169,6 +169,10 @@ schedule-test: ## Schedules + topic subscriptions as registered resources, both 
 atomic-test: ## Atomic-invocation consistency (RESTACT_CONSISTENCY): whole-write-set commit/discard, both backends (ADR-0046)
 	./scripts/atomic-test.sh
 
+.PHONY: cas-test
+cas-test: build ## Atomic conditional writes (If-Match) + verb-tier compare-and-swap (obj.setAtIf), both backends (ADR-0061)
+	./scripts/cas-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -186,7 +190,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/native/binary/lifecycle/schedule/atomic/persistence/quota/isolation + mcp black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/native/binary/lifecycle/schedule/atomic/cas/persistence/quota/isolation + mcp black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -198,6 +202,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/lifecycle-test.sh
 	./scripts/schedule-test.sh
 	./scripts/atomic-test.sh
+	./scripts/cas-test.sh
 	./scripts/reset-test.sh
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh
