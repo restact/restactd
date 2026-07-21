@@ -275,13 +275,18 @@ pub trait Executor: Send + Sync {
     /// existence or authorization oracle, like the object read gate).
     /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
     /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
-    /// filled). The manage-authority gate is identical for both.
+    /// filled — which under ADR-0062 may come from a governing anchor). The
+    /// manage-authority gate is identical for both, and under inheritance uses the
+    /// effective (possibly inherited) write policy. The third tuple element is the
+    /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
+    /// policy inheritance is enabled, `None` when the feature is off (so the handler
+    /// omits the field and `?meta=policy` output stays byte-identical).
     fn object_policy(
         &self,
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, ObjectPolicyRecord)>;
+    ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
     /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound

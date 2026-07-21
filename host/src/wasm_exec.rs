@@ -162,6 +162,15 @@ struct ExecCtx {
     /// commit-time refusal discards the whole set. False (the default) keeps the
     /// `conditional` level's per-key last-writer-wins paths byte-identical.
     atomic_invocation: bool,
+    /// `RESTACT_POLICY_INHERITANCE=1` (ADR-0062): when true, an object that lacks
+    /// its OWN `$policy` resolves its effective object policy from the nearest
+    /// marked (`inherit:true`) ancestor `$policy`, and a first write under such a
+    /// governing anchor is admission-gated. When false (the default) the resolver
+    /// never walks ancestors — every gate reads the object's own `$policy` or the
+    /// global default exactly as before, so behavior AND discovery are
+    /// byte-identical. Read once here (like `atomic_invocation`); the same env
+    /// reaches the isolation worker at spawn, so both backends resolve identically.
+    policy_inheritance: bool,
 }
 
 impl ExecCtx {
@@ -518,6 +527,20 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
+                    // Governed-tree creation admission (ADR-0062 rule 5): if this
+                    // bound `set` is creating the object under a marked anchor, the
+                    // runs-as-caller must be admitted by the anchor's `write` policy.
+                    // Drop the whole write if denied (best-effort commit). No-op when
+                    // ungoverned / feature off / already owned.
+                    if created {
+                        if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal) {
+                            eprintln!(
+                                "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                d.object_path
+                            );
+                            return Ok(());
+                        }
+                    }
                     for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
@@ -544,18 +567,22 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         // landing it — narrowing the capability path's TOCTOU to match
                         // the atomic data plane. (A DECLARED property keeps its own
                         // registry-owner ACL, immutable and already checked at snapshot.)
-                        if prop.is_none() {
-                            if let Some(owner) = fresh.get("$owner") {
-                                if !crate::store::object_policy_from_attrs(&fresh)
-                                    .allows_write_ctx(principal, owner, Some(&fresh))
-                                {
-                                    eprintln!(
-                                        "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
-                                        d.object_path
-                                    );
-                                    continue;
-                                }
-                            }
+                        if prop.is_none()
+                            && fresh.contains_key("$owner")
+                            && !ctx
+                                .effective_object_policy(&d.object_path, &fresh)
+                                .allows_write(principal)
+                        {
+                            // Object-level EFFECTIVE write gate (own/inherited/
+                            // default, ADR-0062) re-checked on the fresh reload under
+                            // the lock — if the object became write-protected (own
+                            // `$policy` or a governing anchor) mid-invocation, drop
+                            // the racing undeclared write.
+                            eprintln!(
+                                "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
+                                d.object_path
+                            );
+                            continue;
                         }
                         fresh.insert(name.clone(), v.clone());
                     }
@@ -678,15 +705,35 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
                 .collect();
             if let Some(op) = p.object_path {
-                if let Err(e) =
-                    data::check_object_write(&ctx.registry, op, principal, &merged, &incoming)
+                // Creation-admission for a governed tree (ADR-0062 rule 5): a
+                // verb's foreign first write under a marked anchor needs the
+                // anchor's `write` policy to admit the runs-as-caller. No-op when
+                // ungoverned / feature off / already owned. A verb never writes
+                // `$policy` (set-at rejects reserved names), so the effective policy
+                // suffices; `policy_write_authorized=false` here.
+                let effective = ctx.effective_object_policy(op, &merged);
+                if let Err(e) = ctx
+                    .check_creation_gate(op, &merged, principal)
+                    .and_then(|()| {
+                        data::check_object_write(
+                            &ctx.registry,
+                            op,
+                            principal,
+                            &merged,
+                            &incoming,
+                            &effective,
+                            false,
+                        )
+                    })
                 {
+                    drop(effective);
                     eprintln!(
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
                         p.key
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
                 }
+                drop(effective);
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
@@ -943,10 +990,28 @@ impl HostState {
         };
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
-        if let Err(e) =
-            data::check_object_write(&ctx.registry, &path, &self.principal, &buf.attrs, &incoming)
+        // Governed-tree creation admission (ADR-0062 rule 5) + object-level write
+        // gate on the EFFECTIVE policy (own/inherited/default). A verb never writes
+        // `$policy`, so `policy_write_authorized=false`. Re-checked authoritatively
+        // under the object lock at commit; this is the early buffer-time rejection.
         {
-            return Err(invoke_error_to_ie(e));
+            let effective = ctx.effective_object_policy(&path, &buf.attrs);
+            let checked = ctx
+                .check_creation_gate(&path, &buf.attrs, &self.principal)
+                .and_then(|()| {
+                    data::check_object_write(
+                        &ctx.registry,
+                        &path,
+                        &self.principal,
+                        &buf.attrs,
+                        &incoming,
+                        &effective,
+                        false,
+                    )
+                });
+            if let Err(e) = checked {
+                return Err(invoke_error_to_ie(e));
+            }
         }
         // Size caps against the candidate post-merge view.
         let mut candidate = buf.attrs.clone();
@@ -1797,6 +1862,15 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// Override prefix-policy inheritance (ADR-0062). Production derives it from
+    /// `RESTACT_POLICY_INHERITANCE` in `new()`; this test-only seam flips the
+    /// resolver without touching process-global env (which would race parallel
+    /// tests). Also used by the in-crate HTTP tests via `AppState`.
+    #[cfg(test)]
+    pub fn set_policy_inheritance(&mut self, on: bool) {
+        self.ctx.policy_inheritance = on;
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset

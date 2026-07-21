@@ -174,6 +174,16 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     {
         features.push("admin-checkpoint");
     }
+    // Prefix-inherited object policy (ADR-0062): an object lacking its own `$policy`
+    // inherits the nearest marked (`inherit:true`) ancestor `$policy`, first writes
+    // under a governed tree are admission-gated, and `?meta=policy` reports a
+    // `source`. Advertised only when `RESTACT_POLICY_INHERITANCE` enables it — off
+    // by default, so an unconfigured host's discovery is byte-identical to before.
+    // Captured on `AppState` at construction from the same env source the engine's
+    // resolver uses, so the advert can't drift from the behavior.
+    if state.policy_inheritance {
+        features.push("object-policy-inheritance");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     serde_json::json!({

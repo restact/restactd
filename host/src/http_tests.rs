@@ -123,6 +123,7 @@ fn mk_state_bound(
         object_binding,
         accessor_dispatch: true,
         lifecycle_hooks: true,
+        policy_inheritance: false,
         events_enabled: true,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
         // registration records; tests drive sweeps/delivery via the test seams
@@ -401,6 +402,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: false,
+        policy_inheritance: false,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
@@ -2332,6 +2334,138 @@ async fn object_policy_raw_vs_effective_read() {
         raw.contains("\"write\":[]") && raw.contains("\"delete\":[]"),
         "raw shows unset dimensions empty (default-by-omission): {raw}"
     );
+}
+
+// ---- Prefix-inherited object policy over HTTP (ADR-0062) -------------------
+
+#[tokio::test]
+async fn policy_inheritance_discovery_and_meta_source_gated_by_flag() {
+    // Flag OFF: the `object-policy-inheritance` feature token is absent and
+    // `?meta=policy` carries no `source` field (byte-identical to pre-ADR-0062).
+    let off = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (_, disc_off) = get(&off, "/.well-known/restact").await;
+    assert!(
+        !disc_off.contains("object-policy-inheritance"),
+        "feature token must be ABSENT when the flag is off: {disc_off}"
+    );
+    assert_eq!(
+        put_json_as(&off, "/v1/ws/1", &alice, br#"{"body":"x"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, meta_off) = get_as(&off, "/v1/ws/1?meta=policy", &alice).await;
+    assert!(
+        !meta_off.contains("\"source\""),
+        "no source field when the flag is off: {meta_off}"
+    );
+
+    // Flag ON: the token is advertised and `source` reports governance.
+    let on = auth_state_inherit();
+    let (_, disc_on) = get(&on, "/.well-known/restact").await;
+    assert!(
+        disc_on.contains("object-policy-inheritance"),
+        "feature token advertised when enabled: {disc_on}"
+    );
+    // A plain object (no anchor) reports source "self" (it set its own $policy) or
+    // "default". Here alice sets an own $policy → "self".
+    assert_eq!(
+        put_json_as(
+            &on,
+            "/v1/plain/1",
+            &alice,
+            br#"{"body":"x","$policy":{"read":["public"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, meta_self) = get_as(&on, "/v1/plain/1?meta=policy", &alice).await;
+    assert!(meta_self.contains("\"source\":\"self\""), "self source: {meta_self}");
+}
+
+#[tokio::test]
+async fn policy_inheritance_end_to_end_grant_matrix() {
+    // The M8 core matrix over the real router + HS256 auth: one marked anchor on a
+    // workspace root governs the whole tree; a policy-less child is private to the
+    // owner, an admitted editor may read/create, a stranger is 404 everywhere.
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // Alice creates a private, marked workspace root (owner + editor bob).
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    // Alice writes a policy-less child under the root.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/pages/p1", &alice, br#"{"body":"secret"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    // Reads: owner 200; editor bob 200; stranger carol + anonymous 404
+    // (absent-indistinguishable — the child has NO own policy, it inherits).
+    assert_eq!(get_as(&st, "/v1/ws/pages/p1", &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, "/v1/ws/pages/p1", &bob).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, "/v1/ws/pages/p1", &carol).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&st, "/v1/ws/pages/p1").await.0, StatusCode::NOT_FOUND);
+
+    // `?meta=policy` reports the governing anchor as the source.
+    let (s, meta) = get_as(&st, "/v1/ws/pages/p1?meta=policy", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{meta}");
+    assert!(meta.contains("\"source\":\"ws\""), "source is the anchor path: {meta}");
+
+    // Creation gate: stranger carol cannot first-write under the governed tree
+    // (404 — she also cannot read it). Editor bob can, and owns his new object.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/pages/p2", &carol, br#"{"body":"sneak"}"#).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/pages/p2", &bob, br#"{"body":"legit"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // bob's block is still governed by alice's anchor: carol still can't read it.
+    assert_eq!(get_as(&st, "/v1/ws/pages/p2", &carol).await.0, StatusCode::NOT_FOUND);
+
+    // Manage-tightening: editor bob cannot un-private his own block by writing its
+    // $policy (that is a MANAGE act — anchor owner only).
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p2",
+            &bob,
+            br#"{"$policy":{"read":["public"]}}"#
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // Revoke (α, full governance): alice removes bob from the root policy; bob loses
+    // access to EVERYTHING under it, including the block he authored.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_as(&st, "/v1/ws/pages/p2", &bob).await.0,
+        StatusCode::NOT_FOUND,
+        "revoke means revoke — bob loses access to his own authored block"
+    );
+    assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -4791,6 +4925,23 @@ fn auth_state() -> Arc<AppState> {
     )
 }
 
+/// An HS256-auth state with prefix-policy inheritance enabled (ADR-0062), via the
+/// executor test seam (no process-global env, which would race parallel tests).
+fn auth_state_inherit() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    // The fresh Arc has a single owner here; flip the discovery-advert flag to match
+    // the executor seam (production sets both from `RESTACT_POLICY_INHERITANCE`).
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    st
+}
+
 /// Auth state with both HS256 bearer and a trusted forwarded-identity header
 /// (`X-Forwarded-User`) enabled, for the ADR-0026 precedence tests.
 fn trusted_state() -> Arc<AppState> {
@@ -5186,6 +5337,7 @@ fn oidc_state() -> Arc<AppState> {
         object_binding: crate::policy::ObjectBinding::Implicit,
         accessor_dispatch: true,
         lifecycle_hooks: true,
+        policy_inheritance: false,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),

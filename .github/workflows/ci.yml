@@ -141,6 +141,13 @@ jobs:
       # scripting tier required). Mirror of `make suites`.
       - name: object policy + inheritance + accessors (ADR-0031)
         run: bash scripts/accessor-test.sh
+      # Prefix-inherited object policy (ADR-0062): a marked (`inherit:true`) anchor
+      # governs policy-less descendants — read/create/manage/delete + revoke +
+      # un-marking + the `?meta=policy` source — under HS256 auth on BOTH backends,
+      # plus a flag-off leg proving byte-identical behavior + discovery when disabled.
+      # No scripting tier / example wasm required. Mirror of `make suites`.
+      - name: prefix-inherited object policy (ADR-0062)
+        run: bash scripts/policy-inheritance-test.sh
       # Native (host-implemented) verbs + register_route custom routes (ADR-0052):
       # discovery, native dispatch + accessor dispatch, native object WRITES (incl.
       # worker→shared-store persistence under isolation), the ordered sys:query verb,
