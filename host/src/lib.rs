@@ -958,6 +958,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         accessor_dispatch,
         lifecycle_hooks,
         events_enabled: events_enabled(),
+        // Prefix-inherited object policy (ADR-0062): the discovery advert, from the
+        // same env source the engine's resolver reads, so they can't disagree.
+        policy_inheritance: crate::wasm_exec::policy_inheritance_from_env(),
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.

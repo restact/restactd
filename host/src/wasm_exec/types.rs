@@ -274,6 +274,22 @@ pub fn consistency_from_env() -> &'static str {
     }
 }
 
+/// Is prefix-inherited object policy enabled (ADR-0062, `RESTACT_POLICY_INHERITANCE
+/// =1/true`)? Read from ONE source by both the engine (the policy resolver's
+/// `ExecCtx::policy_inheritance`) and discovery (the `object-policy-inheritance`
+/// feature token) so the advert can't drift from the behavior. Off by default →
+/// the resolver never walks ancestors and discovery omits the token, so an
+/// unconfigured host is byte-identical to pre-ADR-0062.
+pub fn policy_inheritance_from_env() -> bool {
+    matches!(
+        std::env::var("RESTACT_POLICY_INHERITANCE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true")
+    )
+}
+
 /// Is `token` a syntactically valid `*:<verbName>` compose pattern (ADR-0043)?
 /// The verb name follows the same camelCase grammar as a deployable verb name.
 pub fn is_valid_call_pattern(token: &str) -> bool {

@@ -539,6 +539,33 @@ representation (they are authorization metadata, read back only through the gate
 Servers MAY additionally convey links via the HTTP `Link` header field {{RFC8288}}. Concurrency metadata (e.g.
 `ETag`) is carried in HTTP headers rather than the body (see {{consistency-txn}}).
 
+### Prefix-inherited object policy {#object-policy-inheritance}
+
+A server MAY additionally support **prefix inheritance** of object policy, advertised as the
+`object-policy-inheritance` feature. When supported, `$policy` accepts an OPTIONAL boolean member
+`inherit`; a policy with `inherit: true` is a **governing anchor**. The effective policy for an
+object is resolved as: (1) if the object stores its own `$policy` (including an empty `{}`), that
+policy governs, with `owner`/`prop:` matchers resolving against the object's own `$owner`/members;
+(2) otherwise, the nearest strict ancestor (by path hierarchy, nearest first) whose stored `$policy`
+is a governing anchor supplies the WHOLE effective policy, with its `owner`/`prop:` matchers
+resolving against the ANCHOR's `$owner`/members — an unmarked ancestor policy governs only its own
+object and is skipped in this walk; (3) otherwise the omitted-policy defaults apply. A server that
+does not advertise the feature MUST ignore the `inherit` member (governance stays per-object) and
+round-trips it as an unknown member.
+
+Under a governing anchor the effective policy governs descendants **absolutely**: a descendant's own
+`$owner` receives no exemption (so revoking a subject at the anchor revokes it everywhere beneath).
+Two rules protect the tree: **creation** — a first write that would create a new object under a
+governing anchor MUST be admitted by the anchor's `write` policy before first-writer-owns assigns
+`$owner` (a denied create behaves as not-found when the creator also cannot read the location, else
+as forbidden); and **descendant-policy management** — writing a descendant's own `$policy` (including
+the `{}` opt-out) under a governing anchor is a **manage** act that MUST require the anchor's owner,
+not mere `write` access. An object's own declared-member ACLs, and `$owner` transfer (current-owner-
+only), are unchanged by inheritance. When the feature is enabled, `?meta=policy` gains an additive
+`source` member — `"self"`, `"default"`, or the governing anchor's path — reporting where the
+effective policy came from; the `raw=1` view is unchanged (the object's own stored record, including
+an `inherit` marker if present).
+
 ## Optional JSON:API representation
 
 A server MAY offer the JSON:API media type {{JSONAPI}} (`application/vnd.api+json`) as a
@@ -1282,7 +1309,8 @@ This document requests the following registrations (details to be completed in a
   `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
-  `async-operations`, `query-input`, `caller-identity`, `object-binding`, `lifecycle-hooks`,
+  `async-operations`, `query-input`, `caller-identity`, `object-binding`,
+  `object-policy-inheritance`, `lifecycle-hooks`,
   `event-subscriptions`, `presentation-verbs`, and `openapi-document`.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including

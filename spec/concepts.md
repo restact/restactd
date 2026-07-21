@@ -427,6 +427,16 @@ side channels in keeping object metadata off the representation, but — **unlik
 otherwise discoverable, so a 403 would be an existence oracle (whereas a verb's existence is already
 public via discovery). Denied and absent are therefore indistinguishable.
 
+**Prefix-inherited object policy [ADR-0062].** A server MAY additionally let a `$policy` marked
+`inherit: true` act as a **governing anchor** for the objects beneath its path (feature
+`object-policy-inheritance`, off by default): a descendant that lacks its own `$policy` inherits the
+nearest marked ancestor's whole policy, with `owner` resolving against the *anchor's* owner (so a
+workspace owner keeps authority over editor-created descendants — governance is absolute, and revoke
+means revoke). A first write under a governed tree is admission-gated by the anchor's `write` policy
+before first-writer-owns, and rewriting a governed descendant's own `$policy` requires the anchor's
+owner (a manage act). When enabled, `?meta=policy` gains a `source` field (`"self"`/`"default"`/the
+anchor path). Disabled, governance stays strictly per-object and behavior/discovery are unchanged.
+
 **Reserved/system fields** in the native representation are prefixed **`$`** (`$name`, `$uid`,
 `$create_time`, `$update_time`, `$links`, `$verbs`, `$owner`, `$policy`), clearly distinct from user
 data. `$` is

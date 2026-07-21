@@ -402,15 +402,27 @@ pub(crate) fn meta_op(
     }
     match facet {
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Some((owner, rec)) => json_response(
-                StatusCode::OK,
-                serde_json::json!({
+            Some((owner, rec, source)) => {
+                let mut body = serde_json::json!({
                     "owner": owner,
                     "read": rec.read,
                     "write": rec.write,
                     "delete": rec.delete,
-                }),
-            ),
+                });
+                // Additive governance-source field (ADR-0062), present only when
+                // policy inheritance is enabled — `"self"`, `"default"`, or the
+                // governing anchor's path. Omitted otherwise → byte-identical output.
+                if let Some(src) = source {
+                    body["source"] = serde_json::Value::String(src);
+                }
+                // The `inherit` marker (raw view of a governing anchor) rides along
+                // when the stored record carries it (`raw=1`), so a manager can see
+                // that this object anchors a governed subtree.
+                if raw && rec.inherit {
+                    body["inherit"] = serde_json::Value::Bool(true);
+                }
+                json_response(StatusCode::OK, body)
+            }
             None => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",

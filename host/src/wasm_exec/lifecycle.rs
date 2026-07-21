@@ -125,6 +125,12 @@ impl WasmtimeExecutor {
             // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
             // is not stripped at spawn), so both backends commit identically.
             atomic_invocation: consistency_from_env() == "atomic-invocation",
+            // Prefix-inherited object policy (ADR-0062), opt-in via
+            // RESTACT_POLICY_INHERITANCE=1/true. Off by default → the policy
+            // resolver never walks ancestors, so every object-plane gate is
+            // byte-identical to today. The same env reaches the isolation worker
+            // (not stripped at spawn), so parent and worker resolve identically.
+            policy_inheritance: policy_inheritance_from_env(),
         };
         let exec = Self { ctx, store };
         exec.load_from_store();

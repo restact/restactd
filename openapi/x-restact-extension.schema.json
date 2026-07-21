@@ -73,6 +73,7 @@
         "object-binding",
         "object-policy",
         "object-policy-read",
+        "object-policy-inheritance",
         "property-inheritance",
         "caller-identity",
         "caller-groups",

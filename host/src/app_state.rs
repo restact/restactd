@@ -173,6 +173,13 @@ pub(crate) struct AppState {
     /// complete kill-switch gates the SSE endpoint, host auto-publish, the guest
     /// `event.publish`, and the discovery token on the same flag (M5).
     pub(crate) events_enabled: bool,
+    /// Prefix-inherited object policy (ADR-0062, `RESTACT_POLICY_INHERITANCE`).
+    /// Captured ONCE at construction (mirrors the executor's own
+    /// `ExecCtx::policy_inheritance`, from the same env source) so discovery's
+    /// `object-policy-inheritance` feature token can't drift from the engine's
+    /// resolver behavior and a parallel test can't flip it mid-flight. Off by
+    /// default → the token is omitted and discovery is byte-identical to before.
+    pub(crate) policy_inheritance: bool,
     /// Registered schedules + topic subscriptions (ADR-0045): the live registry
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.
