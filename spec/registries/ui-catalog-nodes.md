@@ -8,8 +8,9 @@ the media type, and the document model is [`../presentation-verbs.md`](../presen
 the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md),
 [ADR-0057](../decisions/0057-presentation-verbs-normative.md),
 [ADR-0058](../decisions/0058-ui-catalog-v0.2.md),
-[ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md), and
-[ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md).
+[ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md),
+[ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md), and
+[ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -78,6 +79,16 @@ These rules apply to every node type; per-node entries reference them rather tha
   path is missing or fails validation renders inert per its entry (for `image`: an inert
   placeholder carrying the `alt` text, with no fetch). External URLs and `data:` URIs are
   unrepresentable by design — this closes exfiltration and tracking-pixel vectors.
+- **External-link rule (Since v0.5, url grid cells only).** The catalog has exactly **one**
+  sanctioned external-href surface: a `gridCell` in a `url`-typed `gridColumn` (see `dataGrid`).
+  Such a cell whose `value` matches the client-fixed scheme allowlist `^https?://` renders as an
+  external anchor with `rel="noopener noreferrer"` and `target="_blank"`; **any other value** — a
+  `javascript:`/`data:`/`mailto:` or any non-http scheme, a relative or malformed string — renders
+  as **inert plain text** (a text node), never as a link. The value reaches the DOM as an `href`
+  **only** when it passes this allowlist. The allowlist is a client-fixed constant, **not** an
+  author-supplied pattern (the advisory-validation rule's "no author regex anywhere in the catalog"
+  is preserved), and it applies to no other node or field: this is the single, named exception to
+  the route/path rules' "external URLs are unrepresentable."
 - **Advisory-validation rule.** Declared client-side affordances — the field constraints
   (`required`, `min`, `max`, `step`, `minLength`, `maxLength`) and the confirm prompts
   (`action.confirm`, `form.submit.confirm`) — are **advisory UX, never a security control**. The
@@ -105,6 +116,12 @@ is not a node: it never appears as a `type`, and it is consumed only on the node
 list it. Per the unknown-field rule, a facet on any other node is ignored. Two carrier sets are
 used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`);
 **block-capable** = `text`, `heading`, `todo`, `quote`, `code`, `image`, `callout`, `divider`.
+Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
+edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
+`dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
+of the `compose` contract with column-insertion semantics — see the `dataGrid` entry). These shapes
+are not nodes; the same facet rules (validate before wiring, ignore-on-invalid, silent-`ok` commit)
+apply on them exactly as on node carriers.
 
 Facet routes and targets are server-authored data: every facet route MUST pass the route rule and
 every facet `target` MUST pass the path rule **before any affordance is wired**; a facet whose
@@ -115,24 +132,29 @@ deviation (silent `ok`; `err` unchanged).
 ### The `edit` facet (inline editing)
 
 An edit-capable node may carry `edit`:
-`{verb, target, field, kind, value?, split?, merge?}`.
+`{verb, target, field, kind, value?, options?, split?, merge?}`.
 
 | Member | Type | Required | Client obligation |
 |---|---|---|---|
 | `verb` | string (verb route) | yes | MUST pass the route rule before any editing affordance is wired; missing or invalid → the facet is ignored. |
 | `target` | string (object path) | yes | MUST pass the path rule; missing or invalid → facet ignored. Sent verbatim as commit input; the client never fetches it. |
 | `field` | string | yes | Consumed iff a non-empty string; else the facet is ignored. Sent verbatim as commit input; MUST never reach a class name, attribute, or markup (it is data and is never displayed). |
-| `kind` | `"line"` \| `"multiline"` \| `"check"` | yes | Strict whitelist. Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients. The raw value MUST never reach a class name or attribute (text rule). |
-| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `kind` | `"line"` \| `"multiline"` \| `"check"` \| `"select"` \| `"date"` \| `"number"` \| `"url"` | yes | Strict whitelist (`select`/`date`/`number`/`url` added Since v0.5). Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients (a pre-v0.5 client renders the four new kinds read-only by exactly this rule). The raw value MUST never reach a class name or attribute (text rule). The v0.5 kinds map to native input controls — `number` a number input (committed value the control's dot-decimal string), `date` a date input (committed value `YYYY-MM-DD`), `url` a `type="url"` input (line semantics), `select` a text input backed by a `options` datalist (below). |
+| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `options` | string[] | no | Since v0.5. Consumed **only** when `kind` is `"select"`: the suggestion list (datalist) for the combobox, each entry rendered as text (non-string entries dropped individually; non-array → no suggestions). The suggestions never constrain the committed value — the server validates (advisory-validation rule), and the control is deliberately open (a closed set without an option-management UI would deadlock an option-less column). Present-but-unconsumed for any other `kind` → ignored (unknown-field rule). |
 | `split` / `merge` | string (verb route) | no | Each consumed independently iff it passes the route rule; an invalid entry disables only that behavior, never the whole facet. Semantics below. |
 
 **Editing behavior.** A node with a consumed `edit` facet is activate-to-edit: on
 activation (pointer, or keyboard on the focused node) the client swaps in a **plain-text input
 control** seeded per `value` — `kind:"line"` a single-line text input, `"multiline"` a multi-line
-text area, `"check"` a checkbox reflecting the carrier's checked state (no text control). Edited
-content MUST be captured only as a plain-text string (or the checkbox boolean): pasted or
-composed input MUST enter the edited value as plain text, never as markup, and the edited value
-MUST reach the DOM only as a control value or text node.
+text area, `"check"` a checkbox reflecting the carrier's checked state (no text control), and
+(Since v0.5) `"number"` a native number input, `"date"` a native date input, `"url"` a
+`type="url"` input, and `"select"` a text input paired with a `options` datalist (an open
+combobox — the typed-or-chosen string is the value, not a closed selection). Edited content MUST
+be captured only as a plain-text string (or the checkbox boolean): pasted or composed input MUST
+enter the edited value as plain text, never as markup, and the edited value MUST reach the DOM
+only as a control value or text node. The commit contract, triggers, one-in-flight queueing,
+pending/echo/revert, and repaint rules below are identical for every kind.
 
 **Commit contract.** A commit `POST`s to `verb` with input `{target, field, value}` — all three
 strings, `value` the control's current text (for `"check"`: `"true"` or `"false"`). Commit
@@ -171,7 +193,10 @@ read-only.
 ### The `compose` facet (insertion)
 
 A compose-capable container (v0.4: `page` only) may carry `compose`:
-`{verb, types: [{type, label}, ...]}`.
+`{verb, types: [{type, label}, ...]}`. Since v0.5 the **same contract** is additionally carried by
+`dataGrid` under the field name `addColumn` — an on-label second use with column-insertion
+semantics (below); everything about the contract other than the field name and the `after` rule is
+identical.
 
 | Member | Type | Required | Client obligation |
 |---|---|---|---|
@@ -188,7 +213,16 @@ value; the client never synthesizes paths). Success/failure follows the `edit` c
 from within an active editor (the slash-menu idiom); that surface is optional UX — the insertion
 affordance is the contract.
 
-Old-client degradation: ignored field → no insertion UI.
+**`addColumn` (Since v0.5).** Carried by `dataGrid`, the contract renders as a trailing "+"
+header affordance whose menu lists `types[]`; selecting an entry `POST`s **`{type}` only** to
+`addColumn.verb` — `after` is **never** sent, because columns append at the tail (there is no
+positional column insertion in this batch). Identity (which table) lives in the verb route, per
+the `page.compose` convention. All other compose rules (route validation before wiring,
+per-entry `type`/`label` dropping, verbatim never-displayed `type`, silent-`ok` commit) are
+unchanged.
+
+Old-client degradation: ignored field → no insertion UI (and, for `dataGrid`, the whole node is
+an inert placeholder on a pre-v0.5 client).
 
 ### The `move` and `remove` facets (reorder, delete)
 
@@ -243,6 +277,7 @@ Old-client degradation: ignored fields → no reorder/delete UI.
 | `todo` | v0.4 | provisional |
 | `quote` | v0.4 | provisional |
 | `code` | v0.4 | provisional |
+| `dataGrid` | v0.5 | provisional |
 
 ## Node contracts
 
@@ -707,3 +742,54 @@ outside the contract; a conforming client renders the value as plain monospace t
 Old-client degradation: inert placeholder.
 
 Since: v0.4. Status: provisional.
+
+### `dataGrid`
+
+An editable, column-typed data grid (a spreadsheet-shaped surface — distinct from `table`, which
+stays a read-only, client-sorted display of scalar `rows`). `columns` defines column order and
+per-column presentation; `rows[].cells` are **positional against `columns`**. Cell and column
+editing ride the shared `edit` facet contract (v0.5 kinds included); sorting, filtering, hiding,
+and view management need **no fields here** — they are ordinary `action`/`form`/`link` nodes the
+verb emits elsewhere in the page, writing server-held view config.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `columns` | `gridColumn`[] | yes | The grid's columns, in order; each entry per the **`gridColumn` shape** below. A missing, non-array, or empty-after-validation `columns` renders the whole node as an **inert placeholder** (a `dataGrid` with no columns has nothing to lay out — the standing unknown/degraded rule). |
+| `rows` | `gridRow`[] | no | The data rows, in order; each entry per the **`gridRow` shape** below; non-array → no rows (malformed-input rule). |
+| `addColumn` | compose facet | no | Per the **`compose` facet contract** carried under this field name (Since v0.5): a trailing "+" header affordance offering `addColumn.types[]`; selecting an entry commits **`{type}` only** to `addColumn.verb` (`after` is never sent — columns append at the tail). Missing/invalid → no add-column affordance. |
+
+**Positional cells (normative).** `rows[i].cells[j]` is the cell for `columns[j]`. A row with
+**fewer** cells than columns pads its tail with empty, read-only cells; a row with **extra** cells
+(more than `columns.length`) drops the surplus. A cell's presentation is driven by its **column's**
+`type`, not by anything on the cell.
+
+**`gridColumn` shape** — one column's order-and-presentation descriptor:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The header text, as text; nullish → empty text (malformed-input rule). |
+| `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist: any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value matches `^https?://`, else inert text). |
+| `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it; sorting is driven by `menu` `action` nodes that write view config server-side (unlike `table.sortable`'s client-side sort). |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. |
+| `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column); non-array → no menu (malformed-input rule). |
+
+**`gridRow` shape** — one data row:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `cells` | `gridCell`[] | yes | The row's cells, positional against `columns` (above); each entry per the **`gridCell` shape** below. Non-array or absent → the row renders as an all-empty, read-only row (malformed-input rule); a nullish entry renders an empty cell. |
+| `remove` | remove facet | no | Per the **`remove` facet contract** (`{verb, target}`): a row-level delete affordance committing `{target}`; invalid/absent → no remove affordance. |
+
+**`gridCell` shape** — one cell:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `value` | string | no | The cell's display string, as text; absent → an empty cell (presence rule). Its presentation is the **column's** `type` (above), including the external-link rule for `url` columns. Whatever the type, `value` reaches the DOM only as text — or, for a url column passing the scheme allowlist, as an anchor's `href` and visible text (external-link rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the cell editor; `kind` matches the column's type (`line`/`number`/`date`/`url`/`select`/`check`). For a `select` column, `edit.options` supplies the combobox datalist. An absent/invalid `edit` → a read-only cell. |
+
+Old-client degradation: a pre-v0.5 client renders the whole node as an inert placeholder naming
+the unknown type (and would render any of the new-kind `edit` facets read-only) — additive growth
+by construction; the registering consumer ships client and server in lockstep, where the
+degradation carries no weight.
+
+Since: v0.5. Status: provisional.
