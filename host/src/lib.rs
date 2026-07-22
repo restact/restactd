@@ -1906,13 +1906,84 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 }
 
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
+///
+/// ADR-0065 (amending ADR-0039/ADR-0059): a frame MUST always carry a `data:` line.
+/// Per the WHATWG EventSource dispatch algorithm, a frame whose data buffer is empty
+/// is silently undeliverable — the browser drops it before ever invoking a listener.
+/// axum's `Event::data("")` writes zero bytes for an empty string, so a bare
+/// `event.publish(topic, name, "")` (the anchor-topic idiom every downstream
+/// `event-subscriptions` consumer uses to mean "something changed, refetch") used to
+/// reach the wire as `id: N\nevent: onChange\n\n` — no `data:` field at all — and
+/// never fired on any listener, in any browser. The event-publish capability's data
+/// argument is spec'd as an "opaque payload" ({{event-publish}}): a non-empty payload
+/// is still carried byte-for-byte, unchanged from before this fix. Only the empty
+/// case is substituted, with an empty JSON object (valid, minimal, and consistent
+/// with auto-publish's own JSON-envelope convention) so the invariant "every frame
+/// has a `data:` line" holds unconditionally.
 fn event_to_sse(
     ev: crate::events::Event,
 ) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    let data = if ev.data.is_empty() {
+        "{}".to_string()
+    } else {
+        ev.data
+    };
     Ok(axum::response::sse::Event::default()
         .id(ev.seq.to_string())
         .event(ev.name)
-        .data(ev.data))
+        .data(data))
+}
+
+#[cfg(test)]
+mod event_to_sse_frame_tests {
+    use super::*;
+    use axum::response::sse::{KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    use futures_util::stream;
+
+    /// Render `event_to_sse`'s output through axum's REAL SSE body encoder, so the
+    /// assertion is on the actual bytes that would hit the wire (the WHATWG
+    /// EventSource dispatch algorithm operates on those bytes) rather than on
+    /// axum internals this crate doesn't own.
+    async fn wire_bytes(ev: crate::events::Event) -> Vec<u8> {
+        let sse_ev = event_to_sse(ev).unwrap();
+        let stream = stream::once(async move { Ok::<_, std::convert::Infallible>(sse_ev) });
+        let resp = Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// The defect this pins: `event.publish(topic, "onChange", "")` (empty data —
+    /// the anchor-topic idiom every downstream verb uses to say "something
+    /// changed, go re-fetch") must still produce a wire frame carrying a `data:`
+    /// line. Per the WHATWG EventSource dispatch algorithm ("If the data buffer is
+    /// an empty string, [...] return"), a frame with NO data field at all is
+    /// silently undeliverable — it never fires on ANY listener, in any browser.
+    /// Red before the fix: axum's `Event::data("")` writes zero bytes, so a frame
+    /// built from an explicit empty-data publish carries no `data:` line at all.
+    #[tokio::test]
+    async fn empty_data_publish_still_carries_a_data_line() {
+        let ev = crate::events::Event {
+            seq: 7,
+            topic: "docs/pages/1".to_string(),
+            name: "onChange".to_string(),
+            data: String::new(),
+        };
+        let bytes = wire_bytes(ev).await;
+        let frame = String::from_utf8_lossy(&bytes);
+        assert!(
+            frame.contains("data:"),
+            "an explicit empty-data publish must still emit a `data:` line \
+             (WHATWG dispatch drops a frame with none entirely): {frame:?}"
+        );
+        // Sanity: id/event fields are unaffected by the fix.
+        assert!(frame.contains("id: 7"), "frame: {frame:?}");
+        assert!(frame.contains("event: onChange"), "frame: {frame:?}");
+    }
 }
 
 /// Subscribe to a topic's events as an SSE stream (ADR-0039): replay the retained
