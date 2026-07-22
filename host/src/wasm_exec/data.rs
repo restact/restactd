@@ -704,14 +704,21 @@ impl ExecCtx {
             // feature off / already-owned. Placed after the precondition so a CAS
             // create under a governed anchor still passes the admission gate.
             self.check_creation_gate(object_path, &fresh, principal)?;
-            // Manage-tightening (ADR-0062 Q3): a `$policy` write on a governed
-            // descendant requires the anchor's owner (Manage), not mere write
-            // access. `authorize_governed_policy_write` returns whether the object
-            // is a governed descendant AND the writer cleared that gate; for an
-            // ungoverned object it returns `false` and ADR-0031's write-gated
+            // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
+            // ADR-0064): a `$policy` write on a governed descendant requires the
+            // anchor's owner (Manage), not mere write access, AND — separately —
+            // a `$policy` write on an object whose OWN current record is itself a
+            // marked anchor requires THAT object's own owner. Both checks run in
+            // sequence via `?`, so "if both apply, both must pass" falls out for
+            // free: a descendant that is ALSO its own marked anchor (nested
+            // anchors) must clear the ancestor's owner check first, then its own.
+            // Each returns `false` (not an error) when it doesn't apply — an
+            // ungoverned/unmarked object is unaffected and ADR-0031's write-gated
             // `$policy` rule (inside `check_object_write`) stands unchanged.
             let policy_write_authorized = if incoming.contains_key("$policy") {
-                self.authorize_governed_policy_write(object_path, principal)?
+                let governed_descendant = self.authorize_governed_policy_write(object_path, principal)?;
+                let marked_self = self.authorize_marked_self_policy_rewrite(object_path, &fresh, principal)?;
+                governed_descendant || marked_self
             } else {
                 false
             };
@@ -1458,6 +1465,50 @@ impl ExecCtx {
         } else {
             Err(InvokeError::Forbidden(format!(
                 "writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'"
+            )))
+        }
+    }
+
+    /// Manage-authority decision for rewriting a MARKED ANCHOR's OWN `$policy`
+    /// (ADR-0064, extending ADR-0062's manage-tightening principle from governed
+    /// descendants to the anchor record itself): when the object's own CURRENTLY
+    /// STORED `$policy` (`current`, the freshly reloaded pre-merge attrs) carries
+    /// `inherit:true` — it is a governing anchor — any write that touches
+    /// `$policy` on this SAME object (rewrite, re-mark, un-mark, or a `{}` clear)
+    /// is a MANAGE act requiring the object's own `$owner`, not mere membership
+    /// in its `write` list. Without this, any principal the anchor's `write`
+    /// admits could rewrite the anchor's own grant matrix — or un-mark it
+    /// outright — seizing governance of the whole tree with no more authority
+    /// than an ordinary editor grant. The gate reads `current`, never the
+    /// incoming payload, so a write-admitted editor cannot dodge it by
+    /// submitting an unmarked replacement. Returns `Ok(false)` — the ordinary
+    /// ADR-0031 write-gated `$policy` rule stands, unchanged — when the feature
+    /// is off, `current` holds no `$policy`, or that `$policy` is unmarked;
+    /// `Ok(true)` when marked and the caller matches the object's own `$owner`
+    /// (the caller then skips the effective-policy `$policy` self-gate in
+    /// `check_object_write`, which the owner may not satisfy against a `write`
+    /// list that does not name them); `Err` when marked and the caller does not.
+    pub(crate) fn authorize_marked_self_policy_rewrite(
+        &self,
+        object_path: &str,
+        current: &BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !self.policy_inheritance {
+            return Ok(false); // the whole tightening is opt-in with the feature.
+        }
+        let Some(raw) = current.get("$policy") else {
+            return Ok(false); // no current record → nothing to manage-gate yet.
+        };
+        if !crate::store::object_policy_marked_inherit(raw) {
+            return Ok(false); // unmarked → ADR-0031 write-gated `$policy` stands.
+        }
+        let owner = current.get("$owner").map(String::as_str).unwrap_or("anonymous");
+        if crate::policy::Subject::Owner.matches_ctx(principal, owner, Some(current)) {
+            Ok(true)
+        } else {
+            Err(InvokeError::Forbidden(format!(
+                "writing '$policy' on governing anchor '{object_path}' requires its own owner"
             )))
         }
     }
@@ -2649,6 +2700,155 @@ mod tests {
         exec.object_put("ws/b1", &alice(), open, None).expect("anchor owner may manage the child policy");
         // And now the child is public (the override took effect).
         assert!(exec.object_get("ws/b1", &Principal::anonymous()).is_some());
+    }
+
+    // ---- ADR-0064: manage-gated ANCHOR $policy rewrite (self, not descendant) ----
+
+    /// (a) The anchor's own owner may rewrite AND clear (`{}`) its marked `$policy`.
+    #[test]
+    fn adr64_anchor_owner_may_rewrite_and_clear_marked_policy() {
+        let exec = exec_inherit();
+        seed(
+            &exec,
+            "ws",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        // Rewrite: alice narrows the grant matrix.
+        let mut rewrite = BTreeMap::new();
+        rewrite.insert(
+            "$policy".to_string(),
+            policy_json(true, &["owner"], &["owner"], &["owner"]),
+        );
+        exec.object_put("ws", &alice(), rewrite, None)
+            .expect("the anchor's own owner may rewrite its marked $policy");
+        // Clear: alice may also `{}`-clear it.
+        let mut clear = BTreeMap::new();
+        clear.insert("$policy".to_string(), "{}".to_string());
+        exec.object_put("ws", &alice(), clear, None)
+            .expect("the anchor's own owner may clear its marked $policy");
+    }
+
+    /// (b) A write-admitted non-owner editor may write ordinary data props on the
+    /// anchor, but may NOT rewrite or clear its `$policy` — that is now a MANAGE
+    /// act gated on the anchor's own owner, not mere `write` membership.
+    #[test]
+    fn adr64_write_admitted_editor_cannot_rewrite_or_clear_anchor_policy_but_may_write_data() {
+        let exec = exec_inherit();
+        seed(
+            &exec,
+            "ws",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        // bob (write-admitted, not the owner) writes an ordinary data property — OK.
+        let mut data = BTreeMap::new();
+        data.insert("title".to_string(), "workspace".to_string());
+        exec.object_put("ws", &bob(), data, None)
+            .expect("a write-admitted editor may still write ordinary data properties");
+        // bob attempts to rewrite $policy (still marked, different grant matrix).
+        let mut rewrite = BTreeMap::new();
+        rewrite.insert(
+            "$policy".to_string(),
+            policy_json(true, &["sub:bob"], &["sub:bob"], &["sub:bob"]),
+        );
+        match exec.object_put("ws", &bob(), rewrite, None) {
+            Err(InvokeError::Forbidden(_)) => {}
+            other => panic!(
+                "a write-admitted non-owner must be Forbidden from rewriting the anchor's own $policy, got {other:?}"
+            ),
+        }
+        // bob attempts to `{}`-clear it — also denied.
+        let mut clear = BTreeMap::new();
+        clear.insert("$policy".to_string(), "{}".to_string());
+        match exec.object_put("ws", &bob(), clear, None) {
+            Err(InvokeError::Forbidden(_)) => {}
+            other => panic!(
+                "a write-admitted non-owner must be Forbidden from clearing the anchor's own $policy, got {other:?}"
+            ),
+        }
+    }
+
+    /// (c) A write-admitted non-owner editor may not UN-MARK the anchor either
+    /// (write `$policy` without `inherit`) — the gate keys on the CURRENT stored
+    /// record, not whatever the incoming payload claims.
+    #[test]
+    fn adr64_write_admitted_editor_cannot_unmark_the_anchor() {
+        let exec = exec_inherit();
+        seed(
+            &exec,
+            "ws",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        let mut unmark = BTreeMap::new();
+        unmark.insert(
+            "$policy".to_string(),
+            policy_json(false, &["sub:bob"], &["sub:bob"], &["sub:bob"]),
+        );
+        match exec.object_put("ws", &bob(), unmark, None) {
+            Err(InvokeError::Forbidden(_)) => {}
+            other => panic!("un-marking the anchor must also be denied to a non-owner editor, got {other:?}"),
+        }
+    }
+
+    /// (d) A first write creating a brand-new, previously-unowned object with an
+    /// incoming marked `$policy` is unaffected — first-writer-owns proceeds exactly
+    /// as before this ADR (there is no CURRENT record to manage-gate against yet).
+    #[test]
+    fn adr64_first_writer_create_with_marked_policy_unaffected() {
+        let exec = exec_inherit();
+        let mut create = BTreeMap::new();
+        create.insert(
+            "$policy".to_string(),
+            policy_json(true, &["owner"], &["owner"], &["owner"]),
+        );
+        exec.object_put("ws2", &bob(), create, None)
+            .expect("first-writer-owns still admits creating a marked anchor from scratch");
+        assert_eq!(exec.object_owner("ws2").as_deref(), Some("bob"));
+    }
+
+    /// (e) An UNMARKED stored `$policy` is unaffected by this ADR — a write-
+    /// admitted member may still rewrite it (today's ADR-0031 behavior, unchanged).
+    #[test]
+    fn adr64_unmarked_record_rewrite_by_write_admitted_member_still_allowed() {
+        let exec = exec_inherit();
+        seed(
+            &exec,
+            "plain",
+            "alice",
+            &[("$policy", &policy_json(false, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        let mut rewrite = BTreeMap::new();
+        rewrite.insert(
+            "$policy".to_string(),
+            policy_json(false, &["public"], &["owner", "sub:bob"], &["owner"]),
+        );
+        exec.object_put("plain", &bob(), rewrite, None)
+            .expect("an unmarked stored $policy stays plain write-gated (ADR-0031), unchanged by ADR-0064");
+    }
+
+    /// (f) Flag OFF: an editor's rewrite of an (inert, un-live) marked record
+    /// behaves exactly as at the pre-ADR-0064 rev — allowed. Pins the
+    /// compatibility claim: the whole tightening is opt-in with the feature.
+    #[test]
+    fn adr64_flag_off_editor_rewrite_of_marked_record_unaffected() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
+        seed(
+            &exec,
+            "ws",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        let mut rewrite = BTreeMap::new();
+        rewrite.insert(
+            "$policy".to_string(),
+            policy_json(true, &["sub:bob"], &["sub:bob"], &["sub:bob"]),
+        );
+        exec.object_put("ws", &bob(), rewrite, None).expect(
+            "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record",
+        );
     }
 
     #[test]
