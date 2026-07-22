@@ -2468,6 +2468,119 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
     assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
 }
 
+/// ADR-0064 (amends ADR-0062): rewriting/re-marking/un-marking/clearing a
+/// governing ANCHOR's own `$policy` is a MANAGE act requiring the anchor's own
+/// owner, not mere `write`-list membership — closing the seizure hole where a
+/// write-admitted non-owner editor could rewrite the anchor's grant matrix (or
+/// un-mark it) and take over governance of the whole tree.
+#[tokio::test]
+async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Alice creates a marked workspace root; bob is admitted to write (an
+    // ordinary "share the tree" grant — the scenario this ADR protects).
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    // (b) bob, write-admitted, may still write an ordinary data property on the
+    // anchor itself.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &bob, br#"{"title":"shared workspace"}"#).await,
+        StatusCode::NO_CONTENT,
+        "a write-admitted editor may still write ordinary data properties on the anchor"
+    );
+
+    // (b) bob may NOT rewrite the anchor's own $policy to seize governance
+    // (e.g. dropping alice from the grant matrix).
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &bob,
+            br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "a write-admitted non-owner must not rewrite the anchor's own $policy (governance seizure)"
+    );
+
+    // (c) bob may not UN-MARK it either (drop the `inherit` marker while
+    // otherwise keeping the shape) — the gate keys on the CURRENT stored
+    // record, not what the incoming payload claims.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &bob,
+            br#"{"$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "a write-admitted non-owner must not un-mark the anchor either"
+    );
+
+    // (a) The anchor's own owner (alice) MAY rewrite its marked $policy...
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "the anchor's own owner may rewrite its marked $policy"
+    );
+    // ...and may `{}`-clear it.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &alice, br#"{"$policy":{}}"#).await,
+        StatusCode::NO_CONTENT,
+        "the anchor's own owner may clear its marked $policy"
+    );
+}
+
+/// ADR-0064 compatibility pin: with the feature flag OFF, a write-admitted
+/// editor's rewrite of an (inert, never-live) marked record behaves exactly as
+/// at the pre-ADR-0064 rev — allowed, because the manage-tightening gate never
+/// fires when `RESTACT_POLICY_INHERITANCE` is off.
+#[tokio::test]
+async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
+    let st = auth_state(); // inheritance OFF
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &bob,
+            br#"{"$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record"
+    );
+}
+
 #[tokio::test]
 async fn object_query_filter_and_read_mask() {
     // MIN-12: the object-query (`filter=`/`read_mask=`, ADR-0038) had no unit coverage.
