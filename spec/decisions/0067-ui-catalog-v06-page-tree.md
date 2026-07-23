@@ -2,6 +2,10 @@
 
 - Status: accepted
 - Date: 2026-07-22
+- Amended 2026-07-22: `after: ""` (empty string) registered as the head sentinel — a move to the
+  **first position** among the destination's children, symmetric with the `parent: ""` root token
+  (same-day clarification from the driving consumer's M10 work; the original text had no
+  head-of-list encoding).
 
 ## Context
 
@@ -118,9 +122,11 @@ catalog's second **on-label** facet reuse, the `dataGrid.addColumn` precedent ap
   `target` is the **moved item's** own `target` (never the facet's — the facet's `target` names
   the tree's root object and does not travel in tree-move commits); `parent` is the destination
   item's `id`, or the **empty string `""`** — the client-authored root token — for a move to top
-  level; `after` is the preceding sibling's `id`. **`dir` is never sent.**
+  level; `after` is the preceding sibling's `id`, or the **empty string `""`** — the
+  client-authored head token, symmetric with `parent`'s root token — for a move to the **first
+  position** among the destination's children. **`dir` is never sent.**
 - `parent`/`after` values are taken **only** from items' own already-consumed `id`s or the fixed
-  `""` root token — the client never synthesizes identities (the `compose` `after` posture).
+  `""` root/head tokens — the client never synthesizes identities (the `compose` `after` posture).
 - Structural and non-optimistic, exactly as block move: pending + await the re-invoked view;
   silent `ok`; `err` on failure. Impossible moves (a cycle, the depth cap) are the server's to
   reject — order and placement are server truth.
