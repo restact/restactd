@@ -21,6 +21,19 @@
   reserved for a future trash/hard-delete feature; structural graph mutations stay
   verb-mediated. (Driven by the consumer's M10 tree-removal journey; approved by Chris
   2026-07-23.)
+- Amended 2026-07-23 (second amendment of the day): `pageTree` gains an optional `compose`
+  facet — the **tree form** of the registered `compose` contract, its third on-label use after
+  `page.compose` and `dataGrid.addColumn`. Same `{verb, types}` member shape and validation
+  rules; with the facet consumed, per-item add affordances (menu/keyboard, the tree-facet
+  posture) on every item bearing its own valid `id`, plus one tree-level root affordance;
+  selecting a `types[]` entry `POST`s **`{type, parent, after}`** with `parent`/`after` per the
+  tree-move identity rules — items' own already-consumed `id`s or the fixed `""` root/head
+  tokens, `after` omitted for tail, never synthesized. This narrows the original Context/
+  Consequences claim that tree-*creation* controls ride plain `form`/`action` nodes: root-level
+  creation still can, but the driving consumer's per-item "add a page/table **here**" affordance
+  has no whole-control expression — placement needs the tree's identity tokens, which only the
+  facet contract carries. (Driven by the consumer's M10 UI-refinement round; approved by Chris
+  2026-07-23.)
 
 ## Context
 
