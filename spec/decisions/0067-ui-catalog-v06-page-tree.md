@@ -6,6 +6,21 @@
   **first position** among the destination's children, symmetric with the `parent: ""` root token
   (same-day clarification from the driving consumer's M10 work; the original text had no
   head-of-list encoding).
+- Amended 2026-07-23: `pageTree` gains an optional `remove` facet — the **tree form** of the
+  registered `remove` contract, closing the v0.6 asymmetry that shipped tree `move` without tree
+  `remove` (every other move-capable carrier registers the pair). Same `{verb, target}` member
+  shape and validation rules; with the facet consumed, a per-item delete affordance
+  (menu/keyboard) on every item bearing its own valid `target`; activation `POST`s `{target}`
+  where `target` is the **removed item's** own — the facet's `target` names the tree's root
+  object and does not travel in commits, exactly as tree move. Structural, non-optimistic,
+  silent-`ok`; rejects are server truth. Removal is **structural un-listing** from the tree,
+  never an object-lifecycle delete — whether the underlying object persists (the driving
+  consumer un-lists restorably and re-homes children) is application semantics, delivered by
+  the re-invoked view. Raw HTTP `DELETE` on the item's object was considered and rejected: that
+  is the protocol's object-**data** lifecycle operation — `delete`-right gated and destructive —
+  reserved for a future trash/hard-delete feature; structural graph mutations stay
+  verb-mediated. (Driven by the consumer's M10 tree-removal journey; approved by Chris
+  2026-07-23.)
 
 ## Context
 

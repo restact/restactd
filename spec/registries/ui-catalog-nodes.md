@@ -71,7 +71,7 @@ These rules apply to every node type; per-node entries reference them rather tha
   `edit.target`, `move.target`, `remove.target`, validated identically although the client never
   fetches a facet target: it travels only as commit input — and each tree item's `target`
   (`treeItem.target` on `pageTree`, at every nesting depth, validated identically and likewise
-  never fetched: it travels only as move-commit input)) is a **string** whose **entire
+  never fetched: it travels only as move-/remove-commit input)) is a **string** whose **entire
   value** matches the path grammar
   `[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*` (anchored at both ends — a substring match does not
   satisfy this rule), whose length is at most 1024 characters, and **no segment of which is `.` or
@@ -125,10 +125,11 @@ edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `re
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
 of the `compose` contract with column-insertion semantics — see the `dataGrid` entry). These shapes
 are not nodes; the same facet rules (validate before wiring, ignore-on-invalid, silent-`ok` commit)
-apply on them exactly as on node carriers. Since v0.6 the `pageTree` node carries the `move` facet
-member shape under **tree-move semantics** — per-item re-parent/reorder affordances committing
-`{target, parent, after}` rather than `{target, dir}` (a second on-label reuse of a facet
-contract, as `dataGrid.addColumn` is of `compose`; see the `move`/`remove` section below and the
+apply on them exactly as on node carriers. Since v0.6 the `pageTree` node carries the `move` and
+`remove` facet member shapes under **tree semantics** — per-item re-parent/reorder affordances
+committing `{target, parent, after}` rather than `{target, dir}`, and a per-item delete
+affordance committing `{target}` with the item's own target (on-label reuses of facet contracts,
+as `dataGrid.addColumn` is of `compose`; see the `move`/`remove` section below and the
 `pageTree` entry).
 
 Facet routes and targets are server-authored data: every facet route MUST pass the route rule and
@@ -267,6 +268,20 @@ position** among the destination's children. **`dir` is never sent.**
 commit is structural and non-optimistic exactly as block move (pending + await the re-invoked
 view; silent `ok`; `err` on failure), and impossible moves (a cycle, a depth-cap breach) are the
 server's to reject — placement is server truth.
+
+**Tree remove (Since v0.6).** Carried by `pageTree` under the same `{verb, target}` member shape
+and validation rules, the `remove` contract keeps its commit form unchanged. With the facet
+consumed, the client renders a per-item delete affordance — operable by **menu/keyboard
+(required)**, the tree-move affordance posture — on every item bearing its own valid `target`
+(see the `treeItem` shape). Activation `POST`s to `verb` with `{target}` where `target` is the
+**removed item's** own `target` (never the facet's — the facet's `target` names the tree's root
+object and does not travel in tree-remove commits, exactly as in tree move). The commit is
+structural and non-optimistic exactly as block remove (pending + await the re-invoked view;
+silent `ok`; `err` on failure), and an impossible removal is the server's to reject — membership
+is server truth. Removal is a **structural un-listing** of the item from the tree — not an HTTP
+`DELETE` and not an object-lifecycle operation; whether the item's underlying object persists
+(e.g. restorably, with its children re-homed) is application semantics, delivered by the
+re-invoked view.
 
 Old-client degradation: ignored fields → no reorder/delete UI (and, for `pageTree`, the whole
 node is an inert placeholder on a pre-v0.6 client).
@@ -832,12 +847,14 @@ state (initial disclosure and persistence are client choice, non-normative). Eac
 exactly like a `link` node; a client MAY derive an active-trail affordance (the current item and
 its ancestors) from its own current route (non-normative presentation). When `move` is consumed
 the client offers per-item reorder/re-parent affordances per the **tree move** form of the
-`move` facet contract (see the facet contracts above).
+`move` facet contract, and when `remove` is consumed a per-item delete affordance per the
+**tree remove** form of the `remove` facet contract (see the facet contracts above).
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `items` | `treeItem`[] | yes | The top-level items, in order, each per the **`treeItem` shape** below. Non-object entries are dropped individually; a missing, non-array, or empty-after-dropping `items` renders the whole node as an **inert placeholder** (a tree with no items has nothing to show — the standing unknown/degraded rule). |
 | `move` | move facet (tree form) | no | Per the **`move` facet contract's tree form** (Since v0.6): the `{verb, target}` member shape under the standing facet rules — route rule on `verb`, path rule on `target`, before any affordance is wired; a missing or invalid required member → the facet is ignored and the tree renders navigable but immutable (no move affordances). `target` names the tree's root object; like every facet target it is never fetched, and in the tree form it is not sent either — the commit's `target` member is always the moved item's own (see the facet contracts). Commits `{target, parent, after}` per the tree-move contract. |
+| `remove` | remove facet (tree form) | no | Per the **`remove` facet contract's tree form** (Since v0.6): the `{verb, target}` member shape under the standing facet rules — route rule on `verb`, path rule on `target`, before any affordance is wired; a missing or invalid required member → the facet is ignored and the tree renders without delete affordances. `target` names the tree's root object; like every facet target it is never fetched, and in the tree form it is not sent either — the commit's `target` member is always the removed item's own (see the facet contracts). Commits `{target}` per the tree-remove contract. |
 
 **`treeItem` shape** — one tree item:
 
@@ -845,8 +862,8 @@ the client offers per-item reorder/re-parent affordances per the **tree move** f
 |---|---|---|---|
 | `id` | string | yes | The item's identity within the tree's move contract — an application-defined **opaque token**, consumed iff a non-empty string. It is data, never displayed: it is sent verbatim as the `parent`/`after` value of tree-move commits, and it MUST never reach a class name, attribute, or markup (the `compose` `types[].type` posture). An item without a valid `id` still renders and navigates, but cannot be named as a move destination or preceding sibling. |
 | `label` | string | yes | The item's visible text, as text (text rule). A label that is missing (nullish), non-string, or empty after stringification is malformed input: the item renders inert with an empty label — the client MUST NOT substitute the route text (the `link.label` posture) — and its `children` still render. |
-| `view` | string (verb route) | yes | MUST pass the route rule before any handler is wired (validated before any fetch). Valid → the item is an activation target exactly like a `link` node: pointer **and** keyboard navigation. Missing, non-string, or invalid → the item renders **label-only inert** (its label as text, no navigation, no move affordance) — and its `children` still render: an invalid item never censors its subtree (the standing drop-individually rule). |
-| `target` | string (object path) | no | MUST pass the path rule; invalid → treated as absent. When present it is the item's **move-commit target**: the value the tree-move commit's `target` member carries, sent verbatim and never fetched (the standing facet-target posture). An item without a valid `target` receives no move affordance (there is nothing to commit for it); it still renders, navigates, and may be referenced as a `parent`/`after` destination by `id`. |
+| `view` | string (verb route) | yes | MUST pass the route rule before any handler is wired (validated before any fetch). Valid → the item is an activation target exactly like a `link` node: pointer **and** keyboard navigation. Missing, non-string, or invalid → the item renders **label-only inert** (its label as text, no navigation, no move/remove affordance) — and its `children` still render: an invalid item never censors its subtree (the standing drop-individually rule). |
+| `target` | string (object path) | no | MUST pass the path rule; invalid → treated as absent. When present it is the item's **commit target**: the value tree-move and tree-remove commits' `target` member carries, sent verbatim and never fetched (the standing facet-target posture). An item without a valid `target` receives no move or remove affordance (there is nothing to commit for it); it still renders, navigates, and may be referenced as a `parent`/`after` destination by `id`. |
 | `kind` | `"page"` \| `"table"` | no (default `page`) | A **presentation hint** (icon/affordance selection), **never a validation contract** (advisory-validation rule). Strict whitelist: any other value → `page`; the raw value MUST never reach a class name or attribute (text rule). |
 | `children` | `treeItem`[] | no | The item's child items, each per this shape, recursively; non-array → no children (malformed-input rule). **Depth cap (normative):** the client renders nesting to a maximum depth of **16**; items nested beyond the cap still render — **flattened at the cap's level, in document order** — and MUST NOT be dropped; a client MUST NOT recurse unboundedly. A cyclic or absurdly deep document degrades to a bounded render, never a hang or a lost item. |
 
