@@ -259,9 +259,11 @@ shape). A commit `POST`s to `verb` with `{target, parent, after}`, `after` omitt
 the tail: `target` is the **moved item's** own `target` (never the facet's — the facet's `target`
 names the tree's root object and does not travel in tree-move commits); `parent` is the
 destination item's `id`, or the **empty string `""`** — the client-authored root token — for a
-move to top level; `after` is the preceding sibling's `id`. **`dir` is never sent.**
+move to top level; `after` is the preceding sibling's `id`, or the **empty string `""`** — the
+client-authored head token, symmetric with `parent`'s root token — for a move to the **first
+position** among the destination's children. **`dir` is never sent.**
 `parent`/`after` values are taken **only** from items' own already-consumed `id`s or the fixed
-`""` root token — the client never synthesizes identities (the `compose` `after` posture). The
+`""` root/head tokens — the client never synthesizes identities (the `compose` `after` posture). The
 commit is structural and non-optimistic exactly as block move (pending + await the re-invoked
 view; silent `ok`; `err` on failure), and impossible moves (a cycle, a depth-cap breach) are the
 server's to reject — placement is server truth.
