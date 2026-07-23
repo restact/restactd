@@ -2,6 +2,20 @@
 
 - Status: accepted
 - Date: 2026-07-21
+- Amended 2026-07-23: the block `move` contract gains a **positional** commit form (Since v0.6)
+  alongside the adjacent `{target, dir}` form: a client MAY commit **`{target, after}`**, where
+  `after` is the destination's preceding sibling's own declared facet `target` (the `compose`
+  `after` posture — an already-path-validated, server-authored value, never synthesized by the
+  client) or the `""` head token ([ADR-0067](0067-ui-catalog-v06-page-tree.md)'s sentinel) for a
+  move to the first position. Exactly one of `dir`/`after` travels per commit — the member
+  present discriminates the forms; with no `parent` member, omitted-`after` cannot mark a tail
+  as it does in tree move, so a tail move names the last sibling. The adjacent form is not
+  deprecated (menu/keyboard affordances keep it); the positional form exists so a drag that
+  drops a block an arbitrary distance away commits **once** — the drag-through-the-contract
+  rule is unchanged. Client-side decomposition of a drop into N sequential `dir` commits was
+  considered and rejected: N round-trips with a partial-failure window mid-sequence, and an
+  inconsistency with the tree's positional contract. (Driven by the consumer's M10
+  UI-refinement round; approved by Chris 2026-07-23.)
 
 ## Context
 
