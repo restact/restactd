@@ -11,8 +11,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md),
 [ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md),
 [ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md),
-[ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md), and
-[ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md).
+[ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md),
+[ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md), and
+[ADR-0069](../decisions/0069-viewembed-block-facets.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -124,7 +125,8 @@ and the `move`/`remove` pair — carried as fields by the node entries that decl
 is not a node: it never appears as a `type`, and it is consumed only on the nodes whose contracts
 list it. Per the unknown-field rule, a facet on any other node is ignored. Two carrier sets are
 used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`);
-**block-capable** = `text`, `heading`, `todo`, `quote`, `code`, `image`, `callout`, `divider`.
+**block-capable** = `text`, `heading`, `todo`, `quote`, `code`, `image`, `callout`, `divider`
+(plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the `viewEmbed` entry).
 Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
 edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
@@ -1031,6 +1033,7 @@ An inline live embed of another view's document — a database view inside a doc
 |---|---|---|---|
 | `view` | string (verb route) | yes | MUST pass the **full route gate** — the route rule's grammar **plus discovery resolvability** — before any fetch is issued; missing or invalid → the node renders **inert** (no fetch, no subscription). |
 | `label` | string | no | Rendered as the embed's caption, as text; omitted when absent (presence rule). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts** — the embed block itself reorders/deletes in its page's block order exactly as any sibling block; the facets govern the block, never the embedded document. |
 
 **Behavior.** With `view` consumed, the client fetches the route's catalog document and renders
 it on a **nested render surface** with its own subscribe/refresh lifecycle, through the same
@@ -1044,4 +1047,4 @@ Old-client degradation: a pre-v0.7 client renders the whole node as an inert pla
 the unknown type — additive growth by construction; the registering consumer ships client and
 server in lockstep, where the degradation carries no weight.
 
-Since: v0.7. Status: provisional.
+Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24). Status: provisional.
