@@ -10,8 +10,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0058](../decisions/0058-ui-catalog-v0.2.md),
 [ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md),
 [ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md),
-[ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md), and
-[ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md).
+[ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md),
+[ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md), and
+[ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -56,8 +57,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   `action.verb`, `form.submit.verb`, `upload.then.verb`, each entry of `table.rowLinks`, the
   facet routes `edit.verb`/`edit.split`/`edit.merge`, `compose.verb`, `move.verb`, and
   `remove.verb` — see the facet contracts below — each text-run entry's `view` (`runs[].view`
-  on `text`, `heading`, and `quote`), and each tree item's `view` (`treeItem.view` on `pageTree`,
-  at every nesting depth)) is a
+  on `text`, `heading`, and `quote`), each tree item's `view` (`treeItem.view` on `pageTree`,
+  at every nesting depth), the board move contract's `verb` (`board.move.verb`, the `cardMove`
+  shape — see the `board` entry), and `viewEmbed.view`) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
   satisfy this rule). A non-string value MUST fail validation without
@@ -71,7 +73,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   `edit.target`, `move.target`, `remove.target`, validated identically although the client never
   fetches a facet target: it travels only as commit input — and each tree item's `target`
   (`treeItem.target` on `pageTree`, at every nesting depth, validated identically and likewise
-  never fetched: it travels only as move-/remove-commit input)) is a **string** whose **entire
+  never fetched: it travels only as move-/remove-commit input), each board card's `target`
+  (`boardCard.target` on `board`, validated identically and likewise never fetched: it travels
+  only as board-move commit input), and each calendar item's `target` (`calendarItem.target` on
+  `calendar`, validated identically and never fetched)) is a **string** whose **entire
   value** matches the path grammar
   `[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*` (anchored at both ends — a substring match does not
   satisfy this rule), whose length is at most 1024 characters, and **no segment of which is `.` or
@@ -133,7 +138,11 @@ affordances committing `{type, parent, after}` rather than `{type}`/`{type, afte
 reuses of facet contracts, as `dataGrid.addColumn` is of `compose`; see the `compose` and
 `move`/`remove` sections below and the `pageTree` entry). Also Since v0.6, the block `move`
 contract itself admits a **positional** commit form, `{target, after}`, alongside the adjacent
-`{target, dir}` form (see the `move`/`remove` section below).
+`{target, dir}` form (see the `move`/`remove` section below). Since v0.7 the board's and
+calendar's embedded shapes are also edit-capable: `boardCard` and `calendarItem` may each carry
+`edit` (see the `board` and `calendar` entries). These shapes are not nodes; the same facet
+rules (validate before wiring, ignore-on-invalid, silent-`ok` commit) apply on them exactly as
+on node carriers.
 
 Facet routes and targets are server-authored data: every facet route MUST pass the route rule and
 every facet `target` MUST pass the path rule **before any affordance is wired**; a facet whose
@@ -151,8 +160,8 @@ An edit-capable node may carry `edit`:
 | `verb` | string (verb route) | yes | MUST pass the route rule before any editing affordance is wired; missing or invalid → the facet is ignored. |
 | `target` | string (object path) | yes | MUST pass the path rule; missing or invalid → facet ignored. Sent verbatim as commit input; the client never fetches it. |
 | `field` | string | yes | Consumed iff a non-empty string; else the facet is ignored. Sent verbatim as commit input; MUST never reach a class name, attribute, or markup (it is data and is never displayed). |
-| `kind` | `"line"` \| `"multiline"` \| `"check"` \| `"select"` \| `"date"` \| `"number"` \| `"url"` | yes | Strict whitelist (`select`/`date`/`number`/`url` added Since v0.5). Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients (a pre-v0.5 client renders the four new kinds read-only by exactly this rule). The raw value MUST never reach a class name or attribute (text rule). The v0.5 kinds map to native input controls — `number` a number input (committed value the control's dot-decimal string), `date` a date input (committed value `YYYY-MM-DD`), `url` a `type="url"` input (line semantics), `select` a text input backed by a `options` datalist (below). |
-| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `kind` | `"line"` \| `"multiline"` \| `"check"` \| `"select"` \| `"date"` \| `"number"` \| `"url"` \| `"relation"` | yes | Strict whitelist (`select`/`date`/`number`/`url` added Since v0.5; `relation` Since v0.7). Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients (a pre-v0.5 client renders the four new kinds read-only by exactly this rule, and a pre-v0.7 client renders `relation` cells read-only the same way — additive growth as designed). The raw value MUST never reach a class name or attribute (text rule). The v0.5 kinds map to native input controls — `number` a number input (committed value the control's dot-decimal string), `date` a date input (committed value `YYYY-MM-DD`), `url` a `type="url"` input (line semantics), `select` a text input backed by a `options` datalist (below). `relation` (Since v0.7): the current value is a **JSON-encoded array of opaque id tokens**; the client renders it as removable chips plus a picker fed by the **column's** `choices` (see the `gridColumn` shape — emitted once per column, never per cell), and commit posts the JSON-encoded id array as `value` through the unchanged commit contract. |
+| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`; for a `boardCard` or `calendarItem`, its `label`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
 | `options` | string[] | no | Since v0.5. Consumed **only** when `kind` is `"select"`: the suggestion list (datalist) for the combobox, each entry rendered as text (non-string entries dropped individually; non-array → no suggestions). The suggestions never constrain the committed value — the server validates (advisory-validation rule), and the control is deliberately open (a closed set without an option-management UI would deadlock an option-less column). Present-but-unconsumed for any other `kind` → ignored (unknown-field rule). |
 | `split` / `merge` | string (verb route) | no | Each consumed independently iff it passes the route rule; an invalid entry disables only that behavior, never the whole facet. Semantics below. |
 
@@ -162,7 +171,9 @@ control** seeded per `value` — `kind:"line"` a single-line text input, `"multi
 text area, `"check"` a checkbox reflecting the carrier's checked state (no text control), and
 (Since v0.5) `"number"` a native number input, `"date"` a native date input, `"url"` a
 `type="url"` input, and `"select"` a text input paired with a `options` datalist (an open
-combobox — the typed-or-chosen string is the value, not a closed selection). Edited content MUST
+combobox — the typed-or-chosen string is the value, not a closed selection), and (Since v0.7)
+`"relation"` a removable-chips control paired with a picker over the column's `choices` (the
+committed value is the JSON-encoded id array, not display text). Edited content MUST
 be captured only as a plain-text string (or the checkbox boolean): pasted or composed input MUST
 enter the edited value as plain text, never as markup, and the edited value MUST reach the DOM
 only as a control value or text node. The commit contract, triggers, one-in-flight queueing,
@@ -367,6 +378,9 @@ node is an inert placeholder on a pre-v0.6 client).
 | `code` | v0.4 | provisional |
 | `dataGrid` | v0.5 | provisional |
 | `pageTree` | v0.6 | provisional |
+| `board` | v0.7 | provisional |
+| `calendar` | v0.7 | provisional |
+| `viewEmbed` | v0.7 | provisional |
 
 ## Node contracts
 
@@ -857,10 +871,11 @@ verb emits elsewhere in the page, writing server-held view config.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | yes | The header text, as text; nullish → empty text (malformed-input rule). |
-| `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist: any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value matches `^https?://`, else inert text). |
+| `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` \| `"relation"` \| `"rollup"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist (`relation`/`rollup` added Since v0.7): any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value matches `^https?://`, else inert text); `relation` (Since v0.7) renders each cell's `value` — the verb-emitted display string — as text, with editing via the `relation` edit kind fed by the column's `choices`; `rollup` (Since v0.7) is a display hint only — right-aligned, read-only posture (rollup cells carry no `edit` facet by construction). |
 | `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it; sorting is driven by `menu` `action` nodes that write view config server-side (unlike `table.sortable`'s client-side sort). |
 | `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. |
 | `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column); non-array → no menu (malformed-input rule). |
+| `choices` | `relationChoice`[] | no | Since v0.7. Consumed **only** when `type` is `"relation"`: the relation editor's candidate list, threaded by the client into this column's cells' `relation` edit controls — emitted **once per column, never per cell** (the payload rule this field exists for); each entry per the **`relationChoice` shape** below, entries failing that shape dropped individually; non-array → no candidates (the picker renders empty; chips still render and remove). Present on a non-`relation` column → present-but-unconsumed, ignored (the standing rule, the `edit.options` posture). |
 
 **`gridRow` shape** — one data row:
 
@@ -874,14 +889,24 @@ verb emits elsewhere in the page, writing server-held view config.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `value` | string | no | The cell's display string, as text; absent → an empty cell (presence rule). Its presentation is the **column's** `type` (above), including the external-link rule for `url` columns. Whatever the type, `value` reaches the DOM only as text — or, for a url column passing the scheme allowlist, as an anchor's `href` and visible text (external-link rule). |
-| `edit` | edit facet | no | Per the **`edit` facet contract** — the cell editor; `kind` matches the column's type (`line`/`number`/`date`/`url`/`select`/`check`). For a `select` column, `edit.options` supplies the combobox datalist. An absent/invalid `edit` → a read-only cell. |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the cell editor; `kind` matches the column's type (`line`/`number`/`date`/`url`/`select`/`check`/`relation`). For a `select` column, `edit.options` supplies the combobox datalist; for a `relation` column (Since v0.7), the picker's candidates come from the **column's** `choices`, not from the facet. An absent/invalid `edit` → a read-only cell. |
+
+**`relationChoice` shape** (Since v0.7) — one relation-picker candidate:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `id` | string | yes | The candidate's commit token — an application-defined **opaque token**, consumed iff a non-empty string (an entry without one is dropped individually). It is data, never displayed: it enters the committed JSON-encoded id array verbatim and MUST never reach a class name, attribute, or markup (the `compose` `types[].type` posture). |
+| `label` | string | yes | The candidate's visible text in the picker (and the chip text for a chip whose id matches), as text (text rule); an entry whose `label` is missing (nullish) or non-string is dropped individually. |
 
 Old-client degradation: a pre-v0.5 client renders the whole node as an inert placeholder naming
 the unknown type (and would render any of the new-kind `edit` facets read-only) — additive growth
 by construction; the registering consumer ships client and server in lockstep, where the
-degradation carries no weight.
+degradation carries no weight. A pre-v0.7 client renders `relation`/`rollup`-typed columns as
+`text` (the `type` whitelist fallback) with `relation` cells read-only (unknown edit `kind` ⇒
+facet ignored) and `choices` ignored (unknown-field rule) — the same additive-growth valve.
 
-Since: v0.5. Status: provisional.
+Since: v0.5 (`gridColumn.choices`, the `relationChoice` shape, and the `relation`/`rollup`
+column types: v0.7). Status: provisional.
 
 ### `pageTree`
 
@@ -921,3 +946,102 @@ the unknown type — additive growth by construction; the registering consumer s
 server in lockstep, where the degradation carries no weight.
 
 Since: v0.6. Status: provisional.
+
+### `board`
+
+A grouped card board — the kanban surface: columns of cards, each column keyed by a group-field
+value, with a board-level move contract that commits a card's move **as a cell write**. Column
+order is emission order; `boardColumn.value` is an opaque token the client never interprets.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `columns` | `boardColumn`[] | yes | The board's columns, in order; each entry per the **`boardColumn` shape** below. Non-object entries are dropped individually; a missing, non-array, or empty-after-dropping `columns` renders the whole node as an **inert placeholder** (a board with no columns has nothing to lay out — the standing unknown/degraded rule). |
+| `move` | `cardMove` (embedded) | no | The board's card-move commit contract, per the **`cardMove` shape** below. Consumed iff both members validate (route rule on `verb`, non-empty string `field`); missing or invalid → the contract is ignored and the board renders read-placed — cards render without move affordances (the standing ignore-on-invalid facet posture). |
+
+**Card moves.** When `move` validates **and** a card's own `target` passes the path rule, the
+client offers per-card move affordances — operable by **menu/keyboard (required)**; drag between
+columns is optional polish that MUST commit through this same contract or not at all (the
+`pageTree` posture) — committing `POST` to `move.verb` with
+**`{target, field: move.field, value: <the destination column's value>}`** — the `edit` facet's
+commit payload, deliberately: a board move *is* a cell write, validated server-side like any
+other. A card with an invalid or missing `target` renders without move affordances but renders
+fully otherwise (move-independent — the `treeItem` independent-gates precedent). The commit is
+structural and non-optimistic (pending + await the re-invoked view; silent `ok`; `err` on
+failure); an impossible or rejected move is the server's to reject — placement is server truth.
+
+**`boardColumn` shape** — one column:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The column's header text, as text; nullish → empty text (malformed-input rule). |
+| `value` | string | yes | The column's group-field value — the string a move to this column commits as the move's `value`. An **opaque token, never interpreted** by the client: it is data, sent verbatim as commit input, and MUST never reach a class name, attribute, or markup. The **empty string `""` is valid** — the ungrouped column. Consumed iff a string; a non-string `value` → the column renders (label + cards) but is not offered as a move destination. |
+| `cards` | `boardCard`[] | no | The column's cards, in order; each entry per the **`boardCard` shape** below; non-object entries dropped individually; non-array → no cards (an empty column still renders — it remains a valid move destination). |
+| `add` | node[] | no | The per-column add-card affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column — the `gridColumn.menu` precedent); non-array → no add affordance (malformed-input rule). |
+
+**`boardCard` shape** — one card:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The card's visible text, as text; nullish → empty text (malformed-input rule). |
+| `target` | string (object path) | no | MUST pass the path rule; invalid → treated as absent. The card's underlying row — its **move identity**: the value a board-move commit's `target` member carries, sent verbatim and never fetched (the standing facet-target posture). A card without a valid `target` renders without move affordances; everything else about it renders unchanged. |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the inline title editor (the card's primary-field value); `kind` is expected to be `"line"`. `value` defaults to `label`. |
+| `fields` | node[] | no | Display-only field/badge nodes rendered in order within the card (node-position rule; each entry an ordinary node under the standing rules); non-array → none (malformed-input rule). |
+
+Old-client degradation: a pre-v0.7 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.7. Status: provisional.
+
+### `calendar`
+
+A date-placed item collection — the calendar surface. The **client** owns month-grid layout,
+month navigation, and the today marker (presentation state, client-local like tree disclosure —
+never round-tripped, and no field carries or commits it); the server emits items and their
+stored dates only.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `items` | `calendarItem`[] | yes | The items, each per the **`calendarItem` shape** below; non-object entries dropped individually; non-array → `[]` (malformed-input rule). A `calendar` with no valid `items` renders as an **honest empty month, not a placeholder** — an empty collection is valid data (deliberately unlike `dataGrid`/`pageTree`/`board`, whose empty required member leaves nothing to lay out; the month grid is client presentation and renders meaningfully at zero items). |
+
+**Placement.** An item whose `date` conforms renders on that day in the client's month grid; an
+item whose `date` is absent or non-conforming renders in an explicit **"No date" section — never
+hidden** (data honesty over false blanks). Day-cell and section ordering is emission order.
+
+**`calendarItem` shape** — one item:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `date` | string | no | The item's stored date. Consumed iff a string matching `^\d{4}-\d{2}-\d{2}$` (`YYYY-MM-DD`; a client-fixed pattern, not an author regex — the advisory-validation rule is preserved); absent or non-conforming → the item renders in the "No date" section, never hidden. Rendered placement only — the raw value MUST never reach a class name or attribute (text rule). |
+| `label` | string | yes | The item's visible text, as text; nullish → empty text (malformed-input rule). |
+| `target` | string (object path) | no | MUST pass the path rule; invalid → treated as absent. The item's underlying row, the standing facet-target posture (never fetched; travels only as commit input). **No `calendar` contract in this version consumes it** — it is registered so the shape matches `boardCard` and a later contract can consume it without a shape change; a conforming client validates it and otherwise ignores it. |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the inline label editor; `kind` is expected to be `"line"`. `value` defaults to `label`. |
+
+Old-client degradation: a pre-v0.7 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.7. Status: provisional.
+
+### `viewEmbed`
+
+An inline live embed of another view's document — a database view inside a document page.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `view` | string (verb route) | yes | MUST pass the **full route gate** — the route rule's grammar **plus discovery resolvability** — before any fetch is issued; missing or invalid → the node renders **inert** (no fetch, no subscription). |
+| `label` | string | no | Rendered as the embed's caption, as text; omitted when absent (presence rule). |
+
+**Behavior.** With `view` consumed, the client fetches the route's catalog document and renders
+it on a **nested render surface** with its own subscribe/refresh lifecycle, through the same
+generic renderer and validation gates as a first-class surface — facets inside the embedded
+document behave exactly as on a first-class surface. The client **never nests further**: a
+`viewEmbed` encountered anywhere but the main content surface (inside another embed's document,
+or inside a sidebar/nav surface) renders as a validated `link` instead — navigable, never
+recursed.
+
+Old-client degradation: a pre-v0.7 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.7. Status: provisional.
