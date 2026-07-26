@@ -68,6 +68,7 @@
         "object-data-access",
         "object-listing",
         "object-query",
+        "verb-object-query",
         "binary-values",
         "object-binary",
         "object-binding",

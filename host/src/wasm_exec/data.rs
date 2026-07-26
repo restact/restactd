@@ -333,6 +333,16 @@ impl WasmtimeExecutor {
 /// by the epoch deadline) would otherwise run unbounded over a huge child set.
 const MAX_SHAPE_CHILDREN: usize = 10_000;
 
+/// Hard per-call page cap for the VERB-TIER `object.query` binding (ADR-0071,
+/// feature `verb-object-query`). Mirrors the HTTP plane's `GET /v1` page bound
+/// (`object_list::MAX_PAGE_SIZE`), so the two planes over the same primitive cannot
+/// promise different envelopes. It is a CAP, not a suggestion: `ExecCtx::verb_query`
+/// clamps to it and maps `limit = 0` onto it, so a guest can never ask the host to
+/// materialize an unbounded result set inside a script heap (the js-runner's QuickJS
+/// runtime bites at 24 MiB). Verbs should chunk well below it — a few hundred rows —
+/// and thread the returned cursor.
+pub(crate) const MAX_VERB_QUERY_LIMIT: usize = crate::object_list::MAX_PAGE_SIZE;
+
 /// The shape of an object (ADR-0033): readable data-property names, readable
 /// direct child object paths, and invokable verb names. Mapped to the WIT
 /// `object-shape` record by the `object` capability's `shape`/`shape-at`.
@@ -376,6 +386,38 @@ impl ExecCtx {
         self.query_objects_capped(
             prefix, order_by, descending, predicate, limit, cursor, principal, MAX_QUERY_SCAN,
         )
+    }
+
+    /// The VERB-TIER entry point to [`query_objects`](Self::query_objects) — the
+    /// `object.query` capability method (ADR-0071, feature `verb-object-query`).
+    ///
+    /// Identical semantics and identical ACL gate; the only difference is that the
+    /// page size is CLAMPED to [`MAX_VERB_QUERY_LIMIT`] and `limit = 0` means the cap
+    /// rather than the store's "unbounded". That clamp is the load-bearing design rule
+    /// of ADR-0071: a guest runtime (the QuickJS js-runner caps its heap at 24 MiB)
+    /// must never be able to ask for a result set that does not fit in it, so the
+    /// binding is chunk-capable by CONSTRUCTION, not by convention. Over-large limits
+    /// clamp silently and return a continuation cursor rather than failing — pagination
+    /// still progresses, and a verb that ignores the cursor simply sees a short page
+    /// (the documented "drive pagination off the cursor, never off a short page" rule,
+    /// which the candidate-scan cap already imposed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verb_query(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        cursor: Option<crate::store::Cursor>,
+        principal: &Principal,
+    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        let limit = if limit == 0 {
+            MAX_VERB_QUERY_LIMIT
+        } else {
+            (limit as usize).min(MAX_VERB_QUERY_LIMIT)
+        };
+        self.query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
     }
 
     /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
@@ -2479,6 +2521,159 @@ mod tests {
         // Every unique id is present exactly once.
         let uniq: std::collections::HashSet<&String> = final_list.iter().collect();
         assert_eq!(uniq.len(), WRITERS * PER_WRITER, "no duplicates, no drops");
+    }
+
+    // ---- ADR-0071: the verb-tier `object.query` binding -------------------------
+
+    /// Seed `n` rows under `prefix` as `<prefix><i:04>` with a `slot` property
+    /// cycling over `groups` — a stand-in for a table's rows with a select column.
+    fn seed_rows(exec: &WasmtimeExecutor, prefix: &str, n: usize, groups: &[&str]) {
+        for i in 0..n {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("$owner".to_string(), "anonymous".to_string());
+            attrs.insert("slot".to_string(), groups[i % groups.len()].to_string());
+            attrs.insert("ord".to_string(), format!("{i:04}"));
+            exec.ctx
+                .store
+                .put_attrs(&format!("{prefix}{i:04}"), &attrs)
+                .expect("seed row");
+        }
+    }
+
+    /// The binding is CHUNK-CAPABLE BY CONSTRUCTION: the host clamps every call to
+    /// `MAX_VERB_QUERY_LIMIT` and treats `limit = 0` as the cap rather than as the
+    /// store's "unbounded". A guest can therefore never materialize an unbounded
+    /// result set inside its (24 MiB) script heap in one crossing — the design rule
+    /// ADR-0071 exists to hold.
+    #[test]
+    fn verb_query_clamps_the_per_call_limit() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        let n = MAX_VERB_QUERY_LIMIT + 200;
+        seed_rows(&exec, "rows/", n, &["A"]);
+
+        // `0` is NOT "unbounded" at the verb tier — it means the cap.
+        let (page, cursor) = exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon);
+        assert_eq!(
+            page.len(),
+            MAX_VERB_QUERY_LIMIT,
+            "limit=0 yields the cap, not all {n} rows"
+        );
+        assert!(
+            cursor.is_some(),
+            "more rows remain, so a continuation cursor is returned"
+        );
+
+        // An over-large limit clamps to the cap (silently, with a cursor — pagination
+        // still progresses rather than the call failing).
+        let (page, cursor) =
+            exec.ctx.verb_query("rows/", None, false, None, 100_000, None, &anon);
+        assert_eq!(
+            page.len(),
+            MAX_VERB_QUERY_LIMIT,
+            "an over-large limit clamps to the cap"
+        );
+        assert!(cursor.is_some());
+
+        // A modest limit is honored exactly.
+        let (page, _) = exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon);
+        assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
+    }
+
+    /// ACL parity: the binding filters by exactly the gate `get-at` applies, against
+    /// the runs-as-caller — so a non-owner's query over a `$policy.read:["owner"]`
+    /// tree sees only what it could have read one `get-at` at a time. The query is an
+    /// accelerator, never a widening of authority.
+    #[test]
+    fn verb_query_acl_filters_for_a_non_owner_caller() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(&exec, "vault/1", "alice", r#"{"read":["owner"]}"#, &[("body", "s1")]);
+        put_protected(&exec, "vault/2", "alice", r#"{"read":["owner"]}"#, &[("body", "s2")]);
+        put_protected(&exec, "vault/3", "alice", r#"{"read":["public"]}"#, &[("body", "open")]);
+
+        let (mine, _) = exec.ctx.verb_query("vault/", None, false, None, 50, None, &alice());
+        assert_eq!(mine.len(), 3, "the owner sees the whole tree");
+
+        let (theirs, _) = exec.ctx.verb_query("vault/", None, false, None, 50, None, &bob());
+        let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
+        assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
+        assert_eq!(
+            theirs[0].readable.get("body").map(String::as_str),
+            Some("open"),
+            "and only its readable properties"
+        );
+        // Cross-check the accelerator against the one-at-a-time path it replaces.
+        assert_eq!(exec.ctx.object_get_at("vault/1", "body", &bob()), None);
+
+        // A predicate on a value the caller may not read is no information-leak
+        // oracle: it matches nothing rather than confirming the hidden value.
+        let (probe, _) =
+            exec.ctx
+                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob());
+        assert!(probe.is_empty(), "a denied property never matches the predicate");
+        let (owner_probe, _) =
+            exec.ctx
+                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice());
+        assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
+    }
+
+    /// Pushdown + keyset pagination through the binding: an equality predicate plus
+    /// an ordering, walked in small pages by threading the returned cursor, visits
+    /// every survivor exactly once, in order, and ends with `cursor = none`.
+    #[test]
+    fn verb_query_predicate_and_cursor_paginate() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        seed_rows(&exec, "t/rows/", 12, &["A", "B", "C"]);
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor = None;
+        for _ in 0..10 {
+            let (page, next) = exec.ctx.verb_query(
+                "t/rows/",
+                Some("ord"),
+                false,
+                Some(("slot", "A")),
+                2,
+                cursor.clone(),
+                &anon,
+            );
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "pagination terminates with an exhausted cursor");
+        assert_eq!(
+            seen,
+            vec!["t/rows/0000", "t/rows/0003", "t/rows/0006", "t/rows/0009"],
+            "every predicate survivor, in `ord` order, exactly once"
+        );
+
+        // Descending reverses the same survivor set.
+        let (desc, _) = exec.ctx.verb_query(
+            "t/rows/",
+            Some("ord"),
+            true,
+            Some(("slot", "A")),
+            50,
+            None,
+            &anon,
+        );
+        let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
+        assert_eq!(
+            desc_paths,
+            vec!["t/rows/0009", "t/rows/0006", "t/rows/0003", "t/rows/0000"]
+        );
+
+        // Each row carries the readable map (one crossing instead of N `get-at`s)
+        // plus the raw value it was ordered on.
+        assert_eq!(desc[0].readable.get("slot").map(String::as_str), Some("A"));
+        assert_eq!(desc[0].order_value, "0009");
     }
 
     /// Acceptance criterion #1 (data-plane If-Match leg): many threads each do a

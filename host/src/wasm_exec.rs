@@ -1257,6 +1257,69 @@ impl rest_act::plugin::object::Host for HostState {
         }
         self.ctx.object_get_blob(&path, &self.principal)
     }
+
+    fn query(
+        &mut self,
+        prefix: String,
+        order_by: Option<String>,
+        descending: bool,
+        predicate: Option<(String, String)>,
+        limit: u32,
+        cursor: Option<rest_act::plugin::object::QueryCursor>,
+    ) -> rest_act::plugin::object::QueryPage {
+        // ADR-0071, feature `verb-object-query`. Deny-by-default on the `object` grant,
+        // exactly as `shape`/`shape-at` do (an empty page, not an error — a read-denied
+        // result is indistinguishable from an empty one throughout this interface).
+        if !self.effective.data {
+            return empty_query_page();
+        }
+        // Runs AS the caller: `ExecCtx::verb_query` applies the SAME whole-object
+        // `$policy` + per-property ACL gate as `get-at`, so the binding is a batching
+        // accelerator over reads the caller could already have made one at a time —
+        // never a widening of authority. It is a pure read, so (unlike `set-at` /
+        // `set-at-if`) there is no function-purity refusal: view verbs are functions,
+        // and they are the whole point of the binding.
+        //
+        // COMMITTED state only: this deliberately does not read through the invocation's
+        // buffered bound-object writes (nor, under `atomic-invocation`, through buffered
+        // foreign ones) — `shape`/`shape-at` set that precedent, and a page assembled
+        // half from committed rows and half from in-flight ones would have no coherent
+        // ordering or cursor. A verb needing its own in-flight value uses `get`.
+        let (rows, next) = self.ctx.verb_query(
+            &prefix,
+            order_by.as_deref(),
+            descending,
+            predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+            limit,
+            cursor.map(|c| crate::store::Cursor::new(c.order_value, c.path)),
+            &self.principal,
+        );
+        rest_act::plugin::object::QueryPage {
+            objects: rows
+                .into_iter()
+                .map(|o| rest_act::plugin::object::QueryObject {
+                    path: o.path,
+                    // `BTreeMap` iteration order — the pairs cross the boundary sorted
+                    // by name, so a guest sees a deterministic shape.
+                    properties: o.readable.into_iter().collect(),
+                    order_value: o.order_value,
+                })
+                .collect(),
+            cursor: next.map(|c| rest_act::plugin::object::QueryCursor {
+                order_value: c.order_value,
+                path: c.path,
+            }),
+        }
+    }
+}
+
+/// The empty query page (no rows, no continuation) — returned when the `object`
+/// capability is not granted (deny-by-default, mirroring [`empty_object_shape`]).
+fn empty_query_page() -> rest_act::plugin::object::QueryPage {
+    rest_act::plugin::object::QueryPage {
+        objects: Vec::new(),
+        cursor: None,
+    }
 }
 
 /// The empty object shape (no readable properties/children/verbs) — returned when
