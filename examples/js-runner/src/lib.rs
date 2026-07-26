@@ -34,8 +34,8 @@ use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object, Runtime,
-    Value,
+    Array, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
+    Runtime, Value,
 };
 
 struct Component;
@@ -116,6 +116,90 @@ impl<'js> IntoJs<'js> for JsShape {
         o.set("verbs", self.0.verbs)?;
         Ok(o.into_value())
     }
+}
+
+/// A `query` page (ADR-0071) crossing into JS as
+/// `{ objects: [{ path, properties: {…}, orderValue }], cursor: {orderValue, path}|null }`.
+/// `properties` is a plain object (the host sends the caller-READABLE pairs, sorted by
+/// name), so a verb reads `row.properties.title` instead of one `getAt` per column.
+/// `cursor` is explicitly `null` — not `undefined` — when the result set is exhausted,
+/// so `JSON.stringify` round-trips a page and `while (page.cursor)` reads naturally.
+struct JsQueryPage(object::QueryPage);
+
+impl<'js> IntoJs<'js> for JsQueryPage {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        let objects = Array::new(ctx.clone())?;
+        for (i, row) in self.0.objects.into_iter().enumerate() {
+            let props = Object::new(ctx.clone())?;
+            for (k, v) in row.properties {
+                props.set(k, v)?;
+            }
+            let o = Object::new(ctx.clone())?;
+            o.set("path", row.path)?;
+            o.set("properties", props)?;
+            o.set("orderValue", row.order_value)?;
+            objects.set(i, o)?;
+        }
+        let page = Object::new(ctx.clone())?;
+        page.set("objects", objects)?;
+        match self.0.cursor {
+            Some(c) => {
+                let cur = Object::new(ctx.clone())?;
+                cur.set("orderValue", c.order_value)?;
+                cur.set("path", c.path)?;
+                page.set("cursor", cur)?;
+            }
+            None => page.set("cursor", Value::new_null(ctx.clone()))?,
+        }
+        Ok(page.into_value())
+    }
+}
+
+/// The WIT argument tuple `obj.query(opts)` builds from its options object.
+type QueryArgs = (
+    String,
+    Option<String>,
+    bool,
+    Option<(String, String)>,
+    u32,
+    Option<object::QueryCursor>,
+);
+
+/// Read the `obj.query(opts)` options object into [`QueryArgs`]. Every field is
+/// optional and defaults to the WIT default (whole store, path order, ascending, no
+/// predicate, host cap, first page), so `obj.query({prefix: "t/rows/", limit: 200})`
+/// is the common call; a missing options argument is an empty object.
+fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
+    let Some(o) = opts.0 else {
+        return Ok((String::new(), None, false, None, 0, None));
+    };
+    let prefix: Option<String> = o.get("prefix")?;
+    let order_by: Option<String> = o.get("orderBy")?;
+    let descending: Option<bool> = o.get("descending")?;
+    let limit: Option<u32> = o.get("limit")?;
+    let predicate = match o.get::<_, Option<Object>>("predicate")? {
+        Some(p) => Some((p.get::<_, String>("key")?, p.get::<_, String>("value")?)),
+        None => None,
+    };
+    // The cursor is OPAQUE by contract: a verb threads back the object it was handed.
+    // We still read it field-wise (there is no other way across the boundary), which is
+    // safe — a forged cursor only relocates the caller's OWN scan start, and every row
+    // is still ACL-filtered against the runs-as-caller.
+    let cursor = match o.get::<_, Option<Object>>("cursor")? {
+        Some(c) => Some(object::QueryCursor {
+            order_value: c.get::<_, String>("orderValue")?,
+            path: c.get::<_, String>("path")?,
+        }),
+        None => None,
+    };
+    Ok((
+        prefix.unwrap_or_default(),
+        order_by,
+        descending.unwrap_or(false),
+        predicate,
+        limit.unwrap_or(0),
+        cursor,
+    ))
 }
 
 /// Recover `(code, message)` from an uncaught exception carrying the host tag;
@@ -218,6 +302,37 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                     .map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,
+    )?;
+    // obj.query(opts) → the ADR-0071 verb-tier object query (feature
+    // `verb-object-query`): one crossing returns a whole PAGE of objects' readable
+    // property maps under a path prefix, optionally ordered and equality-filtered by
+    // the host, with a keyset cursor. Replaces the O(rows x columns) `getAt` loop a
+    // collection view otherwise costs. The host CLAMPS `limit` to its per-call cap and
+    // reads `0`/omitted as that cap, so a page can never blow the runtime's 24 MiB
+    // heap; chunk well below it and thread `page.cursor`:
+    //
+    //   let cursor = null, out = [];
+    //   do {
+    //     const p = obj.query({ prefix: "t/rows/", orderBy: "ord", limit: 200, cursor });
+    //     for (const r of p.objects) out.push(r.properties);
+    //     cursor = p.cursor;
+    //   } while (cursor);
+    //
+    // A pure read, so `function` verbs may call it (view verbs are the point).
+    obj.set(
+        "query",
+        Function::new(ctx.clone(), |opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
+            let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(opts)?;
+            let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+            Ok(JsQueryPage(object::query(
+                &prefix,
+                order_by.as_deref(),
+                descending,
+                pred,
+                limit,
+                cursor.as_ref(),
+            )))
+        })?,
     )?;
     obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
     obj.set(

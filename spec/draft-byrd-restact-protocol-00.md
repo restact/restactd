@@ -687,6 +687,19 @@ bound to, through a gated `object` capability interface the verb imports:
   `properties` it exposes (readable property names), its direct `children` (readable child object
   paths), and the `verbs` invokable on it — each ACL-filtered against the runs-as-caller principal
   (verb names follow the public discovery document). `shape` reflects committed state.
+* `query(prefix, order-by, descending, predicate, limit, cursor) -> query-page` reads a PAGE of the
+  objects under a path prefix — each row carrying the object's path and its caller-**readable**
+  property map — in ONE call, rather than one `get-at` per property per object (OPTIONAL feature,
+  token `verb-object-query`). Ordering is lexicographic over the named property's string value
+  (`order-by` absent = path order); `predicate` is a single `key == value` equality applied to the
+  **readable** value, so a property the caller may not read never matches and the filter is no
+  information-leak oracle; `cursor` is an opaque keyset continuation the caller threads back
+  unmodified. A server MUST bound the page: it MUST clamp `limit` to a server-chosen maximum and
+  MUST NOT interpret any `limit` as unbounded, so a guest cannot force an unbounded result set into
+  its runtime. A page MAY be shorter than `limit` while further rows remain, so a caller MUST drive
+  pagination off the returned cursor rather than off a short page. Every row is filtered by exactly
+  the gate `get-at` applies — the query is an access *accelerator*, never a widening of authority —
+  and it is a pure read, so a `function` verb MAY call it.
 
 Access is evaluated against the **runs-as-caller** principal ({{authz}}): a verb can read or write a
 property only where the caller could, intersected with the property's ACL. The capability is gated
@@ -1306,6 +1319,7 @@ This document requests the following registrations (details to be completed in a
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
   discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
   `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
+  `verb-object-query`,
   `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
@@ -1339,7 +1353,8 @@ component targets to declare its capability manifest. The package comprises:
 * `compose` — `invoke(verb, input) -> result<payload, invocation-error>` (feature `composition`,
   gated; deny-by-default per the declared call graph and {{composition}}).
 * `object` — the object-data capability (feature `object-data-access`, gated):
-  `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at` ({{object-data}}).
+  `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus the separately-advertised
+  `set-at-if` (feature `object-cas`) and `query` (feature `verb-object-query`) ({{object-data}}).
 * `event` — `publish(topic, name, data) -> result<_, invocation-error>` (feature
   `event-subscriptions`, gated; {{event-publish}}).
 

@@ -180,6 +180,13 @@ jobs:
       # and discards on trap, on BOTH backends; the default stays `conditional`.
       - name: atomic-invocation consistency (ADR-0046)
         run: bash scripts/atomic-test.sh
+      # Verb-tier object query (ADR-0071): the `object.query` capability method and
+      # its `obj.query` JS binding — ordering/equality pushdown, keyset pagination,
+      # the per-call limit cap that keeps the binding chunk-capable, and ACL parity
+      # with `get-at` under HS256 auth, on BOTH backends. Needs the JS runner (built
+      # by the suites job's build-runners step). Mirror of `make suites`.
+      - name: verb-tier object query (ADR-0071)
+        run: bash scripts/query-test.sh
       # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
       # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
       # verified across a restart. Needs the JS runner.

@@ -72,6 +72,18 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-listing",
         // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
         "object-query",
+        // Verb-tier object query (ADR-0071): the `object.query` capability method (and
+        // its `obj.query` script binding) — an ordered, prefix-scoped, ACL-filtered,
+        // CURSOR-PAGINATED read of a whole page of objects' readable property maps in
+        // ONE host crossing, with optional ordering + equality pushdown. Deliberately
+        // NOT folded into the `object-query` token directly above: that one names the
+        // HTTP plane's `filter=`/`read_mask=` grammar and has been advertised
+        // unconditionally since ADR-0038, so a verb-tier gate keyed on it would fire on
+        // hosts that have no binding at all and a client's non-binding fallback would
+        // never engage. Its own token for the same reason `object-cas` is separate from
+        // `atomic-conditional`: a component importing `query` cannot LINK on an older
+        // host, so the capability must be advertised in its own right.
+        "verb-object-query",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.

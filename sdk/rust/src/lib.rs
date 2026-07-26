@@ -294,6 +294,42 @@ pub mod object {
     pub fn get_bytes_at(path: &str) -> Option<(String, Vec<u8>)> {
         raw::get_bytes_at(path)
     }
+
+    /// One page of [`query`] results, its rows, and the keyset cursor that continues
+    /// it (ADR-0071). A cursor is OPAQUE — thread the one you were handed back in.
+    pub use raw::{QueryCursor, QueryObject, QueryPage};
+
+    /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query
+    /// (ADR-0071, feature `verb-object-query`) — a whole page of objects' readable
+    /// property maps in ONE host crossing, instead of the O(rows × properties)
+    /// `get_at` loop a collection view otherwise costs.
+    ///
+    /// `order_by` orders LEXICOGRAPHICALLY over the string value (`None` = path
+    /// order), so push down only orderings whose stored encoding is lexicographically
+    /// correct (ISO-8601 dates, zero-padded numbers, text). `predicate` is a single
+    /// equality filter over the caller-READABLE value. The host CLAMPS `limit` to a
+    /// per-call cap and reads `0` as that cap, so a query can never materialize an
+    /// unbounded result set in the guest — chunk well below it and thread the cursor.
+    ///
+    /// ```ignore
+    /// let mut cursor = None;
+    /// loop {
+    ///     let page = restact_sdk::object::query(
+    ///         "t/rows/", Some("ord"), false, None, 200, cursor.as_ref());
+    ///     for row in &page.objects { /* row.path, row.properties */ }
+    ///     match page.cursor { Some(c) => cursor = Some(c), None => break }
+    /// }
+    /// ```
+    pub fn query(
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: u32,
+        cursor: Option<&QueryCursor>,
+    ) -> QueryPage {
+        raw::query(prefix, order_by, descending, predicate, limit, cursor)
+    }
 }
 
 /// The contract a verb implements: a single side-effecting-or-not entry point.

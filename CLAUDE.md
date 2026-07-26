@@ -9,9 +9,12 @@ Guidance for working in this repo. See [`README.md`](README.md) for the pitch an
 sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
-extended by ADR-0033 with `set-at`/`shape`/`shape-at`) —
+extended by ADR-0033 with `set-at`/`shape`/`shape-at`, ADR-0061 with `set-at-if`, and ADR-0071 with
+`query`) —
 **act on the server-side data of the object they're bound to** (`get`/`set`/`get-at`/`set-at`/`shape`, ACL- and
-scope-aware); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
+scope-aware) and **read a whole ACL-filtered, cursor-paginated PAGE of objects under a path prefix**
+(`query`, feature `verb-object-query` — the same `Executor::query_objects` primitive `GET /v1` uses,
+with a host-clamped per-call page cap); that data is also a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
 `roles`/`scopes`/`groups`/`claim` — ungated, like `log`, since it grants no authority; `groups` is
 the ADR-0027-addendum addition, feature `caller-groups`). Every verb is a wasip2
@@ -79,6 +82,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/lifecycle-test.sh     # lifecycle hooks (onCreate/onChange/onDelete) fire on data-plane PUT/DELETE under registrant authority; deploy gate + best-effort + RESTACT_LIFECYCLE_HOOKS=off, both backends (ADR-0035 + ADR-0039)
 ./scripts/schedule-test.sh      # schedules + topic subscriptions as registered resources (/v1/schedules, /v1/subscriptions): live timer firing, burst-free restart resume, subscription delivery off the event-bus tap, kill switch, M3 + owner scoping, both backends (ADR-0045)
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
+./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
@@ -348,7 +352,9 @@ a worked example).
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
   `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds
-  the ACL filter) + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on
+  the ACL filter), the native `query` capability, and — since ADR-0071 — the UPLOADED-verb
+  `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
+  to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
   PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
   the content-addressed bytes (`object_put_blob`/`object_get_blob`, ADR-0053). The per-key write lock
   is a fixed striped array (`coordinator.rs`), not an unbounded map.
