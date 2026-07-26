@@ -12,8 +12,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md),
 [ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md),
 [ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md),
-[ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md), and
-[ADR-0069](../decisions/0069-viewembed-block-facets.md).
+[ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md),
+[ADR-0069](../decisions/0069-viewembed-block-facets.md), and
+[ADR-0070](../decisions/0070-ui-catalog-v08-pager.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -60,7 +61,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   `remove.verb` — see the facet contracts below — each text-run entry's `view` (`runs[].view`
   on `text`, `heading`, and `quote`), each tree item's `view` (`treeItem.view` on `pageTree`,
   at every nesting depth), the board move contract's `verb` (`board.move.verb`, the `cardMove`
-  shape — see the `board` entry), and `viewEmbed.view`) is a
+  shape — see the `board` entry), `viewEmbed.view`, and each pager affordance's `view`
+  (`pagerNav.view` on a `pager`, at every member position — `prev`/`next`/`first`/`last` and
+  each `jump[]` entry; see the `dataGrid` and `page` entries)) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
   satisfy this rule). A non-string value MUST fail validation without
@@ -398,6 +401,7 @@ The view root: a titled container of blocks.
 | `subscribe` | string[] | no | Consumed iff discovery `service.features` contains `event-subscriptions`; when the token is absent the field is ignored entirely. Each entry is an object path validated against the path rule **before any stream is opened**; an entry that fails validation is dropped individually; a non-array value is treated as absent (malformed-input rule). For each honored entry the client subscribes to the topic's event stream (`GET /v1/<path>` with `Accept: text/event-stream`) and, on any data-plane lifecycle event (`onCreate`/`onChange`/`onDelete`) or a gap signal (`gap`), re-invokes the current view. The stream is strictly an invalidation signal: the client MUST NOT interpret or render event names or payloads beyond treating those names as the invalidation set. A client MAY cap the number of honored entries but MUST honor at least the first valid one. Each rendered document's own `subscribe` governs the page's subscriptions, exactly as `refresh` governs its timer. `subscribe` is independent of `refresh`: both may be declared, and neither disables the other. |
 | `compose` | compose facet | no | Per the **`compose` facet contract** — the page-level insertion affordance and type menu. |
 | `titleEdit` | edit facet | no | Per the **`edit` facet contract**, governing the rendered page heading; consumed iff its `kind` is `"line"` (any other kind → ignored). `value` defaults to `page.title`. This is the rename-the-page affordance — the title is a `page` field, not a node, so it needs its own attachment point. |
+| `pager` | `pager` (embedded) | no | Since v0.8. Per the **`pager` shape** and the **Windowed emission** contract on `dataGrid`, by reference — one shared windowing mechanism, not a second one (the `text.runs` reference posture): a long document windows by **block ranges** through the identical affordance group. Absent or non-object → ignored; the node renders exactly as today (malformed-input rule). |
 
 `refresh` and `subscribe` are complementary, not alternatives: `subscribe` is the push mechanism —
 the SSE-driven re-invalidation ([ADR-0039](../decisions/0039-lifecycle-hooks-and-events.md)) that
@@ -405,7 +409,8 @@ the SSE-driven re-invalidation ([ADR-0039](../decisions/0039-lifecycle-hooks-and
 and the working fallback on servers that do not advertise `event-subscriptions`. A view whose
 freshness matters everywhere declares both.
 
-Since: v0 (`refresh`: v0.2; `subscribe`: v0.3; `compose`, `titleEdit`: v0.4). Status: provisional.
+Since: v0 (`refresh`: v0.2; `subscribe`: v0.3; `compose`, `titleEdit`: v0.4; `pager`: v0.8).
+Status: provisional.
 
 ### `section`
 
@@ -862,6 +867,7 @@ verb emits elsewhere in the page, writing server-held view config.
 | `columns` | `gridColumn`[] | yes | The grid's columns, in order; each entry per the **`gridColumn` shape** below. A missing, non-array, or empty-after-validation `columns` renders the whole node as an **inert placeholder** (a `dataGrid` with no columns has nothing to lay out — the standing unknown/degraded rule). |
 | `rows` | `gridRow`[] | no | The data rows, in order; each entry per the **`gridRow` shape** below; non-array → no rows (malformed-input rule). |
 | `addColumn` | compose facet | no | Per the **`compose` facet contract** carried under this field name (Since v0.5): a trailing "+" header affordance offering `addColumn.types[]`; selecting an entry commits **`{type}` only** to `addColumn.verb` (`after` is never sent — columns append at the tail). Missing/invalid → no add-column affordance. |
+| `pager` | `pager` (embedded) | no | Since v0.8. The grid's windowed-emission affordance group, per the **`pager` shape** and the **Windowed emission** contract below. Absent or non-object → ignored; the node renders exactly as today — a full, unwindowed grid (malformed-input rule). |
 
 **Positional cells (normative).** `rows[i].cells[j]` is the cell for `columns[j]`. A row with
 **fewer** cells than columns pads its tail with empty, read-only cells; a row with **extra** cells
@@ -900,15 +906,52 @@ verb emits elsewhere in the page, writing server-held view config.
 | `id` | string | yes | The candidate's commit token — an application-defined **opaque token**, consumed iff a non-empty string (an entry without one is dropped individually). It is data, never displayed: it enters the committed JSON-encoded id array verbatim and MUST never reach a class name, attribute, or markup (the `compose` `types[].type` posture). |
 | `label` | string | yes | The candidate's visible text in the picker (and the chip text for a chip whose id matches), as text (text rule); an entry whose `label` is missing (nullish) or non-string is dropped individually. |
 
+**`pagerNav` shape** (Since v0.8) — one windowed-navigation affordance: a navigation entry that
+carries verb input.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The affordance's visible text (e.g. "Next", "3"), as text (text rule). A label that is missing (nullish), non-string, or empty after stringification is malformed input: the affordance renders inert, and the client MUST NOT substitute the route text (the `link.label` posture). |
+| `view` | string (verb route) | yes | MUST pass the **full route gate** — the route rule's grammar **plus discovery resolvability** (the `viewEmbed.view` posture) — before any handler is wired; validated before any fetch or navigation. Missing, non-string, or invalid → the affordance renders inert (non-interactive text) and navigation is unreachable. |
+| `input` | object | no | The verb input the affordance carries: string-valued pairs the client encodes into its own session navigation state for the target view (in the reference client, the target location hash's query pairs), so that activating the affordance invokes `view` with exactly these pairs as the verb input. **Client-enforced caps (normative):** each value MUST be a string (a finite number MAY be coerced to its decimal string form; any other value type fails the caps); each key MUST match `^[a-zA-Z][A-Za-z0-9_]{0,31}$`; at most **8** pairs; each value at most **256** characters. **Any violation renders the whole affordance inert — never truncated-and-used.** The pairs are verb-authored data, never interpreted or rendered: keys and values MUST be encoded (never spliced raw) into any URL or navigation-state serialization, and they MUST never reach a class name, attribute, or markup. Absent → activation invokes `view` with empty input. No new field kind — an ordinary `object`, the `action.input` precedent. |
+
+**`pager` shape** (Since v0.8) — the affordance group a windowed surface emits:
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `status` | string | no | The verb-authored window description (e.g. "Rows 201–400 of 10,000"), rendered as text (text rule) — plain text, never parsed or interpreted; omitted when absent (presence rule). |
+| `prev` / `next` / `first` / `last` | `pagerNav` (embedded) | no | Each an independent navigation affordance per the **`pagerNav` shape**, validated independently — an entry failing the shape (or its `input` caps) renders that affordance inert without affecting its siblings. A verb omits `prev` on the first window and `next` on the last (authoring guidance; the client renders exactly what validates). |
+| `jump` | `pagerNav`[] | no | Direct window entries (e.g. numbered pages), in order, each per the **`pagerNav` shape** and validated independently (an entry failing the shape renders inert, exactly as above). A client MAY cap the number of rendered entries (e.g. at 9); the cap is presentation choice, non-normative. Non-array → no jump entries (malformed-input rule). |
+
+**Windowed emission (Since v0.8, normative).** The pager is **presentation, not protocol** — no
+new invocation mechanism, no server-held window state, and no discovery token. A verb that
+accepts window input pairs (pair names are verb-chosen, e.g. `winStart`/`winLen`; unknown or
+absent input falls back to the **first window** — the standing verb-input posture) emits the
+corresponding window of its collection plus a `pager` whose entries are ordinary validated
+routes carrying exactly the input pairs that reproduce each neighboring window. The verb stays
+stateless per request: window state lives in the client session's own navigation state, so one
+session's page-2 is that session's page-2 and never repaints another viewer's. Activating a
+`pagerNav` navigates to its `view` with its `input` pairs as the verb input, exactly as any view
+navigation; the current view's pairs re-travel on every poll/`refresh`/`subscribe`
+re-invocation, so a window survives repaints without any server state. A client that does not
+consume `pager` (or a document without one) renders exactly as today — the growth is additive
+and discovery-compatible. `table.pageSize` — client-side slicing of an already-delivered full
+payload — remains registered for small, read-only tables and is explicitly **not** this
+mechanism: `pageSize` never issues a request, while a `pager` entry always re-invokes the verb
+for a new window.
+
 Old-client degradation: a pre-v0.5 client renders the whole node as an inert placeholder naming
 the unknown type (and would render any of the new-kind `edit` facets read-only) — additive growth
 by construction; the registering consumer ships client and server in lockstep, where the
 degradation carries no weight. A pre-v0.7 client renders `relation`/`rollup`-typed columns as
 `text` (the `type` whitelist fallback) with `relation` cells read-only (unknown edit `kind` ⇒
-facet ignored) and `choices` ignored (unknown-field rule) — the same additive-growth valve.
+facet ignored) and `choices` ignored (unknown-field rule) — the same additive-growth valve. A
+pre-v0.8 client ignores `pager` (unknown-field rule) and renders the delivered window with no
+pager affordances — the same valve again; the document stays fully rendered.
 
 Since: v0.5 (`gridColumn.choices`, the `relationChoice` shape, and the `relation`/`rollup`
-column types: v0.7). Status: provisional.
+column types: v0.7; `pager`, the `pager`/`pagerNav` shapes, and the Windowed emission contract:
+v0.8). Status: provisional.
 
 ### `pageTree`
 
