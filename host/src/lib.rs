@@ -86,7 +86,9 @@ use axum::{
 use serde::Deserialize;
 
 use auth::AuthError;
-use coordinator::{Coordinator, InProcessCoordinator};
+use coordinator::{
+    wants_cross_process_locks, Coordinator, FileLockCoordinator, InProcessCoordinator,
+};
 use events::EventTransport;
 use policy::ObjectBinding;
 use quota::Quotas;
@@ -202,10 +204,15 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
              `postgres` feature; falling back to the filesystem/in-memory store"
         );
     }
+    // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
+    // can want cross-process locks: a fallback to `MemStore` shares nothing between
+    // processes, so there would be nothing for a file lock to protect.
+    let mut fs_dir: Option<&str> = None;
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
+                fs_dir = Some(dir);
                 Arc::new(s)
             }
             Err(e) => {
@@ -218,7 +225,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
             Arc::new(MemStore::new())
         }
     };
-    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator = select_fs_coordinator(fs_dir, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -228,6 +235,61 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
         quotas,
         event_transport: None,
         listeners: None,
+    }
+}
+
+/// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
+/// [`FileLockCoordinator`] when this process shares object writes with other processes
+/// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
+///
+/// Both selection sites call this — `open_backends` (the parent) and
+/// `build_worker_executor` (the isolation worker) — so the two cannot disagree about which
+/// locks are in force. That symmetry is the whole point: `process_exec.rs` strips
+/// `RESTACT_ISOLATION` from the worker's environment, so keying only on that variable
+/// would put the parent on file locks and every worker on process-local ones — i.e. no
+/// shared lock at all, with no symptom until data is lost.
+///
+/// **A failure to establish the locks is FATAL**, matching the posture `open_backends`
+/// already takes for a bad `RESTACT_DATABASE_URL` ("silently falling back to a per-node
+/// store would split a cluster's state"). Withdrawing the `atomic-conditional` /
+/// `object-cas` discovery tokens instead was considered and rejected: it fixes the
+/// sentence, not the corruption; a worker serves no discovery, so it could not withdraw
+/// anything and would run silently unlocked; and discovery is cached, so a mid-life
+/// degradation is uncommunicable. See ADR-0072.
+///
+/// The PostgreSQL backend never reaches here (`open_backends` returns on that branch, and
+/// `pg_advisory_lock` already spans processes and nodes). Diagnostics go to **stderr**:
+/// this runs on the `RESTACT_WORKER` path too, where stdout carries only the response.
+fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn Coordinator> {
+    let isolation = std::env::var("RESTACT_ISOLATION").ok();
+    let worker = std::env::var("RESTACT_WORKER").ok();
+    let wanted = wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), fs_dir);
+    match (wanted, fs_dir) {
+        (true, Some(dir)) => {
+            match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
+                Ok(c) => {
+                    eprintln!(
+                        "coordinator: cross-process advisory locks at {dir}/locks \
+                         (process isolation over a filesystem store; ADR-0072)"
+                    );
+                    Arc::new(c)
+                }
+                Err(e) => {
+                    eprintln!("fatal: cannot establish cross-process object-write locks: {e}");
+                    eprintln!(
+                        "       RESTACT_ISOLATION=process runs each verb in a separate process, \
+                         so object-write atomicity — including the advertised \
+                         `atomic-conditional` / `object-cas` guarantees and the integrity of \
+                         `$policy`, which degrades OPEN when its state file is torn — depends \
+                         on these locks. Refusing to start rather than corrupt object state; \
+                         unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without \
+                         them."
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => Arc::new(InProcessCoordinator::new(store)),
     }
 }
 
@@ -1601,6 +1663,14 @@ async fn shutdown_signal() {
 /// it opens an `FsStore` over `RESTACT_DATA_DIR`. The worker's quota ledger is always
 /// the ephemeral default — `RESTACT_QUOTA_*` is stripped by the parent, which owns the
 /// real ledger and debits the fuel the worker reports.
+///
+/// **The worker's coordinator is not the default one** (ADR-0072). `WasmtimeExecutor::new`
+/// builds its own `InProcessCoordinator`, whose lock stripes are process-local — so a
+/// worker built that way serializes its object writes against nothing, which is exactly
+/// the defect this fix closes. It goes through `select_fs_coordinator` instead, the same
+/// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
+/// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
+/// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -1615,7 +1685,9 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    WasmtimeExecutor::new(store)
+    let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
+    let quotas = Arc::new(Quotas::from_env());
+    WasmtimeExecutor::with_backends(store, coordinator, quotas)
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this

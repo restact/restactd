@@ -8,11 +8,23 @@
 
 use super::*;
 
+#[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
 
 impl WasmtimeExecutor {
-    /// Build the executor over `store` with the default single-node coordinator
-    /// (today's behavior). Used by tests and the isolation worker.
+    /// Build the executor over `store` with the default single-PROCESS coordinator.
+    ///
+    /// **Tests only** (ADR-0072). It used to also be how the isolation worker was
+    /// built, and that was the defect: the coordinator it constructs here is an
+    /// `InProcessCoordinator`, whose lock stripes cannot span processes, so a worker's
+    /// object writes were serialized against nothing. `build_worker_executor` now goes
+    /// through [`with_backends`](Self::with_backends) with the coordinator
+    /// `select_fs_coordinator` picks, and every remaining caller of this constructor is
+    /// a unit test running wholly in one process (`http_tests`,
+    /// `wasm_exec::data::tests`, `process_exec::tests`), where process-local locks are
+    /// exactly right. `#[cfg(test)]` makes that compiler-enforced, so the unlocked
+    /// worker cannot be reintroduced by a stray call.
+    #[cfg(test)]
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());

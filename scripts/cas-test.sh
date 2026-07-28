@@ -16,7 +16,19 @@
 #       stale-expected swap surfacing `precondition-failed` (412), and a bounded
 #       retry-loop appender that never loses an element;
 #   (5) the same matrix under process isolation (the data plane runs in the parent,
-#       so the parent's per-key lock serializes the compare+write).
+#       so the parent's per-key lock serializes the compare+write);
+#   (6) verb-tier CAS under CONCURRENCY — the cell (1)–(5) leave uncovered, because
+#       `obj.setAtIf` runs wherever the VERB runs: in the parent in-process, but in
+#       the WORKER subprocess under isolation, where the coordinator's per-process
+#       lock stripes provide no mutual exclusion at all. Asserts no 5xx (the
+#       `write_atomic` shared-temp-name race surfaces as `trap` / ENOENT), no lost
+#       appends, and at most one winner among two concurrent writers of one
+#       property — the draft's own wording for `atomic-conditional`;
+#   (7) that a concurrent write storm cannot OPEN an object's `$policy` gate. A
+#       `$policy` is stored in the same per-object state file as any other
+#       attribute, and every degradation path (torn file → `get_attrs` error →
+#       `unwrap_or_default()` → `ObjectPolicy::default`) points at the PUBLIC
+#       default, so corruption or a lost policy write fails OPEN.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -56,7 +68,27 @@ etag_of() { curl -gs -o /dev/null -D - "$B/v1/$1" | awk 'tolower($1)=="etag:"{pr
 CAS_SWAP='function invoke(i){ var p=JSON.parse(i); obj.setAtIf("cas/slot","v",String(p.val), p.exp===null?undefined:String(p.exp)); return "ok"; }'
 # A bounded retry-loop appender: append input to the JSON array at cas/list.items,
 # re-reading + CAS-ing on each 412 — the lost-update-free collection pattern.
-CAS_APPEND='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("cas/list","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("cas/list","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(e.code!=="precondition-failed") throw e; } } throw new Error("retry exhausted"); }'
+CAS_APPEND='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("cas/list","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("cas/list","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
+# The same bounded retry-loop appender against dedicated objects, for the
+# CONCURRENT legs below: `cas/conc` (lost-update + 5xx assertions) and `pol/conc`
+# (which carries a restrictive `$policy` the storm must not disturb).
+CAS_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("cas/conc","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("cas/conc","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
+POL_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("pol/conc","items"); var list=JSON.parse(prev||"[]"); list.push(String(i)); try{ obj.setAtIf("pol/conc","items",JSON.stringify(list),prev); return "len:"+list.length; }catch(e){ if(String(e&&e.message).indexOf("\u0001precondition-failed\u0001")<0) throw e; } } throw new Error("retry exhausted"); }'
+
+# Fire $2 concurrent POSTs of distinct bodies (`<tag>1`..`<tag>N`) at route $1 and
+# echo the resulting HTTP status codes, space-separated.
+concurrent_posts() {
+  local route="$1" n="$2" tag="$3" i pids="" pid out
+  out="${TMPDIR:-/tmp}/cas-conc.$$"
+  rm -f "$out".*
+  for i in $(seq 1 "$n"); do
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
+    pids="$pids $!"
+  done
+  for pid in $pids; do wait "$pid"; done
+  for i in $(seq 1 "$n"); do printf '%s ' "$(cat "$out.$i")"; done
+  rm -f "$out".*
+}
 
 matrix() {
   local p="$1"
@@ -107,6 +139,76 @@ matrix() {
   body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/v1/cas:append"
   body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/v1/cas:append"
   body "[$p] list holds all three" 'x3' "$B/v1/cas/list"
+
+  # ── (6) verb-tier CAS under CONCURRENCY ────────────────────────────────────
+  #
+  # WHY THIS LEG EXISTS, AND WHY THE SUITE PASSED WITHOUT IT. Everything above
+  # that races two writers races them on the DATA PLANE (HTTP PUT + If-Match),
+  # which runs in the PARENT process on both legs — see the `say` line at the
+  # bottom of this file, which is exactly right and is exactly the gap: the
+  # parent's per-key stripe genuinely serializes those writers. `obj.setAtIf` is
+  # not like that. It runs wherever the VERB runs, so under
+  # RESTACT_ISOLATION=process it runs in the WORKER subprocess, on the far side of
+  # a boundary where `InProcessCoordinator`'s stripes are process-local and
+  # therefore void. One cell of the matrix was uncovered — verb-tier CAS,
+  # concurrent, under isolation — and it is where the guarantee is false.
+  say "[$p] verb-tier CAS under CONCURRENCY (obj.setAtIf runs where the VERB runs)"
+  code "[$p] deploy cas:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_CONC" "$B/v1/modules?verb=cas:conc&kind=action&lang=text/javascript"
+  local n=8 codes bad5xx=0 c
+  codes="$(concurrent_posts cas:conc "$n" c)"
+  for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
+  [ "$bad5xx" = 0 ] \
+    && ok "[$p] $n concurrent obj.setAtIf invocations, no 5xx (codes: $codes)" \
+    || bad "[$p] $bad5xx of $n concurrent invocations returned 5xx (codes: $codes) — a shared write_atomic temp name races into trap/ENOENT"
+  local got missing="" i
+  got="$(curl -gs "$B/v1/cas/conc")"
+  # The list is stored as a JSON-encoded string, so the representation carries the
+  # elements as `\"c1\"` — match the bare token, which is unique to this leg.
+  for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
+  [ -z "$missing" ] \
+    && ok "[$p] all $n concurrent appends survived (no lost updates)" \
+    || bad "[$p] lost appends:$missing — concurrent CAS writers overwrote each other"
+
+  # The draft is normative here: a server advertising `atomic-conditional`
+  # "guarantees that a single-resource If-Match check-and-write is performed as one
+  # atomic compare-and-swap, so at most one of two concurrent conditional writers
+  # to the same resource succeeds", and "a server MUST NOT claim a level it does
+  # not provide". `object-cas` is the verb-tier form of the same guarantee, so two
+  # concurrent `setAtIf` writers of ONE property must resolve to one winner.
+  local s1 s2 sp1 sp2 sc1 sc2 spair
+  s1="${TMPDIR:-/tmp}/cas-sw1.$$"; s2="${TMPDIR:-/tmp}/cas-sw2.$$"
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
+  wait "$sp1"; wait "$sp2"
+  sc1="$(cat "$s1")"; sc2="$(cat "$s2")"; rm -f "$s1" "$s2"
+  spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
+  case "$spair" in
+    "200 412 ") ok "[$p] at most one of two concurrent setAtIf writers succeeded ($sc1 $sc2)";;
+    *) bad "[$p] concurrent setAtIf writers not {200,412} — got $sc1 $sc2; the advertised atomic-conditional/object-cas would then be a claim the server does not provide";;
+  esac
+
+  # ── (7) a write storm must not open a $policy gate ──────────────────────────
+  #
+  # `$policy` rides the same per-object state file as any other attribute, and its
+  # degradation direction is OPEN: a torn file makes `get_attrs` fail, the executor
+  # read sites swallow that with `unwrap_or_default()`, and
+  # `object_policy_from_attrs` then answers `ObjectPolicy::default()` — public
+  # read, OWNER delete. So a torn or lost `$policy` write silently restores the
+  # permissions it was written to remove. Here the delete gate is closed to
+  # `sub:nobody`; after the storm it must still be closed. A 204 would mean the
+  # gate re-opened to the anonymous owner; a 404 would mean the object's state was
+  # torn away. Both are failures.
+  say "[$p] a concurrent write storm must not open a \$policy gate"
+  code "[$p] PUT pol/conc with delete=sub:nobody" 204 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
+  code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/v1/pol/conc"
+  code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript"
+  local pcodes pbad=0
+  pcodes="$(concurrent_posts pol:conc "$n" g)"
+  for c in $pcodes; do case "$c" in 5*) pbad=$((pbad+1));; esac; done
+  [ "$pbad" = 0 ] \
+    && ok "[$p] $n concurrent writes to the governed object, no 5xx (codes: $pcodes)" \
+    || bad "[$p] $pbad of $n concurrent writes to the governed object returned 5xx (codes: $pcodes)"
+  code "[$p] DELETE still denied after the storm" 403 -X DELETE "$B/v1/pol/conc"
 }
 
 say "Build host"
@@ -121,6 +223,12 @@ body "discovery advertises object-cas"         '"object-cas"'         "$B/.well-
 body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
 matrix "inproc"
 
+# PROVENANCE — keep this note. The `say` line below has always been correct about
+# the data plane, and that correctness is exactly why the cross-process write
+# defect survived this suite: every pre-existing concurrency assertion on this leg
+# exercises the parent-side data plane, where the in-process lock really does
+# serialize writers. Nothing exercised a write performed by the WORKER, which is
+# where the lock does not exist. Legs (6) and (7) inside `matrix` are that cell.
 say "Under process isolation (the data plane runs in the parent — lock still serializes)"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
