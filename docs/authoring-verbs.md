@@ -293,6 +293,62 @@ rejected up front with `422` (`restact_code: invalid-source`), carrying the engi
 than a `201` that only fails at first invoke. Runtime errors (reference errors, thrown values) still
 surface at invoke as `script-error`.
 
+### Distinguishing host errors (applies to BOTH scripting tiers)
+
+A host-capability error — a write-ACL denial, a `final` property, a failed compare-and-swap — is
+thrown as an ordinary catchable exception (`Error` in JS, `RuntimeError` in Python). **There is no
+`.code` property on it.** The structured code travels *inside the message*, delimited by SOH
+(`U+0001`), written `\u0001` below:
+
+```text
+\u0001restact-host-error\u0001<code>\u0001<message>
+```
+
+So the obvious-looking test is silently wrong, and wrong in the dangerous direction:
+
+```js
+catch (e) { if (e.code !== "precondition-failed") throw e; }   // WRONG — e.code is always undefined,
+                                                               // so this ALWAYS rethrows, and a retry
+                                                               // loop never retries even once.
+```
+
+Parse the message instead:
+
+```js
+function hostCode(e) {                       // -> "precondition-failed" | "forbidden" | … | null
+  const m = String((e && e.message) || "");
+  return m.startsWith("\u0001restact-host-error\u0001") ? m.split("\u0001")[2] : null;
+}
+```
+
+```python
+def host_code(e):                            # -> str | None
+    m = str(e)
+    return m.split("\u0001")[2] if m.startswith("\u0001restact-host-error\u0001") else None
+```
+
+Two rules follow from how the runners work ([js-runner](../examples/js-runner/src/lib.rs),
+[py-runner](../examples/py-runner/src/lib.rs) — they mirror each other exactly):
+
+- **Rethrow the original exception, never a replacement.** Only the *final propagating* exception is
+  inspected, so wrapping a host error in a new one downgrades its structured code (`forbidden` → 403)
+  to a generic `script-error`. That is deliberate — it stops a swallowed host error leaking its detail
+  to a caller — but it also means `throw new Error(e.message)` quietly loses the mapping.
+- **Do not construct that tag yourself.** A script-thrown message that merely *looks* tagged is still
+  reported as `script-error`; the sentinel is honored only on errors the host itself raised.
+
+**This is a scripting-tier quirk only — Rust verbs are unaffected.** In Rust the error crossing the
+WIT boundary is a structured `invocation-error` record, so `e.code` is a real field and the
+[object-data examples above](#acting-on-object-data) (`InvocationError { code: e.code, … }`) are
+correct as written. The scripting tiers have no way to carry a second field across a thrown
+exception, which is why the code is folded into the message there.
+
+Why this warrants a section rather than discovery: the failure is invisible until real contention. A
+CAS retry loop written against `e.code` looks correct, passes every sequential test, and reveals
+itself only as lost updates under concurrent load. This repo's own `scripts/cas-test.sh` shipped with
+exactly that bug, and [ADR-0061](../spec/decisions/0061-atomic-conditional-writes-and-cas.md)
+recommended it until its 2026-07-28 amendment.
+
 ### Caveats and operational notes
 
 The JavaScript tier is interpreted ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md));

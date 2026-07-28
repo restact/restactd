@@ -2,6 +2,18 @@
 
 - Status: accepted
 - Date: 2026-07-20
+- **Amended 2026-07-28 — the retry snippet below was wrong, and wrong in the silent direction.**
+  It tested `e.code !== "precondition-failed"`, but **neither scripting tier exposes a `.code`
+  property on a thrown host error.** Both runners encode the structured code *inside the message*,
+  SOH-delimited (`examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`; `examples/py-runner/src/lib.rs`
+  mirrors it exactly). `e.code` is therefore always `undefined`, `undefined !== "precondition-failed"`
+  is always true, and the loop **rethrows on the very first contention instead of retrying** — a
+  lost-update-free pattern that silently never retries. Nothing caught it because the failure only
+  appears under real contention: this repo's own `scripts/cas-test.sh` carried the same bug in its
+  fixture, and it was found in 2026-07-28's ADR-0072 work only when a concurrency leg was added and
+  went red *in-process* for the wrong reason. The snippet below is corrected in place (rather than
+  left standing with a note) so nobody copies the broken form; see the new "Distinguishing host
+  errors" section in [`docs/authoring-verbs.md`](../../docs/authoring-verbs.md) for the contract.
 
 ## Context
 
@@ -134,14 +146,33 @@ importing `set-at-if` cannot link on an older host — the `object-binary` prece
 The verb-side retry pattern (to be captured in the pattern library downstream):
 
 ```js
+// A host error carries its structured code INSIDE the message, SOH-delimited:
+//   "\u0001restact-host-error\u0001<code>\u0001<message>"   (\u0001 = SOH, 0x01)
+// There is no `e.code` property on either scripting tier — see the 2026-07-28
+// amendment above, and "Distinguishing host errors" in docs/authoring-verbs.md.
+function hostCode(e) {
+  const m = String((e && e.message) || "");
+  return m.startsWith("\u0001restact-host-error\u0001") ? m.split("\u0001")[2] : null;
+}
+
 for (let i = 0; i < 5; i++) {
   const prev = obj.getAt(path, key);                       // committed snapshot
   const list = JSON.parse(prev ?? "[]");
   list.push(newId);
   try { obj.setAtIf(path, key, JSON.stringify(list), prev); return; }
-  catch (e) { if (e.code !== "precondition-failed") throw e; /* re-read, retry */ }
+  catch (e) {
+    if (hostCode(e) !== "precondition-failed") throw e;    // rethrow the ORIGINAL
+    /* else: another writer won the race — re-read and retry */
+  }
 }
+throw new Error("setAtIf: contention did not clear in 5 attempts");
 ```
+
+Two things that bite here. **Rethrow the original `e`**, never a replacement: both runners inspect
+only the *final propagating* exception, so wrapping it in a new error downgrades a structured code
+(`forbidden` → 403) to a generic `script-error` (deliberate — review H1 — so a swallowed host error
+cannot leak its detail). And **bound the loop**: exhausting the attempts must throw, or the verb
+returns as if it had committed.
 
 ## Consequences
 
