@@ -91,6 +91,19 @@ sqlx = { version = "0.8", optional = true, default-features = false, features = 
     "json",
 ] }
 
+# Cross-process object-write locks under `RESTACT_ISOLATION=process` (ADR-0072):
+# `flock(2)` through a SAFE wrapper. `unsafe_code = "forbid"` is a workspace lint so a
+# raw `libc` call is not an option, and `std::fs::File::lock()` stabilized in Rust
+# 1.89 while the workspace floor is `rust-version = "1.85"` — so neither is available.
+# `rustix` is already in the dependency tree (wasmtime / tempfile), so this adds no new
+# vendored crate and no new supply-chain surface. Unix-only: `rustix::fs` has no
+# Windows backend, and this host's release targets are Linux + macOS (see
+# `.github/workflows/release.yml`); on any other platform the cross-process
+# coordinator refuses to open, which its caller treats as FATAL rather than
+# downgrading silently to process-local locks.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 # In-crate HTTP integration tests drive the axum router via `tower`'s
 # `ServiceExt::oneshot` (the `util` feature), so handlers are exercised end to

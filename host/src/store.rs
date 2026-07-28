@@ -1099,19 +1099,58 @@ impl Store for FsStore {
     }
 }
 
+/// Monotonic per-process counter making each `write_atomic` temp filename unique.
+/// Combined with the pid it is unique across every process sharing the data dir
+/// (isolation workers, a second host) — the property the rename needs.
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Write `bytes` to `path` atomically (temp file + rename).
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
-    let tmp = path.with_extension("tmp");
+    // A UNIQUE temp name per call, unconditionally (ADR-0072). This used to be
+    // `path.with_extension("tmp")` — ONE deterministic name shared by every writer of
+    // the object — which is safe only while a lock serializes all writers. Writers
+    // that are NOT serialized (two `RESTACT_ISOLATION=process` workers, or two hosts
+    // over one data dir) interleave as:
+    //
+    //   A: create+write <tmp>       B: create+TRUNCATE the same <tmp>
+    //   A: rename <tmp> -> path         (publishes B's short bytes: a TORN file)
+    //   B: rename <tmp> -> path         (ENOENT: A already renamed it away)
+    //
+    // — the measured `trap` / "No such file or directory (os error 2)" 500s, and a torn
+    // state file, which for a `$policy`-bearing object degrades OPEN (`get_attrs` Err →
+    // `unwrap_or_default()` → `ObjectPolicy::default()`, i.e. public read). A unique
+    // name removes the whole class independently of any locking, so it also covers the
+    // two-hosts case no in-host lock can reach.
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-state");
+    let tmp_name = format!(
+        "{stem}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp = match path.parent() {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
     // MIN-4: fsync the temp file's DATA before the rename, so a crash between the
     // write and the rename can't leave the renamed file pointing at unflushed (zero-
     // length / partial) content — which a later read would serve as corruption.
-    {
+    let staged = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    // A unique name is never reused, so a failed write would LEAK its temp file (the
+    // old shared name was simply overwritten by the next writer). Clean up on every
+    // error path — best-effort, since the original error is what the caller needs.
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     // fsync the parent directory so the rename (the directory entry) is itself
     // durable. Best-effort: opening/syncing a directory isn't portable to every
     // platform, so a failure here doesn't fail the write.
@@ -1126,6 +1165,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn deployment_record_loads_legacy_single_string_and_array_policy() {
@@ -1819,5 +1859,233 @@ mod tests {
         fs::write(dir.path().join("objects.json"), "{}").unwrap(); // pre-stamp data
         let _s = FsStore::open(dir.path()).unwrap();
         assert!(dir.path().join("format.json").is_file());
+    }
+
+    // ── `write_atomic` temp-file collision ──────────────────────────────────
+    //
+    // `write_atomic` names its temp file `path.with_extension("tmp")` — the SAME
+    // name for every writer of a given object. That is safe only while a single
+    // process's write lock serializes all writers. Under `RESTACT_ISOLATION=process`
+    // it does not (the coordinator's stripes are process-local), and two hosts
+    // sharing one data dir are never serialized at all. The interleave:
+    //
+    //   A: create+write state/<h>.tmp   B: create+TRUNCATE the same state/<h>.tmp
+    //   A: rename tmp -> state/<h>.json     (publishes B's truncated bytes)
+    //   B: rename tmp -> ...                (ENOENT: A already renamed it away)
+    //
+    // — which is both the observed `trap` / "No such file or directory (os error 2)"
+    // 500s and a torn published file. A unique temp name per call removes the whole
+    // class regardless of locking, so these tests do not depend on the coordinator.
+
+    /// The temp path `write_atomic` uses TODAY. The tests below squat on it to
+    /// stand in for a concurrent writer; once temp names are unique, squatting on
+    /// this legacy name must be inert.
+    fn legacy_tmp(path: &Path) -> PathBuf {
+        path.with_extension("tmp")
+    }
+
+    #[test]
+    fn write_atomic_publishes_completely_when_another_writers_temp_file_is_in_the_way() {
+        // Deterministic form of the collision: something already occupies the temp
+        // name (another writer's in-flight temp file, or a leftover from a crashed
+        // one). The write must still publish COMPLETE content. A directory is used
+        // because it cannot be silently truncated by `File::create`, making the
+        // coupling to the shared name unmistakable rather than timing-dependent.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::create_dir(legacy_tmp(&path)).unwrap();
+        write_atomic(&path, b"complete-payload").expect("another writer's temp artifact must not break this write");
+        assert_eq!(fs::read(&path).unwrap(), b"complete-payload");
+    }
+
+    #[test]
+    fn write_atomic_never_publishes_bytes_a_concurrent_writer_truncated() {
+        // The torn-write vector itself, forced rather than hoped for: writer B
+        // repeatedly creates+truncates the temp name writer A is using, so A's
+        // rename publishes B's short bytes. Reads of the published file must always
+        // be one COMPLETE payload.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let payload = vec![b'A'; 64 * 1024];
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let tmp = legacy_tmp(&path);
+        let squatter = std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                // A second writer's temp file: created and truncated under the
+                // deterministic shared name.
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&tmp)
+                {
+                    use io::Write;
+                    let _ = f.write_all(b"SHORT");
+                }
+            }
+        });
+        let mut errors = Vec::new();
+        let mut torn = 0usize;
+        for _ in 0..200 {
+            match write_atomic(&path, &payload) {
+                Ok(()) => {}
+                Err(e) => errors.push(e.to_string()),
+            }
+            if let Ok(got) = fs::read(&path) {
+                if got != payload {
+                    torn += 1;
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        squatter.join().unwrap();
+        assert!(errors.is_empty(), "write_atomic errored under a concurrent writer: {errors:?}");
+        assert_eq!(torn, 0, "published a partial/foreign payload {torn} times (torn write)");
+    }
+
+    #[test]
+    fn write_atomic_survives_many_concurrent_writers_of_one_path() {
+        // The ENOENT regression at its source: N writers of ONE object path. Every
+        // call must succeed (the rename must never race another writer's rename off
+        // the same temp name) and every published state must be a COMPLETE payload.
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("state.json"));
+        let payloads: Arc<Vec<Vec<u8>>> =
+            Arc::new((0..8u8).map(|i| vec![b'a' + i; 48 * 1024]).collect());
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let torn = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let (p, pl, errs) = (path.clone(), payloads.clone(), errors.clone());
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    if let Err(e) = write_atomic(&p, &pl[i]) {
+                        errs.lock_safe().push(format!("writer {i}: {e}"));
+                    }
+                }
+            }));
+        }
+        // A concurrent reader: whatever is published must always be one of the
+        // complete payloads, never a mixture or a truncation.
+        let (p, pl, tn) = (path.clone(), payloads.clone(), torn.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let reader = std::thread::spawn(move || {
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(got) = fs::read(&*p) {
+                    if !pl.contains(&got) {
+                        tn.lock_safe().push(got.len());
+                    }
+                }
+            }
+        });
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().unwrap();
+        let errs = errors.lock_safe().clone();
+        let tn = torn.lock_safe().clone();
+        // Report BOTH symptoms before asserting, so one failure does not hide the
+        // other in the red output.
+        println!("  writes failed: {} of 320; partial/foreign published states observed: {}", errs.len(), tn.len());
+        assert!(errs.is_empty(), "{} of 320 writes failed; first few: {:?}", errs.len(), &errs[..errs.len().min(5)]);
+        assert!(tn.is_empty(), "reader observed {} partial/foreign published states (lengths {:?})", tn.len(), &tn[..tn.len().min(5)]);
+    }
+
+    #[test]
+    fn concurrent_writes_never_publish_a_policy_that_fails_open() {
+        // THE SECURITY CASE. `$policy` (ADR-0031) is stored as the JSON value of a
+        // reserved attribute in the very same per-object state file, so an access-
+        // control document rides this write path. And the degradation direction is
+        // OPEN, not closed: a torn state file makes `get_attrs` fail, every
+        // executor read site swallows that with `unwrap_or_default()` (see
+        // `wasm_exec/data.rs`'s `read_object` / `object_policy`), and
+        // `object_policy_from_attrs` then answers `ObjectPolicy::default()` —
+        // public-read. A corrupt policy therefore reads as "world-readable", and a
+        // lost policy write is a silently-dropped revoke.
+        //
+        // So: with a restrictive `$policy` committed, no concurrent write to the
+        // same object may ever leave a reader seeing the default policy.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let restricted = r#"{"read":["role:admin"],"write":["role:admin"],"delete":["role:admin"]}"#;
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$owner".to_string(), "alice".to_string());
+        attrs.insert("$policy".to_string(), restricted.to_string());
+        attrs.insert("body".to_string(), "x".repeat(32 * 1024));
+        store.put_attrs("secrets/1", &attrs).unwrap();
+
+        let bad = Arc::new(Mutex::new(Vec::<String>::new()));
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Writers: each rewrites the object (policy included, as every real
+        // read-modify-write does) with a different body.
+        let mut handles = Vec::new();
+        for i in 0..4usize {
+            let (s, errs, base) = (store.clone(), errors.clone(), attrs.clone());
+            handles.push(std::thread::spawn(move || {
+                for j in 0..40 {
+                    let mut a = base.clone();
+                    a.insert("body".to_string(), format!("{i}-{j}").repeat(4096));
+                    if let Err(e) = s.put_attrs("secrets/1", &a) {
+                        errs.lock_safe().push(format!("writer {i}: {e}"));
+                    }
+                }
+            }));
+        }
+        // A reader using the exact posture the executor uses (`unwrap_or_default`),
+        // which is what turns corruption into a public read.
+        let (s, b2, s2) = (store.clone(), bad.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            let default_read = ObjectPolicy::default().read;
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                let raw = s.get_attrs("secrets/1");
+                let why = match &raw {
+                    Ok(a) => format!("state parsed, {} attrs", a.len()),
+                    Err(e) => format!("state UNPARSEABLE ({e})"),
+                };
+                let attrs = raw.unwrap_or_default();
+                let pol = object_policy_from_attrs(&attrs);
+                if pol.read == default_read {
+                    b2.lock_safe()
+                        .push(format!("read gate degraded to the PUBLIC default — {why}"));
+                }
+            }
+        });
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().unwrap();
+
+        let errs = errors.lock_safe().clone();
+        let bad = bad.lock_safe().clone();
+        println!(
+            "  policy-bearing writes failed: {}; reads that degraded to the PUBLIC default: {}",
+            errs.len(),
+            bad.len()
+        );
+        // The security assertion first: a read that degraded to the default is the
+        // fail-open outcome, and it must be visible even if the writes also errored.
+        assert!(
+            bad.is_empty(),
+            "a restricted object read as PUBLIC {} times during concurrent writes (fail-open): {:?}",
+            bad.len(),
+            &bad[..bad.len().min(3)]
+        );
+        // And the committed policy is still restrictive at rest.
+        let final_attrs = store.get_attrs("secrets/1").expect("state file must still parse");
+        assert_ne!(
+            object_policy_from_attrs(&final_attrs).read,
+            ObjectPolicy::default().read,
+            "the restrictive $policy was lost — a silently-dropped revoke"
+        );
+        // A failed write of a policy-bearing object is the other half of the same
+        // hazard: the writer believes it persisted, and a retry loop that treats the
+        // error as fatal leaves the revoke unapplied.
+        assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
 }

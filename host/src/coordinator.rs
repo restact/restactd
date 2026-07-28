@@ -13,6 +13,15 @@
 //! and the PostgreSQL implementation (behind the `postgres` feature) maps the same
 //! calls onto session advisory locks + a `last_fired` compare-and-swap.
 //!
+//! [`FileLockCoordinator`] ([ADR-0072]) closes the gap between those two: a single host
+//! running `RESTACT_ISOLATION=process` executes every verb in a SEPARATE OS process, so
+//! `InProcessCoordinator`'s stripes — process-local by construction — provide no mutual
+//! exclusion at all for a write performed by a worker. It maps
+//! [`Coordinator::with_locks`] onto `flock(LOCK_EX)` over per-stripe lock files under
+//! the data dir, so the parent and every worker contend on the same locks. It is chosen
+//! by [`wants_cross_process_locks`], and a failure to establish those locks is FATAL for
+//! the caller (see that function's docs) — never a silent downgrade.
+//!
 //! The operations:
 //! * [`Coordinator::lock_for`] — a single-key lock for the deadlock-safe SNAPSHOT
 //!   read (`wasm_exec`'s object-data load), where a per-node lock is sufficient (a
@@ -29,8 +38,11 @@
 //!   (the control-plane analogue of the data-plane event fan-out).
 //!
 //! [ADR-0050]: ../../spec/decisions/0050-postgres-active-active-backend.md
+//! [ADR-0072]: ../../spec/decisions/0072-cross-process-write-coordination.md
 
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::store::{RegistrationRecord, Store};
@@ -180,13 +192,329 @@ impl Coordinator for InProcessCoordinator {
     }
 }
 
+/// Subdirectory of the filesystem data dir holding the per-stripe lock files.
+/// Deliberately NOT one of `FsStore`'s artifacts: `checkpoint` enumerates only the known
+/// artifacts, and `wipe_all` (ADR-0047's admin reset) clears only `blobs/`, `state/`, and
+/// the three JSON files — so lock files are neither snapshotted as tenant state nor
+/// removed by a reset, which is right for both.
+const LOCK_SUBDIR: &str = "locks";
+
+/// Acquire an exclusive advisory lock on `f`, blocking until it is available.
+///
+/// `flock(2)` via `rustix` — a SAFE wrapper, because `unsafe_code = "forbid"` is a
+/// workspace lint (and `std::fs::File::lock()` would need Rust 1.89 against a 1.85
+/// floor). Retries `EINTR`: a signal must not be mistaken for "lock unavailable".
+#[cfg(unix)]
+fn lock_file_exclusive(f: &fs::File) -> io::Result<()> {
+    use rustix::fs::{flock, FlockOperation};
+    loop {
+        match flock(f, FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+}
+
+/// Try to take the exclusive lock without blocking; `ErrorKind::WouldBlock` means
+/// another holder has it — which is itself proof the lock is real (see
+/// [`FileLockCoordinator::open`]'s boot probe).
+#[cfg(unix)]
+fn try_lock_file_exclusive(f: &fs::File) -> io::Result<()> {
+    use rustix::fs::{flock, FlockOperation};
+    loop {
+        match flock(f, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+}
+
+/// Release the advisory lock held on `f`.
+#[cfg(unix)]
+fn unlock_file(f: &fs::File) -> io::Result<()> {
+    use rustix::fs::{flock, FlockOperation};
+    flock(f, FlockOperation::Unlock).map_err(io::Error::from)
+}
+
+// No `rustix::fs` backend off Unix. Rather than downgrade silently to process-local
+// locks (the exact false claim this module exists to prevent), report the platform as
+// unable to provide them; `FileLockCoordinator::open`'s boot probe then fails and its
+// caller refuses to start.
+#[cfg(not(unix))]
+fn lock_file_exclusive(_f: &fs::File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "cross-process advisory file locks (flock) are unavailable on this platform",
+    ))
+}
+#[cfg(not(unix))]
+fn try_lock_file_exclusive(f: &fs::File) -> io::Result<()> {
+    lock_file_exclusive(f)
+}
+#[cfg(not(unix))]
+fn unlock_file(_f: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// A held per-stripe `flock(LOCK_EX)`.
+///
+/// Dropping it releases the lock. Two independent mechanisms guarantee that: the
+/// explicit unlock in `Drop`, and — decisively — closing the file descriptor, which the
+/// kernel also does when the process **dies**. That second path is why a worker killed
+/// by `process_exec`'s `RESTACT_WORKER_TIMEOUT_MS` deadline cannot wedge the host: there
+/// is no lease to expire and no cleanup to run.
+struct StripeLock {
+    file: fs::File,
+}
+
+impl Drop for StripeLock {
+    fn drop(&mut self) {
+        // Best-effort: the fd closes immediately after, which releases the lock
+        // regardless. Unlocking explicitly keeps the release point unambiguous.
+        let _ = unlock_file(&self.file);
+    }
+}
+
+/// A `Coordinator` whose write-critical-section mutual exclusion spans **processes**
+/// (ADR-0072), for a single host running `RESTACT_ISOLATION=process` over a filesystem
+/// data dir.
+///
+/// `RESTACT_ISOLATION=process` runs every verb invocation in a worker subprocess
+/// (`process_exec.rs`), while all object-write atomicity flows through
+/// [`Coordinator::with_locks`]. With [`InProcessCoordinator`] that lock is a
+/// process-local mutex stripe, so a worker's `obj.set-at`/`set-at-if` write is
+/// serialized against nothing: concurrent writers lose updates, `write_atomic` publishes
+/// torn state, and a torn `$policy` degrades OPEN (`get_attrs` Err →
+/// `unwrap_or_default()` → `ObjectPolicy::default()`, i.e. public read). The advertised
+/// `atomic-conditional` / `object-cas` guarantees are then claims the server does not
+/// provide, which the draft forbids.
+///
+/// This impl maps `with_locks` onto `flock(LOCK_EX)` on
+/// `<data_dir>/locks/stripe-<n>.lock`, one file per lock stripe, acquired in the same
+/// **sorted + deduped stripe-index** order [`InProcessCoordinator`] uses. Dedup is
+/// load-bearing here rather than merely tidy: `flock` is per open-file-description, so
+/// acquiring one stripe twice in a single write set would self-deadlock.
+///
+/// Everything that is NOT a write critical section delegates to an inner
+/// [`InProcessCoordinator`]:
+/// * [`Coordinator::lock_for`] — the deadlock-safe SNAPSHOT READ lock. Reads
+///   deliberately take **no** file lock: `write_atomic` publishes by `rename`, which is
+///   atomic, so a reader sees either the old file or the new one, never a mix. Making
+///   the read path take an exclusive cross-process lock would add a syscall pair (and a
+///   contention point) to every object read for no correctness gain.
+/// * `claim_schedule` / `claim_subscription_fire` / the notify hooks — single-host
+///   concerns. Schedules and subscription delivery fire in the PARENT only (a worker
+///   serves one invocation and exits), so there is no second claimant to arbitrate.
+///   Spanning multiple hosts is the PostgreSQL backend's job (ADR-0050); a filesystem
+///   data dir is not a cluster backend.
+pub struct FileLockCoordinator {
+    /// `<data_dir>/locks` — the directory holding `stripe-<n>.lock`.
+    dir: PathBuf,
+    /// Delegate for the snapshot-read lock and the single-host claim/notify calls.
+    inner: InProcessCoordinator,
+}
+
+impl FileLockCoordinator {
+    /// Establish cross-process locks under `data_dir`, or fail.
+    ///
+    /// Returns `Err` when the lock directory cannot be created OR when a lock cannot
+    /// actually be taken there. The caller MUST treat that as fatal: silently
+    /// continuing with process-local locks while discovery still advertises
+    /// `atomic-conditional` / `object-cas` is precisely the claim the draft forbids
+    /// ("a server MUST NOT claim a level it does not provide"), and it corrupts object
+    /// state — including `$policy`, whose degradation direction is OPEN. This mirrors
+    /// the posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`.
+    pub fn open(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
+        let dir = data_dir.join(LOCK_SUBDIR);
+        fs::create_dir_all(&dir).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot create the cross-process lock directory {}: {e}", dir.display()),
+            )
+        })?;
+        let me = Self { dir, inner: InProcessCoordinator::new(store) };
+        // PROVE that locking works here, at boot, instead of discovering it on the
+        // first object write (when the only honest response left is a 500).
+        // `create_dir_all` succeeds on filesystems and mounts where `flock` then does
+        // not. The probe is NON-blocking so a peer process already holding stripe 0
+        // cannot stall startup — `WouldBlock` is itself proof the lock is real.
+        let probe_path = me.stripe_path(0);
+        let probe = me.open_stripe_file(&probe_path)?;
+        match try_lock_file_exclusive(&probe) {
+            Ok(()) => {
+                let _ = unlock_file(&probe);
+                Ok(me)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(me),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("cannot take a cross-process advisory lock in {}: {e}", me.dir.display()),
+            )),
+        }
+    }
+
+    /// Map a storage key to its stripe — the SAME mapping [`InProcessCoordinator`] uses,
+    /// so the parent and an isolation worker hash a key to the same lock FILE (and so a
+    /// write set's stripes can be sorted + deduped before acquisition).
+    pub(crate) fn stripe_index(key: &str) -> usize {
+        InProcessCoordinator::stripe_index(key)
+    }
+
+    /// The lock file backing stripe `i`. Zero-length by design — the file is a name for
+    /// the kernel's lock, never a data carrier.
+    fn stripe_path(&self, i: usize) -> PathBuf {
+        self.dir.join(format!("stripe-{i:04}.lock"))
+    }
+
+    fn open_stripe_file(&self, path: &Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot open the stripe lock file {}: {e}", path.display()),
+                )
+            })
+    }
+
+    /// Take stripe `i`'s exclusive lock, blocking until it is ours.
+    fn acquire(&self, i: usize) -> io::Result<StripeLock> {
+        let path = self.stripe_path(i);
+        // A FRESH open file description per acquisition. `flock` is per-OFD, so a fresh
+        // handle makes this lock exclude other THREADS of this process exactly as it
+        // excludes other processes. A cached, shared handle would not: re-locking one
+        // OFD is an upgrade, not a wait, so two threads would both believe they held
+        // the stripe.
+        let file = self.open_stripe_file(&path)?;
+        lock_file_exclusive(&file)?;
+        Ok(StripeLock { file })
+    }
+}
+
+impl Coordinator for FileLockCoordinator {
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        // Snapshot READS take no file lock — see the type-level docs.
+        self.inner.lock_for(key)
+    }
+
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), InvokeError>,
+    ) -> Result<(), InvokeError> {
+        // Same discipline as `InProcessCoordinator::with_locks`, and here it is
+        // load-bearing twice over: SORTED so two write sets naming the same keys in
+        // opposite order cannot deadlock, and DEDUPED because `flock` is per
+        // open-file-description — one stripe taken twice would block on itself forever,
+        // with no self-deadlock detection to save us.
+        let mut stripes: Vec<usize> = keys.iter().map(|k| Self::stripe_index(k)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        let mut guards: Vec<StripeLock> = Vec::with_capacity(stripes.len());
+        for i in stripes {
+            match self.acquire(i) {
+                Ok(g) => guards.push(g),
+                // Fail the write rather than run `body` unprotected: an unlocked write
+                // is the corruption this coordinator exists to prevent. Guards taken so
+                // far drop here, releasing what we held.
+                Err(e) => {
+                    return Err(InvokeError::Trap(format!(
+                        "cross-process write lock (stripe {i}) unavailable: {e}"
+                    )))
+                }
+            }
+        }
+        let result = body();
+        drop(guards);
+        result
+    }
+
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev_fired: u64) -> io::Result<bool> {
+        self.inner.claim_schedule(rec, prev_fired)
+    }
+
+    fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+        self.inner.claim_subscription_fire(sub_id, ev_seq)
+    }
+
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
+}
+
+/// Does this process have to coordinate object writes with OTHER processes over the same
+/// filesystem store?
+///
+/// The three inputs are the raw env values (`RESTACT_ISOLATION`, `RESTACT_WORKER`,
+/// `RESTACT_DATA_DIR`), passed in rather than read here so the rule is a pure function
+/// that both selection sites — `open_backends` (parent) and `build_worker_executor`
+/// (worker) — evaluate identically, and that tests can pin.
+///
+/// **`RESTACT_WORKER` is not redundant.** `process_exec.rs` does
+/// `.env_remove("RESTACT_ISOLATION")` before spawning a worker, so a worker CANNOT see
+/// that isolation is on. Keying on `RESTACT_ISOLATION` alone would leave the parent on
+/// file locks and every worker on process-local ones — no shared lock at all, and no
+/// symptom until data is lost.
+///
+/// It is deliberately narrow, so no existing deployment newly fails to boot: only a
+/// process-isolation topology over a filesystem data dir answers `true`. A plain
+/// single-process host keeps [`InProcessCoordinator`] and its byte-identical semantics
+/// (no lock directory, no syscalls). A PostgreSQL deployment never reaches here —
+/// `open_backends` returns on that branch, and `pg_advisory_lock` already spans
+/// processes and nodes.
+pub(crate) fn wants_cross_process_locks(
+    isolation: Option<&str>,
+    worker: Option<&str>,
+    data_dir: Option<&str>,
+) -> bool {
+    // No filesystem store → nothing to lock on the filesystem. Isolation with a
+    // PostgreSQL backend coordinates via advisory locks; isolation with neither is
+    // refused by `serve` (it falls back to in-process execution).
+    let Some(dir) = data_dir else { return false };
+    if dir.is_empty() {
+        return false;
+    }
+    // The parent's own view (`v == "process"`, matching `serve`'s test), OR the worker's
+    // only evidence of the topology it is part of.
+    let parent_under_isolation = isolation == Some("process");
+    let is_worker = worker.is_some_and(|v| !v.is_empty());
+    parent_under_isolation || is_worker
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::MemStore;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     fn coord() -> InProcessCoordinator {
         InProcessCoordinator::new(Arc::new(MemStore::new()))
+    }
+
+    /// Poll `f` until it is true or `ms` elapses; returns whether it became true.
+    /// Every cross-process assertion below is bounded this way so a coordinator
+    /// that never releases FAILS instead of hanging the suite.
+    fn within(ms: u64, f: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f()
     }
 
     #[test]
@@ -284,5 +612,353 @@ mod tests {
         let got = store.registrations().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].last_fired_unix, 100);
+    }
+
+    // ── Cross-process write coordination ────────────────────────────────────
+    //
+    // `RESTACT_ISOLATION=process` runs every invocation in a separate OS process
+    // (`process_exec.rs` spawns `current_exe()` with `RESTACT_WORKER=1`), while ALL
+    // object-write atomicity goes through this module. `InProcessCoordinator`'s
+    // stripes are process-local by construction, so under isolation the mutual
+    // exclusion the host advertises (`atomic-conditional`, `object-cas`) does not
+    // exist: two workers writing one object interleave freely. The draft is
+    // normative about that — a server advertising `atomic-conditional` "guarantees
+    // that a single-resource If-Match check-and-write is performed as one atomic
+    // compare-and-swap, so at most one of two concurrent conditional writers to
+    // the same resource succeeds", and "a server MUST NOT claim a level it does
+    // not provide" — so these are conformance tests, not performance ones.
+    //
+    // The stripe-ORDERING tests further down are the discipline the existing
+    // in-process coordinator already gets right; they are restated against the
+    // cross-process one because `flock` is per-open-file-description, so a
+    // double-acquire that is merely redundant in-process genuinely self-deadlocks
+    // once it becomes a file lock.
+
+    /// Env vars a re-exec'd child of THIS test binary reads to know its role.
+    const CHILD_ROLE: &str = "RESTACT_COORD_TEST_ROLE";
+    const CHILD_DIR: &str = "RESTACT_COORD_TEST_DIR";
+    const CHILD_N: &str = "RESTACT_COORD_TEST_N";
+
+    /// Re-exec this test binary as a SEPARATE OS process running
+    /// [`child_process_entrypoint`]. A lock whose entire purpose is to span
+    /// processes cannot be tested with threads, and the spawned process must run
+    /// *coordinator* code — so unlike `process_exec.rs`'s `set_exe` seam (which
+    /// redirects at the real `restact-host` binary because the code under test is
+    /// the PARENT half), the second process here has to be this binary.
+    fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
+        ChildGuard(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "coordinator::tests::child_process_entrypoint",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ROLE, role)
+                .env(CHILD_DIR, dir)
+                .env(CHILD_N, n.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// Kills and reaps the child on drop. Without this, an assertion that fires
+    /// BEFORE a test's explicit `kill()` leaks the process — and the `hold` role
+    /// loops forever by design, so one red run leaves a core spinning until someone
+    /// notices (four such orphans were found during this change's red phase). Both
+    /// calls are best-effort: a child the test already waited on is gone, so
+    /// `kill`/`wait` on a reaped pid legitimately error and are ignored.
+    struct ChildGuard(std::process::Child);
+
+    impl std::ops::Deref for ChildGuard {
+        type Target = std::process::Child;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for ChildGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn read_counter(p: &Path) -> u64 {
+        std::fs::read_to_string(p).unwrap_or_default().trim().parse().unwrap_or(0)
+    }
+
+    /// The child half of the multi-process tests. A no-op in the ordinary suite
+    /// run (no role env var), so it costs nothing and cannot recurse.
+    #[test]
+    fn child_process_entrypoint() {
+        let Ok(role) = std::env::var(CHILD_ROLE) else { return };
+        let dir = PathBuf::from(std::env::var(CHILD_DIR).unwrap());
+        let n: usize = std::env::var(CHILD_N).unwrap().parse().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let c = FileLockCoordinator::open(&dir, store).unwrap();
+        match role.as_str() {
+            // Read-modify-write a shared counter file under the key's write lock —
+            // the exact shape of the host's load→validate→persist cycle.
+            "increment" => {
+                let ctr = dir.join("counter");
+                for _ in 0..n {
+                    c.with_locks(&["counters/shared"], &mut || {
+                        let v = read_counter(&ctr);
+                        // Widen the unlocked window a real verb has between its
+                        // read and its write, so a missing lock LOSES updates
+                        // deterministically rather than occasionally.
+                        std::thread::sleep(Duration::from_millis(2));
+                        std::fs::write(&ctr, (v + 1).to_string()).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+            // Take the lock and never give it back: the parent then proves (a) it
+            // must WAIT while another process holds it, and (b) that killing this
+            // process releases it (the `process_exec` worker-timeout kill path is
+            // real, so a wedged worker must not wedge the host).
+            "hold" => {
+                c.with_locks(&["counters/held"], &mut || {
+                    std::fs::write(dir.join("ready"), b"1").unwrap();
+                    loop {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                })
+                .unwrap();
+            }
+            other => panic!("unknown child role {other}"),
+        }
+    }
+
+    #[test]
+    fn cross_process_coordinator_serializes_read_modify_write_across_processes() {
+        // FOUR separate processes, each doing 25 locked increments of one counter.
+        // With a cross-process lock the total is exactly 100; with process-local
+        // stripes (today) increments are lost — the same lost-update class measured
+        // against a live host under `RESTACT_ISOLATION=process`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("counter"), b"0").unwrap();
+        let kids: Vec<_> = (0..4).map(|_| spawn_child("increment", dir.path(), 25)).collect();
+        for mut k in kids {
+            let st = k.wait().unwrap();
+            assert!(st.success(), "child writer exited unsuccessfully: {st:?}");
+        }
+        assert_eq!(
+            read_counter(&dir.path().join("counter")),
+            100,
+            "4 processes x 25 locked increments must not lose an update"
+        );
+    }
+
+    #[test]
+    fn cross_process_lock_excludes_other_processes_and_is_released_on_holder_death() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child("hold", dir.path(), 0);
+        assert!(
+            within(20_000, || dir.path().join("ready").exists()),
+            "child never reported that it holds the lock"
+        );
+
+        // While the child holds the stripe, THIS process must block.
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let c = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let entered = Arc::new(AtomicBool::new(false));
+        let (c2, e2) = (c.clone(), entered.clone());
+        let waiter = std::thread::spawn(move || {
+            c2.with_locks(&["counters/held"], &mut || {
+                e2.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "entered the write critical section while ANOTHER PROCESS held the lock"
+        );
+
+        // Killing the holder must release it (the kernel drops flock on exit), so a
+        // worker killed by `process_exec`'s timeout cannot wedge the host forever.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            within(20_000, || entered.load(Ordering::SeqCst)),
+            "lock was not released when the holding process died"
+        );
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn two_coordinators_over_one_data_dir_exclude_each_other() {
+        // Parent and isolation worker are two `Coordinator` instances over ONE data
+        // dir. (Also the two-hosts-sharing-a-dir case.) They must contend, which is
+        // exactly what two `InProcessCoordinator`s never do.
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let a = Arc::new(FileLockCoordinator::open(dir.path(), store.clone()).unwrap());
+        let b = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+
+        let a_in = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let b_in = Arc::new(AtomicBool::new(false));
+        let (ai, rel) = (a_in.clone(), release.clone());
+        let ta = std::thread::spawn(move || {
+            a.with_locks(&["objs/one"], &mut || {
+                ai.store(true, Ordering::SeqCst);
+                while !rel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert!(within(10_000, || a_in.load(Ordering::SeqCst)), "A never took the lock");
+
+        let bi = b_in.clone();
+        let tb = std::thread::spawn(move || {
+            b.with_locks(&["objs/one"], &mut || {
+                bi.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !b_in.load(Ordering::SeqCst),
+            "B entered the critical section while A held the same key's lock"
+        );
+        release.store(true, Ordering::SeqCst);
+        assert!(within(10_000, || b_in.load(Ordering::SeqCst)), "B never got the lock after A released");
+        ta.join().unwrap();
+        tb.join().unwrap();
+    }
+
+    #[test]
+    fn cross_process_with_locks_dedupes_colliding_stripes() {
+        // The in-process twin of this test (above) only proves a redundant
+        // acquisition is harmless. As a FILE lock it is not: `flock` is per
+        // open-file-description, so taking one stripe twice self-deadlocks. The
+        // sorted+deduped-by-stripe order is therefore load-bearing here.
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let c = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let mut collide: Option<(String, String)> = None;
+        'outer: for i in 0..LOCK_STRIPES + 1 {
+            for j in (i + 1)..(i + 50) {
+                let (ki, kj) = (format!("k{i}"), format!("k{j}"));
+                if FileLockCoordinator::stripe_index(&ki) == FileLockCoordinator::stripe_index(&kj) {
+                    collide = Some((ki, kj));
+                    break 'outer;
+                }
+            }
+        }
+        let (ki, kj) = collide.expect("two keys must collide on a stripe by pigeonhole");
+        let done = Arc::new(AtomicBool::new(false));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            c.with_locks(&[ki.as_str(), kj.as_str()], &mut || Ok(())).unwrap();
+            d2.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            within(10_000, || done.load(Ordering::SeqCst)),
+            "a write set whose keys share a stripe self-deadlocked"
+        );
+    }
+
+    #[test]
+    fn cross_process_with_locks_acquires_stripes_in_sorted_order() {
+        // Two coordinators repeatedly lock the SAME two keys in OPPOSITE argument
+        // order. Sorted acquisition makes that deadlock-free; acquiring in the
+        // caller's order would hang one of them (A holds k1 wanting k2, B holds k2
+        // wanting k1).
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        let a = Arc::new(FileLockCoordinator::open(dir.path(), store.clone()).unwrap());
+        let b = Arc::new(FileLockCoordinator::open(dir.path(), store).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            let ta = std::thread::spawn(move || {
+                for _ in 0..40 {
+                    a.with_locks(&["zeta/1", "alpha/1"], &mut || Ok(())).unwrap();
+                }
+            });
+            let tb = std::thread::spawn(move || {
+                for _ in 0..40 {
+                    b.with_locks(&["alpha/1", "zeta/1"], &mut || Ok(())).unwrap();
+                }
+            });
+            ta.join().unwrap();
+            tb.join().unwrap();
+            d2.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            within(20_000, || done.load(Ordering::SeqCst)),
+            "reversed write sets deadlocked — stripes are not acquired in sorted order"
+        );
+    }
+
+    #[test]
+    fn opening_the_cross_process_coordinator_fails_loudly_when_locks_are_impossible() {
+        // Item 4 of the fix (fail-loud): if the lock files cannot be established,
+        // `open` must return `Err` so the caller can refuse to boot — the same
+        // posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`
+        // ("silently falling back to a per-node store would split a cluster's
+        // state"). Silently succeeding with process-local locks while discovery
+        // still advertises `atomic-conditional` is the false claim the draft
+        // forbids.
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        // A regular FILE where the data dir must be: no lock directory can exist
+        // under it on any platform.
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let r = FileLockCoordinator::open(f.path(), store);
+        assert!(
+            r.is_err(),
+            "opening cross-process locks under a non-directory must be an error, not a silent downgrade"
+        );
+    }
+
+    #[test]
+    fn cross_process_locks_are_selected_for_the_isolation_worker_too() {
+        // THE EASIEST THING TO GET WRONG, and it fails silently: `process_exec.rs`
+        // does `.env_remove("RESTACT_ISOLATION")` before spawning the worker, so a
+        // worker CANNOT see that isolation is on. Keying selection on
+        // `RESTACT_ISOLATION` alone leaves the parent on file locks and every
+        // worker on process-local ones — i.e. no shared lock at all, with no
+        // symptom until data is lost. Selection must therefore also key on
+        // `RESTACT_WORKER`.
+        assert!(
+            wants_cross_process_locks(None, Some("1"), Some("/data")),
+            "an isolation WORKER (which never sees RESTACT_ISOLATION) must still take cross-process locks"
+        );
+        // The parent under isolation.
+        assert!(wants_cross_process_locks(Some("process"), None, Some("/data")));
+        // Belt and braces: both set.
+        assert!(wants_cross_process_locks(Some("process"), Some("1"), Some("/data")));
+
+        // A plain single-process host keeps today's in-process behavior exactly —
+        // no lock files, no syscalls, byte-identical semantics.
+        assert!(
+            !wants_cross_process_locks(None, None, Some("/data")),
+            "a host with no isolation topology must keep the in-process coordinator"
+        );
+        // A non-`process` isolation value is not an isolation topology (matching
+        // `serve`'s own `v == \"process\"` test).
+        assert!(!wants_cross_process_locks(Some("thread"), None, Some("/data")));
+        // No filesystem store → nothing to lock on the filesystem. Isolation with a
+        // PostgreSQL backend already coordinates via `pg_advisory_lock`, and
+        // isolation without either is refused by `serve`.
+        assert!(!wants_cross_process_locks(Some("process"), None, None));
+        assert!(!wants_cross_process_locks(None, Some("1"), None));
     }
 }
