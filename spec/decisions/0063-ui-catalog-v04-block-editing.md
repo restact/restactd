@@ -16,6 +16,19 @@
   considered and rejected: N round-trips with a partial-failure window mid-sequence, and an
   inconsistency with the tree's positional contract. (Driven by the consumer's M10
   UI-refinement round; approved by Chris 2026-07-23.)
+- Amended 2026-07-30: the two facet **carrier sets widen to the component nodes** — thirteen
+  component node types (`stat`, `barChart`, `table`, `card`, `columns`, `tabs`, `accordion`,
+  `progress`, `meter`, `badge`, `link`, `fieldList`, `form`) join **block-capable** (may carry
+  `move`/`remove`, adjacent and positional commit forms unchanged), and the same thirteen
+  together with `callout` (block-capable since v0.4) join **edit-capable** (may carry `edit`) —
+  with one carrier-specific rule: a component carrier has no canonical display string, so an
+  `edit` whose `value` is absent is **ignored** (read-only render), never seeded from an empty
+  string (a blur against an unseeded control would otherwise commit an empty value over the
+  block's entire configuration). No new nodes, shapes, `kind` values, contracts, or discovery
+  token — a dated v0.8 amendment, no version bump, the
+  [ADR-0069](0069-viewembed-block-facets.md) carrier-membership precedent, recorded in
+  [ADR-0073](0073-component-facet-carriers.md). (Driven by the consumer's M13 "universal page"
+  work; exact wording approved verbatim by Chris 2026-07-30.)
 
 ## Context
 
