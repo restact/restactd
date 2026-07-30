@@ -95,9 +95,9 @@ make mcp-black-box              # verbsmith MCP bridge's eight milestone black-b
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
-(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds it on every PR and
-publishes to the private GHCR package `ghcr.io/cognitivegears/restact` on `main` / `v*` tags
-(`linux/amd64`).
+(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds + publishes it to the private GHCR
+package `ghcr.io/cognitivegears/restact` on `v*` release tags only (`linux/amd64`; `latest` tracks
+the latest release). `workflow_dispatch` runs a build-only validation without pushing.
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
 `RESTACT_DATABASE_URL` (ADR-0050: the optional **PostgreSQL active-active backend** — N stateless
