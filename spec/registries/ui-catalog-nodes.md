@@ -13,8 +13,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0065](../decisions/0065-ui-catalog-v05-data-grid.md),
 [ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md),
 [ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md),
-[ADR-0069](../decisions/0069-viewembed-block-facets.md), and
-[ADR-0070](../decisions/0070-ui-catalog-v08-pager.md).
+[ADR-0069](../decisions/0069-viewembed-block-facets.md),
+[ADR-0070](../decisions/0070-ui-catalog-v08-pager.md), and
+[ADR-0073](../decisions/0073-component-facet-carriers.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -127,9 +128,11 @@ Since v0.4 the registry defines three shared, optional **facet contracts** — `
 and the `move`/`remove` pair — carried as fields by the node entries that declare them. A facet
 is not a node: it never appears as a `type`, and it is consumed only on the nodes whose contracts
 list it. Per the unknown-field rule, a facet on any other node is ignored. Two carrier sets are
-used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`);
-**block-capable** = `text`, `heading`, `todo`, `quote`, `code`, `image`, `callout`, `divider`
-(plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the `viewEmbed` entry).
+used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`;
+plus `callout` and the thirteen component carriers, since a v0.8 amendment, 2026-07-30 — see
+"Component carriers" below); **block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
+`image`, `callout`, `divider` (plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the
+`viewEmbed` entry; plus the same thirteen component carriers, since the same v0.8 amendment).
 Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
 edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
@@ -149,6 +152,21 @@ calendar's embedded shapes are also edit-capable: `boardCard` and `calendarItem`
 rules (validate before wiring, ignore-on-invalid, silent-`ok` commit) apply on them exactly as
 on node carriers.
 
+**Component carriers (Since a v0.8 amendment, 2026-07-30).** Thirteen component node types —
+`stat`, `barChart`, `table`, `card`, `columns`, `tabs`, `accordion`, `progress`, `meter`,
+`badge`, `link`, `fieldList`, `form` — are block-capable and edit-capable; `callout` (already
+block-capable) is edit-capable. `move` and `remove` on a component carrier govern the node at
+its block position exactly as on the v0.4 carriers, including the positional commit form. The
+`edit` contract is unchanged — `field` remains opaque commit data naming whichever stored
+property the emitting verb chooses (for a component block, conventionally its configuration
+property) — with one rule specific to these carriers: they have no canonical display string, so
+an `edit` facet whose `value` is absent is **ignored** (read-only render), never seeded from an
+empty string — a blur against an unseeded control would otherwise commit an empty value over
+the block's entire configuration. On the excluded nodes — `page`, `section`, `grid`, `list`,
+`field`, `action`, `upload`, `slideshow`, `dataGrid`, `board`, `calendar`, `pageTree` — facets
+at node level remain ignored (or, for `pageTree` and the view surfaces, remain governed by their
+own already-registered contracts); each exclusion is additive-reversible later.
+
 Facet routes and targets are server-authored data: every facet route MUST pass the route rule and
 every facet `target` MUST pass the path rule **before any affordance is wired**; a facet whose
 required members are missing or invalid is **ignored** — the node renders exactly as if the facet
@@ -166,7 +184,7 @@ An edit-capable node may carry `edit`:
 | `target` | string (object path) | yes | MUST pass the path rule; missing or invalid → facet ignored. Sent verbatim as commit input; the client never fetches it. |
 | `field` | string | yes | Consumed iff a non-empty string; else the facet is ignored. Sent verbatim as commit input; MUST never reach a class name, attribute, or markup (it is data and is never displayed). |
 | `kind` | `"line"` \| `"multiline"` \| `"check"` \| `"select"` \| `"date"` \| `"number"` \| `"url"` \| `"relation"` | yes | Strict whitelist (`select`/`date`/`number`/`url` added Since v0.5; `relation` Since v0.7). Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients (a pre-v0.5 client renders the four new kinds read-only by exactly this rule, and a pre-v0.7 client renders `relation` cells read-only the same way — additive growth as designed). The raw value MUST never reach a class name or attribute (text rule). The v0.5 kinds map to native input controls — `number` a number input (committed value the control's dot-decimal string), `date` a date input (committed value `YYYY-MM-DD`), `url` a `type="url"` input (line semantics), `select` a text input backed by a `options` datalist (below). `relation` (Since v0.7): the current value is a **JSON-encoded array of opaque id tokens**; the client renders it as removable chips plus a picker fed by the **column's** `choices` (see the `gridColumn` shape — emitted once per column, never per cell), and commit posts the JSON-encoded id array as `value` through the unchanged commit contract. |
-| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`; for a `boardCard` or `calendarItem`, its `label`). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; `callout.value` since a v0.8 amendment, 2026-07-30; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`; for a `boardCard` or `calendarItem`, its `label`). The thirteen component carriers of the same v0.8 amendment have no canonical display string: on them an `edit` whose `value` is absent is **ignored** (read-only render) — see "Component carriers" above. A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
 | `options` | string[] | no | Since v0.5. Consumed **only** when `kind` is `"select"`: the suggestion list (datalist) for the combobox, each entry rendered as text (non-string entries dropped individually; non-array → no suggestions). The suggestions never constrain the committed value — the server validates (advisory-validation rule), and the control is deliberately open (a closed set without an option-management UI would deadlock an option-less column). Present-but-unconsumed for any other `kind` → ignored (unknown-field rule). |
 | `split` / `merge` | string (verb route) | no | Each consumed independently iff it passes the route rule; an invalid entry disables only that behavior, never the whole facet. Semantics below. |
 
@@ -459,8 +477,10 @@ A summary tile; if `link` is present the whole card activates it.
 | `fields` | `field`[] | no | Rendered as a label/value list; a nullish or malformed entry renders as an empty label/value pair; non-array → omitted (malformed-input rule). |
 | `link` | `{view: string}` | no | The card becomes the activation target **iff** `link.view` passes the route rule, and only then: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, and activation MUST work by pointer **and** by keyboard (Enter/Space). An absent, non-string, or invalid `link.view` renders a plain, non-interactive card with none of the above. The route is validated before any fetch (route rule). |
 | `actions` | `action`[] | no | Each rendered as a button within the card; omitted when empty or non-array (malformed-input rule). Activating an inline action MUST NOT also activate the card's `link` (the action's events do not propagate to the card). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0. Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `field`
 
@@ -480,8 +500,10 @@ A definition list of label/value pairs — the usual detail body.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `fields` | `{label, value}`[] | no | One label/value pair per entry, in input order; a nullish or malformed entry renders as an empty pair; a nullish `label`/`value` renders as empty text. Any non-array value — **including array-likes such as strings** — is treated as `[]`, with no per-character or per-element coercion (malformed-input rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0. Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `table`
 
@@ -494,6 +516,8 @@ A data table (an alternate layout of a collection).
 | `sortable` | boolean | no | Consumed iff exactly `true`: column headers become sort controls, operable by pointer **and** by keyboard. Sorting is purely client-side over the delivered rows; it MUST NOT issue any request. The first activation of a header sorts ascending by that column; activating the same header again reverses; a different header restarts ascending. Initial render is document order. Every sort is computed from document order — stability is relative to document order, not to the currently displayed order — so the ascending sort MUST be stable (equal cells keep their document order) and MUST use the comparison rule below; descending is the stable sort under the mirrored comparator. |
 | `pageSize` | integer | no | Consumed iff a finite integer ≥ 1: rows render in client-side pages of `pageSize` with previous/next controls and a position indicator; else ignored (all rows shown). When both apply, sorting applies to the full row set **before** pagination, and activating a sort resets the view to the first page. Paging MUST NOT issue any request. |
 | `rowLinks` | (string \| null)[] | no | Parallel to `rows` by original index; the pairing is established once at render and survives sorting and pagination. An entry is consumed iff it passes the route rule; then the whole row becomes the activation target with pointer **and** keyboard activation and link affordance, exactly as `card.link`. A `null`, missing, non-string, or invalid entry renders a plain row. `rowLinks` entries with no corresponding row (an array longer than `rows`) are ignored. Non-array → no row links (malformed-input rule). Routes are validated before any fetch (route rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 **Comparison rule (normative).** Let `norm(c)` be the cell stringified per the malformed-input
 rule (nullish → `""`), then trimmed of ASCII whitespace. A cell is **numeric** iff, after removing
@@ -508,7 +532,8 @@ times (`HH:MM`) order correctly as text under this rule; `$`-prefixed amounts an
 numbers order numerically; other currency symbols order as text (authors format sortable columns
 accordingly).
 
-Since: v0 (`sortable`, `pageSize`, `rowLinks`: v0.2). Status: provisional.
+Since: v0 (`sortable`, `pageSize`, `rowLinks`: v0.2; `edit`, `move`, `remove`: v0.8 amendment,
+2026-07-30). Status: provisional.
 
 ### `text`
 
@@ -535,8 +560,10 @@ A chip.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | no | Rendered as the chip's text; nullish → empty text (malformed-input rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0. Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `link`
 
@@ -546,8 +573,10 @@ Client-side navigation to another view route.
 |---|---|---|---|
 | `view` | string (verb route) | yes | MUST pass the route rule (string, grammar-valid) before any handler is wired; validated before any fetch. Missing, non-string, or invalid → the control renders inert (non-interactive text) and navigation is unreachable. |
 | `label` | string | yes | Rendered as the link's text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0. Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `action`
 
@@ -592,6 +621,8 @@ A form; submit invokes an action verb with the field values as input.
 | `submit.verb` | string (verb route) | yes (to submit) | Validated per the route rule **at submit time, before invocation**. Missing, non-string, or invalid → an `err` notification and the verb is never invoked; the form still renders. |
 | `submit.extra` | object | no | Merged into the submit payload alongside the fields' live values. On a key collision between a field `name` and an `extra` key, **`extra` wins** — server-pinned context is not user-overridable. |
 | `submit.confirm` | string | no | Identical contract to `action.confirm`: present and non-empty → submission becomes a two-step inline confirm (confirm text rendered as text; no `window.confirm` or blocking dialog), and only the confirming activation invokes `submit.verb`. Advisory UX, never a security control (advisory-validation rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 **Submit-payload encoding (normative).** All submitted values are strings, keyed by `name`, as
 today. A `checkbox` field submits `"true"` when checked and is **omitted from the payload
@@ -607,7 +638,8 @@ notification is surfaced (notification rule; copy non-normative). Post-success n
 app-level and non-normative.
 
 Since: v0 (`fields[].type`/`options`/`suggestions`/`required`/`min`/`max`/`step`/`minLength`/
-`maxLength` and `submit.confirm`: v0.2). Status: provisional.
+`maxLength` and `submit.confirm`: v0.2; `edit`, `move`, `remove`: v0.8 amendment, 2026-07-30).
+Status: provisional.
 
 ### `stat`
 
@@ -618,8 +650,10 @@ A single metric tile.
 | `value` | string \| number | no | Rendered as the metric, as text; nullish → an em dash (`—`) placeholder; an empty string stays empty. |
 | `label` | string | no | Always rendered under the value, as text; nullish → empty text (malformed-input rule). |
 | `hint` | string | no | Rendered as a hint line; omitted when absent (presence rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1. Status: provisional.
+Since: v0.1 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `barChart`
 
@@ -632,11 +666,13 @@ A horizontal bar chart; `bars` are **leaf data** (not nodes), auto-scaled to the
 | `bars` | `{label, value}`[] | no | One bar row per entry, in order; non-array → no rows (malformed-input rule). A nullish entry MUST render as an empty-label row — the renderer MUST NOT throw. |
 | `bars[].label` | string (leaf) | no | Rendered as the bar's label, as text; nullish → empty text. Leaf data: never interpreted as a child node, even when node-shaped. |
 | `bars[].value` | number (leaf, coerced) | no | Rendered as the bar's value text, with a fill proportional to the largest **finite** positive value among the bars. A value that is zero, negative, or non-numeric MUST show exactly zero fill; a positive value whose proportion rounds to zero MAY be floored to a minimally visible fill. The fill mechanism (attribute, inline style, animation timing) is non-normative; only this observable contract is. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Behavior for non-finite values (`Infinity`, `NaN` after coercion) is unspecified beyond the
 malformed-input rule's no-throw, text-only degradation.
 
-Since: v0.1. Status: provisional.
+Since: v0.1 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `columns`
 
@@ -645,8 +681,10 @@ A responsive multi-column layout; each inner array is one column of nodes.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `of` | node[][] | no | One column per entry, each column's nodes rendered in order (node-position rule); non-array → no columns (malformed-input rule). A non-array entry in `of` renders as an **empty column** — it is not coerced into a one-node column. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1. Status: provisional.
+Since: v0.1 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `divider`
 
@@ -668,9 +706,10 @@ An accented note; `hero` carries a page thesis.
 | `style` | `"info"` \| `"hero"` \| `"ok"` \| `"warn"` | no (default `info`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `info`, and the raw value MUST never reach a class name or attribute (text rule). |
 | `title` | string | no | Rendered as the callout's title, as text; omitted when absent (presence rule). |
 | `value` | string | no | The callout's body, always rendered, as text; nullish → empty text (malformed-input rule). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**, governing the body. Unlike the component carriers, this node has a canonical display string: `value` defaults to this node's `value` (see the `edit` facet's `value` row). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1 (`move`, `remove`: v0.4). Status: provisional.
+Since: v0.1 (`move`, `remove`: v0.4; `edit`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `tabs`
 
@@ -680,12 +719,14 @@ Client-side tabbed panels; switching never fetches.
 |---|---|---|---|
 | `items` | `{label, blocks}`[] | no | One tab per entry, in order; non-array → `[]` (malformed-input rule); a nullish or malformed entry renders as a tab with an empty label and an empty panel — never skipped. `label`: string, rendered as the tab's text; nullish → empty text. `blocks`: node[], the panel's content per the node-position rule. Exactly one panel is visible at a time; switching is client-side only and MUST NOT issue any request. Tabs MUST be operable by keyboard. |
 | `initial` | number | no | The initially selected tab's index; consumed iff a finite integer within `0..items.length-1`; else `0`. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Author guidance: content inside a `tabs` node is invisible to pre-v0.2 clients (the node degrades
 to an inert placeholder — children are never reparented); do not put content old clients need
 inside one.
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `accordion`
 
@@ -694,8 +735,10 @@ A disclosure list — `<details>`/`<summary>` semantics.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `items` | `{label, blocks, open?}`[] | no | One disclosure row per entry, in order; non-array → `[]` (malformed-input rule); a nullish or malformed entry renders as a closed row with an empty summary. `label`: string, the summary text; nullish → empty text. `blocks`: node[] per the node-position rule. `open`: consumed iff exactly `true` → initially expanded; any other value → closed. Toggling is client-side only and MUST NOT issue any request. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `progress`
 
@@ -706,11 +749,13 @@ Determinate progress toward a known total (task completion, seats booked).
 | `label` | string | no | Rendered as text with the track; omitted when absent (presence rule). |
 | `value` | number (coerced) | no | Consumed iff a finite number after coercion; else zero fill. Fill proportion = `clamp(value, 0, max) / max`; a negative value is likewise zero fill. |
 | `max` | number | no | Consumed iff a finite number > 0; absent or invalid → `100`. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 The control MUST expose value/max to assistive technology as a progress semantic. The fill
 mechanism is non-normative.
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `meter`
 
@@ -722,8 +767,10 @@ A measurement against thresholds (e.g. budget consumed) — HTML-`<meter>`-shape
 | `value` | number (coerced) | no | As `progress.value`. |
 | `max` | number | no | As `progress.max` (default `100`). |
 | `warnAt` / `dangerAt` | number | no | **Absolute values on the same scale as `max`** (never fractions). Each is consumed independently iff a finite number; a non-numeric threshold is simply absent. The tier comparison uses the **raw coerced `value`, not the clamped fill value** — thresholds are unclamped, and an over-target `value` greater than `max` is real (e.g. an over-budget expense), so it MUST reach the `danger` tier. Tier: `danger` iff `dangerAt` is present and (raw) `value ≥ dangerAt`; else `warn` iff `warnAt` is present and (raw) `value ≥ warnAt`; else `ok`. A non-finite `value` (zero fill) is `ok`. The tier selects presentation only and MUST NOT be conveyed by color alone (fill position carries the same information). |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
 
 ### `image`
 
