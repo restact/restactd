@@ -1,14 +1,22 @@
-# Build (and, on main / version tags, publish) the REST/ACT host container
-# image to GHCR. Separate from ci.yml: it needs `packages: write` and shouldn't
-# gate every PR the way the lint/test jobs do.
+# Build + publish the REST/ACT host container image to GHCR — on version tags
+# ONLY (releases). PRs and main pushes no longer build the image: the Docker
+# build compiles the whole workspace + QuickJS from C (~the most expensive job
+# in the repo), and the Dockerfile itself changes rarely. Use the manual
+# workflow_dispatch trigger to validate a Dockerfile change before tagging
+# (dispatch builds without pushing).
 #
-#   pull_request    -> build only (validate the Dockerfile), no push.
-#   push to main    -> build + push   tags: latest, sha-<short>
-#   push tag v*      -> build + push   semver ladder (v1.2.3, 1.2, 1) + latest
+#   push tag v*        -> build + push  semver ladder (v1.2.3, 1.2, 1) + latest
+#   workflow_dispatch  -> build only (validate), no push
 #
 # linux/amd64 only: the JS runner downloads a host-arch WASI SDK and compiles
 # QuickJS from C; building arm64 under QEMU makes that compile painfully slow.
 # (Runs on Apple Silicon via emulation; native arm64 is a follow-up.)
+#
+# No type=gha layer cache: release builds are far enough apart that the cache
+# would be evicted (7-day / 10GB LRU) before the next one, and two mode=max
+# rust-builder exports would crowd rust-cache out of the repo's cache quota.
+# The -pg variant still reuses the default build's layers via the job-local
+# buildx builder (the Dockerfile orders the WITH_PG-dependent step last).
 #
 # The image is published to ghcr.io/<owner>/<repo>. Because the repo is private
 # and the first push uses GITHUB_TOKEN, the package is created PRIVATE by
@@ -18,9 +26,8 @@ name: docker
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
@@ -28,7 +35,7 @@ env:
 
 jobs:
   build:
-    name: build (+ push on main / tags)
+    name: build (+ push on version tags)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,9 +45,9 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      # Push only on main pushes and version tags — never on pull_request.
+      # Push only on version tags — never on workflow_dispatch.
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.ref_type == 'tag'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -52,10 +59,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # flavor latest=auto (the default) adds `latest` on semver tags, so
+          # `latest` now tracks the latest RELEASE rather than main.
           tags: |
-            type=ref,event=pr
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
@@ -65,17 +71,16 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.ref_type == 'tag' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
-      # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is built
-      # WITHOUT the `postgres` feature, so pointing it at RESTACT_DATABASE_URL silently
-      # falls back to a per-node store (split-brain). Publish a `-pg`-suffixed image
-      # (latest-pg, sha-<x>-pg, v1.2.3-pg, …) built with WITH_PG=true, and build it on
-      # pull_request too so a Dockerfile change that breaks the PG release build is gated.
+      # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is
+      # built WITHOUT the `postgres` feature, so pointing it at RESTACT_DATABASE_URL
+      # silently falls back to a per-node store (split-brain). Publish a
+      # `-pg`-suffixed image (v1.2.3-pg, latest-pg, …) built with WITH_PG=true.
+      # Built second so it reuses every layer of the default build except the
+      # final host-binary compile (the Dockerfile keeps WITH_PG last).
       - name: Docker metadata — PG variant
         id: meta-pg
         uses: docker/metadata-action@v5
@@ -83,9 +88,6 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: suffix=-pg
           tags: |
-            type=ref,event=pr
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
@@ -96,8 +98,6 @@ jobs:
           context: .
           platforms: linux/amd64
           build-args: WITH_PG=true
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.ref_type == 'tag' }}
           tags: ${{ steps.meta-pg.outputs.tags }}
           labels: ${{ steps.meta-pg.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

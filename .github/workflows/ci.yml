@@ -25,6 +25,13 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to the same PR cancels the in-flight run — the superseded suite
+# (~6 Rust-building jobs) is pure billable waste. Main pushes still run to
+# completion (each is a distinct merge; they also prime the shared rust-cache).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1

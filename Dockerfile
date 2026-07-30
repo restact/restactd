@@ -46,23 +46,21 @@ COPY . .
 
 # Each step copies its artifact OUT of the BuildKit cache mount before the mount
 # is unmounted — cache-mount contents do not persist into the image layer.
+#
+# Step order matters for layer sharing: the wasm guests/runners (1–4) do not
+# depend on WITH_PG, and the host build (5) does — keeping it LAST lets the
+# default and -pg image variants share every expensive wasm layer (notably the
+# JS runner's WASI-SDK download + QuickJS C compile) and diverge only on the
+# final cargo build.
 
-# 1) Native host binary (the shipped artifact). `WITH_PG=true` compiles the optional
-# PostgreSQL active-active backend (ADR-0050; default build is unchanged).
-ARG WITH_PG=false
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build -p restact-host --release $([ "$WITH_PG" = true ] && echo --features postgres) && \
-    cp target/release/restact-host /restact-host
-
-# 2) demo guest — gates demo:run / demo:other (NOT built by build-examples.sh).
+# 1) demo guest — gates demo:run / demo:other (NOT built by build-examples.sh).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     (cd examples/demo && cargo component build --release) && \
     mkdir -p /out/examples/demo/target/wasm32-wasip1/release && \
     cp examples/demo/target/wasm32-wasip1/release/demo.wasm \
        /out/examples/demo/target/wasm32-wasip1/release/
 
-# 3) Rust example verbs. render-html gates the docs bootstrap; the rest are
+# 2) Rust example verbs. render-html gates the docs bootstrap; the rest are
 #    demo verbs. cargo-component emits underscore-named wasm (render-html ->
 #    render_html.wasm) which is exactly what the host's defaults expect.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -74,7 +72,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
          /out/examples/$ex/target/wasm32-wasip1/release/ ; \
     done
 
-# 4) JS runner (heavy: WASI SDK download + QuickJS C compile). ADR-0024.
+# 3) JS runner (heavy: WASI SDK download + QuickJS C compile). ADR-0024.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$WITH_JS" = "true" ]; then \
       bash scripts/build-js-runner.sh && \
@@ -83,7 +81,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
          /out/examples/js-runner/target/wasm32-wasip2/release/ ; \
     fi
 
-# 5) Python runner (pure Rust; fetches the pinned monty git dep). ADR-0025.
+# 4) Python runner (pure Rust; fetches the pinned monty git dep). ADR-0025.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$WITH_PY" = "true" ]; then \
       bash scripts/build-py-runner.sh && \
@@ -91,6 +89,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       cp examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm \
          /out/examples/py-runner/target/wasm32-wasip2/release/ ; \
     fi
+
+# 5) Native host binary (the shipped artifact) — LAST, because it is the only
+# step that varies with WITH_PG (see the layer-sharing note above).
+# `WITH_PG=true` compiles the optional PostgreSQL active-active backend
+# (ADR-0050; the default build is unchanged).
+ARG WITH_PG=false
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build -p restact-host --release $([ "$WITH_PG" = true ] && echo --features postgres) && \
+    cp target/release/restact-host /restact-host
 
 # ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
 FROM debian:bookworm-slim AS runtime
