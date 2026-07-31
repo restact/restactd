@@ -14,8 +14,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0067](../decisions/0067-ui-catalog-v06-page-tree.md),
 [ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md),
 [ADR-0069](../decisions/0069-viewembed-block-facets.md),
-[ADR-0070](../decisions/0070-ui-catalog-v08-pager.md), and
-[ADR-0073](../decisions/0073-component-facet-carriers.md).
+[ADR-0070](../decisions/0070-ui-catalog-v08-pager.md),
+[ADR-0073](../decisions/0073-component-facet-carriers.md), and
+[ADR-0074](../decisions/0074-route-rule-dot-segments.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -67,7 +68,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   each `jump[]` entry; see the `dataGrid` and `page` entries)) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
-  satisfy this rule). A non-string value MUST fail validation without
+  satisfy this rule), and **no segment of whose path portion — everything before the final `:` —
+  is `.` or `..`** (the path rule's segment constraint: a route resolves under the same `/v1/`
+  base, so a traversal-shaped route is exactly as unsafe as a traversal-shaped path). A
+  non-string value MUST fail validation without
   coercion. Validation MUST happen **before any fetch or navigation is issued** — for rendered
   controls, at render time before any handler is wired; for `form.submit.verb`, at submit time
   before invocation. A control whose route is missing or fails validation renders inert
