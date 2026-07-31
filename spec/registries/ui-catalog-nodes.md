@@ -15,8 +15,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0068](../decisions/0068-ui-catalog-v07-views-relations-embeds.md),
 [ADR-0069](../decisions/0069-viewembed-block-facets.md),
 [ADR-0070](../decisions/0070-ui-catalog-v08-pager.md),
-[ADR-0073](../decisions/0073-component-facet-carriers.md), and
-[ADR-0074](../decisions/0074-route-rule-dot-segments.md).
+[ADR-0073](../decisions/0073-component-facet-carriers.md),
+[ADR-0074](../decisions/0074-route-rule-dot-segments.md), and
+[ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -408,6 +409,8 @@ node is an inert placeholder on a pre-v0.6 client).
 | `board` | v0.7 | provisional |
 | `calendar` | v0.7 | provisional |
 | `viewEmbed` | v0.7 | provisional |
+| `toolbar` | v0.9 | provisional |
+| `menu` | v0.9 | provisional |
 
 ## Node contracts
 
@@ -1142,3 +1145,45 @@ the unknown type — additive growth by construction; the registering consumer s
 server in lockstep, where the degradation carries no weight.
 
 Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24). Status: provisional.
+
+### `toolbar`
+
+A horizontal grouping of controls that configure or act on the content around it. A toolbar
+conveys grouping and compactness; it adds no behavior of its own — every entry keeps its own
+contract.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `items` | node[] | yes | Each entry rendered **in order** as a compact inline member of one visual group (node-position rule); entries are expected to be `action`, `form`, `link`, `badge`, or `menu` nodes and each is validated independently (an invalid or other-typed entry degrades under the route/node-position/unknown-type rules, never failing the toolbar); non-array, or no entry renders (all degraded to nothing) → the node renders as an inert placeholder (the standing degraded rule). The client MAY move trailing entries behind a single overflow disclosure when space requires, but every valid entry MUST remain reachable and order MUST be preserved; the client MUST NOT reorder, drop, or merge entries. |
+| `label` | string | no | The group's accessible name, as text; consumed for assistive technology only, never rendered as visible content; absent → none. |
+
+Old-client degradation: a pre-v0.9 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.9. Status: provisional.
+
+### `menu`
+
+A labeled disclosure containing a list of commands. Closed by default; the entries render only
+while open. Disclosure state is client-local and never round-tripped (the `pageTree` posture).
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `label` | string | yes | The trigger's visible text, as text (text rule). Missing, or empty after stringification → the node renders as an inert placeholder (required-label posture, the `pagerNav` precedent). |
+| `items` | node[] | yes | The disclosed entries, rendered **in order**; entries are expected to be `action` or `link` nodes and each is validated independently (an invalid or other-typed entry degrades under the route/node-position/unknown-type rules, never failing the menu — the `gridColumn.menu` precedent); non-array, or empty after validation → the trigger renders present, labeled, and **disabled** (never an empty popup, never skipped). |
+
+**Interaction contract.** The trigger toggles the menu; keyboard support is required —
+Enter/Space opens and moves focus to the first entry, ArrowDown/ArrowUp move focus among
+entries, Escape closes and refocuses the trigger; interaction outside the open menu closes it.
+Activating an entry commits per that entry's own contract (route rule before wiring,
+notification rule unchanged) and closes the menu; entry activation events MUST NOT propagate to
+ancestors (the `card.actions` posture). A `menu` nested inside another `menu`'s `items` is not
+an `action` or `link` and therefore degrades inert under the entries rule above — submenus are
+deliberately inexpressible in this version.
+
+Old-client degradation: a pre-v0.9 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.9. Status: provisional.
