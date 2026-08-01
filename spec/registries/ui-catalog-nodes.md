@@ -16,8 +16,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0069](../decisions/0069-viewembed-block-facets.md),
 [ADR-0070](../decisions/0070-ui-catalog-v08-pager.md),
 [ADR-0073](../decisions/0073-component-facet-carriers.md),
-[ADR-0074](../decisions/0074-route-rule-dot-segments.md), and
-[ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md).
+[ADR-0074](../decisions/0074-route-rule-dot-segments.md),
+[ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md), and
+[ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -98,16 +99,23 @@ These rules apply to every node type; per-node entries reference them rather tha
   path is missing or fails validation renders inert per its entry (for `image`: an inert
   placeholder carrying the `alt` text, with no fetch). External URLs and `data:` URIs are
   unrepresentable by design — this closes exfiltration and tracking-pixel vectors.
-- **External-link rule (Since v0.5, url grid cells only).** The catalog has exactly **one**
-  sanctioned external-href surface: a `gridCell` in a `url`-typed `gridColumn` (see `dataGrid`).
-  Such a cell whose `value` matches the client-fixed scheme allowlist `^https?://` renders as an
-  external anchor with `rel="noopener noreferrer"` and `target="_blank"`; **any other value** — a
-  `javascript:`/`data:`/`mailto:` or any non-http scheme, a relative or malformed string — renders
-  as **inert plain text** (a text node), never as a link. The value reaches the DOM as an `href`
-  **only** when it passes this allowlist. The allowlist is a client-fixed constant, **not** an
-  author-supplied pattern (the advisory-validation rule's "no author regex anywhere in the catalog"
-  is preserved), and it applies to no other node or field: this is the single, named exception to
-  the route/path rules' "external URLs are unrepresentable."
+- **External-link rule (Since v0.5; generalized v0.10).** The catalog has exactly **two**
+  sanctioned external-href surfaces: a `gridCell` in a `url`-typed `gridColumn` (see
+  `dataGrid`; Since v0.5), and the `externalLink` node (Since v0.10). Both consume one shared
+  **external-href gate**: the candidate is a string of at most 2048 characters; it parses as an
+  **absolute** URL under the URL implementation the client's rendering environment itself
+  navigates with (for web clients, the WHATWG URL parser), with **no base URL supplied** — a
+  relative reference fails; the parsed scheme is exactly a member of the client-fixed allowlist
+  `https`/`http` (a client-fixed constant, **not** an author-supplied pattern — the
+  advisory-validation rule's "no author regex anywhere in the catalog" is preserved); the
+  parsed username and password components are empty; the parsed host is non-empty. A value
+  passing the gate renders as an external anchor whose `href` is the **parse's canonical
+  serialization** — never the authored string — with `rel="noopener noreferrer"` and a new
+  browsing context (`target="_blank"`); **any other value** renders per the consuming surface's
+  failure disposition (a url grid cell: inert plain text; an `externalLink`: inert label text),
+  never truncated or repaired. The gate admits user-activated navigation only: no request is
+  ever issued at render time on its account. It applies to no other node or field: these are
+  the only exceptions to the route/path rules' "external URLs are unrepresentable."
 - **Advisory-validation rule.** Declared client-side affordances — the field constraints
   (`required`, `min`, `max`, `step`, `minLength`, `maxLength`) and the confirm prompts
   (`action.confirm`, `form.submit.confirm`) — are **advisory UX, never a security control**. The
@@ -135,9 +143,11 @@ is not a node: it never appears as a `type`, and it is consumed only on the node
 list it. Per the unknown-field rule, a facet on any other node is ignored. Two carrier sets are
 used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`;
 plus `callout` and the thirteen component carriers, since a v0.8 amendment, 2026-07-30 — see
-"Component carriers" below); **block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
+"Component carriers" below; plus `externalLink`, a component carrier since its v0.10
+registration); **block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
 `image`, `callout`, `divider` (plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the
-`viewEmbed` entry; plus the same thirteen component carriers, since the same v0.8 amendment).
+`viewEmbed` entry; plus the same thirteen component carriers, since the same v0.8 amendment;
+plus `externalLink`, since its v0.10 registration).
 Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
 edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
@@ -160,8 +170,10 @@ on node carriers.
 **Component carriers (Since a v0.8 amendment, 2026-07-30).** Thirteen component node types —
 `stat`, `barChart`, `table`, `card`, `columns`, `tabs`, `accordion`, `progress`, `meter`,
 `badge`, `link`, `fieldList`, `form` — are block-capable and edit-capable; `callout` (already
-block-capable) is edit-capable. `move` and `remove` on a component carrier govern the node at
-its block position exactly as on the v0.4 carriers, including the positional commit form. The
+block-capable) is edit-capable. `externalLink` (Since v0.10) is a component carrier at
+registration — block-capable and edit-capable from birth, under the same rules. `move` and
+`remove` on a component carrier govern the node at its block position exactly as on the v0.4
+carriers, including the positional commit form. The
 `edit` contract is unchanged — `field` remains opaque commit data naming whichever stored
 property the emitting verb chooses (for a component block, conventionally its configuration
 property) — with one rule specific to these carriers: they have no canonical display string, so
@@ -411,6 +423,7 @@ node is an inert placeholder on a pre-v0.6 client).
 | `viewEmbed` | v0.7 | provisional |
 | `toolbar` | v0.9 | provisional |
 | `menu` | v0.9 | provisional |
+| `externalLink` | v0.10 | provisional |
 
 ## Node contracts
 
@@ -481,13 +494,14 @@ A summary tile; if `link` is present the whole card activates it.
 | `title` | string | no | Rendered as the card heading, as text; heading omitted when absent (presence rule). |
 | `subtitle` | string | no | Rendered under the title, as text; omitted entirely when absent (presence rule). |
 | `badges` | string[] | no | Each entry rendered as a chip, as text; a nullish entry renders as an empty chip, never the literal `"null"`; non-array → no badges (malformed-input rule). |
-| `fields` | `field`[] | no | Rendered as a label/value list; a nullish or malformed entry renders as an empty label/value pair; non-array → omitted (malformed-input rule). |
+| `fields` | `node`[] | no | Rendered in order within the card. An entry that is an object bearing a string `type` renders per the node-position rule (an ordinary node under the standing rules — the `boardCard.fields` posture); any other entry — a **type-less `{label, value}` object (the v0 form)**, or a nullish or malformed entry — renders as a label/value pair, empty where members are missing (the v0 disposition, preserved verbatim: every pre-v0.10 emission renders unchanged). Non-array → omitted (malformed-input rule). |
 | `link` | `{view: string}` | no | The card becomes the activation target **iff** `link.view` passes the route rule, and only then: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, and activation MUST work by pointer **and** by keyboard (Enter/Space). An absent, non-string, or invalid `link.view` renders a plain, non-interactive card with none of the above. The route is validated before any fetch (route rule). |
 | `actions` | `action`[] | no | Each rendered as a button within the card; omitted when empty or non-array (malformed-input rule). Activating an inline action MUST NOT also activate the card's `link` (the action's events do not propagate to the card). |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `fields` widened to `node`[]:
+v0.10). Status: provisional.
 
 ### `field`
 
@@ -933,7 +947,7 @@ verb emits elsewhere in the page, writing server-held view config.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | yes | The header text, as text; nullish → empty text (malformed-input rule). |
-| `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` \| `"relation"` \| `"rollup"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist (`relation`/`rollup` added Since v0.7): any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value matches `^https?://`, else inert text); `relation` (Since v0.7) renders each cell's `value` — the verb-emitted display string — as text, with editing via the `relation` edit kind fed by the column's `choices`; `rollup` (Since v0.7) is a display hint only — right-aligned, read-only posture (rollup cells carry no `edit` facet by construction). |
+| `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` \| `"relation"` \| `"rollup"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist (`relation`/`rollup` added Since v0.7): any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value passes the external-href gate, else inert text); `relation` (Since v0.7) renders each cell's `value` — the verb-emitted display string — as text, with editing via the `relation` edit kind fed by the column's `choices`; `rollup` (Since v0.7) is a display hint only — right-aligned, read-only posture (rollup cells carry no `edit` facet by construction). |
 | `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it; sorting is driven by `menu` `action` nodes that write view config server-side (unlike `table.sortable`'s client-side sort). |
 | `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. |
 | `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column); non-array → no menu (malformed-input rule). |
@@ -950,7 +964,7 @@ verb emits elsewhere in the page, writing server-held view config.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `value` | string | no | The cell's display string, as text; absent → an empty cell (presence rule). Its presentation is the **column's** `type` (above), including the external-link rule for `url` columns. Whatever the type, `value` reaches the DOM only as text — or, for a url column passing the scheme allowlist, as an anchor's `href` and visible text (external-link rule). |
+| `value` | string | no | The cell's display string, as text; absent → an empty cell (presence rule). Its presentation is the **column's** `type` (above), including the external-link rule for `url` columns. Whatever the type, `value` reaches the DOM only as text — for a url column passing the external-href gate, as the anchor's visible text, the anchor's `href` being the gate's canonical serialization, never the authored value (external-link rule). |
 | `edit` | edit facet | no | Per the **`edit` facet contract** — the cell editor; `kind` matches the column's type (`line`/`number`/`date`/`url`/`select`/`check`/`relation`). For a `select` column, `edit.options` supplies the combobox datalist; for a `relation` column (Since v0.7), the picker's candidates come from the **column's** `choices`, not from the facet. An absent/invalid `edit` → a read-only cell. |
 
 **`relationChoice` shape** (Since v0.7) — one relation-picker candidate:
@@ -1187,3 +1201,33 @@ the unknown type — additive growth by construction; the registering consumer s
 server in lockstep, where the degradation carries no weight.
 
 Since: v0.9. Status: provisional.
+
+### `externalLink`
+
+An outbound hyperlink to a destination outside the application — the one node-level surface of
+the external-href gate. Navigation leaves the application; the visual-distinction and
+new-context obligations below are contract, not styling advice.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `href` | string (external URL) | yes | MUST pass the **external-href gate** (see the External-link rule) at render time, before any anchor is created or handler wired. Missing, non-string, or failing the gate → the control renders inert (non-interactive text of the `label`) and navigation is unreachable; the authored value MUST NOT reach the DOM in any form. On success the anchor's `href` MUST be the gate's canonical serialization, never the authored string. |
+| `label` | string | yes | The link's visible text, as text. Missing (nullish), non-string, or empty after stringification → the control renders inert (malformed-input rule). The client MUST NOT substitute the `href` for a missing label. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+
+**Rendering (normative).** A passing `externalLink` renders as a **true hyperlink element**
+carrying the canonical `href` — never a script-mediated navigation — so the environment's
+native destination preview (e.g. the browser status bar) reflects the real, canonicalized
+destination. Activation MUST open a **new browsing context** with `rel="noopener noreferrer"`
+(client-fixed, both tokens). The control MUST be visually distinct from route navigation: it
+MUST carry an out-of-application indicator (form non-normative — a glyph, a suffix), and its
+accessible name MUST convey that activation leaves the application (exact copy non-normative).
+A client MAY additionally surface the destination host, and if it does, MUST display the
+canonical (punycode) serialization, never the authored form. No request is issued at render
+time.
+
+Old-client degradation: a pre-v0.10 client renders the whole node as an inert placeholder naming
+the unknown type — additive growth by construction; the registering consumer ships client and
+server in lockstep, where the degradation carries no weight.
+
+Since: v0.10. Status: provisional.
