@@ -67,7 +67,7 @@ tokens `401`).
 | `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. |
-| `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object) / `strict` (`409`). |
+| `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under the default any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |
 | `RESTACT_ACCESSOR_DISPATCH` | on | `off`/`0`/`false` → bare-object CRUD always serves stored data (no accessor dispatch). |
 | `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
 | `RESTACT_ACCESS_LOG` | off | `1`/`true` → log data-plane + `GET /v1` access to stderr (never object values). |
@@ -115,6 +115,10 @@ tokens `401`).
 - [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy strips client copies. Prefer OIDC.
 - [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.
+- [ ] `RESTACT_OBJECT_BINDING=strict` (or `auto-create`) wherever more than one principal deploys
+      verbs — the default `implicit` does not gate verb definition on object ownership. With it set,
+      every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,
+      credentialed, *before* users can reach the host — roots are first-writer-owns.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process`.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a
