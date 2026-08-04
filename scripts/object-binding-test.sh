@@ -30,6 +30,19 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
+# HS256 minting for the two-principal section (ADR-0079). Skipped wholesale if
+# openssl is unavailable — every other section here is single-principal.
+SECRET="objbind-secret-$$"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
 trap cleanup EXIT
@@ -104,6 +117,45 @@ core_smoke() {
   fi
 }
 
+# fresh_key_gate <label> [extra KEY=VAL env...] — ADR-0079. Everything above is
+# single-principal, where the ownership half of the coupled gate is invisible
+# (one caller owns everything). This section starts a `strict` host WITH HS256
+# auth and drives it as TWO principals, because the question it answers only
+# exists there: may an authenticated caller define a verb at a FRESH exact key
+# under ANOTHER principal's object path? ADR-0060 D1 gates replacement only, so
+# the coupled object-binding gate is the whole answer — including for
+# wildcard-rooted engine verbs, which resolve to their deepest CONCRETE ancestor.
+fresh_key_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] fresh-key gate needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local ALICE BOB AH BH
+  ALICE="$(mint alice)"; BOB="$(mint bob)"
+  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"
+
+  # --- a concrete route: gated on the object it binds to --------------------
+  code "[$L] alice creates+owns hq/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/hq/one"
+  code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action"
+  body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action"
+  code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one/pages/p1:evil&kind=action"
+  code "[$L] nothing was registered -> 404"      404 -X GET "$B/v1/hq/one:evil/code"
+  code "[$L] alice (owner) may define -> 201"    201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:ok&kind=action"
+
+  # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
+  code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action"
+  code "[$L] alice creates+owns the root ws"     204 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/v1/ws"
+  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action"
+  code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action"
+  code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action"
+  code "[$L] LEADING wildcard owns nothing -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action"
+
+  # --- the mechanism stays usable ------------------------------------------
+  code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
+  body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/v1/ws/bobws:pageView"
+  code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action"
+  stop_host
+}
+
 say "Build host + guests"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -115,6 +167,9 @@ for mode in implicit auto-create strict; do
   gate_checks "$mode"
   core_smoke "$mode"
 done
+
+say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
+fresh_key_gate "strict/auth"
 
 say "auto-create object minting is quota-bounded (SEC-3 / R-1)"
 # Every deploy is metered against the per-tenant call quota (MOD-D1); a deploy that
@@ -138,6 +193,10 @@ for mode in implicit auto-create strict; do
   gate_checks "$mode"
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
 done
+# The gate itself runs parent-side on both backends; the parity run also proves
+# the engine verb it authorizes still resolves + executes in a worker.
+say "Fresh-key gate parity under process isolation"
+fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"
