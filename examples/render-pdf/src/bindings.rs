@@ -300,6 +300,78 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// The path of the bound object `this` — the CONCRETE object the verb was
+            /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+            /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
+            /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
+            /// can address its own object with `get-at`/`set-at`/`query`/`publish`
+            /// without the caller having to pass its own address in as input, and without
+            /// stamping a stored copy of it at creation time.
+            ///
+            /// Returns none only when there is no bound object: an `unbound` verb (the
+            /// service-root form `:verbName`), or a verb not granted the `object`
+            /// capability (deny-by-default, as `shape` and `get-bytes` are).
+            ///
+            /// It is a pure read that grants NO authority the caller lacks — the caller
+            /// named this very path in the request URL to reach the verb at all — so, like
+            /// `query`, `function` verbs may call it. It is a property of the invocation,
+            /// not of stored state: it is unaffected by buffered writes, identical in the
+            /// parent and in an isolation worker, and unchanged by `runs-as=owner` (which
+            /// switches the principal, not the object). Under composition each frame sees
+            /// ITS OWN bound object — a composed-into verb reads the path it was invoked
+            /// on, not its caller's.
+            pub fn path() -> Option<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "path"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result6 = match l2 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                _rt::string_lift(bytes5)
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result6
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Read a declared data property of the bound object `this`. Returns none
             /// when the property is absent OR the caller is not permitted to read it
             /// (a read-denied property is indistinguishable from an absent one). Values
@@ -1991,36 +2063,36 @@ pub(crate) use __export_plugin_object_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1243] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd7\x08\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1257] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xe5\x08\x01A\x02\x01\
 A\x10\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B)\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x10invocation-error\x01B+\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05verbs\x02\x04\0\x0cobje\
 ct-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\
 \x05\x01o\x02ss\x01p\x07\x01r\x03\x04paths\x0aproperties\x08\x0border-values\x04\
 \0\x0cquery-object\x03\0\x09\x01p\x0a\x01k\x06\x01r\x02\x07objects\x0b\x06cursor\
-\x0c\x04\0\x0aquery-page\x03\0\x0d\x01ks\x01@\x01\x04names\0\x0f\x04\0\x03get\x01\
-\x10\x01j\0\x01\x01\x01@\x02\x04names\x05values\0\x11\x04\0\x03set\x01\x12\x01@\x02\
-\x04paths\x04names\0\x0f\x04\0\x06get-at\x01\x13\x01@\x03\x04paths\x04names\x05v\
-alues\0\x11\x04\0\x06set-at\x01\x14\x01@\x04\x04paths\x04names\x05values\x08expe\
-cted\x0f\0\x11\x04\0\x09set-at-if\x01\x15\x01@\0\0\x04\x04\0\x05shape\x01\x16\x01\
-@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x17\x01p}\x01o\x02s\x18\x01k\x19\x01@\
-\0\0\x1a\x04\0\x09get-bytes\x01\x1b\x01@\x01\x04paths\0\x1a\x04\0\x0cget-bytes-a\
-t\x01\x1c\x01k\x07\x01@\x06\x06prefixs\x08order-by\x0f\x0adescending\x7f\x09pred\
-icate\x1d\x05limity\x06cursor\x0c\0\x0e\x04\0\x05query\x01\x1e\x03\0\x1crest-act\
-:plugin/object@0.1.0\x05\x02\x01B\x0c\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01\
-@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\
-\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05\
-claim\x01\x05\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x03\x02\x03\0\0\x07pay\
-load\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09\
-log-level\x01B\x04\x02\x03\x02\x01\x07\x04\0\x09log-level\x03\0\0\x01@\x02\x05le\
-vel\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1\
-.0\x05\x08\x01j\x01\x05\x01\x06\x01@\x01\x05input\x05\0\x09\x04\0\x06invoke\x01\x0a\
-\x04\0#rest-act:plugin/plugin-object@0.1.0\x04\0\x0b\x13\x01\0\x0dplugin-object\x03\
-\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-\
-bindgen-rust\x060.41.0";
+\x0c\x04\0\x0aquery-page\x03\0\x0d\x01ks\x01@\0\0\x0f\x04\0\x04path\x01\x10\x01@\
+\x01\x04names\0\x0f\x04\0\x03get\x01\x11\x01j\0\x01\x01\x01@\x02\x04names\x05val\
+ues\0\x12\x04\0\x03set\x01\x13\x01@\x02\x04paths\x04names\0\x0f\x04\0\x06get-at\x01\
+\x14\x01@\x03\x04paths\x04names\x05values\0\x12\x04\0\x06set-at\x01\x15\x01@\x04\
+\x04paths\x04names\x05values\x08expected\x0f\0\x12\x04\0\x09set-at-if\x01\x16\x01\
+@\0\0\x04\x04\0\x05shape\x01\x17\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x18\
+\x01p}\x01o\x02s\x19\x01k\x1a\x01@\0\0\x1b\x04\0\x09get-bytes\x01\x1c\x01@\x01\x04\
+paths\0\x1b\x04\0\x0cget-bytes-at\x01\x1d\x01k\x07\x01@\x06\x06prefixs\x08order-\
+by\x0f\x0adescending\x7f\x09predicate\x1e\x05limity\x06cursor\x0c\0\x0e\x04\0\x05\
+query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\x01B\x0c\x01ks\x01@\0\
+\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01\
+@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\
+\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-act:plugin/identity@\
+0.1.0\x05\x03\x02\x03\0\0\x07payload\x03\0\x07payload\x03\0\x04\x03\0\x10invocat\
+ion-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x07\x04\0\x09\
+log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\
+\0\x1arest-act:plugin/host@0.1.0\x05\x08\x01j\x01\x05\x01\x06\x01@\x01\x05input\x05\
+\0\x09\x04\0\x06invoke\x01\x0a\x04\0#rest-act:plugin/plugin-object@0.1.0\x04\0\x0b\
+\x13\x01\0\x0dplugin-object\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dw\
+it-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

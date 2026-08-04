@@ -69,6 +69,7 @@
         "object-listing",
         "object-query",
         "verb-object-query",
+        "object-self-path",
         "binary-values",
         "object-binary",
         "object-binding",
