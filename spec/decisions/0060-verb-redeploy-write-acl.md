@@ -1,7 +1,10 @@
 # ADR-0060 — Verb replacement honors the verb's `write` ACL; policy and deletion are `manage`
 
-- Status: proposed (design accepted in direction; implementation is a follow-up task)
+- Status: accepted
 - Date: 2026-07-15
+- Amended: 2026-08-04 — status flipped from `proposed` after verifying D1/D2/D3 are implemented;
+  the fresh-key residual is dispositioned by [ADR-0079](0079-fresh-key-deploy-authorization.md).
+  See the amendment at the end of this file.
 
 ## Context
 
@@ -363,3 +366,38 @@ future authenticated mode (gap recorded above).
     operator opens their policies (fail-closed by design).
   - Anonymous-open hosts gain nothing (unchanged by construction) — the fix is inert exactly
     where the threat model is inert.
+
+## Amendment (2026-08-04) — status accepted; the fresh-key residual is dispositioned
+
+This ADR sat at `proposed (design accepted in direction; implementation is a follow-up task)` long
+after the follow-up landed. The status line was **stale, and nothing else was**: every enforcement
+point this ADR specified was read against `main` at `83bd9f6` and verified present, not assumed.
+
+| Decision | Enforcement point (`83bd9f6`) | Verified |
+|---|---|---|
+| D1 exact-key `write` gate on `POST /v1/modules` | `management.rs:327` (`exec.verb_registration_at` — an exact-key lookup, not the ancestor walk) → `:328` `reg.policy.allows(Action::Write, &who)`; the `401`-anonymous / `403`-else split at `:330-335`, rendered through the `GateOrDeploy::Gate` arm as this ADR specified. Backed by `registry.rs:290` `Registry::resolve_exact` with its own unit tests (`registry.rs:631` no-ancestor-walk, `:645` uploaded-beats-native) | ✅ |
+| D2 non-owner branch preserves owner + policy | `management.rs:347` (`Subject::Owner.matches`) → `:378` `opts.policy = reg.policy.clone()` | ✅ |
+| D2 non-owner `exec` refused `400 invalid-input` | `management.rs:348-357` (threaded in as `exec_param_present`, `:314`) | ✅ |
+| D2 non-owner `runs_as=owner` refused `403`; replacing a runs-as-owner verb is owner-only | `management.rs:358-375` (both arms) | ✅ |
+| D2 `PUT :verb/code` runs-as-owner owner-only | `management.rs:582-598`, against the **resolved** registration via `verb_info` | ✅ |
+| D3 `DELETE :verb/code` is `manage` | `management.rs:700` | ✅ |
+| D3 `PUT :verb/policy` is `manage` | `management.rs:721` (so `parse_policy_body`'s `owner` reassignment is owner-only, as predicted) | ✅ |
+| D3 `Action::Manage` = the implicit `[owner]` list | `policy.rs:28` (variant), `:105`/`:117` (`allows`), unit-tested at `policy.rs:531-546` | ✅ |
+| `PUT :verb/props` deliberately unchanged (`write`) | `management.rs` props arm | ✅ (residual as recorded) |
+
+The test plan above also shipped: the in-crate cases (`redeploy_existing_route_requires_write_acl`,
+`redeploy_by_owner_allowed`, `redeploy_by_write_grantee_allowed_and_preserves_policy`,
+`runs_as_owner_verb_replaceable_only_by_owner`, `policy_put_is_manage_owner_only`,
+`code_delete_is_manage_owner_only`, `native_shadow_requires_native_write_acl`) and the black-box
+"Redeploy honors the write ACL (ADR-0060)" section of `scripts/auth-test.sh`. Status → **accepted**.
+
+**The fresh-key residual** recorded under Consequences ("a more-specific fresh key … can still
+shadow an inherited verb … gated by object ownership only in coupled modes") was reported by the
+downstream consumer as a live gap and is dispositioned by
+[ADR-0079](0079-fresh-key-deploy-authorization.md): the authorization for a *fresh* exact key is the
+coupled object-binding gate ([ADR-0030](0030-object-binding-modes.md)), which covers wildcard-rooted
+routes by resolving them to their deepest **concrete ancestor** — so `ws/{id}:pageView` is gated on
+`ws`. D1 gains no fresh-key branch, and this ADR's rejection of ancestor-resolved gating for new,
+more-specific keys is re-examined and **reaffirmed** there (the ancestor registration's `write` is a
+code-replacement grant on one program, not authority over a subtree's namespace). No host code
+changed.

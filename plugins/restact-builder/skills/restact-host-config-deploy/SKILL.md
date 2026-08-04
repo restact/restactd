@@ -81,7 +81,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - **Exposure:** `RESTACT_BIND` (default `127.0.0.1:8080`; `0.0.0.0:8080` to expose) ·
   `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
   no credentials reflected, so `*` grants no new authority).
-- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict) ·
+- **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
+  *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
+  route binds to, and a `{id}` route is gated on its deepest concrete ancestor) ·
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
   `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET`. One feature has no
   switch at all: `openapi-document` (`service.openapi` / `GET /openapi.json`, ADR-0054) is generated

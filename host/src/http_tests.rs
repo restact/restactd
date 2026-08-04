@@ -1554,6 +1554,283 @@ async fn native_shadow_requires_native_write_acl() {
     );
 }
 
+// =========================================================================
+// ADR-0079 — a FRESH exact key under a foreign object path
+//
+// ADR-0060 D1 gates verb REPLACEMENT (an existing exact key). A fresh exact key
+// is first-deployer-owns by design, and D1's Consequences record the residual:
+// on an auth host under the DEFAULT `implicit` binding, any authenticated caller
+// may define a new verb anywhere in the route namespace, including under another
+// principal's object paths. These tests pin, in both directions, WHERE that
+// authorization actually lives — the coupled object-binding gate (ADR-0030) —
+// and answer the wildcard question: a `{id}`-bearing route is gated on its
+// DEEPEST CONCRETE ANCESTOR, so a wildcard-rooted engine verb IS covered.
+// =========================================================================
+
+/// An HS256-auth state with an explicit object-binding mode (ADR-0030): the
+/// two-principal, coupled-mode combination the fresh-key question lives in.
+fn auth_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        binding,
+    )
+}
+
+/// The residual, pinned as behavior — NOT an endorsement. Under `implicit` (the
+/// default), verbs and object data are independent planes: object ownership is
+/// not consulted at deploy, so bob may define a FRESH key under alice's object
+/// path. If this ever flips, `implicit` has silently become coupled and both
+/// ADR-0030 and ADR-0060's Consequences need rewriting — so the assertion is a
+/// drift guard on a documented, deliberate decoupling, and the test name says so.
+#[tokio::test]
+async fn implicit_binding_does_not_gate_a_fresh_key_on_a_foreign_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::Implicit);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice owns the object; she has NOT deployed this verb name on it.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, body) = upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo).await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "implicit binding is an UNCOUPLED plane by design: {body}"
+    );
+    // And bob owns what he defined — the confused-deputy shape the downstream
+    // report describes (a client that enumerates verbs on alice's object will
+    // offer bob's verb, which then runs with the *invoker's* authority).
+    let (_, pol) = get(&st, "/v1/ws/alicews:evil/policy").await;
+    assert!(pol.contains("\"owner\":\"bob\""), "{pol}");
+    // Note what is NOT reachable this way: the verb runs as its caller, and the
+    // object capability is ACL-checked against that caller, so defining the verb
+    // grants bob no read of alice's data by itself.
+}
+
+/// `strict` closes it for a CONCRETE route: the deploy is authorized against the
+/// object the route binds to. Two distinct refusals, one per object state.
+#[tokio::test]
+async fn strict_binding_refuses_a_fresh_key_under_a_foreign_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // A neutral object path (no principal name in it) so the no-oracle
+    // assertion below is about the RESPONSE, not about the path bob supplied.
+    assert_eq!(
+        put_json_as(&st, "/v1/hq/one", &alice, br#"{"title":"alice's"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // (a) The object exists and bob does not own it -> 403 forbidden.
+    let (s, body) = upload_as(&st, "verb=hq/one:evil&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
+    // The refusal does not name the owner (no owner/existence oracle, SEC-4).
+    assert!(!body.contains("alice"), "403 must not name the owner: {body}");
+    // (b) A deeper path whose object does not exist -> 409 object-binding. Bob
+    // cannot squat a not-yet-created page under alice's workspace either.
+    let (s, body) = upload_as(&st, "verb=hq/one/pages/p1:evil&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
+    // Neither attempt registered anything.
+    assert_eq!(
+        get(&st, "/v1/hq/one:evil/code").await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Alice, the object's owner, may define verbs on it — the gate is ownership,
+    // not a blanket refusal.
+    assert_eq!(
+        upload_as(&st, "verb=hq/one:ok&kind=action", &alice, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+}
+
+/// THE wildcard answer. A `{id}`-bearing route is not "unownable": the coupled
+/// gate resolves it to the deepest CONCRETE ancestor (the literal prefix up to
+/// the first wildcard) and requires ownership of that object. So a
+/// wildcard-rooted engine verb (`ws/{id}:pageView`,
+/// `ws/{id}/pages/{id}/blocks/{id}:cellView`) is authorized against the
+/// collection root `ws` — deployable by the operator who owns `ws`, refused for
+/// everyone else. Only a LEADING wildcard (`{id}:v`) has no concrete ancestor
+/// and is refused outright (SEC-1).
+#[tokio::test]
+async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    let seed = mint(r#"{"sub":"seed","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Before the collection root exists, even its owner-to-be is refused: strict
+    // requires the object first. (The adoption cost, and the reason the root must
+    // be seed-created before users can reach the host — first PUT wins it.)
+    let (s, body) = upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action", &seed, &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
+
+    // Seed creates + owns the collection root, then deploys the engine verbs.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &seed, br#"{"kind":"root"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        upload_as(&st, "verb=ws/%7Bid%7D:pageView&kind=action", &seed, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        upload_as(
+            &st,
+            "verb=ws/%7Bid%7D/pages/%7Bid%7D/blocks/%7Bid%7D:cellView&kind=action",
+            &seed,
+            &demo,
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Bob owns neither `ws` nor anything above it: every wildcard shape is 403,
+    // at every depth, because they all resolve to the same concrete ancestor.
+    for route in [
+        "verb=ws/%7Bid%7D:evilView&kind=action",
+        "verb=ws/%7Bid%7D/pages/%7Bid%7D:evilPage&kind=action",
+        "verb=ws/%7Bid%7D/pages/%7Bid%7D/blocks/%7Bid%7D:evilCell&kind=action",
+    ] {
+        let (s, body) = upload_as(&st, route, &bob, &demo).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{route}: {body}");
+    }
+    // A LEADING wildcard owns no object at all -> refused outright (SEC-1), for
+    // the seed (root owner) as much as for bob.
+    for who in [&seed, &bob] {
+        let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", who, &demo).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
+    }
+
+    // The mechanism is USABLE, not just restrictive: bob creates his own
+    // workspace and the seed's wildcard engine verb resolves + runs on it.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, out) = post_as(&st, "/v1/ws/bobws:pageView", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.contains("hi"), "{out}");
+    // Bob owns `ws/bobws`, so his own object stays his to extend.
+    assert_eq!(
+        upload_as(&st, "verb=ws/bobws:mine&kind=action", &bob, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+}
+
+/// The residual `strict` does NOT remove, stated as a test so an adopter cannot
+/// miss it: owning a collection ROOT confers verb-definition authority over every
+/// entity beneath it (the MOO class/instance model — the collection owner defines
+/// the behavior instances inherit). Whoever owns `ws` can inject a verb that
+/// resolves on every principal's workspace, so the root must be owned by the
+/// operator, never land-grabbable by a user.
+#[tokio::test]
+async fn strict_binding_root_owner_defines_behavior_for_foreign_entities() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    // Alice wins the root (first PUT owns it), bob owns only his entity.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &alice, br#"{}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/bobws", &bob, br#"{"title":"bob"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Alice's wildcard verb resolves on BOB's object, and runs as its caller.
+    assert_eq!(
+        upload_as(&st, "verb=ws/%7Bid%7D:classView&kind=action", &alice, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let (s, out) = post_as(&st, "/v1/ws/bobws:classView", &bob, b"echo hi").await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "root ownership defines behavior for every entity beneath: {out}"
+    );
+    // But she may NOT define a verb on bob's entity directly — the concrete key
+    // is gated on the concrete object.
+    assert_eq!(
+        upload_as(&st, "verb=ws/bobws:direct&kind=action", &alice, &demo)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// `auto-create` covers the same fresh-key attack for an EXISTING object, and
+/// differs only where the object is absent: it mints it caller-owned instead of
+/// refusing. So it is the weaker of the two coupled modes for this threat — a
+/// squatter reaches any path that is not yet an object — and `strict` is the one
+/// to recommend when the application creates its own object graph.
+#[tokio::test]
+async fn auto_create_binding_gates_a_fresh_key_on_an_existing_foreign_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // The absent-object half: bob mints (and owns) the object he deploys on.
+    assert_eq!(
+        upload_as(&st, "verb=ws/notyet:squat&kind=action", &bob, &demo)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        get_as(&st, "/v1/ws/notyet", &bob).await.0,
+        StatusCode::OK,
+        "auto-create minted the object it deployed on"
+    );
+}
+
+/// Compatibility: on an ANONYMOUS-OPEN host the coupled gate is transparent for
+/// ownership (every caller is `anonymous`, so every object matches), leaving only
+/// strict's existence requirement — the pre-existing ADR-0030 behavior. Nothing
+/// about the fresh-key question changes what an anonymous-open deployment sees.
+#[tokio::test]
+async fn coupled_binding_ownership_is_transparent_when_anonymous_open() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    // One anonymous caller creates the object; another (indistinguishable) one
+    // deploys a fresh key on it — no 403 exists to hit.
+    assert_eq!(
+        send(&st, put_json("/v1/shared", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    deploy_demo(&st, "verb=shared:one&kind=action", &demo).await;
+    deploy_demo(&st, "verb=shared:two&kind=action", &demo).await;
+}
+
 /// M16 — the UNAUTHENTICATED discovery document does not leak owner-sensitive
 /// fields: a declared property's `default` value (which may hold a secret) and its
 /// read/write ACL tokens are redacted, while the property name + the read-gated
