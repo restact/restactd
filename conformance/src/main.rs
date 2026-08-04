@@ -283,6 +283,100 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
+    // Function purity, the OTHER half. METH-05 above pins only the composition edge
+    // (function → action). §taxonomy's rule is wider and the suite never asserted the
+    // rest of it: "A server MUST NOT permit a `GET` invocation to mutate observable
+    // state … a function … that attempts an observable side effect (writing object
+    // data via the `object` capability's `set`/`set-at`, publishing an event, or
+    // invoking an action) MUST be refused with status `403` and `restact_code`
+    // `forbidden-side-effect`, and the mutation MUST NOT occur." §Event subscriptions
+    // restates the publish half normatively.
+    //
+    // This gap is worth closing for a concrete reason: a consumer that cannot TEST a
+    // guarantee cannot rely on it, and one downstream consumer of this suite carried a
+    // written assumption that functions are NOT host-blocked from writes — and built
+    // an application-level write scrub on top of that assumption. The refusal is the
+    // load-bearing property; it belongs in the suite, not in a reference host's ADR.
+    //
+    // Both probes are authored inline as JS source verbs, so a server with no source
+    // tier cannot be probed at all → SKIP, never FAIL (the r.skip idiom used
+    // throughout). Both assert the negative directly: the write is refused AND the
+    // target object is unchanged afterwards, because a 403 with the mutation already
+    // committed would satisfy the status assertion alone.
+    let has_js_purity = r.features.contains("source-languages");
+    if has_js_purity && r.features.contains("object-data-access") {
+        r.run("CORE/METH-06", "§taxonomy", Must, |c| {
+            let hj = [("content-type", "application/json")];
+            let hs = [("content-type", "text/javascript")];
+            // Two objects: the function's OWN bound object and a foreign one. The
+            // bound (`set`) and foreign (`set-at`) paths are distinct enforcement
+            // points in a server, so both are probed.
+            status(&c.send("PUT", "/v1/confpure", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
+            status(&c.send("PUT", "/v1/confpurefgn", &hj, Some(br#"{"b":"1"}"#))?, 204)?;
+            // `eval` is deliberate: a write reached indirectly must be refused too,
+            // since the refusal is the host's, not the source's.
+            let src = br#"function invoke(i){ if (i === "at") { obj.setAt("confpurefgn","b","2"); } else { var e = eval; e('obj.set("a","2")'); } return "wrote"; }"#;
+            // The same source deployed as an ACTION on its own object must succeed and
+            // must actually change the data. Without this the two refusals below would
+            // pass on a server whose write path is simply broken, or whose runner never
+            // reached the write at all — the refusal must be attributable to the verb's
+            // KIND, and nothing else.
+            status(&c.send("PUT", "/v1/confpureact", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpureact:actwrite&kind=action&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            status(&c.send("POST", "/v1/confpureact:actwrite", &[], Some(b"own"))?, 200)?;
+            let acted = c.send("GET", "/v1/confpureact", &[], None)?;
+            status(&acted, 200).and_then(|_| contains(&acted.body, "\"a\":\"2\""))?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpure:fnwrite&kind=function&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            // Bound-object write.
+            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
+            let after = c.send("GET", "/v1/confpure", &[], None)?;
+            status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
+            // Foreign-object write.
+            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
+            let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
+            status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
+        });
+    } else {
+        r.skip(
+            "CORE/METH-06",
+            "§taxonomy",
+            "needs a JS source tier and object-data-access to author the probe",
+        );
+    }
+    if has_js_purity && r.features.contains("event-subscriptions") {
+        r.run("CORE/METH-07", "§Event subscriptions", Must, |c| {
+            let hs = [("content-type", "text/javascript")];
+            let src = br#"function invoke(i){ publish("confpurepub/1","ping","{}"); return "published"; }"#;
+            // The same source deployed as an ACTION must succeed, so the refusal
+            // below is attributable to the verb's KIND and not to a missing grant,
+            // a bad topic, or a disabled event plane.
+            status(
+                &c.send("POST", "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            status(&c.send("POST", "/v1/confpurepub:act", &[], Some(b""))?, 200)?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            let refused = c.send("GET", "/v1/confpurepub:fn", &[], Some(b""))?;
+            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden-side-effect"))
+        });
+    } else {
+        r.skip(
+            "CORE/METH-07",
+            "§Event subscriptions",
+            "needs a JS source tier and event-subscriptions to author the probe",
+        );
+    }
     r.run("CORE/ERR-01", "§Errors", Must, |c| {
         let r = c.send("POST", "/v1/no:such", &[], Some(b"x"))?;
         let ct = r.ctype.clone().unwrap_or_default();
