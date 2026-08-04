@@ -283,6 +283,100 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
+    // Function purity, the OTHER half. METH-05 above pins only the composition edge
+    // (function → action). §taxonomy's rule is wider and the suite never asserted the
+    // rest of it: "A server MUST NOT permit a `GET` invocation to mutate observable
+    // state … a function … that attempts an observable side effect (writing object
+    // data via the `object` capability's `set`/`set-at`, publishing an event, or
+    // invoking an action) MUST be refused with status `403` and `restact_code`
+    // `forbidden-side-effect`, and the mutation MUST NOT occur." §Event subscriptions
+    // restates the publish half normatively.
+    //
+    // This gap is worth closing for a concrete reason: a consumer that cannot TEST a
+    // guarantee cannot rely on it, and one downstream consumer of this suite carried a
+    // written assumption that functions are NOT host-blocked from writes — and built
+    // an application-level write scrub on top of that assumption. The refusal is the
+    // load-bearing property; it belongs in the suite, not in a reference host's ADR.
+    //
+    // Both probes are authored inline as JS source verbs, so a server with no source
+    // tier cannot be probed at all → SKIP, never FAIL (the r.skip idiom used
+    // throughout). Both assert the negative directly: the write is refused AND the
+    // target object is unchanged afterwards, because a 403 with the mutation already
+    // committed would satisfy the status assertion alone.
+    let has_js_purity = r.features.contains("source-languages");
+    if has_js_purity && r.features.contains("object-data-access") {
+        r.run("CORE/METH-06", "§taxonomy", Must, |c| {
+            let hj = [("content-type", "application/json")];
+            let hs = [("content-type", "text/javascript")];
+            // Two objects: the function's OWN bound object and a foreign one. The
+            // bound (`set`) and foreign (`set-at`) paths are distinct enforcement
+            // points in a server, so both are probed.
+            status(&c.send("PUT", "/v1/confpure", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
+            status(&c.send("PUT", "/v1/confpurefgn", &hj, Some(br#"{"b":"1"}"#))?, 204)?;
+            // `eval` is deliberate: a write reached indirectly must be refused too,
+            // since the refusal is the host's, not the source's.
+            let src = br#"function invoke(i){ if (i === "at") { obj.setAt("confpurefgn","b","2"); } else { var e = eval; e('obj.set("a","2")'); } return "wrote"; }"#;
+            // The same source deployed as an ACTION on its own object must succeed and
+            // must actually change the data. Without this the two refusals below would
+            // pass on a server whose write path is simply broken, or whose runner never
+            // reached the write at all — the refusal must be attributable to the verb's
+            // KIND, and nothing else.
+            status(&c.send("PUT", "/v1/confpureact", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpureact:actwrite&kind=action&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            status(&c.send("POST", "/v1/confpureact:actwrite", &[], Some(b"own"))?, 200)?;
+            let acted = c.send("GET", "/v1/confpureact", &[], None)?;
+            status(&acted, 200).and_then(|_| contains(&acted.body, "\"a\":\"2\""))?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpure:fnwrite&kind=function&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            // Bound-object write.
+            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
+            let after = c.send("GET", "/v1/confpure", &[], None)?;
+            status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
+            // Foreign-object write.
+            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
+            let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
+            status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
+        });
+    } else {
+        r.skip(
+            "CORE/METH-06",
+            "§taxonomy",
+            "needs a JS source tier and object-data-access to author the probe",
+        );
+    }
+    if has_js_purity && r.features.contains("event-subscriptions") {
+        r.run("CORE/METH-07", "§Event subscriptions", Must, |c| {
+            let hs = [("content-type", "text/javascript")];
+            let src = br#"function invoke(i){ publish("confpurepub/1","ping","{}"); return "published"; }"#;
+            // The same source deployed as an ACTION must succeed, so the refusal
+            // below is attributable to the verb's KIND and not to a missing grant,
+            // a bad topic, or a disabled event plane.
+            status(
+                &c.send("POST", "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            status(&c.send("POST", "/v1/confpurepub:act", &[], Some(b""))?, 200)?;
+            status(
+                &c.send("POST", "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript", &hs, Some(src))?,
+                201,
+            )?;
+            let refused = c.send("GET", "/v1/confpurepub:fn", &[], Some(b""))?;
+            status(&refused, 403).and_then(|_| contains(&refused.body, "forbidden-side-effect"))
+        });
+    } else {
+        r.skip(
+            "CORE/METH-07",
+            "§Event subscriptions",
+            "needs a JS source tier and event-subscriptions to author the probe",
+        );
+    }
     r.run("CORE/ERR-01", "§Errors", Must, |c| {
         let r = c.send("POST", "/v1/no:such", &[], Some(b"x"))?;
         let ct = r.ctype.clone().unwrap_or_default();
@@ -987,75 +1081,78 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // is interval-floor-bound (too slow for conformance) and covered by the
     // host's own schedule-test.sh — but a SUBSCRIPTION firing has no floor, so
     // it is observed end-to-end via a data-plane auto-published event.
+    // Both items author their target verb inline, so a server with no source
+    // tier cannot be probed at all. An unbuildable fixture says nothing about the
+    // server's registration conformance, so it is a SKIP, not a failure (the same
+    // idiom as COMPOSE/PATTERN-RAO and CONS/ATOMIC-DISCARD).
     let has_js_for_regs = r.features.contains("source-languages");
-    r.run("REG/SCHEDULE-CRUD", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
-        if !has_js_for_regs {
-            // Authoring a target action inline needs a source tier.
-            return Err("needs a JS source tier to author the target".to_string());
-        }
-        let js = br#"function invoke(i){ return "tick"; }"#;
-        let h = [("content-type", "text/javascript")];
-        status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript", &h, Some(js))?, 201)?;
-        let f = br#"function invoke(i){ return "f"; }"#;
-        status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript", &h, Some(f))?, 201)?;
-        let hj = [("content-type", "application/json")];
-        // Validation: unresolvable + function targets are refused.
-        status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?, 400)?;
-        status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?, 400)?;
-        // Register / read / list / delete.
-        let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
-        status(&reg, 201)?;
-        let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
-        let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
-        let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
-        status(&item, 200).and_then(|_| contains(&item.body, "conftick:run"))?;
-        let list = c.send("GET", "/v1/schedules", &[], None)?;
-        status(&list, 200).and_then(|_| contains(&list.body, &id))?;
-        status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
-        status(&c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?, 404)
-    });
-    r.run(
-        "REG/SUBSCRIPTION-FIRES",
-        "§Server-initiated invocation",
-        Level::Optional("verb-subscriptions"),
-        |c| {
-            if !has_js_for_regs {
-                return Err("needs a JS source tier to author the target".to_string());
-            }
-            // Target: records the firing observably in its bound object's data.
-            let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
+    if has_js_for_regs {
+        r.run("REG/SCHEDULE-CRUD", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
+            let js = br#"function invoke(i){ return "tick"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(
-                &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript", &h, Some(js))?,
-                201,
-            )?;
+            status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript", &h, Some(js))?, 201)?;
+            let f = br#"function invoke(i){ return "f"; }"#;
+            status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript", &h, Some(f))?, 201)?;
             let hj = [("content-type", "application/json")];
-            let reg = c.send(
-                "POST",
-                "/v1/subscriptions",
-                &hj,
-                Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#),
-            )?;
+            // Validation: unresolvable + function targets are refused.
+            status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?, 400)?;
+            status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:ro","intervalSeconds":3600}"#))?, 400)?;
+            // Register / read / list / delete.
+            let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"conftick:run","intervalSeconds":3600}"#))?;
             status(&reg, 201)?;
-            // A data-plane write auto-publishes onCreate on its topic → the
-            // subscription fires → the target's write becomes visible. Delivery
-            // is asynchronous; poll briefly.
-            status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
-            let mut fired = false;
-            for _ in 0..50 {
-                let g = c.send("GET", "/v1/confsub", &[], None)?;
-                if g.body.contains("\"fired\":\"yes\"") {
-                    fired = true;
-                    break;
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
+            status(&item, 200).and_then(|_| contains(&item.body, "conftick:run"))?;
+            let list = c.send("GET", "/v1/schedules", &[], None)?;
+            status(&list, 200).and_then(|_| contains(&list.body, &id))?;
+            status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
+            status(&c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?, 404)
+        });
+        r.run(
+            "REG/SUBSCRIPTION-FIRES",
+            "§Server-initiated invocation",
+            Level::Optional("verb-subscriptions"),
+            |c| {
+                // Target: records the firing observably in its bound object's data.
+                let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
+                let h = [("content-type", "text/javascript")];
+                status(
+                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript", &h, Some(js))?,
+                    201,
+                )?;
+                let hj = [("content-type", "application/json")];
+                let reg = c.send(
+                    "POST",
+                    "/v1/subscriptions",
+                    &hj,
+                    Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#),
+                )?;
+                status(&reg, 201)?;
+                // A data-plane write auto-publishes onCreate on its topic → the
+                // subscription fires → the target's write becomes visible. Delivery
+                // is asynchronous; poll briefly.
+                status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
+                let mut fired = false;
+                for _ in 0..50 {
+                    let g = c.send("GET", "/v1/confsub", &[], None)?;
+                    if g.body.contains("\"fired\":\"yes\"") {
+                        fired = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !fired {
-                return Err("the subscription did not fire within 5s of the published event".into());
-            }
-            Ok(())
-        },
-    );
+                if !fired {
+                    return Err("the subscription did not fire within 5s of the published event".into());
+                }
+                Ok(())
+            },
+        );
+    } else {
+        let why = "needs a JS source tier to author the target";
+        r.skip("REG/SCHEDULE-CRUD", "§Server-initiated invocation", why);
+        r.skip("REG/SUBSCRIPTION-FIRES", "§Server-initiated invocation", why);
+    }
 
     // Operator clean-reset (ADR-0047). Potentially DESTRUCTIVE when the host
     // admits the anonymous caller (an open demo host with `public` configured),

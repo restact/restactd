@@ -164,7 +164,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation; [ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)/[ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)). |
-| `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it), or `strict` (`409`). |
+| `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values** ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)): a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
 | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log data-plane + `GET /v1` access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). |
@@ -250,6 +250,51 @@ The threat model is **untrusted, possibly malicious uploads from day one**
 > attacker-controlled data: the host sends `nosniff` + a strict CSP, but don't serve such output
 > same-origin with privileged cookies.
 
+### Who may define a verb where
+
+Two different questions, with two different answers — conflating them is how a multi-tenant
+deployment ends up with a hole ([ADR-0060](../spec/decisions/0060-verb-redeploy-write-acl.md),
+[ADR-0079](../spec/decisions/0079-fresh-key-deploy-authorization.md)):
+
+- **Replacing an existing verb** is governed by that verb's own `write` ACL, on every interface —
+  `POST /v1/modules` at an already-registered **exact** route is the same operation `PUT :verb/code`
+  performs, and both are gated. An authorized non-owner gets a *code* grant only: the owner and
+  policy are preserved verbatim, `exec=` is refused (`400`), `runs_as=owner` is refused (`403`), and
+  a runs-as-owner verb is replaceable by its owner alone. `PUT :verb/policy` and `DELETE :verb/code`
+  are **owner-only** (`manage`).
+- **Defining a verb at a route nothing is registered at yet** is *first-deployer-owns* — there is no
+  prior registration whose ACL could be consulted. On a multi-tenant host the authority that answers
+  "may this principal define a verb here?" is **object ownership**, and it is consulted only in the
+  coupled binding modes:
+
+| `RESTACT_OBJECT_BINDING` | Fresh route on an object you own | …on someone else's object | …on an object that doesn't exist |
+|---|---|---|---|
+| `implicit` (default) | allowed | **allowed** — planes are decoupled | allowed |
+| `auto-create` | allowed | `403` | allowed; the object is minted **caller-owned** |
+| `strict` | allowed | `403` | `409 object-binding` |
+
+**Wildcard routes are covered too.** A route with `{id}` segments is gated on its deepest **concrete
+ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageView` and
+`ws/{id}/pages/{id}/blocks/{id}:cellView` both require ownership of `ws`. A route with a *leading*
+wildcard (`{id}:v`) owns no object at all and is refused (`409`) in the coupled modes; a truly
+unbound service-root verb (`:bulkPing`) binds to root and is exempt.
+
+Three consequences to plan for before switching a live deployment to a coupled mode:
+
+1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first**.
+2. **Collection roots are land-grabbable.** The data plane is first-writer-owns, so on a fresh auth
+   host any authenticated caller can `PUT /v1/ws` and own the root every entity hangs under — and
+   that owner may then define wildcard verbs which resolve on *every* principal's entity (the
+   MOO class/instance model). Seed your roots, credentialed, **before** users can reach the port.
+3. The gate reads `$owner`, **not** the object's `$policy`: granting someone `write` on an object
+   (directly or through a governed anchor) does not let them define verbs on it.
+
+Still open in every mode: an entity's owner may deploy a more-specific verb that shadows an inherited
+one *on their own object*. Because verbs are run-as-caller, on a **shared** object that substituted
+code executes with each visitor's authority. Deploy engine verbs `?runs_as=owner`
+([ADR-0044](../spec/decisions/0044-runs-as-owner.md)) where that matters, and treat verb output as
+untrusted at the client.
+
 ## Production checklist
 
 Before exposing a host beyond localhost:
@@ -265,6 +310,12 @@ Before exposing a host beyond localhost:
       allowed** (a blocked fetch fails closed → all OIDC tokens `401`).
 - [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
       (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
+- [ ] **`RESTACT_OBJECT_BINDING=strict`** (or `auto-create`) on any host where more than one
+      principal deploys verbs — otherwise the default `implicit` lets any authenticated caller
+      define a verb at any not-yet-registered route, including under another principal's object
+      paths ([Who may define a verb where](#who-may-define-a-verb-where)). With it set: every
+      **collection root** a wildcard-rooted verb binds to (`ws` for `ws/{id}:…`) is created,
+      credentialed, **before** the host is reachable by users — roots are first-writer-owns.
 - [ ] **`RESTACT_DATA_DIR`** set (durable store; required for process isolation).
 - [ ] **`RESTACT_ISOLATION=process`** for cross-tenant memory isolation.
 - [ ] **`RESTACT_QUOTA_FUEL`** / **`RESTACT_QUOTA_CALLS`** set (denial-of-wallet defense), plus
