@@ -58,6 +58,9 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
+- Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
+  `Vary: Authorization` (per-bearer browser caching; the content-hash ETag
+  revalidates via `304`, which refreshes both headers).
 - Script-capable types (`text/html`, `image/svg+xml`, `*+xml`) are served
   `Content-Disposition: attachment` (they download, not render) — a stored HTML
   value can't run same-origin script.
