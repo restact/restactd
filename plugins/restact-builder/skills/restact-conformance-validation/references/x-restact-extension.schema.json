@@ -59,6 +59,8 @@
         "event-subscriptions",
         "async-operations",
         "conditional-requests",
+        "atomic-conditional",
+        "object-cas",
         "collections",
         "jsonapi",
         "bare-path-accessor-dispatch",
