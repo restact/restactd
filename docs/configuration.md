@@ -152,7 +152,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Server **ceiling** an uploader-requested per-verb `?fuel=` is clamped to, so a malicious upload can't self-grant unbounded compute (M1). High by default — the wall-clock ceiling is the real CPU-time bound. |
-| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to (M1); an overflowing `mem_mb` is rejected `400`. |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to (M1); an overflowing `mem_mb` is rejected `400`. Also sizes the pooling allocator's per-slot memory reservation (virtual address space, not resident memory), so every grant the clamp approves is one the pool can back; a ceiling too large for the pool to reserve falls back to the on-demand allocator with a startup warning. |
 | `RESTACT_MAX_VERB_WALL_MS` | `30000` | Server ceiling each uploader-requested per-verb `?wall_ms=` is clamped to (M1) — the real per-frame CPU-time bound. |
 
 ### Eventing, lifecycle & object features

@@ -669,6 +669,19 @@ The "world" tier above is an OPTIONAL feature (token `object-data-access`). Its 
 a verb read and write the **declared data properties** ({{data-properties}}) of the object it is
 bound to, through a gated `object` capability interface the verb imports:
 
+* `path() -> option<string>` returns the path of the bound object itself (OPTIONAL feature, token
+  `object-self-path`). The value MUST be the **concrete** object the verb was invoked on, never the
+  route pattern the verb was deployed at: a verb deployed at `ws/{id}/pages/{id}:render` and invoked
+  on `ws/w1/pages/p3` MUST read `ws/w1/pages/p3`. It MUST be none when, and only when, there is no
+  bound object — an `unbound` verb ({{resolution}}), or a verb the server has not granted the `object`
+  capability. It is a property of the INVOCATION: a server MUST NOT vary it with the runs-as-caller
+  principal (so a verb executing under runs-as-owner reads the object it was addressed at, not its
+  owner's), and under composition each frame MUST observe its OWN bound object rather than its
+  caller's. Where a server dispatches an invocation the caller did not name — a representation
+  accessor ({{active-properties}}) or a lifecycle hook ({{events}}) — the value is the concrete
+  object dispatched for, respectively the requested object and the mutated one. It is a pure read
+  disclosing only what the caller supplied in the request URL, so it grants no authority and a
+  `function` verb MAY call it.
 * `get(name) -> option<string>` reads a property of the bound object. A property the caller is not
   permitted to read (per its ACL, {{data-properties}}) is indistinguishable from an absent one
   (both return none).
@@ -1319,7 +1332,7 @@ This document requests the following registrations (details to be completed in a
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
   discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
   `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
-  `verb-object-query`,
+  `verb-object-query`, `object-self-path`,
   `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
   `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
   `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
@@ -1354,7 +1367,8 @@ component targets to declare its capability manifest. The package comprises:
   gated; deny-by-default per the declared call graph and {{composition}}).
 * `object` — the object-data capability (feature `object-data-access`, gated):
   `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus the separately-advertised
-  `set-at-if` (feature `object-cas`) and `query` (feature `verb-object-query`) ({{object-data}}).
+  `set-at-if` (feature `object-cas`), `query` (feature `verb-object-query`) and `path` (feature
+  `object-self-path`) ({{object-data}}).
 * `event` — `publish(topic, name, data) -> result<_, invocation-error>` (feature
   `event-subscriptions`, gated; {{event-publish}}).
 

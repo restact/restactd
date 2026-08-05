@@ -50,7 +50,7 @@ tokens `401`).
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
-| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to; overflow → `400`. |
+| `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Ceiling each `?mem_mb=` is clamped to; overflow → `400`. Also sizes the memory pool's per-slot reservation (virtual, not resident); an unreservable ceiling falls back to on-demand allocation with a warning. |
 | `RESTACT_MAX_VERB_WALL_MS` | `30000` | Ceiling each `?wall_ms=` is clamped to — the real per-frame CPU bound. |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob ceiling for binary object values; over → `413`. |
 

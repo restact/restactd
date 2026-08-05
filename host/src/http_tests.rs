@@ -4713,6 +4713,27 @@ async fn put_code_preconditions_and_validation() {
 }
 
 #[tokio::test]
+async fn granted_memory_above_pool_slot_is_usable() {
+    // A verb deployed with `?mem_mb=` above the pooling allocator's per-slot
+    // reservation must actually be able to USE its grant. Before the fix the
+    // slot was hard-coded at 128 MiB while the advertised ceiling
+    // (RESTACT_MAX_VERB_MEMORY_MB) defaults to 512 MiB — the deploy accepted
+    // `mem_mb=256` and the limiter allowed the growth, but the pool refused it,
+    // so the guest's allocation trapped inside the granted budget.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // fuel=2G: zeroing the 200 MiB buffer costs ~200M fuel by itself now that
+    // bulk-memory fuel is size-proportional (wasmtime 46) — this test probes
+    // the MEMORY grant, so give it fuel headroom well inside the 100G ceiling.
+    deploy_demo(&st, "verb=mem:grow&mem_mb=256&fuel=2000000000", &demo).await;
+
+    // 200 MiB: inside the 256 MiB grant, above the former 128 MiB slot.
+    let (s, body) = post(&st, "/v1/mem:grow", b"grow 200").await;
+    assert_eq!(s, StatusCode::OK, "grow 200 under mem_mb=256 failed: {body}");
+    assert_eq!(body, (200usize * 1024 * 1024).to_string());
+}
+
+#[tokio::test]
 async fn async_operation_surfaces_verb_error() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
@@ -7534,5 +7555,277 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
         anon_body.replace(' ', ""),
         r#"{"operations":[]}"#,
         "{anon_body}"
+    );
+}
+
+// =========================================================================
+// Verb self-path — `object.path()` / `obj.path()` (ADR-0080, feature
+// `object-self-path`)
+// =========================================================================
+
+/// The script under test in most of this section: report the bound object's own
+/// path (or `null`) as a JSON document, so every assertion reads the exact value.
+const WHERE_JS: &str = r#"function invoke(i){ return JSON.stringify({p: obj.path()}); }"#;
+
+#[tokio::test]
+async fn self_path_is_the_concrete_invoked_object_not_the_route_pattern() {
+    // The load-bearing property: a verb deployed at a PATTERN route reads the
+    // CONCRETE object it was invoked on. Without this, a `{id}` verb has no way to
+    // learn which instance it is running against, which is why consumers resort to
+    // stamping a stored copy of the address at creation time.
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let (s, b) = upload_src(
+        &st,
+        "verb=sp/{id}:where&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/sp/a1:where").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, r#"{"p":"sp/a1"}"#, "concrete instance, not the pattern");
+    // A second instance of the SAME deployed verb reads its own path — the value is
+    // a property of the invocation, not of the deployment.
+    let (_, b) = get(&st, "/v1/sp/b2:where").await;
+    assert_eq!(b, r#"{"p":"sp/b2"}"#);
+    assert!(!b.contains("{id}"), "the pattern must never surface: {b}");
+
+    // A multi-segment pattern resolves the whole concrete path, not just the tail.
+    let (s, b) = upload_src(
+        &st,
+        "verb=ws/{id}/pages/{id}:deep&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, b) = get(&st, "/v1/ws/w1/pages/p3:deep").await;
+    assert_eq!(b, r#"{"p":"ws/w1/pages/p3"}"#);
+
+    // A `function` may call it: it is a pure read of the invocation, granting no
+    // authority the caller lacks (the caller named this path in the URL to get here).
+    // Every assertion above went through a `kind=function` verb over `GET`.
+}
+
+#[tokio::test]
+async fn self_path_is_none_when_there_is_no_bound_object() {
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    // An UNBOUND verb (service-root form `:name`) has no object — `null`, not the
+    // empty string a guest would otherwise have to special-case.
+    let (s, b) = upload_src(
+        &st,
+        "verb=:rootless&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/:rootless").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, r#"{"p":null}"#, "unbound verb has no bound object");
+
+    // Deny-by-default on the `object` grant, exactly as `shape`/`get-bytes`: a verb
+    // deployed `?object=deny` reads `null` rather than erroring, because a denied
+    // read is indistinguishable from an absent one throughout this interface.
+    let (s, b) = upload_src(
+        &st,
+        "verb=sp/{id}:nogrant&kind=function&lang=text/javascript&object=deny",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/sp/a1:nogrant").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, r#"{"p":null}"#, "no object grant -> no self path");
+
+    // POSITIVE CONTROL: both assertions above are satisfied by a `path()` that
+    // always returns `none`, so pin that the SAME script at a BOUND route with the
+    // grant intact does return a path. Without this the test is vacuous.
+    let (s, b) = upload_src(
+        &st,
+        "verb=sp/{id}:granted&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, b) = get(&st, "/v1/sp/a1:granted").await;
+    assert_eq!(b, r#"{"p":"sp/a1"}"#, "control: bound + granted -> a path");
+}
+
+#[tokio::test]
+async fn self_path_is_a_usable_address_for_get_at_and_query() {
+    // The point of the primitive: the returned string is a real address the verb can
+    // feed straight back into the rest of the capability. This is what lets a
+    // consumer retire a stored self-reference.
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let src = r#"function invoke(i){
+        var me = obj.path();
+        var kids = obj.query({prefix: me + "/", limit: 50});
+        return JSON.stringify({me: me,
+                               mine: obj.getAt(me, "title"),
+                               kids: kids.objects.map(function(o){ return o.path; })});
+    }"#;
+    let (s, b) = upload_src(
+        &st,
+        "verb=note/{id}:self&kind=function&lang=text/javascript",
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    for (uri, body) in [
+        ("/v1/note/n1", r#"{"title":"hello"}"#),
+        ("/v1/note/n1/blocks/b1", r#"{"text":"one"}"#),
+        ("/v1/note/n1/blocks/b2", r#"{"text":"two"}"#),
+    ] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.as_bytes().to_vec()))
+            .unwrap();
+        assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    }
+    let (s, b) = get(&st, "/v1/note/n1:self").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains(r#""me":"note/n1""#), "{b}");
+    assert!(
+        b.contains(r#""mine":"hello""#),
+        "self path round-trips through get-at: {b}"
+    );
+    assert!(
+        b.contains("note/n1/blocks/b1") && b.contains("note/n1/blocks/b2"),
+        "self path scopes a subtree query: {b}"
+    );
+}
+
+#[tokio::test]
+async fn self_path_is_per_frame_under_composition() {
+    // Each frame carries its own `HostState`, so a composed-into verb sees ITS OWN
+    // bound object, not the root frame's. A verb can therefore be composed from
+    // anywhere and still address itself correctly.
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let (s, b) = upload_src(
+        &st,
+        "verb=inner/{id}:report&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let outer = r#"function invoke(i){
+        return JSON.stringify({outer: obj.path(), inner: JSON.parse(compose("inner/i9:report","")).p});
+    }"#;
+    let (s, b) = upload_src(
+        &st,
+        "verb=outer/{id}:both&kind=function&lang=text/javascript&calls=inner/i9:report",
+        "text/javascript",
+        outer,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/outer/o7:both").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"outer":"outer/o7","inner":"inner/i9"}"#,
+        "each frame reports its own bound object"
+    );
+}
+
+#[tokio::test]
+async fn self_path_is_unchanged_by_runs_as_owner() {
+    // ADR-0044 switches the PRINCIPAL, not the object. The self path is not
+    // principal-derived, so a setuid verb still reads the concrete object it was
+    // invoked on — and it reads the same value for two different callers.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let src = r#"function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"p":"rao/x1","as":"alice"}"#,
+        "runs-as-owner rewrites the principal; the bound object is untouched"
+    );
+    let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
+    assert_eq!(b, r#"{"p":"rao/x2","as":"alice"}"#);
+}
+
+#[tokio::test]
+async fn self_path_under_accessor_dispatch_and_a_lifecycle_hook() {
+    // Two invocation paths a caller never names a verb on. Both build a CONCRETE
+    // route, so both see a concrete self path.
+    let st = match js_state() {
+        Some(s) => s,
+        None => return,
+    };
+    // (a) Accessor dispatch (ADR-0031/0037): `GET /v1/acc/x1` resolves to `acc/x1:get`.
+    let (s, b) = upload_src(
+        &st,
+        "verb=acc/{id}:get&kind=function&lang=text/javascript",
+        "text/javascript",
+        WHERE_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/acc/x1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"p":"acc/x1"}"#,
+        "an accessor sees the object it was dispatched for"
+    );
+
+    // (b) A lifecycle hook (ADR-0035/0039) fires on the MUTATED object, so its self
+    // path is that object — not the hook's registration pattern. The hook is
+    // best-effort and its output is discarded, so it records the value by writing it
+    // to a witness object.
+    let hook = r#"function invoke(i){ obj.setAt("hookwitness", "saw", obj.path()); return "ok"; }"#;
+    let (s, b) = upload_src(
+        &st,
+        "verb=hk/{id}:onCreate&kind=action&lang=text/javascript",
+        "text/javascript",
+        hook,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/hk/z1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"v":"1"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT);
+    let (s, b) = get(&st, "/v1/hookwitness").await;
+    assert_eq!(s, StatusCode::OK, "the hook must have fired: {b}");
+    assert!(
+        b.contains(r#""saw":"hk/z1""#),
+        "hook self path is the mutated object: {b}"
     );
 }

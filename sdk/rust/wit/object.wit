@@ -22,6 +22,28 @@ package rest-act:plugin@0.1.0;
 interface object {
     use types.{invocation-error};
 
+    /// The path of the bound object `this` — the CONCRETE object the verb was
+    /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+    /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
+    /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
+    /// can address its own object with `get-at`/`set-at`/`query`/`publish`
+    /// without the caller having to pass its own address in as input, and without
+    /// stamping a stored copy of it at creation time.
+    ///
+    /// Returns none only when there is no bound object: an `unbound` verb (the
+    /// service-root form `:verbName`), or a verb not granted the `object`
+    /// capability (deny-by-default, as `shape` and `get-bytes` are).
+    ///
+    /// It is a pure read that grants NO authority the caller lacks — the caller
+    /// named this very path in the request URL to reach the verb at all — so, like
+    /// `query`, `function` verbs may call it. It is a property of the invocation,
+    /// not of stored state: it is unaffected by buffered writes, identical in the
+    /// parent and in an isolation worker, and unchanged by `runs-as=owner` (which
+    /// switches the principal, not the object). Under composition each frame sees
+    /// ITS OWN bound object — a composed-into verb reads the path it was invoked
+    /// on, not its caller's.
+    path: func() -> option<string>;
+
     /// Read a declared data property of the bound object `this`. Returns none
     /// when the property is absent OR the caller is not permitted to read it
     /// (a read-denied property is indistinguishable from an absent one). Values

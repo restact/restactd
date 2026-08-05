@@ -84,6 +84,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `atomic-conditional`: a component importing `query` cannot LINK on an older
         // host, so the capability must be advertised in its own right.
         "verb-object-query",
+        // Verb self-path (ADR-0080): the `object.path` capability method (and its
+        // `obj.path()` script binding) — the CONCRETE path of the bound object the
+        // verb was invoked on, so a verb can address its own object without the
+        // caller passing that address in as input or a creator stamping a stored
+        // copy of it. Its own token for the same reason as `object-cas`/
+        // `verb-object-query`/`object-binary`: a component importing `path` cannot
+        // LINK on an older host, so a client must be able to gate deployment on it.
+        "object-self-path",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.

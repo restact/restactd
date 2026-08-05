@@ -60,14 +60,12 @@ pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
 /// threading another config field through `AppState`.
 fn verb_limit_ceiling() -> Limits {
     let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
-    let mem_mb = std::env::var("RESTACT_MAX_VERB_MEMORY_MB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|m| m.saturating_mul(1024 * 1024))
-        .unwrap_or(crate::wasm_exec::DEFAULT_MAX_VERB_MEMORY_BYTES);
     Limits {
         fuel: env_u64("RESTACT_MAX_VERB_FUEL", crate::wasm_exec::DEFAULT_MAX_VERB_FUEL),
-        memory_bytes: mem_mb,
+        // The shared ceiling helper — the SAME value sizes the pooling
+        // allocator's per-slot reservation, so a clamp-approved grant is
+        // always one the pool can back.
+        memory_bytes: crate::wasm_exec::max_verb_memory_bytes(),
         wall_clock_ms: env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
     }
 }

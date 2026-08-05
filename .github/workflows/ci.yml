@@ -194,6 +194,15 @@ jobs:
       # by the suites job's build-runners step). Mirror of `make suites`.
       - name: verb-tier object query (ADR-0071)
         run: bash scripts/query-test.sh
+      # Verb self-path (ADR-0080): the `object.path` capability method and its
+      # `obj.path()` JS binding — the CONCRETE invoked object (never the deployed
+      # route pattern), `none` for an unbound verb / a withheld `object` grant, and
+      # the corner cases a consumer hits: per-frame under composition, unchanged by
+      # runs_as=owner, concrete under accessor dispatch and inside a lifecycle hook,
+      # on BOTH backends. Needs the JS runner (built by the suites job's
+      # build-runners step). Mirror of `make suites`.
+      - name: verb self-path (ADR-0080)
+        run: bash scripts/self-path-test.sh
       # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
       # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
       # verified across a restart. Needs the JS runner.
