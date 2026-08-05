@@ -18,7 +18,8 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0073](../decisions/0073-component-facet-carriers.md),
 [ADR-0074](../decisions/0074-route-rule-dot-segments.md),
 [ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md),
-[ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md), and
+[ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md),
+[ADR-0078](../decisions/0078-viewembed-chrome-none.md), and
 [ADR-0081](../decisions/0081-route-rule-empty-path.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
@@ -1150,6 +1151,7 @@ An inline live embed of another view's document — a database view inside a doc
 |---|---|---|---|
 | `view` | string (verb route) | yes | MUST pass the **full route gate** — the route rule's grammar **plus discovery resolvability** — before any fetch is issued; missing or invalid → the node renders **inert** (no fetch, no subscription). |
 | `label` | string | no | Rendered as the embed's caption, as text; omitted when absent (presence rule). |
+| `chrome` | `"none"` | no | Strict whitelist; `"none"` is the only registered value in this version. Absent, non-string, or unrecognized → **the field is ignored** and the embed renders with full chrome — deliberately not a fallback to another value, and the forward-compatibility mechanism by which a later version registers further values without breaking older clients (the `editFacet.kind` ignore-on-unknown posture). The raw value MUST never reach a class name or attribute (text rule). When `"none"` is consumed, see **Embedded chrome** below. |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts** — the embed block itself reorders/deletes in its page's block order exactly as any sibling block; the facets govern the block, never the embedded document. |
 
 **Behavior.** With `view` consumed, the client fetches the route's catalog document and renders
@@ -1160,11 +1162,32 @@ document behave exactly as on a first-class surface. The client **never nests fu
 or inside a sidebar/nav surface) renders as a validated `link` instead — navigable, never
 recursed.
 
+**Embedded chrome (`chrome: "none"`).** An embedded document arrives with whatever the view verb
+emits when that view is the whole page — including its own title tier and its own top-level
+control tier — because the verb cannot tell that it is being fetched as an embed. Only the
+embedder knows. With `chrome: "none"` consumed, the client renders the embedded document on its
+nested surface exactly as it otherwise would, with **two** elements suppressed and nothing else:
+(i) the embedded root `page`'s **`title`**, and with it any `titleEdit` facet on that root (which
+has no anchor once the title is not rendered); and (ii) every **`toolbar`** node that is a
+**direct entry of the embedded root `page`'s block list**. Blocks at every other position,
+`toolbar` nodes nested inside other blocks, and every facet on every surviving block render
+unchanged. The suppression is defined by naming these two node positions, never by a client
+judgement about what looks like chrome. It is **presentational only**: it does not change what
+the verb emitted, does not suppress the fetch, the subscription, or the refresh lifecycle, and
+MUST NOT be applied to any surface other than this embed's own nested surface. `label` is
+unaffected — the embedding surface owns the title tier, which is the point. A `viewEmbed` that
+degrades to a validated `link` (the never-nest-further rule above) ignores `chrome`.
+*Non-normative:* a suppressed top-level `toolbar` may contain `badge` entries, so an author
+targeting embeds should not place load-bearing status in the top-level control tier.
+
 Old-client degradation: a pre-v0.7 client renders the whole node as an inert placeholder naming
 the unknown type — additive growth by construction; the registering consumer ships client and
-server in lockstep, where the degradation carries no weight.
+server in lockstep, where the degradation carries no weight. A client that knows `viewEmbed` but
+not `chrome` ignores the field under the unknown-field rule and renders the embed with full
+chrome — today's rendering, a cosmetic redundancy and never an incorrect or unreachable one.
 
-Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24). Status: provisional.
+Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24; `chrome`: v0.10 amendment,
+2026-08-04). Status: provisional.
 
 ### `toolbar`
 
