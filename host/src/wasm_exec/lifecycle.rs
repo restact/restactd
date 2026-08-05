@@ -81,7 +81,14 @@ impl WasmtimeExecutor {
         // MOD-D2: bound elements PER table (the ResourceLimiter caps dynamic growth
         // at the same value; this pre-reserves the pool slot to match).
         pool.table_elements(MAX_TABLE_ELEMENTS);
-        pool.max_memory_size(128 * 1024 * 1024); // 128 MiB reservation per memory slot
+        // Per-slot memory reservation = the per-verb memory CEILING (the same
+        // value the management plane clamps `?mem_mb=` to), so every grant the
+        // upload plane can hand out is one the pool can actually back. A slot
+        // below the ceiling let a guest's allocation trap INSIDE its granted
+        // budget (an unaccountable 500 instead of a working verb). Reservation
+        // is virtual address space, not resident memory; an over-large ceiling
+        // that the pool can't reserve falls back to on-demand below.
+        pool.max_memory_size(max_verb_memory_bytes());
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         let engine = match Engine::new(&config) {
             Ok(e) => e,

@@ -358,6 +358,20 @@ pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 
+/// The effective per-verb memory ceiling in bytes: `RESTACT_MAX_VERB_MEMORY_MB`
+/// if set (saturating), else [`DEFAULT_MAX_VERB_MEMORY_BYTES`]. The ONE source
+/// both consumers read, so they cannot drift: the management plane clamps an
+/// uploader-requested `?mem_mb=` to it, and the engine sizes the pooling
+/// allocator's per-slot memory reservation from it — a granted budget the pool
+/// cannot back would let the guest's allocation trap INSIDE its grant.
+pub fn max_verb_memory_bytes() -> usize {
+    std::env::var("RESTACT_MAX_VERB_MEMORY_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|m| m.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_VERB_MEMORY_BYTES)
+}
+
 impl Limits {
     /// Clamp each field down to `ceiling` (M1): an uploader-requested limit may
     /// never exceed the server's per-verb ceiling, so a malicious upload can't
