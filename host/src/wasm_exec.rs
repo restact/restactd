@@ -1036,6 +1036,36 @@ impl HostState {
 // write what the runs-as-caller could not. The VALUES are served from this
 // invocation's buffered snapshot (read-your-writes; merged back on success).
 impl rest_act::plugin::object::Host for HostState {
+    fn path(&mut self) -> Option<String> {
+        // ADR-0080, feature `object-self-path`. Deny-by-default on the `object`
+        // grant, exactly as `shape`/`get-bytes` do — `none`, not an error, since a
+        // denied read is indistinguishable from an absent one throughout this
+        // interface.
+        if !self.effective.data {
+            return None;
+        }
+        // `self.data.object_path` is the CONCRETE object of THIS frame's route
+        // (`split_route(route).0`), not the definition pattern the verb resolved
+        // through — so `ws/{id}/pages/{id}:render` invoked on `ws/w1/pages/p3`
+        // reads `ws/w1/pages/p3`. Every invocation path funnels through
+        // `invoke_core`/`invoke_native` with a concrete route, so this holds
+        // identically for a direct HTTP invoke, an accessor dispatch (`foo:get`),
+        // a lifecycle hook (`fire_hook` builds `<mutated object>:<hook>`), a
+        // schedule/subscription firing, and a composed sub-verb — which sees ITS
+        // OWN bound object, because each frame carries its own `HostState`.
+        //
+        // An `unbound` verb (route `:name`) has `object_path == ""` — there is no
+        // object, so report `none` rather than an empty string a guest would have
+        // to special-case. Purely a property of the invocation: no store read, no
+        // principal dependence (so `runs-as=owner` does not change it), and
+        // unaffected by buffered writes.
+        let p = &self.data.as_ref()?.object_path;
+        if p.is_empty() {
+            return None;
+        }
+        Some(p.clone())
+    }
+
     fn get(&mut self, name: String) -> Option<String> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {

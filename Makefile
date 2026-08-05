@@ -181,6 +181,10 @@ cas-test: build ## Atomic conditional writes (If-Match) + verb-tier compare-and-
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
 	./scripts/query-test.sh
 
+.PHONY: self-path-test
+self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
+	./scripts/self-path-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -198,7 +202,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/native/binary/lifecycle/schedule/atomic/cas/query/persistence/quota/isolation + mcp black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation + mcp black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -213,6 +217,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/atomic-test.sh
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
+	./scripts/self-path-test.sh
 	./scripts/reset-test.sh
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh

@@ -246,6 +246,18 @@ pub mod object {
     /// The shape of an object as visible to this verb (ADR-0033).
     pub use raw::ObjectShape;
 
+    /// The CONCRETE path of the bound object `this` — the object the verb was
+    /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+    /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
+    /// invoked on `ws/w1/pages/p3` reads `ws/w1/pages/p3`, so it can address its
+    /// own object (`get_at`/`set_at`/`query`/`publish`) without the caller passing
+    /// that address in as input or a creator stamping a stored copy of it.
+    ///
+    /// `None` only when there is no bound object: an `unbound` verb, or a verb
+    /// without the `object` grant. A pure read, so `function` verbs may call it.
+    pub fn path() -> Option<String> {
+        raw::path()
+    }
     /// Read a declared property of the bound object `this`.
     pub fn get(name: &str) -> Option<String> {
         raw::get(name)

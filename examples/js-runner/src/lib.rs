@@ -255,6 +255,27 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
 
     // obj.get / obj.getAt / obj.set → the object-data capability.
     let obj = Object::new(ctx.clone())?;
+    // obj.path() → the CONCRETE path of the bound object `this` (ADR-0080, feature
+    // `object-self-path`), or `null` for an `unbound` verb / a verb without the
+    // `object` grant. Lets a verb address its own object — `obj.getAt(obj.path(), k)`,
+    // `obj.query(obj.path() + "/rows/")`, `publish(obj.path(), …)` — instead of the
+    // caller passing its own address in as input or a creator stamping a stored copy
+    // of it. A pure read, so `function` verbs may call it.
+    //
+    // Explicitly `null`, NOT `undefined` — deliberately unlike `obj.get`/`obj.getAt`,
+    // whose `none` means "this property is absent" (idiomatically undefined). A self
+    // path is a structural fact about the invocation that a verb typically drops
+    // straight into an output document, and `JSON.stringify({p: undefined})` silently
+    // omits the key. Same reason ADR-0071 nulls an exhausted `page.cursor`.
+    obj.set(
+        "path",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            match object::path() {
+                Some(p) => p.into_js(&ctx),
+                None => Ok(Value::new_null(ctx.clone())),
+            }
+        })?,
+    )?;
     obj.set("get", Function::new(ctx.clone(), |key: String| object::get(&key))?)?;
     obj.set(
         "getAt",
