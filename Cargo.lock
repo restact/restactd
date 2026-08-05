@@ -2224,6 +2224,7 @@ dependencies = [
  "ureq",
  "wasmtime",
  "wasmtime-wasi",
+ "wat",
 ]
 
 [[package]]

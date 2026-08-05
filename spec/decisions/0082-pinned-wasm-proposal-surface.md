@@ -1,0 +1,64 @@
+# ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
+
+- Status: accepted
+- Date: 2026-08-04
+
+## Context
+
+The reference host's engine configuration (`host/src/wasm_exec/lifecycle.rs`) set three options —
+`wasm_component_model(true)`, `epoch_interruption(true)`, `consume_fuel(true)` — and inherited every
+WebAssembly *proposal* toggle from wasmtime's defaults. Wasmtime flips proposals on by default as
+they stabilize upstream: 46.0.0 enabled component-model-async (WASI 0.3) by default, and 47.0.0
+enabled the garbage-collection and exception-handling proposals by default.
+
+The dependency bump from wasmtime 45 to 47 (RUSTSEC-2026-0222) therefore *silently widened* what an
+untrusted upload may contain: a component whose core module uses GC types or exception handling was
+refused at deploy validation on 45 and accepted on 47 — without this repository ever deciding that.
+The threat model is **untrusted, possibly malicious uploads** from day one; none of the existing
+defenses covers this seam. The import allow-list gates *imports* (`wasi:*`, `rest-act:plugin/*`),
+but GC and exceptions are core wasm features, not imports. Fuel, epochs, and the `ResourceLimiter`
+bound execution, but the GC machinery is new, separately-collected heap surface (46/47's own
+changelogs fix GC heap-corruption, collector-translation, and fiber-stack-tracing bugs, and 46
+swapped the default collector wholesale).
+
+There is also a correctness edge: the host's linker and `bindgen!` bindings are fully synchronous.
+With component-model-async enabled by default, an async-lifted component passes validation and
+fails only later, at instantiation or call time, with a much less accountable error.
+
+## Decision
+
+**Pin the accepted wasm proposal surface explicitly in the engine config.** The host disables the
+proposals it has not decided to support:
+
+~~~rust
+config.wasm_gc(false);
+config.wasm_function_references(false); // gc's prerequisite; its own default — both are pinned
+config.wasm_exceptions(false);
+config.wasm_component_model_async(false); // the host's linker/bindgen are fully synchronous
+~~~
+
+An upload using a pinned-off proposal is refused at deploy validation as `invalid-component`
+(HTTP 400) — the same refusal as a malformed component, because from this host's standpoint that is
+what it is. **New proposals enter by decision, not by dependency bump**: enabling one requires the
+config flip, an ADR recording the reasoning (sandbox-surface review, limiter interaction, error
+mapping), and tests. A future wasmtime that default-enables something new (48+: threads?
+stack-switching?) does not change this host's accepted surface.
+
+This restores and *makes explicit* the effective surface the host shipped with on wasmtime 45.
+
+## Consequences
+
+- A hostile or merely modern upload using GC, typed function references, exceptions, or an
+  async-lifted component gets a clean `invalid-component` deploy refusal, not a novel runtime
+  surface. Pinned by the in-crate probe test (`wasm_proposal_surface_is_pinned`, three WAT-built
+  probe components) and a black-box spike-smoke check (an embedded base64 GC probe → 400
+  `invalid-component`).
+- The guest toolchains this project supports (Rust `wasm32-wasip2`, the QuickJS and monty runner
+  components) emit none of the pinned-off features; nothing deployable today is affected — all
+  existing tests pass unchanged.
+- SDK/verb authors who someday *want* a pinned-off feature (e.g. a Rust guest compiled with
+  wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
+- The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults
+  the deployed corpus relies on (reference types, bulk memory, SIMD, multi-value) stay at wasmtime's
+  defaults. If a later review wants a fully-enumerated allowlist instead, that is an extension of
+  this decision, not a reversal.

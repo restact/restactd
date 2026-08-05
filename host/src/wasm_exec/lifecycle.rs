@@ -45,6 +45,19 @@ impl WasmtimeExecutor {
         config.wasm_component_model(true);
         config.epoch_interruption(true);
         config.consume_fuel(true);
+        // ADR-0082: pin the accepted wasm proposal surface. Wasmtime flips
+        // proposals on by default as they stabilize upstream (46: component-
+        // model-async; 47: gc + exception-handling), which would silently widen
+        // what an UNTRUSTED upload may use. New proposals enter by decision
+        // (flip + ADR + test), never by dependency bump. `wasm_gc(false)` alone
+        // is not enough — function references are gc's prerequisite with their
+        // own default, so both are pinned.
+        config.wasm_gc(false);
+        config.wasm_function_references(false);
+        config.wasm_exceptions(false);
+        // The host's linker/bindgen are fully synchronous; an async-lifted
+        // component must be refused at validation, not fail strangely later.
+        config.wasm_component_model_async(false);
         // Cross-process compile cache: a process-isolation worker (ADR-0019) is a
         // fresh process whose in-memory `pre_cache` is empty, so it would otherwise
         // recompile the ~900 KB QuickJS runner component on every request. The
