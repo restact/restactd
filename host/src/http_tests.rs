@@ -4713,6 +4713,27 @@ async fn put_code_preconditions_and_validation() {
 }
 
 #[tokio::test]
+async fn granted_memory_above_pool_slot_is_usable() {
+    // A verb deployed with `?mem_mb=` above the pooling allocator's per-slot
+    // reservation must actually be able to USE its grant. Before the fix the
+    // slot was hard-coded at 128 MiB while the advertised ceiling
+    // (RESTACT_MAX_VERB_MEMORY_MB) defaults to 512 MiB — the deploy accepted
+    // `mem_mb=256` and the limiter allowed the growth, but the pool refused it,
+    // so the guest's allocation trapped inside the granted budget.
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    // fuel=2G: zeroing the 200 MiB buffer costs ~200M fuel by itself now that
+    // bulk-memory fuel is size-proportional (wasmtime 46) — this test probes
+    // the MEMORY grant, so give it fuel headroom well inside the 100G ceiling.
+    deploy_demo(&st, "verb=mem:grow&mem_mb=256&fuel=2000000000", &demo).await;
+
+    // 200 MiB: inside the 256 MiB grant, above the former 128 MiB slot.
+    let (s, body) = post(&st, "/v1/mem:grow", b"grow 200").await;
+    assert_eq!(s, StatusCode::OK, "grow 200 under mem_mb=256 failed: {body}");
+    assert_eq!(body, (200usize * 1024 * 1024).to_string());
+}
+
+#[tokio::test]
 async fn async_operation_surfaces_verb_error() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
