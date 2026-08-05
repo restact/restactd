@@ -29,7 +29,11 @@ ignore = [
     # heapless to ≥0.8 (which drops atomic-polyfill for portable-atomic). The
     # wasmtime sandbox contains any runner defect to the guest. Tracked with the
     # monty advisory-watch entry in DEFERRED.md (ADR-0025). Revisit on each monty
-    # `rev` bump — drop this once the dependency is gone.
+    # `rev` bump — drop this once the dependency is gone. NOTE: because this
+    # config is shared across scopes, the WORKSPACE run reports this entry as
+    # `advisory-not-detected` — that warning is expected and does NOT mean the
+    # entry is stale; it is matched by the py-runner scope
+    # (`cargo deny --manifest-path examples/py-runner/Cargo.toml check`).
     "RUSTSEC-2023-0089",
     # NOT APPLICABLE to our usage. The Marvin Attack is an RSA *private-key
     # decryption* timing sidechannel in the pure-Rust `rsa` crate (no patched
@@ -55,13 +59,13 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
-    "MPL-2.0",
     "BSL-1.0",
-    "CC0-1.0",
-    "Unicode-DFS-2016",
     "Unicode-3.0",
+    # Used only by the py-runner TCB scope (unicode_names2, via monty's pinned
+    # ruff parser) — the workspace run reports it `license-not-encountered`;
+    # that warning is expected, not staleness.
+    "Unicode-DFS-2016",
     "Unlicense",
-    "OpenSSL",
     # The Mozilla CA root bundle shipped by `webpki-roots` (pulled in by `ureq`'s
     # rustls TLS for the OIDC/JWKS HTTPS fetch, ADR-0026 Phase 2). CDLA-Permissive
     # is a permissive *data* license for the certificate set — not code.
