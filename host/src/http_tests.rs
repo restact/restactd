@@ -4755,6 +4755,9 @@ async fn wasm_proposal_surface_is_pinned() {
             "{proposal} refusal should be invalid-component: {body}"
         );
     }
+}
+
+#[tokio::test]
 async fn granted_memory_above_pool_slot_is_usable() {
     // A verb deployed with `?mem_mb=` above the pooling allocator's per-slot
     // reservation must actually be able to USE its grant. Before the fix the
