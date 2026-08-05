@@ -18,8 +18,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0073](../decisions/0073-component-facet-carriers.md),
 [ADR-0074](../decisions/0074-route-rule-dot-segments.md),
 [ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md),
-[ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md), and
-[ADR-0078](../decisions/0078-viewembed-chrome-none.md).
+[ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md),
+[ADR-0078](../decisions/0078-viewembed-chrome-none.md), and
+[ADR-0081](../decisions/0081-route-rule-empty-path.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -70,10 +71,15 @@ These rules apply to every node type; per-node entries reference them rather tha
   (`pagerNav.view` on a `pager`, at every member position — `prev`/`next`/`first`/`last` and
   each `jump[]` entry; see the `dataGrid` and `page` entries)) is a
   **string** whose **entire value** matches the route grammar
-  `[A-Za-z0-9_.\-/{}]+:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
-  satisfy this rule), and **no segment of whose path portion — everything before the final `:` —
-  is `.` or `..`** (the path rule's segment constraint: a route resolves under the same `/v1/`
-  base, so a traversal-shaped route is exactly as unsafe as a traversal-shaped path). A
+  `[A-Za-z0-9_.\-/{}]*:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
+  satisfy this rule). The path portion MAY be **empty**: `:verbName` is the protocol's **unbound**
+  verb route (draft §Addressing's `segment = name [ ":" verb ] / ":" verb`, second arm — a verb
+  invoked on the current object, resolved at the service root), and it resolves under the same
+  base as every other route, `/v1/` + the route, giving `/v1/:verbName`. A route also has **no
+  segment of whose path portion — everything before the final `:` — is `.` or `..`** (the path
+  rule's segment constraint: a route resolves under the same `/v1/` base, so a traversal-shaped
+  route is exactly as unsafe as a traversal-shaped path; an empty path portion contains no
+  segments and satisfies this constraint vacuously). A
   non-string value MUST fail validation without
   coercion. Validation MUST happen **before any fetch or navigation is issued** — for rendered
   controls, at render time before any handler is wired; for `form.submit.verb`, at submit time
