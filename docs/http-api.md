@@ -134,6 +134,10 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
   content-hash `ETag` so `If-None-Match` → `304`, and `nosniff`) — there is no JSON view of it.
+  The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
+  `Vary: Authorization` (blob reads are ACL-gated per principal, so only a browser cache may hold
+  them, keyed on the bearer token; the content-hash `ETag` makes staleness harmless and the `304`
+  refreshes both headers).
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
   media.

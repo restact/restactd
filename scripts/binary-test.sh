@@ -46,6 +46,8 @@ run_matrix() {  # run_matrix <label> [extra env...]
        -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/users/alice/avatar"
   hdr  "[$label] GET avatar serves image/png" "image/png" -X GET "$B/v1/users/alice/avatar"
   hdr  "[$label] GET avatar carries an ETag" "etag:" -X GET "$B/v1/users/alice/avatar"
+  hdr  "[$label] GET avatar is private-cacheable" "cache-control: private, max-age=3600" -X GET "$B/v1/users/alice/avatar"
+  hdr  "[$label] GET avatar varies on Authorization" "vary: authorization" -X GET "$B/v1/users/alice/avatar"
   curl -gs "$B/v1/users/alice/avatar" -o "$TMP/back.png"
   if cmp -s "$TMP/avatar.png" "$TMP/back.png"; then
     ok "[$label] avatar round-trips byte-identical"
@@ -55,6 +57,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # Conditional GET: the content-hash ETag drives a 304 on a matching If-None-Match.
   ET="$(curl -gs -o /dev/null -D - -X GET "$B/v1/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
+  hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
   # Overwrite: a second binary PUT replaces the stored bytes.
   printf 'COMPLETELY-NEW-avatar-bytes' > "$TMP/avatar2.png"
   code "[$label] overwrite avatar" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/avatar"

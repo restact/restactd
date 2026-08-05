@@ -99,14 +99,27 @@ pub(crate) fn data_plane_op(
             match state.exec.object_get_repr(object_path, principal) {
                 ObjectRepr::Binary { content_type: ct, bytes } => {
                     let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                    // Blob reads are ACL-gated per principal, so only a PRIVATE
+                    // (browser) cache may hold them; the ETag revalidates after
+                    // max-age. Without this a browser re-downloads every image on
+                    // every page view (no Last-Modified → no heuristic caching).
+                    // `Vary: Authorization` keys that private cache on the bearer
+                    // token, so a shared browser can't serve one principal's blob
+                    // to the next login within max-age.
+                    let cache = HeaderValue::from_static("private, max-age=3600");
+                    let vary = HeaderValue::from_static("authorization");
                     if if_none_match.as_deref() == Some(etag.as_str()) {
                         let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                        r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
+                        r.headers_mut().insert(axum::http::header::VARY, vary);
                         if let Ok(hv) = HeaderValue::from_str(&etag) {
                             r.headers_mut().insert(axum::http::header::ETAG, hv);
                         }
                         return r;
                     }
                     let mut resp = octet_response(StatusCode::OK, bytes);
+                    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
+                    resp.headers_mut().insert(axum::http::header::VARY, vary);
                     if let Ok(hv) = HeaderValue::from_str(&ct) {
                         resp.headers_mut().insert(CONTENT_TYPE, hv);
                     }
