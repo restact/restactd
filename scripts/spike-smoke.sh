@@ -131,7 +131,7 @@ HOST=$!
 # for the host to finish draining + writing its profraw, so an instrumented binary's
 # coverage counters are flushed before the report runs (a not-waited or SIGKILL'd host
 # leaves a 0-byte profraw).
-trap 'kill $HOST 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
+trap '[ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
 # binding — sub-second locally but minutes cold on a debug host. The poll breaks
@@ -176,6 +176,15 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
+# ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
+# core module uses the gc proposal (default-on in wasmtime 47+) is refused as
+# invalid-component, like any malformed upload. The probe is the wat-compiled
+# binary of `(component (core module (func (result anyref) unreachable)))`,
+# embedded base64 so the check needs no toolchain at run time.
+GC_PROBE="$(mktemp)"
+printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
+check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc"
+check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
 check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function"

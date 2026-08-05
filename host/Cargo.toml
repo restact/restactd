@@ -111,3 +111,7 @@ rustix = { version = "1", features = ["fs"] }
 # tests with throwaway directories.
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+# Hand-written WAT fixtures for the proposal-surface pin tests (ADR-0082): tiny
+# components exercising wasm features the engine must REFUSE (gc, exceptions,
+# typed function references). Already in the dependency tree via wasmtime.
+wat = "1"

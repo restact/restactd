@@ -4713,6 +4713,51 @@ async fn put_code_preconditions_and_validation() {
 }
 
 #[tokio::test]
+async fn wasm_proposal_surface_is_pinned() {
+    // ADR-0082: the engine's accepted wasm feature set is pinned explicitly —
+    // an upload using a proposal the host has not decided to support (gc,
+    // typed function references, exception handling) is refused at deploy
+    // validation as `invalid-component`, exactly like a malformed component.
+    // Wasmtime 46/47 flipped these proposals ON by default; without the pin
+    // this test deploys all three probes 201 and the untrusted-upload surface
+    // silently tracks upstream defaults.
+    let st = fresh_state();
+    let probes: [(&str, &str); 3] = [
+        (
+            "gc",
+            "(component (core module (func (result anyref) unreachable)))",
+        ),
+        (
+            "function-references",
+            "(component (core module (type $t (func)) (func (result (ref null $t)) unreachable)))",
+        ),
+        (
+            "exception-handling",
+            "(component (core module (tag (param i32))))",
+        ),
+    ];
+    for (proposal, wat_src) in probes {
+        let bytes = wat::parse_str(wat_src).expect(proposal);
+        let (s, body) = upload(
+            &st,
+            "verb=pinprobe:x",
+            Some("application/wasm"),
+            &bytes,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "a component using the {proposal} proposal must be refused, got {s}: {body}"
+        );
+        assert!(
+            body.contains("invalid-component"),
+            "{proposal} refusal should be invalid-component: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn async_operation_surfaces_verb_error() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
