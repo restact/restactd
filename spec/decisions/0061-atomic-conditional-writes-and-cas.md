@@ -14,6 +14,15 @@
   went red *in-process* for the wrong reason. The snippet below is corrected in place (rather than
   left standing with a note) so nobody copies the broken form; see the new "Distinguishing host
   errors" section in [`docs/authoring-verbs.md`](../../docs/authoring-verbs.md) for the contract.
+- **Amended 2026-08-07 — downstream field note on the synchronous-commit divergence (observation
+  only; this ADR's contract is unchanged).** The "not rolled back if the invocation later traps"
+  clause interacts with [ADR-0046](0046-atomic-invocation-consistency.md)'s foreign-write
+  buffering: under `atomic-invocation`, the create-then-CAS-append pattern — this ADR's own
+  motivating example — durably commits the *reference* (the CAS'd membership list) before its
+  still-buffered *referent* (the created child), so a trap or crash in the window manufactures a
+  dangling membership id on Fs/Mem, a failure class `conditional` mode cannot produce for the same
+  shape. Downstream evidence, repro pointers, and a suggested (partial) commit-order hardening are
+  recorded in ADR-0046's Amendment (2026-08-07).
 
 ## Context
 
