@@ -1535,8 +1535,16 @@ fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
             // `Last-Event-ID`; without it in the allow-list the preflight blocks resume.
             HeaderName::from_static("last-event-id"),
         ])
-        // Response headers a browser client must be able to read.
-        .expose_headers([ETAG, LOCATION]);
+        // Response headers a browser client must be able to read: the ETag/Location
+        // pair above, plus the ADR-0083 half-1 read-set headers a targeted-
+        // invalidation client reads off a ui+json response (custom headers are not
+        // CORS-safelisted, so a cross-origin fetch() cannot see them without this).
+        .expose_headers([
+            ETAG,
+            LOCATION,
+            HeaderName::from_static("restact-read-set"),
+            HeaderName::from_static("restact-read-set-coarse"),
+        ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
     Some(layer)

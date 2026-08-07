@@ -243,6 +243,13 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)>;
 
+    /// ADR-0083 half 1 disclosure filter: could `principal` read `object_path`
+    /// DIRECTLY right now (a `GET /v1/<object_path>` would `200`, not `404`)? A
+    /// policy check only — no verb code runs — so it is safe for `ProcessExecutor`
+    /// to answer from its own in-process `inner` rather than a worker round-trip,
+    /// exactly like `object_get_blob` above.
+    fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
+
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,
     /// instead of `object_get_blob` then `object_get` each re-reading it (review Perf-M1,

@@ -7,6 +7,23 @@
 
 use super::*;
 
+/// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
+/// call is running inside a verb invocation that has a live [`crate::request`]
+/// context. A no-op otherwise — a lifecycle hook / schedule / subscription firing
+/// (no HTTP request), and the plain data-plane `GET /v1` listing, which shares
+/// `query_objects_capped` with the verb-tier `object.query` (ADR-0071) but never
+/// runs inside [`crate::request::with_request`]. Called only from the `object`
+/// CAPABILITY's read surfaces (`buffered_prop_read`, `object_get_at_in`,
+/// `object_get_blob`, `object_shape`, and per-row from the query core) — never from
+/// the lower-level cores those share with the data plane (`read_object`,
+/// `object_get_repr`), so a plain data-plane GET is never recorded even on the rare
+/// path where it WOULD run inside a request context.
+fn observe_read(path: &str) {
+    if let Some(r) = crate::request::current() {
+        r.record_read(path);
+    }
+}
+
 impl WasmtimeExecutor {
     // ---- Object data plane (the noun; ADR-0023) ----------------------------
 
@@ -90,6 +107,16 @@ impl WasmtimeExecutor {
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)> {
         self.ctx.object_get_blob(path, principal)
+    }
+
+    /// ADR-0083 half 1 disclosure filter: could `principal` read `path` directly
+    /// right now (a `GET /v1/<path>` would `200`, not `404`)? Used at response-
+    /// header emission time (`invoke.rs`) to filter an invocation's raw, host-
+    /// observed read-set down to what the REQUESTING principal — as opposed to a
+    /// `runs_as=owner` invocation's actual runtime principal — is allowed to know
+    /// even exists.
+    pub fn object_directly_readable(&self, path: &str, principal: &Principal) -> bool {
+        self.ctx.object_directly_readable(path, principal)
     }
 
     /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
@@ -505,6 +532,11 @@ impl ExecCtx {
                         continue;
                     }
                 }
+                // ADR-0083 half 1: each row surviving ACL + predicate filtering is an
+                // object this call actually read (covers the `verb-object-query`
+                // fast path, ADR-0071; a no-op for the shared `GET /v1` listing use,
+                // which never runs inside a request context — see `observe_read`).
+                observe_read(&row.path);
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -883,6 +915,11 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return None;
         }
+        // ADR-0083 half 1: `get-bytes`/`get-bytes-at` are `object`-capability reads of
+        // `path` — recorded regardless of outcome below (absent, non-binary, or
+        // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
+        // blob here?" depends on `path` even when today's answer is no.
+        observe_read(path);
         let attrs = self.store.get_attrs(path).ok()?;
         if attrs.is_empty() {
             return None;
@@ -959,6 +996,8 @@ impl ExecCtx {
     /// path. Fine at reference scale; a prefix-scoped store query would replace the
     /// full scan if object counts grow.
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
+        // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
+        observe_read(object_path);
         let properties = self
             .read_object(object_path, principal)
             .map(|m| m.into_keys().collect())
@@ -1050,6 +1089,13 @@ impl ExecCtx {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return None;
         }
+        // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
+        // invocation read-your-writes branch, which also funnels here) is an
+        // `object`-capability read of `path` — recorded regardless of the ACL
+        // outcome below, since the disclosure filter at emission time re-checks
+        // against the REQUESTING principal, which may differ from `principal` here
+        // under `runs_as=owner` (ADR-0044).
+        observe_read(path);
         match self.registry.resolve_property(path, name) {
             Some((p, owner, def_path)) => {
                 if !p.acl.allows_read_ctx(principal, &owner, Some(attrs)) {
@@ -1113,6 +1159,8 @@ impl ExecCtx {
         if is_reserved_property(name) {
             return None;
         }
+        // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
+        observe_read(object_path);
         // C1: object-level read gate, against the OBJECT's `$owner` (not the verb's).
         if !self.object_read_allowed(object_path, instance_attrs, principal) {
             return None;
@@ -1435,6 +1483,33 @@ impl ExecCtx {
     ) -> bool {
         self.effective_object_policy(object_path, attrs)
             .allows_read(principal)
+    }
+
+    /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`
+    /// DIRECTLY right now — i.e. would a `GET /v1/<path>` by `principal` return `200`
+    /// rather than `404`? That is exactly "exists" (`attrs` non-empty) AND the
+    /// object-level read gate ([`object_read_allowed`](Self::object_read_allowed)),
+    /// the same two conditions [`read_object_from_attrs`](Self::read_object_from_attrs)
+    /// requires before it returns `Some` (even an empty `{}` representation) instead
+    /// of `None`. Deliberately NOT per-property: the read-set header discloses PATHS,
+    /// not property values, so "could read the object" is the right grain — a caller
+    /// who could read at least the (possibly empty) representation is a caller the
+    /// path is not hidden from. Always evaluated fresh against CURRENT store state
+    /// (a read-set entry describes a dependency to invalidate on, not a value to
+    /// reveal, so re-checking at emission time — rather than snapshotting the gate
+    /// outcome mid-invocation — is both simpler and the more current answer).
+    pub(crate) fn object_directly_readable(&self, path: &str, principal: &Principal) -> bool {
+        if !is_addressable_object_path(path) {
+            return false;
+        }
+        let attrs = match self.store.get_attrs(path) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        if attrs.is_empty() {
+            return false;
+        }
+        self.object_read_allowed(path, &attrs, principal)
     }
 
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5): a FIRST
@@ -3152,6 +3227,74 @@ mod tests {
         assert_eq!(
             exec.ctx.object_get_at("ws/new", "items", &bob()).as_deref(),
             Some("[\"a\",\"b\"]")
+        );
+    }
+
+    // ---- ADR-0083 half 1: `object_directly_readable` + read-set observation ----
+
+    #[test]
+    fn object_directly_readable_matches_a_direct_get() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        // Public object: readable by anyone.
+        let mut pub_attrs = BTreeMap::new();
+        pub_attrs.insert("k".to_string(), "v".to_string());
+        exec.object_put("pub/1", &alice(), pub_attrs, None).expect("put");
+        assert!(exec.ctx.object_directly_readable("pub/1", &bob()));
+
+        // Owner-only object: readable by its owner, not by a stranger.
+        put_protected(&exec, "sec/1", "alice", r#"{"read":["sub:alice"]}"#, &[("k", "v")]);
+        assert!(exec.ctx.object_directly_readable("sec/1", &alice()));
+        assert!(!exec.ctx.object_directly_readable("sec/1", &bob()));
+
+        // A never-created path is not readable by anyone (existence, not just ACL).
+        assert!(!exec.ctx.object_directly_readable("never/created", &alice()));
+
+        // An unaddressable (`@`/`$`-reserved) path is never directly readable.
+        assert!(!exec.ctx.object_directly_readable("@shared/x", &alice()));
+    }
+
+    /// ADR-0083 half 1: every `object`-capability read surface records onto the live
+    /// [`crate::request::RequestContext`] — driven directly at the `ExecCtx` level
+    /// (bypassing wasm/native dispatch) so this test is fast and exercises each
+    /// method in isolation. HTTP-level coverage (content-type gating, the
+    /// disclosure filter, and the bounds/overflow behavior) lives in
+    /// `http_tests.rs`'s `read_set_*` tests.
+    #[test]
+    fn object_capability_reads_are_observed_when_a_request_context_is_live() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        exec.object_put("things/a", &alice(), attrs.clone(), None).expect("put");
+        exec.object_put("things/b", &alice(), attrs, None).expect("put");
+
+        // No live request context: every read is a no-op for the collector (and
+        // must not panic reaching for one).
+        assert!(crate::request::current().is_none());
+        let _ = exec.ctx.object_get_at("things/a", "k", &alice());
+
+        // Inside `with_request`, each capability surface records its path.
+        let reqctx = Arc::new(crate::request::RequestContext::new("GET", Vec::new()));
+        crate::request::with_request(reqctx.clone(), || {
+            let _ = exec.ctx.object_get_at("things/a", "k", &alice());
+            let _ = exec.ctx.object_get_blob("things/b", &alice()); // absent (no `$blob`); still observed
+            let _ = exec.ctx.object_shape("things/a", &alice());
+            let _ = exec.ctx.buffered_prop_read(
+                "things/a",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                "things/{id}:probe",
+                &alice(),
+                "k",
+            );
+        });
+        let (paths, capped) = reqctx.read_paths();
+        assert!(!capped);
+        assert_eq!(
+            paths,
+            vec!["things/a".to_string(), "things/b".to_string()],
+            "get-at, get-bytes, shape, and the bound buffered get all recorded, deduplicated: {paths:?}"
         );
     }
 }
