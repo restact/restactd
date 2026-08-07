@@ -1,6 +1,9 @@
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
-- Status: proposed (an incoming design ask from a downstream consumer; no implementation)
+- Status: proposed (half 1 implemented and verified 2026-08-07; half 2 — subtree-scoped event
+  delivery — is NOT yet implemented, and the `targeted-invalidation` discovery token is gated on
+  BOTH halves per this ADR's own text, so it is still withheld. Status stays `proposed` until half
+  2 lands too; see the amendment at the end of this file for what half 1 shipped and where.)
 - Date: 2026-08-07
 
 ## Context
@@ -357,3 +360,85 @@ recorded shape any future attempt should start from — or amend with reasons.
 - Consumer records (tabularasa): `docs/notes/upstream-ask-targeted-invalidation.md` (the approved
   ask this ADR files), `docs/plans/next-phase-roadmap.md` (the M16 consumer milestone and the
   ruling that scopes this ask to delivery + normativity, never new payload semantics).
+
+## Amendment (2026-08-07) — half 1 implemented and verified; status stays `proposed`
+
+Half 1 ("A host-computed read-set, returned as a response header") is implemented on `main` and
+verified against `host/` at this commit. Half 2 (subtree-scoped event delivery, the `object`-field
+normativity, the `onDelete` gate pin) is **not** part of this change and remains open. This repo
+has no precedent for a two-part ADR where one part lands and the other doesn't (checked: every
+prior "amend the status" case — e.g. ADR-0060, ADR-0071 — closed the WHOLE ask in one amendment),
+so this amendment follows the closest precedent's FORM (a dated amendment + a verification table)
+without flipping `Status`: the ADR's own text gates the discovery token on *both* halves, and
+tabularasa's client work is gated on that token, so `proposed` — not `accepted` — is the state that
+matches what a consumer can actually rely on today.
+
+| Decision | Enforcement point | Verified |
+|---|---|---|
+| Header only on `application/vnd.restact.ui+json` responses | `host/src/invoke.rs` `produced_response_with_read_set`'s `is_presentation` check | ✅ `http_tests::read_set_header_present_on_ui_json_and_absent_otherwise` (identical reads, only the ui+json verb gets a header) |
+| Host-observed, not verb-declared, through the `object` capability | `host/src/wasm_exec/data.rs`'s `observe_read` calls in `buffered_prop_read` (bound `get`), `object_get_at_in` (`get-at`, incl. the atomic-invocation read-your-writes branch), `object_get_blob` (`get-bytes`/`get-bytes-at`), `object_shape` (`shape`/`shape-at`), and the `query_objects_capped` row loop | ✅ `wasm_exec::data::tests::object_capability_reads_are_observed_when_a_request_context_is_live` (drives each surface directly) |
+| The `verb-object-query` fast path (ADR-0071) is covered | Same `query_objects_capped` loop — shared by `object.query` and the data-plane listing; a no-op for the latter since it never runs inside a request context | ✅ `http_tests::read_set_exact_list_under_the_verb_object_query_fast_path`, `read_set_overflow_coarsens_to_the_deepest_common_ancestor` |
+| Disclosure filter applied FIRST, against the REQUESTING principal (not a `runs_as=owner` invocation's runtime principal) | `host/src/invoke.rs` `read_set_headers` filters via `Executor::object_directly_readable`; the requesting principal is cloned in `invoke_op`/`invoke_action` BEFORE it moves into the blocking closure | ✅ `http_tests::read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_requester` (a non-owner sees only the public path; the owner, same verb, sees both) |
+| Bounds: ≤ 32 paths AND ≤ 2 KiB, whichever binds first | `MAX_READ_SET_PATHS` / `MAX_READ_SET_BYTES` in `invoke.rs` | ✅ path-count overflow: `http_tests::read_set_overflow_coarsens_to_the_deepest_common_ancestor` (40 rows); byte-bound overflow under 32 paths: `invoke::tests::read_set_headers_byte_bound_overflow_coarsens_even_under_32_paths` |
+| Overflow → the deepest common ancestor of the FILTERED set; filter-before-ancestor ordering is load-bearing | `read_set_headers` filters, THEN calls `common_ancestor` | ✅ `invoke::tests::read_set_headers_disclosure_filter_drops_unreadable_paths` (an unreadable path never reaches ancestor computation) |
+| Coarse value is a plain, grammar-valid path — never a wildcard, never a truncated list | `common_ancestor` returns a `/`-joined segment prefix or `None`; the coarse branch never emits the raw list | ✅ `invoke::tests::common_ancestor_of_siblings_and_of_a_single_path` |
+| A header, not a document field | No change to `wasm_exec.rs`'s document assembly; the header is inserted in `invoke.rs` after the catalog bytes are already fixed | ✅ by construction (no catalog-emission code touched) |
+
+**Elaborations made within the ADR's letter (not gap-filling a wrong contract — flagged per the
+task's escalation rule and none of them needed it):**
+
+1. **Empty read-set → the header is ABSENT, not an empty value.** The grammar
+   (`<path>[, <path>]*`) has no empty form; a verb granted `object` but never reading through it
+   emits neither header. Verified: `http_tests::read_set_header_absent_when_nothing_was_read`.
+2. **An idempotent action replay emits no read-set header.** `IdemOutcome::Replay` resends a PRIOR
+   invocation's stored bytes; no invocation ran this request, so there is no fresh read-set to
+   report (and none is synthesized from the original one).
+3. **An internal collector safety valve, `MAX_TRACKED_READS = 4096`, distinct from the ADR's own
+   32-path emission bound.** Above it, `RequestContext::record_read` stops tracking individual
+   paths and flips a `capped` flag; `read_set_headers` treats `capped` as "drop BOTH headers," not
+   "coarsen" — a coarse ancestor computed from a KNOWN-PARTIAL set could be narrower than the true
+   common ancestor, silently under-invalidating, which is exactly the failure this ADR exists to
+   prevent. Not expected to bite any current view (needs thousands of distinct object reads in one
+   invocation); logged to stderr if it ever does. Verified:
+   `invoke::tests::read_set_headers_capped_omits_both_headers`,
+   `request::tests::record_read_caps_at_max_tracked_reads_and_flips_capped`.
+4. **No-common-ancestor edge.** If the FILTERED overflow set spans disjoint top-level roots (no
+   shared path segment at all), there is no grammar-valid single path meaning "any of these" — the
+   header is omitted rather than emitting an invalid/misleading value. Not expected in practice (a
+   verb's reads are almost always rooted under its own bound object's tree). Verified:
+   `invoke::tests::read_set_headers_no_common_ancestor_after_filtering_omits_the_header`.
+5. **Disclosure semantics: "could read `path` directly" = the same existence + object-level
+   `$policy.read` gate the data plane's `GET` uses to decide `200` vs `404`** (`object_read_allowed`
+   over freshly-loaded attrs), not per-property visibility. An object that exists and passes the
+   object-level gate counts as disclosable even if the requester's per-property view of it would
+   render `{}` — matching "could `GET` it" rather than "could see every field of it." New method:
+   `ExecCtx`/`WasmtimeExecutor`/`Executor::object_directly_readable`.
+6. **Read-set scope = every `object`-capability accessor**, not only `get`/`get-at` (the two the
+   ADR's prose names explicitly): `get-bytes`/`get-bytes-at` and `shape`/`shape-at` are included on
+   the same "reads through the object capability" reasoning, since skipping them would
+   under-invalidate any view that renders off a blob or an object's shape.
+7. **A deliberate asymmetry in WHEN a path is recorded.** `get-at`/`get-bytes`(`-at`) record
+   regardless of the read's own ACL/existence outcome (the verb named that exact path — even "is X
+   there?" is a real dependency); a `query` row is recorded ONLY if it survives the query's own
+   ACL + predicate filtering (a denied row's path is never disclosed to the verb at all, so there
+   is nothing for the verb to have "read"). Both are then re-filtered by the disclosure step
+   against the REQUESTING principal regardless.
+8. **Under `RESTACT_ISOLATION=process`, the read-set is always empty today.** A verb invocation's
+   object reads happen in the WORKER subprocess (a separate OS process with its own thread-local),
+   never observable to the parent's `crate::request::current()` — the parent only sees the
+   worker's final output bytes. This is the same "in-process for now" limitation the pre-existing
+   `RequestContext` module doc already recorded for Accept-negotiation (ADR-0052 Phase 4); ADR-0083
+   half 1 inherits it rather than introducing something new. Consequence: process-isolated
+   deployments get no targeted invalidation from half 1 until the collector rides the worker IPC —
+   a documented gap, not a silent one. `process_exec::tests::worker_invocation_round_trips_through_real_host_binary`
+   stays green (the invocation itself is unaffected; only the read-set is empty in that mode).
+9. **`Access-Control-Expose-Headers` extended** with `restact-read-set`/`restact-read-set-coarse`
+   (`host/src/lib.rs`'s `cors_layer`), mirroring the existing `ETag`/`Location` entries — custom
+   headers are not CORS-safelisted, so a cross-origin client could not otherwise read them.
+
+No wasm/WIT surface changed (the read-set is purely host-observed, per the ADR's own "zero new
+fields" framing) and no discovery token is advertised (per the ADR's "both halves, one token" text
+— checked for an incremental-advertisement carve-out in the ADR text; there is none, so T16.1b
+still owns flipping it on). Full test suite: `cargo test --lib` — 434 passed, 0 failed (16 of them
+new to this change). `cargo clippy --all-targets -- -D warnings` clean. `cargo fmt --check` is not
+a gate in this repo (`.github/workflows/ci.yml`'s own header note explains why); not run.

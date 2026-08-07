@@ -7,6 +7,8 @@
 
 use super::*;
 
+use axum::http::HeaderName;
+
 use crate::shared_state::{IdemOutcome, OpCreate, OperationView};
 
 /// A 128-bit unguessable token (URL-safe base64) — the unpredictable suffix of an
@@ -60,10 +62,17 @@ pub(crate) async fn invoke_op(
     let st = state.clone();
     let route2 = route.to_string();
     // Request context (ADR-0052/0053): the verb (native) may read the method/headers
-    // (Accept, federation Signature, …) and set a per-invocation `Content-Type`.
+    // (Accept, federation Signature, …) and set a per-invocation `Content-Type`. It
+    // also collects the ADR-0083 read-set (§"half 1"), which `produced_response`
+    // reads back after the invocation to emit `Restact-Read-Set`(`-Coarse`).
     let method = if required == VerbKind::Function { "GET" } else { "POST" };
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new(method, headers));
     let reqctx2 = reqctx.clone();
+    // ADR-0083's disclosure filter runs against the REQUESTING principal — clone
+    // before `principal` moves into the blocking closure below (a `runs_as=owner`
+    // invocation runs the verb tree as a DIFFERENT principal internally, so this
+    // clone is the only place the original caller's identity survives).
+    let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
             st.exec.invoke(&route2, Some(required), &principal, input)
@@ -84,7 +93,13 @@ pub(crate) async fn invoke_op(
                     }
                     return r;
                 }
-                let mut resp = produced_response(state, route, bytes, override_ct.as_deref());
+                let mut resp = produced_response_with_read_set(
+                    state,
+                    route,
+                    bytes,
+                    override_ct.as_deref(),
+                    Some((&reqctx, &requesting_principal)),
+                );
                 if let Ok(hv) = HeaderValue::from_str(&etag) {
                     resp.headers_mut().insert(ETAG, hv);
                 }
@@ -104,7 +119,13 @@ pub(crate) async fn invoke_op(
                 );
                 return resp;
             }
-            produced_response(state, route, bytes, override_ct.as_deref())
+            produced_response_with_read_set(
+                state,
+                route,
+                bytes,
+                override_ct.as_deref(),
+                Some((&reqctx, &requesting_principal)),
+            )
         }
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
@@ -168,7 +189,9 @@ pub(crate) async fn invoke_action(
     // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
     // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
     match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(bytes) => return produced_response(state, route, bytes, None),
+        IdemOutcome::Replay(bytes) => {
+            return produced_response_with_read_set(state, route, bytes, None, None)
+        }
         IdemOutcome::InProgress => {
             return problem(
                 StatusCode::CONFLICT,
@@ -191,6 +214,9 @@ pub(crate) async fn invoke_action(
     let route2 = route.to_string();
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
     let reqctx2 = reqctx.clone();
+    // ADR-0083's disclosure filter runs against the REQUESTING principal — see the
+    // matching comment in `invoke_op`.
+    let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
             st.exec
@@ -203,7 +229,13 @@ pub(crate) async fn invoke_action(
         Ok(Ok(bytes)) => {
             state.shared.idem_commit(&ck, bytes.clone());
             claim.committed = true;
-            produced_response(state, route, bytes, override_ct.as_deref())
+            produced_response_with_read_set(
+                state,
+                route,
+                bytes,
+                override_ct.as_deref(),
+                Some((&reqctx, &requesting_principal)),
+            )
         }
         // The side effect did not complete; the guard's Drop releases the claim so a
         // retry can run (the action is replayable since nothing was committed).
@@ -375,11 +407,21 @@ pub(crate) async fn cancel_operation(
 /// A successful invocation response carrying the resolved verb's declared output
 /// media type (`produces`; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
-fn produced_response(
+///
+/// `read_set` is `Some((request context, REQUESTING principal))` for a fresh
+/// invocation (the two call sites in this file that just ran a verb), `None` for a
+/// path with no live invocation to report on (the idempotent-replay branch above,
+/// which resends a PRIOR action's stored bytes with no fresh read observation). When
+/// `Some` and the resolved Content-Type is exactly `application/vnd.restact.ui+json`
+/// (ADR-0056), this also computes and inserts the ADR-0083 half-1 read-set header
+/// (`Restact-Read-Set` or, on overflow, `Restact-Read-Set-Coarse`) — see
+/// `read_set_headers` below for the bounds/disclosure/coarsening logic.
+fn produced_response_with_read_set(
     state: &Arc<AppState>,
     route: &str,
     bytes: Vec<u8>,
     override_ct: Option<&str>,
+    read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
     // A per-invocation Content-Type the verb negotiated (ADR-0052 Phase 4) wins over
     // the deploy-time `produces`.
@@ -388,10 +430,9 @@ fn produced_response(
         Some(hv) => hv,
         None => return octet_response(StatusCode::OK, bytes),
     };
-    let is_html = ct
-        .to_str()
-        .map(|s| s.starts_with("text/html"))
-        .unwrap_or(false);
+    let ct_str = ct.to_str().unwrap_or("");
+    let is_html = ct_str.starts_with("text/html");
+    let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
@@ -412,7 +453,129 @@ fn produced_response(
             ),
         );
     }
+    if is_presentation {
+        if let Some((reqctx, principal)) = read_set {
+            let (raw_paths, capped) = reqctx.read_paths();
+            match read_set_headers(state.exec.as_ref(), &raw_paths, capped, principal) {
+                ReadSetHeader::Exact(v) => {
+                    if let Ok(hv) = HeaderValue::from_str(&v) {
+                        h.insert(READ_SET_HEADER, hv);
+                    }
+                }
+                ReadSetHeader::Coarse(v) => {
+                    if let Ok(hv) = HeaderValue::from_str(&v) {
+                        h.insert(READ_SET_COARSE_HEADER, hv);
+                    }
+                }
+                ReadSetHeader::None => {}
+            }
+        }
+    }
     resp
+}
+
+/// `Restact-Read-Set` (ADR-0083 half 1).
+const READ_SET_HEADER: HeaderName = HeaderName::from_static("restact-read-set");
+/// `Restact-Read-Set-Coarse` (ADR-0083 half 1).
+const READ_SET_COARSE_HEADER: HeaderName = HeaderName::from_static("restact-read-set-coarse");
+
+/// At most this many paths in an EXACT `Restact-Read-Set` value (ADR-0083).
+const MAX_READ_SET_PATHS: usize = 32;
+/// At most this many bytes in an EXACT `Restact-Read-Set` header VALUE (2 KiB,
+/// ADR-0083). Whichever of this and [`MAX_READ_SET_PATHS`] binds first triggers the
+/// coarse fallback.
+const MAX_READ_SET_BYTES: usize = 2048;
+
+/// The outcome of building an invocation's ADR-0083 read-set header: emit the exact
+/// list, emit the coarse ancestor instead, or emit nothing (see each variant + the
+/// call sites for when `None` applies — an empty filtered set, the internal
+/// safety-valve cap, or a filtered set with no common path segment at all).
+enum ReadSetHeader {
+    Exact(String),
+    Coarse(String),
+    None,
+}
+
+/// Build the ADR-0083 half-1 read-set header value for one ui+json response.
+/// `raw_paths` is the invocation's host-observed, UNFILTERED read-set (sorted,
+/// deduplicated — see [`crate::request::RequestContext::read_paths`]); `capped`
+/// marks that the collector's internal safety valve was hit, so `raw_paths` is known
+/// INCOMPLETE. `principal` is the REQUESTING principal (never a `runs_as=owner`
+/// invocation's internal runtime principal).
+fn read_set_headers(
+    exec: &dyn Executor,
+    raw_paths: &[String],
+    capped: bool,
+    principal: &Principal,
+) -> ReadSetHeader {
+    if capped {
+        // The true read set is larger than what was tracked. Neither an exact list
+        // nor a coarse ancestor can be trusted from a PARTIAL set — a coarse
+        // ancestor computed over fewer paths than the truth could come out
+        // NARROWER than the real common ancestor, silently under-invalidating,
+        // which is exactly the failure ADR-0083 exists to avoid. Fail safe: no
+        // header (the client's non-targeted fallback still applies), logged since
+        // this indicates an unusually read-heavy invocation worth knowing about.
+        eprintln!(
+            "restact.read_set capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+            raw_paths.len()
+        );
+        return ReadSetHeader::None;
+    }
+    // Disclosure filter FIRST (ADR-0083): keep only paths the REQUESTING principal
+    // could read directly right now — never the runs-as principal that may have
+    // actually performed the read inside the invocation.
+    let mut filtered: Vec<String> = raw_paths
+        .iter()
+        .filter(|p| exec.object_directly_readable(p, principal))
+        .cloned()
+        .collect();
+    filtered.sort();
+    filtered.dedup();
+    if filtered.is_empty() {
+        // No reads, or nothing survived the disclosure filter: nothing to invalidate
+        // on, and the header grammar (`<path>[, <path>]*`) has no empty form — omit
+        // it rather than emit a degenerate value.
+        return ReadSetHeader::None;
+    }
+    let joined = filtered.join(", ");
+    if filtered.len() <= MAX_READ_SET_PATHS && joined.len() <= MAX_READ_SET_BYTES {
+        return ReadSetHeader::Exact(joined);
+    }
+    // Overflow: the deepest common ancestor of the FILTERED set — ordering is
+    // load-bearing (ADR-0083): an unreadable subtree must never surface via the
+    // prefix, which is exactly why the ancestor is computed AFTER filtering, never
+    // before.
+    match common_ancestor(&filtered) {
+        Some(anc) => ReadSetHeader::Coarse(anc),
+        // The filtered paths share no common path segment at all (e.g. two
+        // unrelated top-level roots) — there is no grammar-valid single path that
+        // means "any of these", so omit rather than emit an invalid/misleading
+        // value. Not expected in practice (a verb's reads are almost always
+        // rooted under its own bound object's tree), so logged if it happens.
+        None => {
+            eprintln!(
+                "restact.read_set no_common_ancestor paths={} (header omitted)",
+                filtered.len()
+            );
+            ReadSetHeader::None
+        }
+    }
+}
+
+/// The deepest common path-segment ancestor of `paths` (non-empty, sorted). `None`
+/// if the paths share no common segment at all (no grammar-valid ancestor exists).
+fn common_ancestor(paths: &[String]) -> Option<String> {
+    let mut segs: Vec<&str> = paths[0].split('/').collect();
+    for p in &paths[1..] {
+        let other: Vec<&str> = p.split('/').collect();
+        let n = segs.iter().zip(other.iter()).take_while(|(a, b)| a == b).count();
+        segs.truncate(n);
+        if segs.is_empty() {
+            return None;
+        }
+    }
+    Some(segs.join("/"))
 }
 
 #[cfg(test)]
@@ -450,5 +613,122 @@ mod tests {
             1,
             "a 1-permit limiter must serialize wasm"
         );
+    }
+
+    // ---- ADR-0083 half 1: `common_ancestor` + `read_set_headers` -------------
+
+    #[test]
+    fn common_ancestor_of_siblings_and_of_a_single_path() {
+        assert_eq!(
+            common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/pages/p2".into()]),
+            Some("ws/w1/pages".into())
+        );
+        assert_eq!(
+            common_ancestor(&["ws/w1/pages/p1".into(), "ws/w1/tables/t1".into()]),
+            Some("ws/w1".into())
+        );
+        // A single path is its own (trivial) ancestor.
+        assert_eq!(common_ancestor(&["only/one".into()]), Some("only/one".into()));
+        // No shared top-level segment at all → no grammar-valid ancestor.
+        assert_eq!(common_ancestor(&["a/x".into(), "b/y".into()]), None);
+    }
+
+    fn mem_exec() -> WasmtimeExecutor {
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+        WasmtimeExecutor::new(store).expect("build executor")
+    }
+
+    fn anon() -> Principal {
+        Principal::anonymous()
+    }
+
+    fn alice() -> Principal {
+        Principal {
+            subject: Some("alice".into()),
+            ..Principal::anonymous()
+        }
+    }
+
+    /// Seed `path` as a plain public object (readable by anyone).
+    fn seed_public(exec: &WasmtimeExecutor, path: &str) {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        exec.object_put(path, &anon(), attrs, None).expect("put");
+    }
+
+    #[test]
+    fn read_set_headers_capped_omits_both_headers() {
+        let exec = mem_exec();
+        let out = read_set_headers(&exec, &["a/1".to_string()], true, &anon());
+        assert!(matches!(out, ReadSetHeader::None));
+    }
+
+    #[test]
+    fn read_set_headers_disclosure_filter_drops_unreadable_paths() {
+        let exec = mem_exec();
+        seed_public(&exec, "pub/1");
+        // A never-created path: not readable by anyone (absent, not just denied).
+        let raw = vec!["pub/1".to_string(), "nope/never-created".to_string()];
+        match read_set_headers(&exec, &raw, false, &anon()) {
+            ReadSetHeader::Exact(v) => assert_eq!(v, "pub/1"),
+            _ => panic!("expected an exact single-path header, got a different outcome"),
+        }
+    }
+
+    #[test]
+    fn read_set_headers_empty_after_filtering_omits_the_header() {
+        let exec = mem_exec();
+        // `sec/1` exists but is owner-only; `anon()` cannot read it directly.
+        let mut sec = std::collections::BTreeMap::new();
+        sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+        sec.insert("k".to_string(), "v".to_string());
+        exec.object_put("sec/1", &alice(), sec, None).expect("put");
+        let out = read_set_headers(&exec, &["sec/1".to_string()], false, &anon());
+        assert!(matches!(out, ReadSetHeader::None));
+    }
+
+    #[test]
+    fn read_set_headers_byte_bound_overflow_coarsens_even_under_32_paths() {
+        // The 2 KiB byte bound can bind before the 32-path count does: a handful of
+        // long sibling paths that together exceed MAX_READ_SET_BYTES.
+        let exec = mem_exec();
+        let padding = "x".repeat(200);
+        let mut raw = Vec::new();
+        for i in 0..10 {
+            let p = format!("workspace/{padding}/item-{i:03}");
+            seed_public(&exec, &p);
+            raw.push(p);
+        }
+        let joined_len: usize = raw.iter().map(|p| p.len() + 2).sum();
+        assert!(
+            joined_len > MAX_READ_SET_BYTES,
+            "fixture must actually exceed the byte bound: {joined_len}"
+        );
+        match read_set_headers(&exec, &raw, false, &anon()) {
+            ReadSetHeader::Coarse(anc) => {
+                assert_eq!(anc, format!("workspace/{padding}"));
+            }
+            _ => panic!("expected the byte bound to trigger the coarse fallback"),
+        }
+    }
+
+    #[test]
+    fn read_set_headers_no_common_ancestor_after_filtering_omits_the_header() {
+        // Force overflow with two disjoint root trees so the FILTERED set (both
+        // paths are public and readable) has no common path segment at all.
+        let exec = mem_exec();
+        let mut raw = Vec::new();
+        for i in 0..20 {
+            let p = format!("root-a/item-{i}");
+            seed_public(&exec, &p);
+            raw.push(p);
+        }
+        for i in 0..20 {
+            let p = format!("root-b/item-{i}");
+            seed_public(&exec, &p);
+            raw.push(p);
+        }
+        let out = read_set_headers(&exec, &raw, false, &anon());
+        assert!(matches!(out, ReadSetHeader::None));
     }
 }

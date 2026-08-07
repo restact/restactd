@@ -1,22 +1,49 @@
-//! Per-request representation-negotiation context (ADR-0052 Phase 4).
+//! Per-request representation-negotiation context (ADR-0052 Phase 4) and the
+//! ADR-0083 half-1 read-set collector.
 //!
 //! Carries the request's `Accept` + method — the read-only inputs a native verb
 //! negotiates a representation on — plus a one-shot channel for a per-invocation
-//! response `Content-Type` the verb may set (overriding the deploy-time `produces`).
+//! response `Content-Type` the verb may set (overriding the deploy-time `produces`),
+//! plus (ADR-0083) a collector of every object path the invocation's call tree read
+//! through the `object` capability, for the `Restact-Read-Set`/`-Coarse` response
+//! headers.
 //!
-//! It is exposed to the ROOT invocation frame via a thread-local (the invoke tree runs
-//! synchronously on one blocking-pool thread; composed sub-frames do not negotiate, so
-//! they see `None`). Set with [`with_request`], which clears it on return — safe for
-//! the reused blocking pool. NOTE: under `RESTACT_ISOLATION=process` the context does
-//! not cross to the worker, so Accept-negotiation by a native verb is in-process for
-//! now (documented; the request would ride the worker IPC to extend it).
+//! The `RequestContext` VALUE is exposed to the ROOT invocation frame's `HostState`
+//! field (Accept-negotiation is root-only: a composed sub-verb does not negotiate a
+//! representation). The thread-local ACCESSOR ([`current`]) is not so limited: the
+//! invoke tree runs synchronously on one blocking-pool thread for its whole
+//! duration, so [`current`] resolves to the same context from ANY frame — root or
+//! composed — for as long as [`with_request`]'s closure is still running. The
+//! read-set collector relies on exactly this: a composed sub-verb's own object reads
+//! record onto the SAME context the root frame will read back after the tree
+//! returns. Set with [`with_request`], which clears the thread-local on return —
+//! safe for the reused blocking pool. NOTE: under `RESTACT_ISOLATION=process` the
+//! context does not cross to the worker, so Accept-negotiation by a native verb (and
+//! ADR-0083 read-set observation) is in-process for now (documented; the request
+//! would ride the worker IPC to extend it).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::sync::LockExt;
 
-/// The request's negotiation inputs + the verb's response-Content-Type channel.
+/// Safety valve on the read-set collector (ADR-0083): the number of DISTINCT object
+/// paths one invocation's call tree may record before [`RequestContext::read_paths`]
+/// gives up tracking individual paths and reports `capped = true` instead. Far above
+/// the header's own 32-path emission bound (ADR-0083's bounds apply to the FILTERED,
+/// about-to-be-emitted set; this bounds the RAW collector so a pathological verb
+/// reading many thousands of distinct objects — well past any realistic view's
+/// working set — cannot pin unbounded memory on the request). Deliberately NOT the
+/// same constant as the emission bound: an ordinary bulk read (a `verb-object-query`
+/// page returning a few hundred rows) is expected to sail past 32 and legitimately
+/// coarsen to an ancestor path computed over the COMPLETE set; only a collection this
+/// much larger indicates the pathological case where the header is dropped instead
+/// (see `read_set_headers` in `invoke.rs`).
+const MAX_TRACKED_READS: usize = 4096;
+
+/// The request's negotiation inputs + the verb's response-Content-Type channel +
+/// the ADR-0083 read-set collector.
 pub struct RequestContext {
     /// The request method (`GET`, `POST`, …).
     pub method: String,
@@ -26,6 +53,19 @@ pub struct RequestContext {
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
     response_content_type: Mutex<Option<String>>,
+    /// ADR-0083 half 1: every DISTINCT object path this invocation's call tree read
+    /// through the `object` capability (bound `get`, `get-at`, `get-bytes`(`-at`),
+    /// `shape`(`-at`), and each row a `query`/verb-object-query page returned).
+    /// Deliberately UNFILTERED here — the disclosure filter (against the REQUESTING
+    /// principal, which may differ from a `runs_as=owner` invocation's actual
+    /// runtime principal) is applied once, at emission, over this raw observed set.
+    read_paths: Mutex<HashSet<String>>,
+    /// Set once [`MAX_TRACKED_READS`] is reached: the true read set is larger than
+    /// what was recorded, so neither an exact list nor a safe coarse ancestor can be
+    /// computed from it (a partial set could compute an ancestor NARROWER than the
+    /// truth — a silent under-invalidation, the exact failure ADR-0083 exists to
+    /// avoid). See `read_set_headers`.
+    read_paths_capped: Mutex<bool>,
 }
 
 impl RequestContext {
@@ -34,6 +74,8 @@ impl RequestContext {
             method: method.into(),
             headers,
             response_content_type: Mutex::new(None),
+            read_paths: Mutex::new(HashSet::new()),
+            read_paths_capped: Mutex::new(false),
         }
     }
 
@@ -59,6 +101,34 @@ impl RequestContext {
     pub fn response_content_type(&self) -> Option<String> {
         self.response_content_type.lock_safe().clone()
     }
+
+    /// ADR-0083: record that this invocation's call tree read object `path` through
+    /// the `object` capability. Idempotent (a `HashSet`); a no-op past
+    /// [`MAX_TRACKED_READS`] distinct paths, which instead flips the capped flag
+    /// [`read_paths`](Self::read_paths) reports.
+    pub fn record_read(&self, path: &str) {
+        let mut set = self.read_paths.lock_safe();
+        if set.contains(path) {
+            return;
+        }
+        if set.len() >= MAX_TRACKED_READS {
+            *self.read_paths_capped.lock_safe() = true;
+            return;
+        }
+        set.insert(path.to_string());
+    }
+
+    /// The recorded read-set: `(paths, capped)`. `paths` is UNFILTERED (the
+    /// disclosure filter is the emission site's job) and unsorted-input but returned
+    /// sorted for a deterministic header. `capped` is true iff
+    /// [`MAX_TRACKED_READS`] was hit, meaning `paths` is known INCOMPLETE — callers
+    /// must not compute a coarse ancestor from it in that case (see the constant's
+    /// doc).
+    pub fn read_paths(&self) -> (Vec<String>, bool) {
+        let mut v: Vec<String> = self.read_paths.lock_safe().iter().cloned().collect();
+        v.sort();
+        (v, *self.read_paths_capped.lock_safe())
+    }
 }
 
 thread_local! {
@@ -82,7 +152,73 @@ pub fn with_request<R>(ctx: Arc<RequestContext>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The current request context, if running within [`with_request`] (the root frame).
+/// The current request context, if running within [`with_request`]'s closure —
+/// true for the ROOT frame and every composed sub-frame beneath it (thread-local,
+/// not per-`HostState`; see the module doc).
 pub fn current() -> Option<Arc<RequestContext>> {
     CURRENT.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_read_dedupes_and_sorts() {
+        let ctx = RequestContext::new("GET", Vec::new());
+        ctx.record_read("b/2");
+        ctx.record_read("a/1");
+        ctx.record_read("b/2"); // duplicate — the set stays size 2
+        let (paths, capped) = ctx.read_paths();
+        assert_eq!(paths, vec!["a/1".to_string(), "b/2".to_string()]);
+        assert!(!capped);
+    }
+
+    #[test]
+    fn record_read_is_a_no_op_with_no_live_request() {
+        // `current()` outside `with_request` is `None`; a caller (`observe_read` in
+        // `wasm_exec/data.rs`) must treat that as inert, not a panic.
+        assert!(current().is_none());
+    }
+
+    #[test]
+    fn current_is_visible_from_a_nested_closure_for_the_whole_with_request_scope() {
+        // The property the read-set collector depends on: the thread-local is not
+        // scoped to just the immediate closure body — it is visible to anything
+        // called transitively within it, modeling a composed sub-frame's reads
+        // landing on the SAME context the root frame reads back afterward.
+        let ctx = Arc::new(RequestContext::new("GET", Vec::new()));
+        let seen = with_request(ctx.clone(), || {
+            fn nested() -> bool {
+                current().is_some()
+            }
+            nested()
+        });
+        assert!(seen, "current() must resolve inside a nested call");
+        assert!(current().is_none(), "cleared once with_request returns");
+    }
+
+    #[test]
+    fn record_read_caps_at_max_tracked_reads_and_flips_capped() {
+        let ctx = RequestContext::new("GET", Vec::new());
+        for i in 0..MAX_TRACKED_READS {
+            ctx.record_read(&format!("p/{i}"));
+        }
+        let (paths, capped) = ctx.read_paths();
+        assert_eq!(paths.len(), MAX_TRACKED_READS);
+        assert!(!capped, "exactly at the cap, not yet OVER it");
+
+        // One more DISTINCT path pushes past the cap: dropped, and `capped` flips.
+        ctx.record_read("one-too-many");
+        let (paths, capped) = ctx.read_paths();
+        assert_eq!(paths.len(), MAX_TRACKED_READS, "the extra path was NOT recorded");
+        assert!(capped);
+
+        // A path already tracked is still a cheap no-op past the cap (no growth,
+        // no incorrectly flipping `capped` off).
+        ctx.record_read("p/0");
+        let (paths, capped) = ctx.read_paths();
+        assert_eq!(paths.len(), MAX_TRACKED_READS);
+        assert!(capped);
+    }
 }

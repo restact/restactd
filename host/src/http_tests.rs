@@ -3187,6 +3187,261 @@ fn native_verb_composes_declared_verb_and_rejects_undeclared() {
     assert_eq!(v["code"], "not-declared");
 }
 
+// ---- ADR-0083 half 1: the `Restact-Read-Set`(`-Coarse`) response headers -------
+
+/// The read-set header (exact list), lowercased per `HeaderMap`'s case-insensitive
+/// storage; `None` if absent.
+fn read_set_header(h: &HeaderMap) -> Option<String> {
+    h.get("restact-read-set").map(|v| v.to_str().unwrap().to_string())
+}
+
+/// The coarse (overflow) read-set header; `None` if absent.
+fn read_set_coarse_header(h: &HeaderMap) -> Option<String> {
+    h.get("restact-read-set-coarse").map(|v| v.to_str().unwrap().to_string())
+}
+
+/// A native FUNCTION verb whose handler is the given closure, registered at `route`
+/// with the object-data capability granted and `produces` set as requested. Building
+/// block for the read-set tests below — a native verb lets a test drive the EXACT
+/// `object` capability calls it wants without a wasm/JS build.
+fn register_probe(
+    exec: &WasmtimeExecutor,
+    route: &str,
+    policy: crate::policy::Policy,
+    runs_as_owner: bool,
+    produces: Option<&str>,
+    handler: crate::wasm_exec::NativeHandler,
+) {
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Function, policy);
+    spec.granted_data = true;
+    spec.runs_as_owner = runs_as_owner;
+    spec.produces = produces.map(str::to_string);
+    exec.register_native_verb(route, spec, handler);
+}
+
+#[tokio::test]
+async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
+    // The header is gated on the RESPONSE content type, not on whether the
+    // invocation read objects: two verbs make the SAME reads, one declares
+    // `produces=ui+json`, the other doesn't, and only the first gets a header.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for p in ["pub/1", "pub/2"] {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        store.put_attrs(p, &attrs).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let read_both: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        let _ = ctx.get_at("pub/1", "k");
+        let _ = ctx.get_at("pub/2", "k");
+        Ok(b"{}".to_vec())
+    });
+    register_probe(
+        &exec,
+        "probe:view",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        read_both.clone(),
+    );
+    register_probe(
+        &exec,
+        "probe:plain",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        None,
+        read_both,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/probe:view").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        read_set_header(&h).as_deref(),
+        Some("pub/1, pub/2"),
+        "ui+json response carries the exact, sorted read-set"
+    );
+    assert!(read_set_coarse_header(&h).is_none(), "under bounds: no coarse header");
+
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/probe:plain").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        read_set_header(&h).is_none() && read_set_coarse_header(&h).is_none(),
+        "same reads, but a non-ui+json response never carries a read-set header"
+    );
+}
+
+#[tokio::test]
+async fn read_set_header_absent_when_nothing_was_read() {
+    // A ui+json verb that never touches the object capability: the header grammar
+    // (`<path>[, <path>]*`) has no empty form, so the pinned rule is ABSENT, never
+    // a valueless header.
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let no_reads: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(b"{}".to_vec()));
+    register_probe(
+        &exec,
+        "probe:empty",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        no_reads,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/probe:empty").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(read_set_header(&h).is_none());
+    assert!(read_set_coarse_header(&h).is_none());
+}
+
+/// GET returning `(status, headers)`, body discarded — a header-focused sibling of
+/// `get()`.
+async fn get_headers(state: &Arc<AppState>, uri: &str) -> (StatusCode, HeaderMap) {
+    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let (s, h, _) = send(state, req).await;
+    (s, h)
+}
+
+#[tokio::test]
+async fn read_set_disclosure_filter_hides_a_runs_as_owner_read_from_a_non_owner_requester() {
+    // ADR-0083's whole reason for the filter: a `runs_as=owner` view reads an
+    // owner-only object under the OWNER's authority (so the read succeeds), but the
+    // header must reflect what the REQUESTING principal — not the switched runtime
+    // principal — could read directly. A non-owner requester sees only the public
+    // path; the owner, invoking the SAME verb, sees both.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let mut pub_o = std::collections::BTreeMap::new();
+    pub_o.insert("k".to_string(), "v".to_string());
+    store.put_attrs("pub/x", &pub_o).unwrap();
+    let mut sec = std::collections::BTreeMap::new();
+    sec.insert("$owner".to_string(), "alice".to_string());
+    sec.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+    sec.insert("k".to_string(), "v".to_string());
+    store.put_attrs("sec/y", &sec).unwrap();
+
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let read_both: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        let _ = ctx.get_at("pub/x", "k");
+        let _ = ctx.get_at("sec/y", "k");
+        Ok(b"{}".to_vec())
+    });
+    // Owned by alice, `runs_as=owner`, but PUBLICLY executable (default policy) so
+    // bob may invoke it too — mirroring a real view verb any workspace member runs.
+    register_probe(
+        &exec,
+        "mix:probe",
+        crate::policy::Policy::default_for("alice"),
+        true,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        read_both,
+    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    let (s, h) = get_headers_as(&st, "/v1/mix:probe", &bob).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        read_set_header(&h).as_deref(),
+        Some("pub/x"),
+        "bob cannot read sec/y directly, even though the runs-as-owner invocation did: {h:?}"
+    );
+
+    let (s, h) = get_headers_as(&st, "/v1/mix:probe", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        read_set_header(&h).as_deref(),
+        Some("pub/x, sec/y"),
+        "alice (the owner) can read both directly: {h:?}"
+    );
+}
+
+/// GET with a bearer token, returning `(status, headers)`.
+async fn get_headers_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, HeaderMap) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send(state, req).await;
+    (s, h)
+}
+
+#[tokio::test]
+async fn read_set_exact_list_under_the_verb_object_query_fast_path() {
+    // ADR-0071's `object.query` binding is a DISTINCT code path from `get-at` (a
+    // whole different function on `ExecCtx`) — ADR-0083 explicitly calls out that it
+    // MUST be covered too. Three rows, well under the 32-path bound: the exact list.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for p in ["t/1", "t/2", "t/3"] {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        store.put_attrs(p, &attrs).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let query_probe: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        let (rows, _) = ctx.query("t/", None, false, None, 100, None);
+        Ok(serde_json::to_vec(&rows.len()).unwrap_or_default())
+    });
+    register_probe(
+        &exec,
+        "tquery:probe",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        query_probe,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/tquery:probe").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(read_set_header(&h).as_deref(), Some("t/1, t/2, t/3"));
+    assert!(read_set_coarse_header(&h).is_none());
+}
+
+#[tokio::test]
+async fn read_set_overflow_coarsens_to_the_deepest_common_ancestor() {
+    // Ordering is load-bearing (ADR-0083): the coarse ancestor is computed over the
+    // FILTERED set, never the raw one. Seed 40 public rows (> the 32-path bound)
+    // under one prefix via `object.query` — the fast path this MUST also cover.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for i in 0..40 {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        store.put_attrs(&format!("bulk/o{i}"), &attrs).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let query_probe: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
+        let (rows, _) = ctx.query("bulk/", None, false, None, 100, None);
+        Ok(serde_json::to_vec(&rows.len()).unwrap_or_default())
+    });
+    register_probe(
+        &exec,
+        "bulk:probe",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        query_probe,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, h) = get_headers(&st, "/v1/bulk:probe").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(read_set_header(&h).is_none(), "40 paths overflow the 32-path bound");
+    assert_eq!(read_set_coarse_header(&h).as_deref(), Some("bulk"));
+}
+
 #[test]
 fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     // Review Perf-C1 (DoS): the candidate-scan cap bounds per-request work. With a small
