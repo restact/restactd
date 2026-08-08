@@ -39,3 +39,16 @@ gated feature with its own security review, NOT v1.
 - Composition attenuation ([ADR/§8]) is consistent: a callee runs with a subset of the caller's
   authority.
 - Revisit `runs-as-owner` post-v1 with explicit gating and audit.
+
+> **Annotation, 2026-08-08 (historical note; the decision above is unchanged).** The final
+> consequence — "revisit `runs-as-owner` post-v1 with explicit gating and audit" — has been
+> discharged. It was revisited, gated and specified in [ADR-0044](0044-runs-as-owner.md), and is
+> now normative in **draft §Execution identity** as an OPTIONAL feature (token `runs-as-owner`),
+> carrying exactly the constraints this deferral implied: the opt-in is made by the owner at deploy
+> (it is the owner's authority being lent to the code), the verb's execute policy is still
+> evaluated against the real caller, the synthesized owner principal is attenuated to the owning
+> subject alone, compute cost remains attributed to the real caller, and the descriptor MUST
+> advertise the switch so callers know the verb does not act as them. Draft §Composition rule 2
+> carries the matching carve-out. Runs-as-caller as decided here remains the default and the
+> governing invariant; `runs_as=owner` is the one gated, advertised departure from it — the "third
+> regime" this ADR refused is still refused.

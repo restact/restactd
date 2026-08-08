@@ -38,3 +38,17 @@ The Internet-Draft's Security Considerations must *honestly* flag the unsolved p
 in-process Spectre, JIT/AOT compiler bugs in the TCB, metering calibration as an attack
 surface, undetectable malicious AI-generated code, memory-unsafe guest languages, and
 cross-user authority confusion.
+
+> **Annotation, 2026-08-08 (historical note; the decision above is unchanged).** One in-scope item
+> above landed weaker than this ADR states it, and the record should say so rather than leave the
+> two documents disagreeing. **"Sigstore signing tied to uploader identity"** is written here as a
+> v1 in-scope commitment; in the draft it became a **SHOULD** in §Security Considerations
+> ("Supply chain and AI-generated code": servers SHOULD content-address and sign stored modules,
+> record provenance tied to the uploader's identity, and complement static checks with runtime
+> behavioral monitoring) — technology-neutral, no named signing system, and not a conformance
+> requirement. The reference host implements the content-addressing and provenance halves; it does
+> not sign. The softening was deliberate: a protocol specification should not mandate one
+> ecosystem's signing infrastructure, and a MUST no implementation satisfies is worse than an
+> honest SHOULD. The rest of the in-scope list stands as written and shipped. This ADR's own
+> closing paragraph — that the draft must *honestly* flag what is unsolved — is what makes this
+> annotation the consistent outcome rather than a retreat from it.
