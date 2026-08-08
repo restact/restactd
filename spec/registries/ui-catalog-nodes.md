@@ -19,8 +19,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0074](../decisions/0074-route-rule-dot-segments.md),
 [ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md),
 [ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md),
-[ADR-0078](../decisions/0078-viewembed-chrome-none.md), and
-[ADR-0081](../decisions/0081-route-rule-empty-path.md).
+[ADR-0078](../decisions/0078-viewembed-chrome-none.md),
+[ADR-0081](../decisions/0081-route-rule-empty-path.md), and
+[ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -56,6 +57,19 @@ These rules apply to every node type; per-node entries reference them rather tha
   placeholder that names the unsupported type. It MUST NOT be skipped-and-interpreted, and its
   content MUST NOT be treated as markup. The placeholder's exact copy is non-normative.
 - **Unknown-field rule.** Unrecognized fields on a known node type are ignored.
+- **Identity rule (Since v0.11).** Any node MAY carry an optional `id`: a **string** chosen by
+  the emitting verb, opaque to the client. It is a *rendering-stability key*: a client MAY use
+  it solely to decide whether a node in one document is "the same" node as one in a
+  previously rendered document of the same view — e.g. to scope a repaint to changed nodes, or
+  to preserve focus and transient UI state across a refresh of unchanged content. Within one
+  `node`[] collection, values SHOULD be pairwise distinct; a client MUST tolerate duplicate,
+  missing, or non-string values (a non-string is treated as absent) by falling back to
+  re-rendering the collection wholesale. The value is data, never displayed: it MUST NOT reach
+  a class name, attribute, or markup, MUST NOT be used to build a selector, and MUST NOT be
+  used to construct or influence any route, path, fetch, or invocation. It MUST NOT change
+  *what* renders — only whether unchanged content is re-rendered. This field is unrelated to
+  `treeItem.id` and `relationChoice.id`, which are required commit inputs on embedded shapes,
+  not node fields, and are unchanged by this rule.
 - **Text rule (escaping).** Every string field is plain text and MUST reach the DOM only as text
   content (text nodes) — there is no raw-HTML path for verb-supplied strings. Enumerated fields
   (`text.style`, `callout.style`) are strictly whitelisted: any value outside the whitelist falls
