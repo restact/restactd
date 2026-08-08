@@ -1,6 +1,11 @@
 # ADR-0080 — A verb self-path (`object.path`, feature `object-self-path`)
 
-- Status: proposed
+- Status: **accepted 2026-08-08** (a stale status line, not a fresh ruling: shipped in full and
+  advertised long before this flip — the `object-self-path` token is pushed unconditionally by
+  `host/src/discovery.rs`, `object.path` is in `wit/object.wit` with an `obj.path()` js-runner
+  binding and a `restact_sdk::object::path` wrapper, the draft's §Object Data Access carries the
+  concrete-never-the-pattern rule, and `scripts/self-path-test.sh` pins every ruled corner case on
+  both executor backends in CI's `suites` job. Batch-flipped with ADR-0071 and ADR-0078.)
 - Date: 2026-08-04
 
 ## Context
