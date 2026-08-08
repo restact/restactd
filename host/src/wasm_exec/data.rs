@@ -2751,6 +2751,51 @@ mod tests {
         assert_eq!(desc[0].order_value, "0009");
     }
 
+    /// ADR-0077 item 4: the ACL-filtering loop above the store
+    /// (`ExecCtx::query_objects_capped`) re-issues `store.query` in batches,
+    /// threading the store's own returned cursor forward between them — the ADR
+    /// states this "falls out of the store fix and needs no interface change," but
+    /// says to verify it with a test rather than assume it. This seeds enough rows
+    /// that the ACL loop needs several batches per page (`batch = max(2*(limit+1),
+    /// 64)`), then confirms the SECOND caller-visible page doesn't re-read attrs
+    /// for the rows the FIRST page already visited — i.e. the resumed cost is
+    /// O(window), not O(collection), one level up from the raw `Store::query` fix.
+    #[test]
+    fn query_objects_capped_resume_does_not_reread_attrs_before_the_cursor() {
+        let concrete = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = concrete.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        // Comfortably more than one ACL-loop batch (batch >= 64) per page.
+        seed_rows(&exec, "many/", 500, &["A"]);
+
+        let before_page1 = concrete.read_calls();
+        let (page1, cursor) =
+            exec.ctx.query_objects_capped("many/", None, false, None, 10, None, &anon, 10_000);
+        let page1_reads = concrete.read_calls() - before_page1;
+        assert_eq!(page1.len(), 10);
+        assert!(page1_reads < 500, "page 1 already read {page1_reads} attrs out of 500 rows");
+
+        let before_page2 = concrete.read_calls();
+        let (page2, _) = exec
+            .ctx
+            .query_objects_capped("many/", None, false, None, 10, cursor, &anon, 10_000);
+        let page2_reads = concrete.read_calls() - before_page2;
+        assert_eq!(page2.len(), 10);
+        assert_eq!(page2[0].path, "many/0010", "page 2 resumes right after page 1's last row");
+        // The ACL loop over-fetches ONE store batch (`batch = max(2*(limit+1), 64)`
+        // == 64 here) per `store.query` call regardless of this ADR — that alone
+        // (not a re-scan) accounts for page 2 reading somewhat more than its 10-row
+        // page. The regression this test exists to catch is a re-scan FROM THE
+        // PREFIX'S START on every batch, which would cost close to the full
+        // 500-row collection; a resumed store cursor keeps it near one batch.
+        assert!(
+            page2_reads <= 80,
+            "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
+             (~1 batch, <= 80), not O(collection) (500 rows); the ACL loop is re-scanning"
+        );
+    }
+
     /// Acceptance criterion #1 (data-plane If-Match leg): many threads each do a
     /// read → conditional `object_put` (If-Match) retry against ONE object, each
     /// bumping a numeric counter property. With the check-and-write atomic under the

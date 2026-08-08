@@ -1,7 +1,15 @@
 # ADR-0077 — A resuming range cursor for `Store::query` (cross-backend cost parity)
 
-- Status: proposed (an incoming design ask from a downstream consumer; no implementation)
+- Status: accepted
 - Date: 2026-08-04
+- Amended: 2026-08-08 — accepted by the repo owner. Scope: the path-ordered (`order_by: None`)
+  resume plus the `query_objects_capped` ACL-loop fallout land in this change; the companion cache
+  (stop re-parsing `objects.json` per call) was investigated and **declined** — a metadata-based
+  staleness check cannot be proven safe against the isolation-worker freshness requirement across
+  every filesystem this host may run on. The property-`order_by` case on Fs/Mem stays
+  O(collection), now documented plainly on `Store::query` (this ADR's own "partial fix … worth
+  shipping alone" clause + its decline-documentation clause for the hard case). See the amendment
+  at the end of this file.
 
 ## Context
 
@@ -183,3 +191,62 @@ consumer measures it instead of discovering it.
   original finding + the shipped profitability bound), `docs/notes/m14-release-ab.md` (the
   release/debug A/B measured here, with raw transcripts), `docs/notes/m12-performance.md` (the
   per-surface baselines).
+
+## Amendment (2026-08-08) — accepted; the path-ordered resume shipped, the cache declined
+
+**What shipped.** `host/src/store.rs` gained a shared core
+(`query_path_ordered_resume`/`query_full_prefix_scan`/`query_over_index`, plus the
+`cursor_in_scope` guard) used by BOTH `FsStore` (overriding `objects.json`'s prefix scan) and
+`MemStore` (which gained a new sorted `index: Mutex<BTreeSet<String>>` mirroring its `attrs` keys —
+`list_objects` stays unordered as before; only `query` consults the new index). A path-ordered
+(`order_by: None`) query now ranges its backend's sorted path index directly from the cursor
+(`Bound::Excluded(cursor.path)` ascending; the same bound as the upper end, reversed, descending)
+instead of re-visiting the whole prefix slice, and stops once `limit + 1` candidates have survived
+the optional predicate — matching PostgreSQL's already-O(window) per-page cost for the majority
+path-ordered case. A cursor that fails the in-scope check (reused across an unrelated prefix, or
+otherwise inconsistent) falls back to the full-slice scan, which stays correct for ANY cursor value
+(`finish_query`'s post-hoc filter is what actually enforces it) — never a panic, never wrong rows.
+Descending WITHOUT a cursor (the very first page) is deliberately NOT specially optimized — finding
+"the last N" needs the prefix's upper bound, which this fast path doesn't compute; that case (and
+the still-undeclared property-ordered case) routes to the unchanged full-slice scan.
+`ExecCtx::query_objects_capped`'s ACL-filtering loop needed NO interface change, exactly as the ADR
+predicted — it already threads the store's returned cursor between its batched `store.query` calls,
+so once the store resumes, the loop does too.
+
+**Cost evidence (debug build, this change vs. `git stash`'d HEAD, same test bodies):** a 300-row
+`FsStore` collection, 20-row pages, path-ordered: page 1 read attrs 21 times (as expected — the
+page plus one lookahead row); page 2 (resumed) read attrs 21 times **after** this change vs. **300**
+(the whole collection, re-scanned) before it — reproduced identically for `MemStore`. One level up,
+`query_objects_capped` over a 500-row collection, 10-row pages: page 2 read attrs ≤ 80 times (one
+ACL-loop batch, `max(2·(limit+1), 64)`) after this change vs. **500** (a full re-scan) before it.
+Both directions verified by temporarily forcing the dispatch back to the old full-scan path and
+confirming the new cost tests fail exactly as designed (a mutation check, not just a green run).
+The existing `query_identical_across_mem_and_fs_backends` test was NOT edited and stays green
+unchanged; `scripts/query-test.sh` (59 assertions, in-process AND `RESTACT_ISOLATION=process`)
+passed unchanged.
+
+**The companion cache was investigated and declined.** The only way to skip re-reading
+`objects.json` without breaking the isolation-worker freshness guarantee (review OPS-1: a parent
+must see a worker's writes to the SAME file) is some "has it changed?" check cheaper than reading
+it — and the only such signal available without a stronger cross-process primitive this store
+doesn't otherwise need is OS file metadata (mtime + length). That is not provably safe: filesystem
+mtime resolution is not uniformly fine-grained (coarse on some network mounts and older/FAT-family
+filesystems), and this file's length does not provably differ across every distinct write (a
+delete-then-add pair can net to the same byte count) — so a metadata fingerprint could, in a narrow
+but real window, match across two genuinely different states of the file, and the cache would
+silently serve a stale index. That is the same "fails OPEN, not closed" shape this file already
+treats as unacceptable for `$policy` corruption. Per this ADR's own escape hatch, the cursor half
+ships alone; `read_object_index` keeps re-reading fresh on every `list_objects`/`query` call,
+unchanged. The reasoning is recorded in full next to the `objects`/`read_calls` fields in
+`host/src/store.rs`, not just here.
+
+**`Store::query`'s doc comment** now states the divergence plainly: PostgreSQL and a path-ordered
+Fs/Mem query are O(window) per page (including resumed pages); a property-ordered (`order_by:
+Some(_)`) query on Fs/Mem remains O(collection) per page, since neither backend holds an index over
+property values — the hard case this ADR explicitly declined to build for this pin.
+
+**Tests added:** `store::tests::{fsstore,memstore}_query_resume_does_not_reread_attrs_before_the_cursor`,
+`store::tests::fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor`,
+`store::tests::fsstore_query_out_of_scope_cursor_falls_back_safely`, and
+`wasm_exec::data::tests::query_objects_capped_resume_does_not_reread_attrs_before_the_cursor` — all
+by `get_attrs` CALL COUNT (exact and portable), not wall-clock timing.
