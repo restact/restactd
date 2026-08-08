@@ -1170,6 +1170,67 @@ turns on); a `subject` member (the triggering principal) MAY also be present. Th
 carried on the transport as usual ({{event-sse}}), never inside this payload as a separate
 requirement.
 
+### The read set of an invocation {#read-set-headers}
+
+The `targeted-invalidation` feature has a second, response-side half: scoped delivery is only useful
+to a client that knows **which objects a rendered view actually depends on**. A server that
+advertises the feature MUST report that dependency set on the response to an invocation whose
+representation is `application/vnd.restact.ui+json` (presentation verbs), using the response header
+
+~~~
+Restact-Read-Set: <path>[, <path>]*
+~~~
+
+whose value is a comma-separated list of object paths ({{addressing}}). The set is
+**server-observed, not verb-declared**: it names the object paths the invocation read through the
+object-data capability ({{object-data}}), including reads served by a page-granular query. A verb
+declares nothing and needs no change to be covered; a server MUST NOT populate this header from any
+value the verb or the request supplied, because a client uses it to decide what to re-fetch.
+
+The header is host-asserted metadata and MUST be carried as a response header, never injected into
+the verb-authored representation: the document is untrusted verb output, and a client MUST NOT read
+invalidation scoping out of it.
+
+**Disclosure filter, applied first.** The emitted set MUST contain only paths the **requesting
+principal** could itself read directly — the same existence-and-read gate a data-plane `GET` on that
+path would apply, evaluated against the requester, not against a switched execution principal
+({{exec-identity}}). A view running under `runs_as=owner` or registrant authority may legitimately
+read objects its caller cannot; reporting those paths would disclose their existence and full path
+to that caller. The consequence is stated plainly: such a caller's view is under-invalidated on
+exactly those objects and refreshes on the coarser ladder instead — staleness, never disclosure.
+
+**Bounds and overflow.** A server MUST bound the header. The bound for this version is **32 paths
+and 2 KiB of header value, whichever binds first** (a bound chosen to stay well inside the header
+budgets of ordinary reverse proxies). When the filtered set exceeds either bound, the server MUST
+omit `Restact-Read-Set` and instead emit
+
+~~~
+Restact-Read-Set-Coarse: <path>
+~~~
+
+whose value is the **deepest common ancestor of the already-filtered set** and means "any change
+under this path invalidates this response". The coarse form MUST be a single, plain, grammar-valid
+object path: never a wildcard or pattern form (the path grammar admits none, so a client validating
+the value — as it MUST, both values being server-sent data — would reject it and silently fall back
+to no invalidation at all), and never a truncated list (which would silently under-invalidate). The
+exact/coarse distinction is carried by the **header name**, never by the value's grammar. The
+filter-before-ancestor ordering is normative: computing the ancestor over an unfiltered set would
+reintroduce, as a prefix, exactly the disclosure the filter removed.
+
+**Absent rather than empty, and absent rather than wrong.** Neither header has an empty form. A
+server MUST omit both when it has nothing correct to report — an invocation that read no object at
+all, a response replayed from an idempotency record rather than freshly computed, a filtered set
+with no common ancestor to coarsen to, or any condition under which the server knows its observation
+was incomplete. A client MUST treat the absence of both headers as "scope unknown" and fall back to
+whatever unscoped refresh it would have performed without this feature; a server MUST NOT emit a
+narrower value than it can justify, since an under-stated read set is silently stale rendering,
+which is the failure this feature exists to prevent.
+
+Both header names are outside the CORS-safelist, so a server that supports browser clients
+({{security}}) MUST expose them via `Access-Control-Expose-Headers` alongside the other REST/ACT
+response headers it exposes. A server that does not advertise `targeted-invalidation` emits neither
+header, and a client that does not see the token MUST NOT rely on them.
+
 ## Delivering events to clients (SSE) {#event-sse}
 
 Delivery of events to *clients* (rather than to verbs) is a transport concern. A server that supports
