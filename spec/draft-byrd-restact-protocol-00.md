@@ -804,7 +804,15 @@ server that permits composition MUST enforce all of the following:
    invalid-call-graph`) a *function* that declares one; the runtime function→action refusal
    remains the backstop.
 2. **Attenuation.** A called verb MUST execute with authority no greater than the caller's
-   (consistent with {{exec-identity}}); composition MUST NOT escalate authority.
+   (consistent with {{exec-identity}}); composition MUST NOT escalate authority. The one exception
+   is the gated authority switch {{exec-identity}} itself sanctions: a called verb that carries the
+   OPTIONAL `runs_as=owner` opt-in executes with its owner's attenuated authority, which may exceed
+   the caller's. That is not an escape from this rule but the same deliberate, deploy-time,
+   descriptor-advertised setuid grant, subject in a composed frame to every constraint
+   {{exec-identity}} places on it directly — the owner made the opt-in, the callee's execute policy
+   is still evaluated against the real caller, and cost still lands on the real caller. Absent such
+   an opt-in on the callee itself, this rule is unconditional; a caller can never confer authority
+   it does not hold.
 3. **Shared budget.** All invocations in a single request tree MUST draw from one shared resource
    budget; a sub-invocation MUST NOT receive a fresh budget. This is the primary defense against
    amplification and denial-of-wallet via deep or wide call trees.
