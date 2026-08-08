@@ -2014,6 +2014,28 @@ fn event_to_sse(
         .data(data))
 }
 
+/// Render a SUBTREE-DELIVERED frame (ADR-0083 half 2): identical to [`event_to_sse`]
+/// except the `id:` line is OMITTED — a correctness requirement, not a nicety. The
+/// bus's event ids are process-global (`events.rs`'s single `fetch_add` counter
+/// across all topics), so a descendant's frame typically carries a HIGHER seq than
+/// the subscribed topic's own pending events; per WHATWG `EventSource` semantics,
+/// an `id:` field updates the browser's `Last-Event-ID` buffer, and the next
+/// reconnect would replay the topic's OWN ring past its own undelivered events —
+/// silently, no `gap`. Omitting `id:` keeps the reconnect cursor tracking the
+/// subscribed topic's own stream exclusively; subtree deliveries are therefore
+/// never replayed (real and bounded, priced in the ADR — a reconnect does one
+/// coarse refresh, then resumes targeted mode).
+fn event_to_sse_no_id(
+    ev: crate::events::Event,
+) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    let data = if ev.data.is_empty() {
+        "{}".to_string()
+    } else {
+        ev.data
+    };
+    Ok(axum::response::sse::Event::default().event(ev.name).data(data))
+}
+
 #[cfg(test)]
 mod event_to_sse_frame_tests {
     use super::*;
@@ -2052,6 +2074,7 @@ mod event_to_sse_frame_tests {
             topic: "docs/pages/1".to_string(),
             name: "onChange".to_string(),
             data: String::new(),
+            ..Default::default()
         };
         let bytes = wire_bytes(ev).await;
         let frame = String::from_utf8_lossy(&bytes);
@@ -2074,11 +2097,22 @@ mod event_to_sse_frame_tests {
 /// the request timeout, which exempts the subscribe path (M2.1). When the stream
 /// ends (the cap, or a dropped connection), a browser `EventSource` reconnects with
 /// `Last-Event-ID` and the ring buffer replays the gap, so delivery is seamless.
+///
+/// `subtree_scope` (ADR-0083 half 2, `?scope=subtree`) additionally merges in
+/// deliveries for writes/deletes under `topic` (not just `topic` itself), via the
+/// ancestor-walk mechanism (`events.rs`'s `subscribe_subtree`). Those frames omit
+/// `id:` ([`event_to_sse_no_id`]) and are individually read-gated against the
+/// WRITTEN descendant path — never against `topic` — because subscribe authority
+/// on an anchor does not imply read authority on every descendant (a workspace's
+/// tight-policy secret under a shared root is exactly this shape). `false` (the
+/// parameter absent) is byte-identical to pre-ADR-0083 behavior: nothing new is
+/// computed, no extra channel is subscribed.
 fn sse_subscribe(
     state: &Arc<AppState>,
     topic: &str,
     principal: &crate::auth::Principal,
     after: u64,
+    subtree_scope: bool,
 ) -> Response {
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
@@ -2135,10 +2169,65 @@ fn sse_subscribe(
                 .data(n.to_string()))
         }
     });
+    // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
+    // never replayed (see `event_to_sse_no_id`'s doc). Host topics (`@host/…`) have
+    // no backing object and no addressable descendants, so subtree scope is a no-op
+    // there (mirrors the read-ACL carve-out above). `false`/absent is the pre-M16
+    // path exactly: no extra subscribe, no extra channel, no extra per-event work.
+    type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
+    let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
+        if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
+            let subtree_rx = state.event_bus.subscribe_subtree(topic);
+            let exec = state.exec.clone();
+            let subscriber = principal.clone();
+            Box::pin(
+                tokio_stream::wrappers::BroadcastStream::new(subtree_rx).filter_map(
+                    move |r| match r {
+                        Ok(ev) => {
+                            // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure
+                            // rule): checked against the WRITTEN descendant path
+                            // (`ev.topic`), never against the subscribed anchor —
+                            // subscribe authority on `topic` does not imply read
+                            // authority on everything under it.
+                            let allowed = if ev.name == "onDelete" {
+                                // The onDelete read-gate pin (M16 acceptance amendment):
+                                // the object is already gone from the store, so gate
+                                // against the PRE-DELETE snapshot, never a live
+                                // (now-absent, fail-closed-for-everyone) lookup.
+                                match ev.delete_pre_attrs.as_deref() {
+                                    Some(attrs) => {
+                                        exec.object_readable_from_snapshot(&ev.topic, attrs, &subscriber)
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                exec.object_directly_readable(&ev.topic, &subscriber)
+                            };
+                            if allowed {
+                                Some(event_to_sse_no_id(ev))
+                            } else {
+                                // Suppressed: the SSE surface's existing read-gate MUST
+                                // NOT (spec §event-sse) applied per delivered object —
+                                // no frame at all, not a coarsened stand-in (that would
+                                // itself be a new disclosure channel).
+                                None
+                            }
+                        }
+                        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                            Some(Ok(axum::response::sse::Event::default()
+                                .event("gap")
+                                .data(n.to_string())))
+                        }
+                    },
+                ),
+            )
+        } else {
+            Box::pin(futures_util::stream::empty())
+        };
     // `take_until` is from `futures_util::StreamExt` (fully qualified so it does not
     // shadow the in-scope `tokio_stream::StreamExt` used for `chain`/`filter_map`/`map`).
     let bounded = futures_util::StreamExt::take_until(
-        replay_stream.chain(live),
+        futures_util::stream::select(replay_stream.chain(live), subtree_live),
         Box::pin(tokio::time::sleep(max)),
     );
     let stream = bounded.map(move |ev| {
@@ -2206,7 +2295,12 @@ async fn handle_v1(
             // the normal data-plane representation (the kill-switch is complete).
             if method == Method::GET && wants_event_stream(&headers) && state.events_enabled {
                 let last_id = last_event_id(&headers, &params);
-                let resp = sse_subscribe(&state, &path, &principal, last_id);
+                // ADR-0083 half 2: `?scope=subtree` opts this connection into
+                // descendant deliveries too (the ancestor-walk mechanism). Any other
+                // value (or absence) keeps today's exact-topic-only behavior —
+                // byte-identical for a client that never sends the parameter.
+                let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope);
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),

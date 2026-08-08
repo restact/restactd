@@ -2060,6 +2060,393 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
     );
 }
 
+// =========================================================================
+// ADR-0083 half 2 — subtree-scoped event delivery (M16 acceptance amendment)
+// =========================================================================
+
+/// Open a `?scope=subtree` (when `subtree`) or plain SSE subscribe on `topic` as
+/// `token`, returning the status + a pollable data stream. The request itself
+/// resolves almost immediately (it just constructs the `Sse` response); the
+/// stream is polled AFTER this returns.
+///
+/// NOTE on why the test that follows PUBLISHES MANUALLY rather than relying on a
+/// real data-plane write's auto-publish: this in-process harness's `AppState`
+/// deliberately builds its OWN `event_bus` (`mk_state_bound` above, "this
+/// in-process helper just needs a bus to satisfy the struct"), separate from the
+/// `WasmtimeExecutor`'s internal bus that a real write's `on_object_write`/
+/// `on_object_delete` publish to. In PRODUCTION (`lib.rs`'s `run()`) they are the
+/// SAME `Arc` (`let event_bus = wexec.event_bus(); … event_bus,` on `AppState`) —
+/// every pre-existing SSE test in this file (`sse_delivers_replay_and_honors_
+/// last_event_id`, `sse_subscribe_is_acl_gated_per_principal_and_uncacheable`)
+/// already follows this same convention (`st.event_bus.publish(...)` standing in
+/// for a real write's auto-publish), and the tests below extend it to
+/// `publish_delete`. Real end-to-end (a genuine write auto-publishing over a live
+/// SSE connection) is exercised by the black-box conformance suite, not this fast
+/// in-process harness. What IS exercised for real here: the object tree + policy
+/// state (via genuine `PUT`/`DELETE`, so `state.exec`'s read-gate resolves against
+/// real store data) and the full `lib.rs` SSE delivery/gating/id-omission wiring
+/// this task adds. The separate, lower-level test
+/// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event`
+/// proves the OTHER half: that a real `object_delete` call captures and threads
+/// the correct pre-delete attrs end to end through the SAME executor's own bus.
+async fn open_sse(
+    state: &Arc<AppState>,
+    topic: &str,
+    token: &str,
+    subtree: bool,
+) -> (StatusCode, axum::body::BodyDataStream) {
+    let uri = if subtree {
+        format!("/v1/{topic}?scope=subtree")
+    } else {
+        format!("/v1/{topic}")
+    };
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(state).oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, resp.into_body().into_data_stream())
+}
+
+/// Poll `stream` until its accumulated text contains `want`, or `polls` timeouts
+/// (100ms each) elapse without a new chunk — whichever comes first.
+async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str, polls: usize) -> String {
+    use tokio_stream::StreamExt;
+    let mut text = String::new();
+    for _ in 0..polls {
+        if text.contains(want) {
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+            _ => break,
+        }
+    }
+    text
+}
+
+/// Test intent 1 (inherited case, admit) + the base "descendant write reaches a
+/// subtree subscriber" mechanism: a policy-less child under a marked, inherited
+/// anchor is written; an opted-in subscriber the ANCHOR admits receives the
+/// `onChange`, addressed by the payload's `object` field, carrying NO `id:` line
+/// (the id-omission MUST — a subtree frame must never move the reconnect cursor).
+#[tokio::test]
+async fn subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws1",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // A policy-less child — real write, so `state.exec`'s read-gate resolves it
+    // against the real store (bob is admitted via the anchor).
+    assert_eq!(
+        put_json_as(&st, "/v1/ws1/pages/p1", &alice, br#"{"body":"hi"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, mut stream) = open_sse(&st, "ws1", &bob, true).await;
+    assert_eq!(status, StatusCode::OK);
+    st.event_bus.publish(
+        "ws1/pages/p1",
+        "onChange",
+        r#"{"event":"onChange","object":"ws1/pages/p1","subject":"alice"}"#,
+    );
+    let text = read_until(&mut stream, "ws1/pages/p1", 30).await;
+    assert!(text.contains("onChange"), "delivers onChange: {text:?}");
+    assert!(
+        text.contains("\"object\":\"ws1/pages/p1\""),
+        "the descendant path in the payload's object field: {text:?}"
+    );
+    assert!(
+        !text.contains("\nid:") && !text.starts_with("id:"),
+        "subtree-delivered frames MUST omit the id: line: {text:?}"
+    );
+}
+
+/// Test intent 2 (inherited case, suppress): the SAME shape, but a subscriber the
+/// anchor's policy DENIES receives nothing for that commit — the per-delivery
+/// read-gate applied to the written descendant path.
+#[tokio::test]
+async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#); // never admitted
+                                                              // Carol cannot even subscribe to a private anchor (the pre-existing subscribe-
+                                                              // time read-ACL gate) — so exercise suppression on a topic she CAN subscribe to
+                                                              // but whose descendant she cannot read: a PUBLIC anchor whose child is governed
+                                                              // by a DIFFERENT, tighter marked anchor nested underneath.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/pub",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/pub/secret",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/pub/secret/child", &alice, br#"{"body":"private"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_as(&st, "/v1/pub/secret/child", &carol).await.0,
+        StatusCode::NOT_FOUND,
+        "sanity: carol truly cannot read the descendant"
+    );
+    let (status, mut stream) = open_sse(&st, "pub", &carol, true).await;
+    assert_eq!(status, StatusCode::OK, "pub is publicly subscribable");
+    st.event_bus.publish(
+        "pub/secret/child",
+        "onChange",
+        r#"{"event":"onChange","object":"pub/secret/child","subject":"alice"}"#,
+    );
+    // Give the write a moment to (not) arrive, then assert nothing showed up.
+    let text = read_until(&mut stream, "pub/secret/child", 5).await;
+    assert!(
+        !text.contains("pub/secret/child"),
+        "carol may not read pub/secret (own tighter policy) — the write must be suppressed: {text:?}"
+    );
+}
+
+/// Test intent 3 (explicit-own-policy, preserve — "the ghost case"): a child
+/// carrying its OWN `$policy` (admitting bob where the workspace has no anchor at
+/// all) is deleted. Bob's opted-in connection still receives the `onDelete` — the
+/// pre-delete read-gate pin means the gate a delivery gets is the gate a `GET` at
+/// T−ε would have gotten, so a subscriber the object admitted YESTERDAY is not
+/// ghosted by its own removal. The pre-delete snapshot is exactly what a real
+/// `object_delete` would have captured (own `$policy` + `$owner`), constructed by
+/// hand here only because this harness's bus can't observe the real capture — see
+/// `open_sse`'s doc, and the separate real end-to-end proof named there.
+#[tokio::test]
+async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_subscribers_ondelete() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws3", &alice, br#"{"title":"root"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws3/note",
+            &alice,
+            br#"{"body":"hi","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // Sanity: bob really could read it before deletion (the object's OWN policy).
+    assert_eq!(get_as(&st, "/v1/ws3/note", &bob).await.0, StatusCode::OK);
+    let (status, mut stream) = open_sse(&st, "ws3", &bob, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(delete_as(&st, "/v1/ws3/note", &alice).await, StatusCode::NO_CONTENT);
+    // The delete succeeded for real (proven above); simulate its auto-publish with
+    // the pre-delete snapshot the real object_delete would have captured.
+    let mut pre_attrs = std::collections::BTreeMap::new();
+    pre_attrs.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+    );
+    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+    st.event_bus.publish_delete(
+        "ws3/note",
+        "onDelete",
+        r#"{"event":"onDelete","object":"ws3/note","subject":"alice"}"#,
+        Arc::new(pre_attrs),
+    );
+    let text = read_until(&mut stream, "onDelete", 30).await;
+    assert!(text.contains("onDelete"), "bob still gets the onDelete: {text:?}");
+    assert!(text.contains("\"object\":\"ws3/note\""), "{text:?}");
+}
+
+/// Test intent 4 (explicit-own-policy, no-leak — "the disclosure case"): a child
+/// carrying its OWN `$policy` TIGHTER than its anchor (denies carol; the anchor
+/// alone would admit her) is deleted. Carol's opted-in connection receives
+/// NOTHING — the pre-delete snapshot's OWN `$policy` wins over the anchor
+/// (exactly as a live read always would have), so deletion is not the one
+/// operation that discloses what the object's whole life concealed.
+#[tokio::test]
+async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principal_it_always_denied() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws4",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws4/secret",
+            &alice,
+            br#"{"body":"shh","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // Sanity: carol really could NOT read it before deletion (own policy beats the anchor).
+    assert_eq!(get_as(&st, "/v1/ws4/secret", &carol).await.0, StatusCode::NOT_FOUND);
+    let (status, mut stream) = open_sse(&st, "ws4", &carol, true).await;
+    assert_eq!(status, StatusCode::OK, "ws4 itself is publicly subscribable");
+    assert_eq!(delete_as(&st, "/v1/ws4/secret", &alice).await, StatusCode::NO_CONTENT);
+    let mut pre_attrs = std::collections::BTreeMap::new();
+    pre_attrs.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+    );
+    pre_attrs.insert("$owner".to_string(), "alice".to_string());
+    st.event_bus.publish_delete(
+        "ws4/secret",
+        "onDelete",
+        r#"{"event":"onDelete","object":"ws4/secret","subject":"alice"}"#,
+        Arc::new(pre_attrs),
+    );
+    let text = read_until(&mut stream, "ws4/secret", 5).await;
+    assert!(
+        !text.contains("ws4/secret"),
+        "carol never had read authority on the secret — its deletion must not leak to her: {text:?}"
+    );
+}
+
+/// Test intent 6 (non-opted-in byte-identity): a plain subscribe (no
+/// `?scope=subtree`) sees ONLY its own topic's events — a descendant write must
+/// never appear on it, exactly as before this feature existed.
+#[tokio::test]
+async fn non_opted_in_subscriber_stays_byte_identical_and_never_sees_descendant_writes() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws5",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, mut stream) = open_sse(&st, "ws5", &alice, /* subtree = */ false).await;
+    assert_eq!(status, StatusCode::OK);
+    st.event_bus.publish(
+        "ws5/pages/p1",
+        "onChange",
+        r#"{"event":"onChange","object":"ws5/pages/p1","subject":"alice"}"#,
+    );
+    let text = read_until(&mut stream, "ws5/pages/p1", 5).await;
+    assert!(
+        !text.contains("ws5/pages/p1"),
+        "a non-opted-in subscriber must never see a descendant write: {text:?}"
+    );
+}
+
+/// Double opt-in (backward compatibility): a `?scope=<anything other than
+/// "subtree">` (or a typo) behaves exactly like no scope at all, never
+/// partially-subtree.
+#[tokio::test]
+async fn an_unrecognized_scope_value_behaves_exactly_like_no_scope() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws6",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/ws6?scope=bogus")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(&st).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    st.event_bus.publish(
+        "ws6/pages/p1",
+        "onChange",
+        r#"{"event":"onChange","object":"ws6/pages/p1","subject":"alice"}"#,
+    );
+    let text = read_until(&mut stream, "ws6/pages/p1", 5).await;
+    assert!(
+        !text.contains("ws6/pages/p1"),
+        "an unrecognized scope value must not opt into subtree delivery: {text:?}"
+    );
+}
+
+/// The `targeted-invalidation` discovery token is advertised once events are
+/// enabled (both halves are now implemented; the token is gated on the SAME
+/// switch as `event-subscriptions`/`verb-subscriptions` — the raw
+/// `RESTACT_DISABLE_EVENTS` env var, per `discovery.rs`'s existing, unchanged
+/// pattern). NOTE: the "withheld when disabled" half of this gate is NOT
+/// separately re-tested here — `discovery.rs`'s events block reads the process
+/// env var directly (not `AppState.events_enabled`, the M18.4 in-memory flag
+/// `fresh_state_no_events` sets specifically so SSE-endpoint tests don't race a
+/// real env mutation), a pre-existing asymmetry this task did not introduce and
+/// does not change; `event-subscriptions`/`verb-subscriptions` were never
+/// exercised for their "off" case via this harness either.
+#[tokio::test]
+async fn targeted_invalidation_token_is_advertised_when_events_are_enabled() {
+    let st = fresh_state();
+    let (_s, _h, b) = send(
+        &st,
+        Request::builder()
+            .method("GET")
+            .uri("/.well-known/restact")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let doc: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
+    let feats: Vec<&str> = doc["service"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        feats.contains(&"targeted-invalidation"),
+        "features: {feats:?}"
+    );
+    assert!(
+        feats.contains(&"event-subscriptions"),
+        "sanity: advertised alongside the SAME switch it rides: {feats:?}"
+    );
+}
+
 /// M3 — async-operation ids are unguessable (a random suffix beyond the sequential
 /// counter) and owner-scoped, so one caller can't poll another's work by guessing
 /// `op-N`.
@@ -6656,6 +7043,7 @@ async fn schedules_and_subscriptions_register_and_fire() {
         topic: "rooms/bar".into(),
         name: "say".into(),
         data: "hi".into(),
+        ..Default::default()
     };
     let ev_enter = crate::events::Event {
         name: "enter".into(),
@@ -7689,6 +8077,7 @@ async fn host_topic_subscription_registers_and_fires() {
         topic: "@host/checkpoint".into(),
         name: "checkpoint-finished".into(),
         data: r#"{"ok":true}"#.into(),
+        ..Default::default()
     };
     let started = crate::events::Event {
         name: "checkpoint-started".into(),

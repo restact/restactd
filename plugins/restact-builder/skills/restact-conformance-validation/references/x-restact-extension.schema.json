@@ -92,7 +92,8 @@
         "admin-checkpoint",
         "operations-listing",
         "openapi-document",
-        "presentation-verbs"
+        "presentation-verbs",
+        "targeted-invalidation"
       ]
     },
     "world": {

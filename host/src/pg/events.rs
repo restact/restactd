@@ -184,7 +184,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
     match rows {
         Ok(rows) => {
             for (seq, topic, name, data) in rows {
-                bus.publish_local(Event { seq: seq as u64, topic, name, data });
+                bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
                 *last_seen = seq;
             }
         }
@@ -241,7 +241,13 @@ impl EventTransport for PgEventTransport {
             .map_err(to_io)?;
             Ok(rows
                 .into_iter()
-                .map(|(seq, topic, name, data)| Event { seq: seq as u64, topic, name, data })
+                .map(|(seq, topic, name, data)| Event {
+                    seq: seq as u64,
+                    topic,
+                    name,
+                    data,
+                    ..Default::default()
+                })
                 .collect())
         });
         r.unwrap_or_else(|e| {

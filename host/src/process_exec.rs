@@ -419,6 +419,16 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_readable_from_snapshot(
+        &self,
+        object_path: &str,
+        attrs: &std::collections::BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> bool {
+        // A policy check over a caller-supplied snapshot, not verb execution — safe
+        // to answer in-process, exactly like `object_directly_readable` above.
+        self.inner.object_readable_from_snapshot(object_path, attrs, principal)
+    }
     fn object_owner(&self, object_path: &str) -> Option<String> {
         self.inner.object_owner(object_path)
     }
