@@ -28,7 +28,7 @@ use crate::sync::LockExt;
 
 /// One published event. `seq` is a process-global monotonic id used as the SSE
 /// event id and the replay cursor.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub seq: u64,
     pub topic: String,
@@ -36,11 +36,33 @@ pub struct Event {
     pub name: String,
     /// Opaque payload (JSON by convention) — the SSE `data:` field.
     pub data: String,
+    /// ADR-0083 (M16 acceptance amendment, the `onDelete` read-gate pin): for an
+    /// `onDelete` event ONLY, the object's raw attrs immediately before deletion,
+    /// captured under the same lock that performed the delete
+    /// (`wasm_exec/data.rs`'s `object_delete`). A subtree delivery's per-connection
+    /// read-gate (`lib.rs`'s `sse_subscribe`) evaluates the PRE-DELETE effective
+    /// policy against this snapshot rather than a live store lookup — the object is
+    /// already gone by delivery time, and a live lookup would fail-closed for every
+    /// subscriber regardless of what the object's own policy actually allowed
+    /// yesterday. Internal delivery-gate state only: `#[serde(skip)]` so it is
+    /// never persisted to the durable log / replay ring (subtree deliveries are
+    /// never replayed in any case — ADR-0083's `id:`-omission rule) and never
+    /// reaches the wire (the client-visible payload stays `{event, object,
+    /// subject}`, unchanged).
+    #[serde(skip, default)]
+    pub delete_pre_attrs: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 }
 
 struct Topic {
     tx: broadcast::Sender<Event>,
     ring: VecDeque<Event>,
+    /// ADR-0083 half 2: a SEPARATE broadcast channel fed only by descendant
+    /// writes/deletes under this topic (the ancestor-walk mechanism), consumed
+    /// only by connections that opted into `?scope=subtree`. Kept apart from `tx`
+    /// (this topic's OWN exact-match events) so an exact subscriber's stream is
+    /// completely unaffected by whether anyone, anywhere, opted into subtree
+    /// delivery — zero cost while nothing has opted in, per the ADR's own framing.
+    subtree_tx: broadcast::Sender<Event>,
 }
 
 /// The reserved store key holding the durable event log (opt-in). In the `@`
@@ -127,6 +149,7 @@ impl EventBus {
                 let t = topics.entry(ev.topic.clone()).or_insert_with(|| Topic {
                     tx: broadcast::channel(bus.chan_cap).0,
                     ring: VecDeque::new(),
+                    subtree_tx: broadcast::channel(bus.chan_cap).0,
                 });
                 t.ring.push_back(ev.clone());
             }
@@ -155,6 +178,7 @@ impl EventBus {
         let t = topics.entry(topic.to_string()).or_insert_with(|| Topic {
             tx: broadcast::channel(self.chan_cap).0,
             ring: VecDeque::new(),
+            subtree_tx: broadcast::channel(self.chan_cap).0,
         });
         f(t)
     }
@@ -170,9 +194,40 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
+        self.publish_inner(topic, name, data, None)
+    }
+
+    /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
+    /// (ADR-0083's `onDelete` read-gate pin) — otherwise identical to [`Self::publish`].
+    /// The snapshot travels only in-memory on the returned/fanned-out [`Event`]
+    /// (`delete_pre_attrs` is `#[serde(skip)]`): it is consulted by a subtree
+    /// delivery's per-connection read-gate at render time (`lib.rs`), never
+    /// persisted, and never reaches the wire.
+    pub fn publish_delete(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        pre_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    ) -> Event {
+        self.publish_inner(topic, name, data, Some(pre_attrs))
+    }
+
+    fn publish_inner(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        delete_pre_attrs: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+    ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
-        // (the parent persists on republish).
+        // (the parent persists on republish). NOTE: the delete snapshot does NOT
+        // survive a worker round-trip (the capture protocol forwards only
+        // `(topic, name, data)` triples) — harmless today because `object_delete`
+        // always runs in the parent process (never delegated to a worker; see
+        // `process_exec.rs`'s `object_delete`), so `publish_delete` is never called
+        // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string()));
             return Event {
@@ -180,6 +235,7 @@ impl EventBus {
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
+                delete_pre_attrs,
             };
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -193,6 +249,7 @@ impl EventBus {
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
+                delete_pre_attrs,
             };
         }
         // In-process: a local monotonic seq + immediate fan-out.
@@ -202,6 +259,7 @@ impl EventBus {
             topic: topic.to_string(),
             name: name.to_string(),
             data: data.to_string(),
+            delete_pre_attrs,
         };
         self.fan_out(ev.clone());
         ev
@@ -216,8 +274,10 @@ impl EventBus {
         self.fan_out(ev);
     }
 
-    /// Append to the topic ring, fan out to live SSE subscribers + the global tap, and
-    /// (when durable) persist. The shared tail of `publish`/`publish_local`.
+    /// Append to the topic ring, fan out to live SSE subscribers + the global tap,
+    /// (when durable) persist, and — ADR-0083 half 2 — walk `ev.topic`'s ancestors
+    /// so any `?scope=subtree` connection anchored at one of them also sees this
+    /// write. The shared tail of `publish`/`publish_local`.
     fn fan_out(&self, ev: Event) {
         let ring_cap = self.ring_cap;
         self.with_topic(&ev.topic, |t| {
@@ -233,12 +293,41 @@ impl EventBus {
         if let Some(d) = &self.durable {
             d.append(&ev);
         }
+        // ADR-0083 half 2, the ancestor-walk (the recommended mechanism over riding
+        // the lossy tap: no silent-loss mode, bounded cost, zero cost while nothing
+        // has opted in). `ev` keeps its OWN seq/topic — the descendant's — so a
+        // subtree subscriber tells "T itself" from "a descendant of T" via the
+        // (already-normative) payload `object` field; the render layer (`lib.rs`)
+        // is what omits `id:` on these frames, never this layer. Only walk ancestors
+        // that ALREADY have a `Topic` entry (someone has subscribed there, exact or
+        // subtree) — a write under a path nobody has ever touched costs one HashMap
+        // miss per ancestor and nothing else.
+        {
+            let topics = self.topics.lock_safe();
+            for anc in ancestors_of(&ev.topic) {
+                if let Some(t) = topics.get(&anc) {
+                    if t.subtree_tx.receiver_count() > 0 {
+                        let _ = t.subtree_tx.send(ev.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// A receiver over EVERY published event (all topics), for the
     /// subscription-delivery loop (ADR-0045).
     pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
         self.tap.subscribe()
+    }
+
+    /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):
+    /// a live-only receiver fed by the ancestor-walk in [`Self::fan_out`] — no
+    /// replay (subtree deliveries are never retained/replayed; see the ADR's
+    /// `id:`-omission rule and its rationale). Creates `topic`'s [`Topic`] entry if
+    /// this is the very first subscriber there (exact OR subtree) — mirroring
+    /// [`Self::subscribe`].
+    pub fn subscribe_subtree(&self, topic: &str) -> broadcast::Receiver<Event> {
+        self.with_topic(topic, |t| t.subtree_tx.subscribe())
     }
 
     /// Subscribe to `topic`: returns the retained events with `seq > after` (for
@@ -301,6 +390,16 @@ impl DurableLog {
     }
 }
 
+/// Every proper ancestor prefix of `path` (segment-bounded, deepest first,
+/// EXCLUDING `path` itself and the empty string) — e.g. `"a/b/c"` yields
+/// `["a/b", "a"]`; a single-segment path yields nothing. ADR-0083 half 2's
+/// ancestor-walk: bounded by path depth (single-digit for every real workspace
+/// path), so this is O(depth) per publish, never a scan.
+fn ancestors_of(path: &str) -> Vec<String> {
+    let segs: Vec<&str> = path.split('/').collect();
+    (1..segs.len()).rev().map(|n| segs[..n].join("/")).collect()
+}
+
 /// Load the persisted global log (opt-in durability), or empty on absence/error.
 fn load_durable(store: &dyn Store) -> VecDeque<Event> {
     let attrs = match store.get_attrs(DURABLE_KEY) {
@@ -352,6 +451,7 @@ mod tests {
             topic: "rooms/1".into(),
             name: "say".into(),
             data: "hi".into(),
+            ..Default::default()
         });
         let (replay, _rx) = bus.subscribe("rooms/1", 0);
         assert_eq!(replay.len(), 1);
@@ -408,6 +508,94 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         assert_eq!(ev.name, "say");
         assert_eq!(ev.data, "hello");
+    }
+
+    // ---- ADR-0083 half 2: the ancestor-walk (subtree delivery mechanism) ------
+
+    #[test]
+    fn ancestors_of_deepest_first_excludes_self_and_empty() {
+        assert_eq!(
+            ancestors_of("ws/w1/pages/p1/blocks/b1"),
+            vec!["ws/w1/pages/p1/blocks", "ws/w1/pages/p1", "ws/w1/pages", "ws/w1", "ws"]
+        );
+        assert_eq!(ancestors_of("ws"), Vec::<String>::new(), "no ancestor above the root segment");
+    }
+
+    #[tokio::test]
+    async fn subtree_subscriber_at_an_ancestor_receives_a_descendant_write() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe_subtree("ws/w1");
+        let ev = bus.publish("ws/w1/pages/p1", "onChange", r#"{"event":"onChange","object":"ws/w1/pages/p1"}"#);
+        let got = rx.recv().await.unwrap();
+        assert_eq!(got.seq, ev.seq, "the descendant's own seq travels unchanged");
+        assert_eq!(got.topic, "ws/w1/pages/p1", "the DESCENDANT's path, not the ancestor's");
+        assert_eq!(got.name, "onChange");
+    }
+
+    #[tokio::test]
+    async fn subtree_subscriber_does_not_receive_a_sibling_subtree_write() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe_subtree("ws/w1/pages/p1");
+        bus.publish("ws/w1/pages/p2", "onChange", "{}");
+        // No descendant of p1 was written — the subtree receiver sees nothing.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "a write under an unrelated sibling subtree must not be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_subscriber_of_the_ancestor_does_not_see_a_descendant_write_on_its_own_channel() {
+        // Byte-identity for non-opted-in connections: an EXACT subscription to the
+        // ancestor topic itself must stay completely unaffected by a descendant
+        // write — it only ever sees events published to ITS OWN topic.
+        let bus = EventBus::new();
+        let (_replay, mut exact_rx) = bus.subscribe("ws/w1", 0);
+        bus.publish("ws/w1/pages/p1", "onChange", "{}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), exact_rx.recv())
+                .await
+                .is_err(),
+            "the ancestor's own exact-topic channel must not carry descendant writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_cost_ancestor_walk_when_nobody_has_subscribed() {
+        // Zero cost while nothing has opted in (ADR-0083): publishing under a path
+        // whose ancestors nobody has ever touched must not panic, allocate an entry
+        // per ancestor, or otherwise misbehave — just a HashMap-miss walk.
+        let bus = EventBus::new();
+        bus.publish("never/touched/leaf", "onCreate", "{}");
+        // No Topic entry should have been created for the ancestors just from the
+        // walk (only the leaf's own topic is touched by fan_out's normal path).
+        let (replay, _rx) = bus.subscribe("never/touched", 0);
+        assert!(replay.is_empty(), "the ancestor-walk must not fabricate ring entries");
+    }
+
+    #[tokio::test]
+    async fn publish_delete_carries_the_pre_delete_snapshot_only_in_memory() {
+        use std::collections::BTreeMap;
+        let bus = EventBus::new();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        let snapshot = std::sync::Arc::new(attrs);
+        let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, snapshot.clone());
+        assert!(
+            ev.delete_pre_attrs.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&snapshot)),
+            "the returned event carries the exact snapshot"
+        );
+        // It never reaches (de)serialization — the durable log round-trips as if the
+        // field were never set (an old durable entry deserializes with `None`).
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("delete_pre_attrs") && !json.contains("\"read\""),
+            "the pre-delete snapshot must never be serialized: {json}"
+        );
+        let back: Event = serde_json::from_str(&json).unwrap();
+        assert!(back.delete_pre_attrs.is_none(), "deserializing never resurrects it");
     }
 
     #[tokio::test]

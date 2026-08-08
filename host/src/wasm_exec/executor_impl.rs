@@ -177,6 +177,14 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn object_readable_from_snapshot(
+        &self,
+        object_path: &str,
+        attrs: &std::collections::BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> bool {
+        WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
+    }
     fn object_owner(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_owner(self, object_path)
     }

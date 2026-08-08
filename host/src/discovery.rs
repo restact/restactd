@@ -173,6 +173,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // SSE `event-subscriptions` token above; killed by the same switch (no
         // publishes → nothing to deliver).
         features.push("verb-subscriptions");
+        // Targeted live-view invalidation (ADR-0083), both halves: the
+        // `Restact-Read-Set`(`-Coarse`) response headers on ui+json invocations
+        // (half 1) and `?scope=subtree` SSE delivery with the `object`-field
+        // payload normativity + the `onDelete` pre-delete read-gate (half 2).
+        // Gated on the SAME switch as `event-subscriptions` — subtree delivery
+        // rides the event bus, so without eventing there is nothing to scope.
+        // Withheld entirely until BOTH halves are implemented, per the ADR's own
+        // "one token" text; this host now implements both.
+        features.push("targeted-invalidation");
     }
     // Server schedules (ADR-0045): a registered resource binding an interval to a
     // target action. Its own kill switch.

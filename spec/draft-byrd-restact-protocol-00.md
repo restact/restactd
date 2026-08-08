@@ -1161,6 +1161,15 @@ capability advertises it in discovery ({{discovery}}); a deployment MAY disable 
 in which case the capability and the SSE surface ({{event-sse}}) are both withdrawn and the
 discovery token is omitted.
 
+A server that advertises the **`targeted-invalidation`** feature ({{discovery}}) MUST auto-publish
+the lifecycle event on every committed object mutation — a data-plane `PUT`/`DELETE` AND a verb's
+object capability (`set`/`set-at`, and delete where a deployment profile exposes one) alike, closing
+the base rule's data-plane-only scope for such a server. Its auto-published payload MUST be a JSON
+object carrying at least an `object` member (the mutated object's path — the target this feature
+turns on); a `subject` member (the triggering principal) MAY also be present. The event name is
+carried on the transport as usual ({{event-sse}}), never inside this payload as a separate
+requirement.
+
 ## Delivering events to clients (SSE) {#event-sse}
 
 Delivery of events to *clients* (rather than to verbs) is a transport concern. A server that supports
@@ -1168,11 +1177,29 @@ eventing SHOULD support Server-Sent Events (the WHATWG/W3C `text/event-stream` m
 with `Accept: text/event-stream` opens a live stream of that topic's events instead of returning the
 object's representation (content negotiation on the data-plane `GET`). The stream is **read-gated by
 the same authorization as reading the object** ({{authz}}): a client that could not `GET` the
-object's representation MUST NOT receive its events. Each event carries a monotonic id; a client MAY
-request **replay** of retained events it missed by sending `Last-Event-ID` (or an equivalent query
-parameter), and the server resumes after that id. Retention is bounded and server-defined; a server
-MAY drop the oldest events and SHOULD signal a gap to a lagging subscriber. A server MAY bound the
-number and lifetime of concurrent subscriptions.
+object's representation MUST NOT receive its events. Each of the topic's OWN events carries a
+monotonic id; a client MAY request **replay** of the topic's own retained events it missed by sending
+`Last-Event-ID` (or an equivalent query parameter), and the server resumes after that id. Retention
+is bounded and server-defined; a server MAY drop the oldest events and SHOULD signal a gap to a
+lagging subscriber. A server MAY bound the number and lifetime of concurrent subscriptions.
+
+A server that advertises **`targeted-invalidation`** MAY additionally accept a `?scope=subtree`
+parameter (or an equivalent mechanism) on the subscribe request: an opted-in connection additionally
+receives the lifecycle event for any committed mutation under the subscribed topic (not only the
+topic itself), disambiguated from the topic's own events by the payload's `object` member — no new
+event name. A subtree-delivered frame MUST NOT carry an `id`: the transport's event ids are commonly
+allocated from a single space shared across all topics, so stamping a descendant's (typically higher)
+id onto a frame delivered to a different topic's subscription would corrupt that subscription's own
+replay cursor. Consequently, subtree-delivered frames are **not** retained on the subscribed topic and
+are **not** subject to the replay guarantee above — that guarantee covers only a topic's own events,
+delivered on its own subscription. Delivery of a subtree event is gated exactly as an ordinary
+subscription would gate a direct subscription to the mutated object — the same read-authorization
+rule stated above, evaluated per delivered object, not merely once at subscribe time against the
+topic. For a deletion, a server MUST evaluate that gate against the authorization the deleted object
+would have had **immediately before** its removal (the object's own policy if it had one, else its
+governing context, precisely as a `GET` issued an instant earlier would have been gated) rather than
+refusing outright merely because the object no longer exists — the event describes a past state, and
+the gate must describe the authority over that past state, not the object's absence.
 
 The wire representations of **subscription and schedule** resources (binding a topic or a time to a
 target verb) remain reserved for a future profile; a server that advertises them MUST document their
@@ -1338,7 +1365,7 @@ This document requests the following registrations (details to be completed in a
   `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
   `async-operations`, `query-input`, `caller-identity`, `object-binding`,
   `object-policy-inheritance`, `lifecycle-hooks`,
-  `event-subscriptions`, `presentation-verbs`, and `openapi-document`.
+  `event-subscriptions`, `presentation-verbs`, `openapi-document`, and `targeted-invalidation`.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/

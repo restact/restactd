@@ -385,12 +385,29 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
 /// Fired AFTER the data (and, in a coupled mode, the exactly-bound verbs) are
 /// removed — so a hook bound to the deleted path was itself cascade-removed and
 /// won't fire, while an ancestor/`{id}` hook still resolves and runs.
-fn on_object_delete(ctx: &ExecCtx, object_path: &str, subject: Option<&str>) {
+///
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin, M16 acceptance
+/// amendment) is the object's own attrs the instant before removal, captured under
+/// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
+/// It is carried ONLY in-memory on the published [`crate::events::Event`]
+/// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection
+/// read-gate can evaluate the PRE-DELETE effective policy — never serialized, never
+/// part of the client-visible `{event, object, subject}` payload below.
+fn on_object_delete(
+    ctx: &ExecCtx,
+    object_path: &str,
+    subject: Option<&str>,
+    pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+) {
     let payload =
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
     if ctx.events_enabled {
-        ctx.event_bus
-            .publish(object_path, "onDelete", &payload.to_string());
+        ctx.event_bus.publish_delete(
+            object_path,
+            "onDelete",
+            &payload.to_string(),
+            pre_delete_attrs,
+        );
     }
     fire_hook(ctx, object_path, "onDelete", payload);
 }

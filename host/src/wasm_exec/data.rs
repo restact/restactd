@@ -119,6 +119,19 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable(path, principal)
     }
 
+    /// ADR-0083 half 2's `onDelete` read-gate pin: the same "could read directly"
+    /// question, but resolved against a PRE-DELETE attrs snapshot rather than a
+    /// live store lookup — see the trait doc on
+    /// [`crate::executors::Executor::object_readable_from_snapshot`].
+    pub fn object_readable_from_snapshot(
+        &self,
+        path: &str,
+        attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> bool {
+        self.ctx.effective_object_policy(path, attrs).allows_read(principal)
+    }
+
     /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
     pub fn object_get_repr(
         &self,
@@ -283,6 +296,12 @@ impl WasmtimeExecutor {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
+        // ADR-0083 half 2's `onDelete` read-gate pin: captured INSIDE the lock, the
+        // instant we know the delete will proceed, so a subtree delivery's
+        // per-connection read-gate can evaluate the object's PRE-DELETE effective
+        // policy rather than a live (post-delete, now-absent) lookup. `Arc` so it is
+        // cheap to clone onto every ancestor's subtree fan-out without re-copying.
+        let mut pre_delete_attrs: Option<Arc<BTreeMap<String, String>>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
             // Atomic conditional DELETE (ADR-0061): the `If-Match` is now checked
@@ -316,6 +335,10 @@ impl WasmtimeExecutor {
                     principal.label()
                 )));
             }
+            // Snapshot NOW: the delete gate above just confirmed this delete
+            // proceeds, and `attrs` is exactly the object's state the instant before
+            // it is removed — the same instant a `GET` would have read.
+            pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
                 let routes = self.ctx.registry.verbs_on_exact_path(object_path);
                 // Fail-closed precheck: every bound verb must be the caller's to delete.
@@ -350,7 +373,15 @@ impl WasmtimeExecutor {
         // The lock is released BEFORE firing the onDelete hook (a hook that writes via
         // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
         // auto-publish + fire under registrant authority (ADR-0035/0039), best-effort.
-        on_object_delete(&self.ctx, object_path, principal.subject.as_deref());
+        // `pre_delete_attrs` is always `Some` here (`with_locks` returned `Ok`, which
+        // only happens after the snapshot line above ran) — the `unwrap_or_default`
+        // is defense-in-depth, not an expected branch.
+        on_object_delete(
+            &self.ctx,
+            object_path,
+            principal.subject.as_deref(),
+            pre_delete_attrs.unwrap_or_default(),
+        );
         Ok(())
     }
 }
@@ -3340,6 +3371,124 @@ mod tests {
             paths,
             vec!["things/a".to_string(), "things/b".to_string()],
             "get-at, get-bytes, shape, and the bound buffered get all recorded, deduplicated: {paths:?}"
+        );
+    }
+
+    // ---- ADR-0083 half 2: the `onDelete` read-gate pin (M16 acceptance amendment) --
+
+    fn carol() -> Principal {
+        Principal {
+            subject: Some("carol".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The real, end-to-end proof (as opposed to `http_tests.rs`'s hand-built
+    /// snapshots, needed only because that harness's `AppState.event_bus` is
+    /// separate from the executor's own — see its `open_sse` doc comment): a real
+    /// `object_delete` call, on an object carrying its OWN `$policy` — tighter,
+    /// admitting bob, than the anchor's public grant — captures the PRE-DELETE
+    /// attrs and threads them, via `publish_delete`, all the way through to the
+    /// delivered `onDelete` event on the SAME executor's `event_bus()`. Then
+    /// `object_readable_from_snapshot` against that captured snapshot resolves
+    /// exactly as a live read against the object WOULD have: admits bob (its own
+    /// policy), denies carol (its own policy is tighter than the anchor's, which
+    /// alone would have admitted her) — proving the pre-delete snapshot is not
+    /// merely present but semantically correct for both directions of the pin.
+    #[test]
+    fn object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event() {
+        let exec = exec_inherit();
+        // A public, marked anchor: carol (and everyone) can read anything under it
+        // BY DEFAULT — the anchor alone would admit her.
+        seed(
+            &exec,
+            "ws",
+            "alice",
+            &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))],
+        );
+        // The child carries its OWN policy, TIGHTER than the anchor: admits bob,
+        // denies carol (own policy wins over the anchor's broader public grant).
+        let mut note_attrs = BTreeMap::new();
+        note_attrs.insert("body".to_string(), "hi".to_string());
+        note_attrs.insert(
+            "$policy".to_string(),
+            policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]),
+        );
+        exec.object_put("ws/note", &alice(), note_attrs, None).expect("put");
+        // Sanity: a LIVE read confirms the intended shape before deletion.
+        assert!(exec.ctx.object_directly_readable("ws/note", &bob()));
+        assert!(!exec.ctx.object_directly_readable("ws/note", &carol()));
+
+        let mut subtree_rx = exec.event_bus().subscribe_subtree("ws");
+        exec.object_delete("ws/note", &alice(), false, None)
+            .expect("owner may delete");
+
+        let delivered = subtree_rx.try_recv().expect("the onDelete reached the subtree channel");
+        assert_eq!(delivered.name, "onDelete");
+        assert_eq!(delivered.topic, "ws/note");
+        let snapshot = delivered
+            .delete_pre_attrs
+            .as_deref()
+            .expect("object_delete must thread the pre-delete attrs snapshot");
+        assert_eq!(
+            snapshot.get("$policy").map(String::as_str),
+            Some(policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]).as_str()),
+            "the captured snapshot is the object's OWN pre-delete $policy, byte-identical"
+        );
+
+        // The pin's semantics, evaluated against the CAPTURED snapshot (the object
+        // is now gone from the store — a live lookup would deny everyone):
+        assert!(
+            exec.ctx.object_directly_readable("ws/note", &bob()).eq(&false),
+            "sanity: the object is really gone — a live lookup now denies even bob"
+        );
+        assert!(
+            exec.object_readable_from_snapshot("ws/note", snapshot, &bob()),
+            "bob was readable yesterday (the object's own policy) — the pre-delete gate preserves it"
+        );
+        assert!(
+            !exec.object_readable_from_snapshot("ws/note", snapshot, &carol()),
+            "carol was NEVER readable (own policy beats the anchor) — the pre-delete gate must not leak to her"
+        );
+    }
+
+    /// The inherited case (no own `$policy` at all): the pre-delete snapshot
+    /// carries no `$policy` key, so `object_readable_from_snapshot` falls through
+    /// to the nearest marked anchor exactly as `effective_object_policy` always
+    /// does — the anchor is a SEPARATE, non-deleted object, so this live ancestor
+    /// lookup is the same benign point-in-time read every other gate already
+    /// tolerates (the pin's own rationale).
+    #[test]
+    fn object_delete_pre_delete_snapshot_falls_through_to_the_anchor_when_the_child_has_no_own_policy() {
+        let exec = exec_inherit();
+        seed(
+            &exec,
+            "ws2",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner"], &["owner"]))],
+        );
+        let mut attrs = BTreeMap::new();
+        attrs.insert("body".to_string(), "hi".to_string());
+        exec.object_put("ws2/note", &alice(), attrs, None).expect("put");
+        assert!(exec.ctx.object_directly_readable("ws2/note", &bob()));
+        assert!(!exec.ctx.object_directly_readable("ws2/note", &carol()));
+
+        let mut subtree_rx = exec.event_bus().subscribe_subtree("ws2");
+        exec.object_delete("ws2/note", &alice(), false, None)
+            .expect("owner may delete");
+        let delivered = subtree_rx.try_recv().expect("onDelete reached the subtree channel");
+        let snapshot = delivered.delete_pre_attrs.as_deref().expect("snapshot present");
+        assert!(
+            !snapshot.contains_key("$policy"),
+            "a policy-less child's snapshot carries no own $policy: {snapshot:?}"
+        );
+        assert!(
+            exec.object_readable_from_snapshot("ws2/note", snapshot, &bob()),
+            "falls through to the anchor's grant, which admits bob"
+        );
+        assert!(
+            !exec.object_readable_from_snapshot("ws2/note", snapshot, &carol()),
+            "falls through to the anchor's grant, which denies carol"
         );
     }
 }

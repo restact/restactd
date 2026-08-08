@@ -1,9 +1,9 @@
 # ADR-0083 — Targeted live-view invalidation (feature `targeted-invalidation`)
 
-- Status: proposed (half 1 implemented and verified 2026-08-07; half 2 — subtree-scoped event
-  delivery — is NOT yet implemented, and the `targeted-invalidation` discovery token is gated on
-  BOTH halves per this ADR's own text, so it is still withheld. Status stays `proposed` until half
-  2 lands too; see the amendment at the end of this file for what half 1 shipped and where.)
+- Status: accepted 2026-08-08 (ruled by the consumer's owner; half 1 shipped as PR #55 / 099e1f4;
+  half 2 — subtree-scoped event delivery, including the `onDelete` pre-delete read-gate pin —
+  shipped in the same change that accepted it; see the two dated amendments at the end of this
+  file for what each half shipped and where.)
 - Date: 2026-08-07
 
 ## Context
@@ -442,3 +442,156 @@ fields" framing) and no discovery token is advertised (per the ADR's "both halve
 still owns flipping it on). Full test suite: `cargo test --lib` — 434 passed, 0 failed (16 of them
 new to this change). `cargo clippy --all-targets -- -D warnings` clean. `cargo fmt --check` is not
 a gate in this repo (`.github/workflows/ci.yml`'s own header note explains why); not run.
+
+## Amendment (2026-08-08) — accepted; the `onDelete` read-gate edge is pinned to the pre-delete policy state
+
+Ruled by the consumer's owner (Chris) on 2026-08-08, recorded on the consumer's side as a dated
+amendment to its ADR-0024 (M16). Two effects: the ADR's status flips to **accepted**, and the one
+edge the ADR deliberately left unpinned ("One edge this ADR must pin before implementation") is now
+pinned. This completes the acceptance that PR #55 (`099e1f4`) half-implemented and unblocks half
+2 — subtree-scoped event delivery, the `object`-field normativity, and the `onDelete` gate below.
+Everything else in the ADR stands as written; where this amendment disagrees with earlier text,
+this amendment wins.
+
+### Why `accepted` now
+
+The 2026-08-07 amendment kept `Status: proposed` on the argument that "proposed — not accepted —
+is the state that matches what a consumer can actually rely on today." That argument conflated two
+different states. What a consumer relies on is the **discovery token** — and the token stays
+withheld until both halves ship, exactly per the ADR's own "both halves, one token" text. What
+`Status` carries in this repo is the **decision** state (`proposed` / `accepted` / `superseded`,
+per `spec/decisions/README.md`) — and the decision is now ruled: the owner has accepted the ask,
+including the pin below, and half 2 ships in the SAME change that accepts it (see the next
+amendment), so there is no longer a gap between "accepted" and "both halves shipped."
+
+### The pin: the `onDelete` read-gate evaluates against the PRE-DELETE policy state
+
+Under the token, when a host evaluates the per-delivered-object read-gate for an `onDelete` (the
+suppression rule in half 2 — and the same rule for any host that gates exact-topic delivery
+per-event), the policy state consulted is **the effective policy that governed the object at the
+instant its deletion committed**, resolved by the standard ADR-0062 ladder over the object's own
+pre-delete attrs:
+
+1. the object's own `$policy`, if it carried one — resolved against its own pre-delete
+   `$owner`/attrs;
+2. else the nearest marked governing anchor **as of that instant**;
+3. else the global default.
+
+That is: the gate a subscriber's delivery gets is the same gate a `GET` of the object at T−ε would
+have gotten. The event describes the object as it was; the gate evaluates the world as it was.
+
+**Why this resolution, and not the alternative (fall back to the governing anchor).** The two
+candidates the ADR named diverge in exactly one case each, and pre-delete evaluation is the unique
+choice that fails in neither direction:
+
+- **The inherited case (the ADR-0062 common case) — the two candidates resolve identically.** An
+  object with no own `$policy` was governed by the surviving anchor; its pre-delete effective
+  policy *is* the anchor's policy, so "evaluate pre-delete state" and "fall back to the anchor"
+  produce the same admit/suppress outcome — modulo an anchor rewritten concurrently within the
+  delivery window, the same benign point-in-time TOCTOU the model already tolerates on every gate
+  read. No divergence for hosts to invent here.
+- **The explicit-own-`$policy` case — only pre-delete evaluation is correct, in both directions.**
+  The object took its policy with it, so: fail-closed post-delete evaluation (gate against what
+  the store holds now: nothing) suppresses the `onDelete` toward a subscriber the object's own
+  policy admitted yesterday — they never learn a readable block was deleted, and a targeted client
+  renders a ghost until coarse refresh, on precisely the event most visible to users; pre-delete
+  evaluation preserves that delivery. Anchor-fallback evaluation leaks in the opposite direction:
+  an object whose own policy was tighter than its anchor would, at the moment of deletion, have its
+  event delivered to every subscriber the anchor admits — principals who could never read the
+  object learn its exact path and its deletion timing. Deletion must not be the one operation that
+  discloses what the object's whole life concealed; pre-delete evaluation suppresses exactly as a
+  live read would have.
+
+### Half 2 implementation
+
+Half 2 (subtree-scoped event delivery, the `object`-field normativity, the `onDelete` gate above)
+is implemented on `main` and verified against `host/` at this commit. The wire payload shape stays
+exactly `{event, object, subject}` — `object` REQUIRED, `subject` MAY, no new field, no change to
+`wasm_exec.rs`'s existing `on_object_write`/`on_object_delete` payload assembly.
+
+**Mechanism: the ancestor-walk (the ADR's recommendation), with the read-gate applied at the HTTP
+layer, not inside the bus.** `events.rs`'s `EventBus` gains a per-topic `subtree_tx` broadcast
+channel, separate from each topic's existing exact-match `tx` — fed by walking a published event's
+ancestor path prefixes (`ancestors_of`, segment-bounded, deepest first) at publish time and
+forwarding the RAW event to any ancestor that already has a subtree subscriber
+(`subtree_tx.receiver_count() > 0`); a write under a path nobody has ever touched costs one
+HashMap-miss per ancestor and nothing else. `EventBus` stays completely principal-agnostic (as it
+already was for exact-topic delivery) — the per-delivery, per-connection read-gate runs in
+`lib.rs`'s `sse_subscribe`, at SSE-render time, against the connection's OWN subscribing principal:
+`Executor::object_directly_readable` (a live lookup) for `onCreate`/`onChange`, and the new
+`Executor::object_readable_from_snapshot` (against the carried pre-delete snapshot) for `onDelete`.
+A suppressed event renders no frame at all — never a coarsened stand-in.
+
+**The pre-delete snapshot travels on the internal `Event` record, never the wire.**
+`wasm_exec/data.rs`'s `object_delete` captures the object's own pre-delete attrs INSIDE the same
+per-key lock that performs the delete (right after the delete gate confirms the delete proceeds),
+and threads them through `on_object_delete` into a new `EventBus::publish_delete` (alongside the
+existing `publish`, unchanged for every other caller). `events::Event` gains one field,
+`delete_pre_attrs: Option<Arc<BTreeMap<String, String>>>`, `#[serde(skip, default)]` — present only
+in memory on the returned/fanned-out event, absent from the durable log / replay ring (subtree
+deliveries are never persisted in a subscriber's ring or replayed in any case, per the ADR's own
+`id:`-omission rationale) and never serialized to a client. `?scope=subtree` is a query parameter
+on the SSE subscribe (`handle_v1`); an unrecognized value behaves exactly like no scope at all —
+never partially opted-in.
+
+**`id:`-omission**: a new `event_to_sse_no_id` rendering function (`lib.rs`) omits the `.id(...)`
+call `event_to_sse` makes for exact/replay frames — used ONLY for subtree-delivered frames, so a
+reconnecting client's `Last-Event-ID` cursor keeps tracking the subscribed topic's own stream
+exclusively, exactly as the ADR's `id:`-omission MUST requires.
+
+| Decision | Enforcement point | Verified |
+|---|---|---|
+| Ancestor-walk delivery, no silent-loss mode, zero cost while unused | `host/src/events.rs`'s `ancestors_of` + `fan_out`'s ancestor loop; per-topic `subtree_tx` | ✅ `events::tests::subtree_subscriber_at_an_ancestor_receives_a_descendant_write`, `subtree_subscriber_does_not_receive_a_sibling_subtree_write`, `no_cost_ancestor_walk_when_nobody_has_subscribed` |
+| Non-opted-in / exact-topic subscribers stay byte-identical | `fan_out` never touches the exact `tx`/ring for a descendant write; `subtree_tx` is a wholly separate channel | ✅ `events::tests::exact_subscriber_of_the_ancestor_does_not_see_a_descendant_write_on_its_own_channel`; `http_tests::non_opted_in_subscriber_stays_byte_identical_and_never_sees_descendant_writes`, `an_unrecognized_scope_value_behaves_exactly_like_no_scope` |
+| `id:` omitted on subtree-delivered frames only | `lib.rs`'s `event_to_sse_no_id` vs. `event_to_sse` | ✅ `http_tests::subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows` asserts no `id:` line on a delivered frame |
+| Per-delivery read-gate (suppression), checked against the WRITTEN descendant path, never the subscribed anchor | `lib.rs`'s `sse_subscribe` subtree branch: `object_directly_readable`/`object_readable_from_snapshot` against `ev.topic` | ✅ inherited-case admit/suppress (`http_tests::subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows` / `..._suppresses_a_reader_the_anchor_denies`) |
+| `onDelete` gate: pre-delete snapshot captured under the delete's own lock, threaded end to end | `wasm_exec/data.rs`'s `object_delete` snapshots `attrs` before `store.delete_attrs`; `wasm_exec.rs`'s `on_object_delete` → `EventBus::publish_delete` | ✅ `wasm_exec::data::tests::object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event` (real `object_delete` call, real captured snapshot, byte-identical `$policy`) |
+| `onDelete` gate resolves inherited case via the (non-deleted) anchor, explicit-own-policy case via the snapshot — in BOTH directions (admit yesterday's reader, never leak to a principal always denied) | `Executor::object_readable_from_snapshot` → `ExecCtx::effective_object_policy(path, snapshot_attrs)` (own `$policy` from the snapshot; else `nearest_marked_anchor` against the LIVE store, since the anchor is a separate, non-deleted object) | ✅ `wasm_exec::data::tests::object_delete_pre_delete_snapshot_falls_through_to_the_anchor_when_the_child_has_no_own_policy` (inherited); `object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event` (explicit-own, both directions); `http_tests::subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_subscribers_ondelete` (the ghost case, over real HTTP PUT/DELETE); `subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principal_it_always_denied` (the no-leak case, over real HTTP PUT/DELETE) |
+| Snapshot never reaches the wire / durable log | `events::Event::delete_pre_attrs` is `#[serde(skip, default)]` | ✅ `events::tests::publish_delete_carries_the_pre_delete_snapshot_only_in_memory` (serialize round-trip drops it) |
+| `targeted-invalidation` discovery token, gated on the same switch as `event-subscriptions` | `discovery.rs`'s `service_config_json`, same `!disabled("RESTACT_DISABLE_EVENTS")` block | ✅ `http_tests::targeted_invalidation_token_is_advertised_when_events_are_enabled` |
+| Both write paths (data-plane PUT/DELETE, a verb's object capability) auto-publish under the token | Unchanged — `on_object_write`/`on_object_delete` already fire on both (ADR-0035/0039); no verb-tier delete surface exists at this pin (re-verified: `object_delete`'s only caller is `data_plane.rs`'s `DELETE` handler) | ✅ existing lifecycle-hook black-box suite (`scripts/lifecycle-test.sh`) stays green; `object_delete` call sites re-audited, single producer confirmed |
+
+**Deviations from the architect's implementer draft, with the code-proven reason for each:**
+
+1. **The delivery gate runs in `lib.rs` (the HTTP layer), not inside `events.rs`'s ancestor-walk.**
+   The draft flagged this as an open question ("Where the delivery gate physically runs... the
+   ADR deliberately leaves this open... verify against `host/src/events.rs` before committing").
+   `EventBus` has never known about principals or policy — every existing read-ACL gate (including
+   the pre-existing exact-topic subscribe-time gate) lives in `lib.rs`, and a subtree delivery's
+   gate is inherently PER-CONNECTION (two connections anchored at the same ancestor topic can carry
+   different subscribing principals), so it cannot be decided once at publish time inside the bus.
+   The ancestor-walk in `events.rs` therefore does RAW, un-gated fan-out; `lib.rs` filters per
+   connection at render time. This keeps the existing separation of concerns intact rather than
+   teaching the bus a new, principal-aware responsibility.
+2. **The pre-delete snapshot is carried as a new field on `events::Event`, not a side table.** The
+   draft's own sketch already pointed this direction ("thread \[…\] into the internal event record
+   half 2's delivery gate consults") and flagged verifying that `Event` can grow a field without
+   touching the wire or the ring's persisted shape. Confirmed: `Event` is used for durable
+   persistence (`serde_json` round-trip in `events.rs`'s `DurableLog`) and for the SSE wire
+   encoding (`lib.rs`'s `event_to_sse`, which reads only `.seq`/`.name`/`.data`) — a
+   `#[serde(skip, default)]` field is invisible to both, so it was safe to add directly rather than
+   via a side channel keyed by `seq` (which would need its own bounding/eviction policy for no
+   benefit, since delete always runs in the parent process — see the next point).
+3. **No worker-IPC concern for the pre-delete snapshot.** Re-verified per the draft's flagged
+   uncertainty ("confirm the data-plane `DELETE` handler funnels through \[the same\] core and
+   that no second `onDelete` producer exists"): `object_delete`'s only caller is `data_plane.rs`'s
+   `DELETE` handler, and `ProcessExecutor::object_delete` delegates straight to its in-process
+   `inner` (never a worker round-trip) — mirroring the existing comment on `fire_hook` that a
+   data-plane PUT/DELETE "always \[runs in the host process\]". So `EventBus::publish_delete`'s
+   snapshot never needs to survive the worker capture/forward protocol, which only ever carries
+   `(topic, name, data)` triples.
+4. **Status-line wording**: kept the draft's "what is and isn't shipped" style, updated to state
+   flatly that half 2 has shipped (the draft's proposed wording anticipated half 2 still being
+   outstanding at acceptance time; it landed in the same change instead).
+
+Full test suite: `cargo test --workspace` — all crates pass (host, conformance, mcp,
+`demo/tabularasa`), including under `--features postgres`. `cargo clippy --workspace --all-targets
+-- -D warnings` clean (both default and `--features postgres`). `cargo fmt --check` is not a gate
+in this repo (unchanged). Black-box suites: `scripts/schedule-test.sh` (37/37, the subscription-
+delivery loop off the global tap is unaffected by the new ancestor-walk),
+`scripts/lifecycle-test.sh` (42/42, including `onDelete` under a coupled-mode cascade and under
+process isolation), `scripts/object-binding-test.sh` (142/142, including the DELETE cascade across
+all three binding modes under process isolation), `scripts/policy-inheritance-test.sh` (49/49),
+`scripts/spike-smoke.sh` (307/307), and `scripts/conformance-test.sh` on both the in-process and
+process-isolation backends (90/90 each, discovery now advertising `targeted-invalidation`).
+`cargo deny check` clean.
