@@ -566,6 +566,27 @@ only), are unchanged by inheritance. When the feature is enabled, `?meta=policy`
 effective policy came from; the `raw=1` view is unchanged (the object's own stored record, including
 an `inherit` marker if present).
 
+**Governed creation (OPTIONAL, feature `governed-creation`).** The creation rule above governs only
+paths a governing anchor reaches; where none does, first-writer-owns applies and the omitted-policy
+defaults ({{authz}}) make the new object world-readable and owned by whoever wrote first. On a
+multi-principal deployment that is a squatting surface at every never-yet-written path. A server MAY
+therefore support a stricter regime, advertised as the `governed-creation` feature and available
+only on a server that also supports prefix inheritance. Under it, a write that would create an
+object is admitted only if **either** a governing anchor reaches the path (in which case the rule
+above applies unchanged) **or** that same write itself carries an explicit `$policy` for the object
+being created — the object self-governs from birth. A creating write satisfying neither MUST be
+refused with `403`, and MUST NOT be refused with `404`: there is no anchor whose read-denial a
+not-found could mirror, and a server without the feature already discloses strictly more through the
+same probe. An explicit `$policy` satisfies the rule whether or not it is a governing anchor
+(`inherit: true`); requiring the marked form would make every seeded intermediate parent an anchor
+and thereby block the very descendant creations it was seeded to permit.
+
+This is a **client-observable change to the calling convention**, which is why it takes a feature
+token rather than being a silent operator setting: a client that creates an object and then writes
+its `$policy` as a second request MUST merge them into a single creating write when the token is
+advertised. The feature governs creation only — it applies no retroactive requirement to objects
+that already exist, and does not change reads, deletes, ownership transfer, or policy management.
+
 ## Optional JSON:API representation
 
 A server MAY offer the JSON:API media type {{JSONAPI}} (`application/vnd.api+json`) as a
