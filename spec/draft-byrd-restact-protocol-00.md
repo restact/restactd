@@ -1196,6 +1196,23 @@ capability advertises it in discovery ({{discovery}}); a deployment MAY disable 
 in which case the capability and the SSE surface ({{event-sse}}) are both withdrawn and the
 discovery token is omitted.
 
+**Reserved host topics.** A server MAY publish its own operational lifecycle events — a checkpoint
+starting and finishing, for instance — on topics in a **reserved namespace** of its own. Such a
+topic is deliberately NOT a client-addressable object path: it is distinguished by a syntactic form
+the path grammar ({{addressing}}) cannot produce, so that the rule above ("the topic MUST be a
+client-addressable object path") makes the namespace unspeakable by a verb's `publish` and by the
+data plane alike. That is what keeps it a one-way channel — by construction, rather than by an ACL
+that could be misconfigured. The reference host reserves paths whose first segment begins with `@`
+(for example `@host/checkpoint`).
+
+Because a reserved host topic has no backing object, the read gate of {{event-sse}} — the same
+authorization as reading the object — has nothing to evaluate. A server MUST NOT treat that as
+open: it MUST require an authenticated principal to subscribe to a reserved host topic, on any
+deployment where authentication is configured at all. Verb subscriptions ({{events}}) MAY bind a
+target verb to a reserved host topic and fire under registrant authority exactly as for any other
+topic. Both are read-side carve-ins only; neither creates a way to publish into the namespace. A
+server that reserves such a namespace MUST document the reserved form and the topics it publishes.
+
 A server that advertises the **`targeted-invalidation`** feature ({{discovery}}) MUST auto-publish
 the lifecycle event on every committed object mutation — a data-plane `PUT`/`DELETE` AND a verb's
 object capability (`set`/`set-at`, and delete where a deployment profile exposes one) alike, closing
