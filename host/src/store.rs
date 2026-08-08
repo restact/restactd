@@ -434,6 +434,179 @@ pub(crate) fn page_from_sorted(mut rows: Vec<QueryRow>, q: &Query) -> (Vec<Query
     }
 }
 
+// ---- ADR-0077: the path-ordered resuming range cursor (Fs/Mem cost parity) -------
+//
+// `finish_query` above is a POST-HOC sort + cursor-filter + truncate over a candidate
+// row set some caller already assembled; it says nothing about how expensive
+// assembling that candidate set was. Before this ADR, `FsStore`/`MemStore` assembled
+// it by re-visiting EVERY path in the query's prefix on every page — so P pages over
+// an N-object prefix cost P×N `get_attrs` reads, not the O(window) a resumed keyset
+// scan should cost (PostgreSQL's SQL-pushed keyset predicate already gets this for
+// free). The two functions below fix the COMMON case: path-ordered (`order_by: None`)
+// queries, where the backing index's own sorted order over paths already IS the
+// query's sort key, so a resumed page can range the index directly from the cursor
+// instead of from the prefix's start. `MemStore` and `FsStore` share this core (only
+// their `get_attrs` accessor differs — a locked map vs. a file read) so the two
+// backends stay provably identical in behavior, not just in intent.
+//
+// Property-ordered (`order_by: Some(_)`) queries are NOT covered: Fs/Mem hold no
+// index over property values, so an ordered page genuinely requires visiting every
+// candidate in the prefix to sort them — this is the "hard case" ADR-0077 explicitly
+// declines to fix for this pin (see `Store::query`'s doc comment) and it keeps using
+// `query_full_prefix_scan` below, byte-identical to this module's pre-ADR-0077
+// behavior.
+
+/// True when `cursor` (if any) is self-consistent with `prefix` — its path falls
+/// at-or-after the prefix's own lexicographic start, so a range beginning at the
+/// cursor cannot walk past matching entries before ever reaching them (see the proof
+/// sketch in `query_path_ordered_resume`'s doc comment). `None` (no cursor: the first
+/// page) is always in scope. A cursor that fails this check — e.g. a cursor value
+/// reused across an unrelated prefix — routes to [`query_full_prefix_scan`] instead,
+/// which stays correct for ANY cursor value (`finish_query`'s cursor filter is
+/// authoritative regardless of how the candidate set was gathered), just without the
+/// O(window) speedup.
+fn cursor_in_scope(prefix: &str, cursor: Option<&Cursor>) -> bool {
+    cursor.map(|c| c.path.as_str() >= prefix).unwrap_or(true)
+}
+
+/// Path-ordered (`order_by: None`) resuming range scan (ADR-0077), shared by
+/// `MemStore` and `FsStore`. Ranges the sorted path index directly from the cursor —
+/// `Bound::Excluded(cursor.path)` ascending, or `Bound::Excluded(cursor.path)` as the
+/// UPPER bound descending — instead of from `q.prefix`'s start on every page, and
+/// stops once `limit + 1` candidates have SURVIVED the optional predicate. A resumed
+/// page therefore costs O(window), not O(prefix collection): the fix for the P×N
+/// pagination cost ADR-0077 raises.
+///
+/// **Correctness (why no `starts_with` re-check is needed once ranging from a
+/// known-matching cursor):** for a fixed `prefix`, the set of index entries
+/// satisfying `entry.starts_with(prefix)` is lexicographically CONTIGUOUS — if two
+/// entries `a < b` both start with `prefix`, then any entry `e` with `a <= e <= b`
+/// also starts with `prefix` (a divergence from `prefix` at some byte position
+/// `< prefix.len()` would place `e` strictly outside `[a, b]`, by a straightforward
+/// case analysis on where `e` first differs from `prefix`). Since a cursor's `path`
+/// always names a real, previously-matched row (or is rejected by `cursor_in_scope`
+/// above and routed elsewhere), ranging between `prefix` and `cursor.path` can only
+/// ever visit entries that also match `prefix`.
+///
+/// **Caller contract:** only call this when [`cursor_in_scope`] holds, and — for a
+/// DESCENDING query — only when a cursor is present. Descending with NO cursor (the
+/// first page) is deliberately NOT specially handled here: finding "the last N"
+/// requires knowing where the prefix's block ends, which this fast path does not
+/// compute; that case must route to [`query_full_prefix_scan`] instead (unchanged
+/// cost from before this ADR — not a regression, just not a covered case).
+///
+/// `get_attrs` is injected so this core does not depend on either backend's storage
+/// concretely (a locked in-memory map for `MemStore`, a file read for `FsStore`).
+fn query_path_ordered_resume(
+    index: &BTreeSet<String>,
+    q: &Query,
+    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+    use std::ops::Bound;
+    debug_assert!(cursor_in_scope(&q.prefix, q.cursor.as_ref()));
+    debug_assert!(!q.descending || q.cursor.is_some());
+    let prefix = q.prefix.as_str();
+    let want = if q.limit == 0 { usize::MAX } else { q.limit + 1 };
+    let mut rows: Vec<QueryRow> = Vec::new();
+
+    if q.descending {
+        // Only reached with a cursor present (the caller contract above). Every
+        // entry in `[prefix, cursor.path)` is guaranteed (by the contiguity proof
+        // above) to start with `prefix`, so no `starts_with` re-check is needed —
+        // ranging + reversing already yields exactly the surviving prefix, in the
+        // correct descending order.
+        let cur_path = match q.cursor.as_ref() {
+            Some(c) => c.path.clone(),
+            // Unreachable given `query_over_index`'s dispatch condition (only calls
+            // here for descending WITH a cursor) — a safe fallback rather than a
+            // panic if that contract is ever violated by a future caller.
+            None => return query_full_prefix_scan(index, q, get_attrs),
+        };
+        let cur_path = cur_path.as_str();
+        for path in index.range::<str, _>((Bound::Included(prefix), Bound::Excluded(cur_path))).rev() {
+            let attrs = get_attrs(path)?;
+            if let Some((k, v)) = &q.predicate {
+                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+                    continue;
+                }
+            }
+            rows.push(QueryRow { path: path.clone(), attrs });
+            if rows.len() >= want {
+                break;
+            }
+        }
+    } else {
+        let lower = match &q.cursor {
+            Some(c) => Bound::Excluded(c.path.as_str()),
+            None => Bound::Included(prefix),
+        };
+        for path in index.range::<str, _>((lower, Bound::Unbounded)) {
+            if !path.starts_with(prefix) {
+                break; // sorted, contiguous prefix slice: past it → done
+            }
+            let attrs = get_attrs(path)?;
+            if let Some((k, v)) = &q.predicate {
+                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+                    continue;
+                }
+            }
+            rows.push(QueryRow { path: path.clone(), attrs });
+            if rows.len() >= want {
+                break;
+            }
+        }
+    }
+    Ok(finish_query(rows, q))
+}
+
+/// Full prefix-slice scan: every index entry within the prefix's contiguous sorted
+/// block, visited in ascending index order — byte-identical to this module's
+/// pre-ADR-0077 behavior. Used for the property-ordered (`order_by: Some`) case (the
+/// documented O(collection) divergence — see `Store::query`) and for a cursor
+/// [`cursor_in_scope`] rejects (any cursor value stays correct here; `finish_query`'s
+/// post-hoc filter is what actually enforces the cursor).
+fn query_full_prefix_scan(
+    index: &BTreeSet<String>,
+    q: &Query,
+    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+    use std::ops::Bound;
+    let prefix = q.prefix.as_str();
+    let mut rows: Vec<QueryRow> = Vec::new();
+    for path in index.range::<str, _>((Bound::Included(prefix), Bound::Unbounded)) {
+        if !path.starts_with(prefix) {
+            break; // sorted order: past the prefix's contiguous range → done
+        }
+        let attrs = get_attrs(path)?;
+        if let Some((k, v)) = &q.predicate {
+            if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
+                continue;
+            }
+        }
+        rows.push(QueryRow { path: path.clone(), attrs });
+    }
+    Ok(finish_query(rows, q))
+}
+
+/// Dispatch a prefix-scoped query over a sorted path `index` to the resuming fast
+/// path when it applies, else the full-slice scan — the single decision point both
+/// `MemStore` and `FsStore` call through, so they can never diverge on WHEN the fast
+/// path is safe to take (only on HOW they read `get_attrs`).
+fn query_over_index(
+    index: &BTreeSet<String>,
+    q: &Query,
+    get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+    if q.order_by.is_none()
+        && cursor_in_scope(&q.prefix, q.cursor.as_ref())
+        && (!q.descending || q.cursor.is_some())
+    {
+        query_path_ordered_resume(index, q, get_attrs)
+    } else {
+        query_full_prefix_scan(index, q, get_attrs)
+    }
+}
+
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
@@ -518,11 +691,25 @@ pub trait Store: Send + Sync {
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
     /// applied above, in `Executor::query_objects`). The default is a full scan via
-    /// `list_objects` + `get_attrs` (used by `MemStore`); `FsStore` overrides it with a
-    /// prefix range scan over its sorted `objects.json` index, and PostgreSQL with an
-    /// indexed SQL query. Every backend returns identical rows/ordering
-    /// (`finish_query`/`page_from_sorted` are shared); the over-fetch above is bounded by
-    /// `query_objects`' scan cap.
+    /// `list_objects` + `get_attrs` (used only when a backend doesn't override this);
+    /// `MemStore` and `FsStore` both override it with a range scan over a sorted
+    /// path index, and PostgreSQL with an indexed SQL query. Every backend returns
+    /// identical rows/ordering (`finish_query`/`page_from_sorted` are shared); the
+    /// over-fetch above is bounded by `query_objects`'s scan cap.
+    ///
+    /// **Cost parity is backend-dependent (ADR-0077).** PostgreSQL pushes the keyset
+    /// predicate into SQL, so every page — including a resumed one — costs O(window),
+    /// never O(collection). `MemStore` and `FsStore` match that ONLY for a
+    /// path-ordered query (`order_by: None`, the majority of traffic): ranging their
+    /// sorted path index directly from the cursor makes a resumed page O(window)
+    /// there too (`query_path_ordered_resume`). A **property-ordered** query
+    /// (`order_by: Some(_)`) on `MemStore`/`FsStore` remains **O(collection) per
+    /// page** — neither backend holds an index over property values, so producing a
+    /// correctly ordered page genuinely requires visiting (and sorting) every
+    /// candidate in the prefix (`query_full_prefix_scan`); ADR-0077 examined and
+    /// explicitly declined to build one for this pin. A consumer ordering a large
+    /// collection by a property on a non-PostgreSQL backend should expect page cost
+    /// to scale with the collection's size, not the page's.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let mut rows: Vec<QueryRow> = Vec::new();
         for path in self.list_objects()? {
@@ -614,11 +801,32 @@ pub struct MemStore {
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
     registrations: Mutex<HashMap<String, RegistrationRecord>>,
+    /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
+    /// no usable order on its own; `query`'s path-ordered resume needs a sorted
+    /// range to scan, exactly like `FsStore`'s `objects.json` index. Maintained
+    /// alongside every `attrs` insert/remove; `list_objects` deliberately keeps
+    /// reading `attrs` directly and stays documented UNORDERED — this index is
+    /// consulted only by `query`.
+    index: Mutex<BTreeSet<String>>,
+    /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
+    /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
+    /// by observing this counter's delta across two calls, rather than by timing
+    /// (timing is flaky; a call count is exact and portable).
+    #[cfg(test)]
+    read_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl MemStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
+    /// cost test observe how many attribute reads a `query` call actually performed,
+    /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
+    #[cfg(test)]
+    pub(crate) fn read_calls(&self) -> usize {
+        self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -663,26 +871,43 @@ impl Store for MemStore {
         "in-memory (ephemeral)"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+        #[cfg(test)]
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.attrs.lock_safe().get(object_path).cloned().unwrap_or_default())
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
         self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
+        // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
+        // path-ordered resume ranges this, not `attrs` itself (a `HashMap`, unordered).
+        self.index.lock_safe().insert(object_path.to_string());
         Ok(())
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         // The `attrs` map IS the `list_objects` source, so removing the key prunes
         // both the data and the index in one step.
         self.attrs.lock_safe().remove(object_path);
+        self.index.lock_safe().remove(object_path);
         Ok(())
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
         Ok(self.attrs.lock_safe().keys().cloned().collect())
+    }
+    /// Ordered query over a sorted mirror of `attrs`'s keys (ADR-0077): a
+    /// path-ordered (`order_by: None`) query resumes the scan from the cursor
+    /// instead of re-visiting every key in the prefix on every page — see
+    /// `query_path_ordered_resume`/`query_over_index`. A property-ordered query
+    /// still visits every candidate in the prefix (the documented O(collection)
+    /// case; see `Store::query`'s doc comment).
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        let index = self.index.lock_safe().clone();
+        query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         self.blobs.lock_safe().clear();
         self.deployments.lock_safe().clear();
         self.attrs.lock_safe().clear();
         self.registrations.lock_safe().clear();
+        self.index.lock_safe().clear();
         Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
@@ -740,7 +965,43 @@ pub struct FsStore {
     /// so repeat writes skip all index I/O (the common case).
     objects_path: PathBuf,
     objects: Mutex<BTreeSet<String>>,
+    /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
+    /// cost test observe how many attribute reads a `query` call actually performed,
+    /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
+    #[cfg(test)]
+    read_calls: std::sync::atomic::AtomicUsize,
 }
+
+// ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
+//
+// ADR-0077 also asked (as a "companion lever, arguably larger, certainly cheaper")
+// for `list_objects`/`query` to stop re-reading + re-parsing the WHOLE `objects.json`
+// file on every call — an O(store) constant paid by every read-path call regardless
+// of prefix/window/cursor. **That companion cache was investigated and DECLINED for
+// this pin.** Any such cache needs a way to tell "the file changed since I last read
+// it" WITHOUT re-reading it (or the cache buys nothing) — the only such signal
+// available without a stronger cross-process primitive is the file's OS metadata
+// (mtime + length). That is not provably safe here: an isolation WORKER is a
+// SEPARATE PROCESS with its own `FsStore` instance writing the SAME `objects.json`
+// (see the field doc above), so the parent's cache must detect a worker's write it
+// did not make itself. Filesystem mtime resolution is not uniformly fine-grained
+// (coarse on some network mounts and older/FAT-family filesystems), and this file's
+// length is not GUARANTEED to differ across every distinct write (a delete-then-add
+// pair can net to the same byte count) — so a metadata fingerprint COULD match
+// across two genuinely different states of the file, in which case the cache would
+// silently serve a stale index. That is exactly the "fixed direction is OPEN, not
+// closed" hazard this file already treats as unacceptable for `$policy` (see
+// `concurrent_writes_never_publish_a_policy_that_fails_open` below): a stale
+// `list_objects`/`query` view would not corrupt data, but WOULD let a caller believe
+// an object a concurrent worker just created (or deleted) does not exist, which is
+// the exact freshness guarantee `read_object_index`'s "disk is the source of truth"
+// rule (review OPS-1) exists to hold. A provably safe alternative (e.g. an explicit
+// generation counter surfaced through a cross-process-visible primitive this store
+// doesn't otherwise need) is a bigger design than a companion lever and was judged
+// out of scope for this pin; ADR-0077's own text names this exact escape hatch
+// ("if you conclude it cannot be preserved safely, ship the cursor half alone").
+// `read_object_index` therefore keeps re-reading fresh on every `list_objects`/
+// `query` call, unchanged by this ADR.
 
 /// Read the on-disk object-path index (`objects.json`). Disk is authoritative
 /// (review OPS-1). A missing file is an empty index; a corrupt or unreadable file
@@ -841,7 +1102,15 @@ impl FsStore {
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
+            #[cfg(test)]
+            read_calls: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// See [`MemStore::read_calls`] — the same test-only instrumentation, for `FsStore`.
+    #[cfg(test)]
+    pub(crate) fn read_calls(&self) -> usize {
+        self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
@@ -938,6 +1207,8 @@ impl Store for FsStore {
         "filesystem (durable)"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
+        #[cfg(test)]
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match fs::read(self.state_path(object_path)) {
             // Propagate a parse failure rather than defaulting to an empty map: a
             // corrupt/truncated state file is an error, not "no data" — masking
@@ -1006,31 +1277,20 @@ impl Store for FsStore {
         Ok(read_object_index(&self.objects_path).into_iter().collect())
     }
 
-    /// Ordered query over the sorted `objects.json` index: range from the prefix and
-    /// stop once paths leave its contiguous slice, so a prefixed query (a user's
-    /// timeline/outbox) touches only that collection's slice rather than scanning the
-    /// whole store (the default `Store::query` does). The index is read from disk —
-    /// authoritative under isolation — and attrs are still read per candidate (needed to
-    /// order/filter). `finish_query` gives identical rows/ordering to every backend.
+    /// Ordered query over the sorted `objects.json` index. A path-ordered
+    /// (`order_by: None`) query RESUMES the scan directly from the cursor
+    /// (ADR-0077, `query_path_ordered_resume`), so a paginated walk touches only
+    /// each page's own window rather than re-scanning the whole prefix slice on
+    /// every page. A property-ordered query still visits every candidate in the
+    /// prefix's contiguous slice (`query_full_prefix_scan`; the documented
+    /// O(collection) case — see `Store::query`'s doc comment). The index is read
+    /// from disk on every call — authoritative under isolation (review OPS-1); see
+    /// the comment above `read_calls`/the `objects` field for why a per-call cache
+    /// was investigated and declined here. `finish_query` gives identical
+    /// rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        use std::ops::Bound;
         let index = read_object_index(&self.objects_path);
-        let mut rows: Vec<QueryRow> = Vec::new();
-        // Range from the prefix (`str` key over a `BTreeSet<String>`), stopping at the
-        // end of its contiguous sorted slice.
-        for path in index.range::<str, _>((Bound::Included(q.prefix.as_str()), Bound::Unbounded)) {
-            if !path.starts_with(q.prefix.as_str()) {
-                break; // sorted order: past the prefix's contiguous range → done
-            }
-            let attrs = self.get_attrs(path)?;
-            if let Some((k, v)) = &q.predicate {
-                if attrs.get(k).map(String::as_str) != Some(v.as_str()) {
-                    continue;
-                }
-            }
-            rows.push(QueryRow { path: path.clone(), attrs });
-        }
-        Ok(finish_query(rows, q))
+        query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         // Hold every cache lock across the disk wipe so a concurrent write can't
@@ -1353,6 +1613,157 @@ mod tests {
             qpaths(&mrows),
             vec!["feed/alice/2", "feed/alice/3", "feed/alice/1", "feed/bob/1"]
         );
+    }
+
+    // ---- ADR-0077: the path-ordered resuming range cursor (cost tests) --------
+
+    /// Seed `n` path-ordered rows `"<prefix><i:04>"` under `prefix`, each carrying
+    /// an `ord` property too (so a predicate test has something to filter on).
+    fn seed_many(s: &dyn Store, prefix: &str, n: usize) {
+        for i in 0..n {
+            let mut a = BTreeMap::new();
+            a.insert("ord".to_string(), format!("{i:04}"));
+            s.put_attrs(&format!("{prefix}{i:04}"), &a).unwrap();
+        }
+    }
+
+    /// THE cost claim ADR-0077 exists to fix: a resumed path-ordered page must not
+    /// re-read attrs for rows at-or-before the cursor. Before this ADR, `FsStore`
+    /// re-visited the WHOLE prefix slice on every page (P pages over N rows cost
+    /// P×N `get_attrs` reads); after it, a resumed page costs O(window). Proven by
+    /// `get_attrs` CALL COUNT (exact, not wall-clock timing, which would be flaky).
+    #[test]
+    fn fsstore_query_resume_does_not_reread_attrs_before_the_cursor() {
+        const N: usize = 300;
+        const PAGE: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        seed_many(&s, "big/", N);
+
+        let q1 = Query { prefix: "big/".to_string(), limit: PAGE, ..Default::default() };
+        let before_page1 = s.read_calls();
+        let (rows1, cursor) = s.query(&q1).unwrap();
+        let page1_reads = s.read_calls() - before_page1;
+        assert_eq!(rows1.len(), PAGE);
+        assert!(
+            page1_reads <= PAGE + 1,
+            "page 1 read attrs {page1_reads} times for a {PAGE}-row page (N={N})"
+        );
+
+        let before_page2 = s.read_calls();
+        let q2 = Query { prefix: "big/".to_string(), limit: PAGE, cursor, ..Default::default() };
+        let (rows2, _) = s.query(&q2).unwrap();
+        let page2_reads = s.read_calls() - before_page2;
+        assert_eq!(rows2.len(), PAGE);
+        assert_eq!(rows2[0].path, "big/0020", "page 2 resumes right after page 1's last row");
+        // THE regression this test exists to catch: pre-ADR-0077, page 2 would have
+        // re-read attrs for every row in the WHOLE prefix slice (near N), not just
+        // its own window. A small constant slack (+2) covers the "peek one past the
+        // limit to know whether a further page exists" row.
+        assert!(
+            page2_reads <= PAGE + 2,
+            "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
+             (~{PAGE}), not O(collection) (N={N}); a re-scan regressed"
+        );
+    }
+
+    /// Same claim, `MemStore`'s new ordered index (ADR-0077: "MemStore needs an
+    /// ordered index to get the same property").
+    #[test]
+    fn memstore_query_resume_does_not_reread_attrs_before_the_cursor() {
+        const N: usize = 300;
+        const PAGE: usize = 20;
+        let s = MemStore::new();
+        seed_many(&s, "big/", N);
+
+        let q1 = Query { prefix: "big/".to_string(), limit: PAGE, ..Default::default() };
+        let before_page1 = s.read_calls();
+        let (rows1, cursor) = s.query(&q1).unwrap();
+        let page1_reads = s.read_calls() - before_page1;
+        assert_eq!(rows1.len(), PAGE);
+        assert!(page1_reads <= PAGE + 1, "page 1 read attrs {page1_reads} times (N={N})");
+
+        let before_page2 = s.read_calls();
+        let q2 = Query { prefix: "big/".to_string(), limit: PAGE, cursor, ..Default::default() };
+        let (rows2, _) = s.query(&q2).unwrap();
+        let page2_reads = s.read_calls() - before_page2;
+        assert_eq!(rows2.len(), PAGE);
+        assert_eq!(rows2[0].path, "big/0020");
+        assert!(
+            page2_reads <= PAGE + 2,
+            "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
+             (~{PAGE}), not O(collection) (N={N}); a re-scan regressed"
+        );
+    }
+
+    /// The same resume property in the DESCENDING direction: a resumed descending
+    /// page must not re-walk the rows it already returned. (The very first
+    /// descending page is NOT specially optimized — see `query_path_ordered_resume`'s
+    /// doc comment — so this test starts from page 2.)
+    #[test]
+    fn fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor() {
+        const N: usize = 300;
+        const PAGE: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        seed_many(&s, "big/", N);
+
+        let q1 =
+            Query { prefix: "big/".to_string(), descending: true, limit: PAGE, ..Default::default() };
+        let (rows1, cursor) = s.query(&q1).unwrap();
+        assert_eq!(rows1[0].path, format!("big/{:04}", N - 1));
+
+        let before_page2 = s.read_calls();
+        let q2 = Query {
+            prefix: "big/".to_string(),
+            descending: true,
+            limit: PAGE,
+            cursor,
+            ..Default::default()
+        };
+        let (rows2, _) = s.query(&q2).unwrap();
+        let page2_reads = s.read_calls() - before_page2;
+        assert_eq!(rows2[0].path, format!("big/{:04}", N - 1 - PAGE));
+        assert!(
+            page2_reads <= PAGE + 2,
+            "descending page 2 (resumed) read attrs {page2_reads} times — expected \
+             O(window) (~{PAGE}), not O(collection) (N={N})"
+        );
+    }
+
+    /// A cursor that doesn't belong to this prefix (e.g. reused across an unrelated
+    /// collection) must never panic and must fall back to the correct — if
+    /// unoptimized — full-slice scan, per `cursor_in_scope`'s contract.
+    #[test]
+    fn fsstore_query_out_of_scope_cursor_falls_back_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        seed_many(&s, "feed/alice/", 5);
+
+        // A cursor path from BEFORE the prefix lexicographically.
+        let bogus_low = Cursor::new("0000", "aaa/before");
+        let q = Query {
+            prefix: "feed/alice/".to_string(),
+            limit: 10,
+            cursor: Some(bogus_low),
+            ..Default::default()
+        };
+        let (rows, next) = s.query(&q).unwrap();
+        assert_eq!(qpaths(&rows), vec!["feed/alice/0000", "feed/alice/0001", "feed/alice/0002", "feed/alice/0003", "feed/alice/0004"]);
+        assert!(next.is_none());
+
+        // A cursor path from AFTER the prefix's block (lexicographically greater
+        // than every real row): every real row is filtered out, not a panic.
+        let bogus_high = Cursor::new("9999", "feed/alicezzz/after");
+        let q = Query {
+            prefix: "feed/alice/".to_string(),
+            limit: 10,
+            cursor: Some(bogus_high),
+            ..Default::default()
+        };
+        let (rows, next) = s.query(&q).unwrap();
+        assert!(rows.is_empty(), "a cursor past every real row yields an empty page: {rows:?}");
+        assert!(next.is_none());
     }
 
     #[test]
@@ -2089,3 +2500,4 @@ mod tests {
         assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
 }
+
