@@ -677,7 +677,13 @@ The standard host interfaces are defined as a WebAssembly Interface Types (WIT) 
 capability manifest, statically inspectable from the component without running it. The package
 **evolves additively**: a new capability is a NEW interface (and a NEW WIT *world* composing it) added
 to the package WITHOUT removing or changing any existing interface, so a component built against an
-earlier interface set keeps linking. Each interface is bound to a **feature token** ({{iana}}); a
+earlier interface set keeps linking. An existing interface MAY equally gain a NEW method under the
+same rule and for the same reason — nothing existing is removed or altered, so every already-compiled
+component still links — provided the new method is bound to its own feature token: a component that
+imports it cannot link on a server that lacks it, so an author must be able to gate *deployment*, not
+merely use, on the method's presence. Whether an ability arrives as a new interface or as a new
+method on an existing one is a question of where it belongs, not of what the additivity rule permits.
+Each interface, and each separately tokened method, is bound to a **feature token** ({{iana}}); a
 server advertises the interfaces it grants in discovery ({{discovery}}), so a client can determine
 **before upload** whether a component's imported interfaces are all supported (an unsupported import
 is rejected with `403` at upload, never a silent link failure). A server MUST NOT make a
