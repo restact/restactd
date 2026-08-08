@@ -1418,15 +1418,12 @@ This document requests the following registrations (details to be completed in a
 * A **"REST/ACT Source Languages"** registry mapping source media types to handling requirements
   ({{languages}}), registration policy Specification Required.
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
-  discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
-  `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
-  `verb-object-query`, `object-self-path`,
-  `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
-  `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
-  `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
-  `async-operations`, `query-input`, `caller-identity`, `object-binding`,
-  `object-policy-inheritance`, `lifecycle-hooks`,
-  `event-subscriptions`, `presentation-verbs`, `openapi-document`, and `targeted-invalidation`.
+  discovery ({{conformance}}, {{discovery}}), registration policy Specification Required; initial
+  entries in `spec/registries/feature-tokens.md`. A token names one independently-observable
+  optional behavior, names are permanent, and a feature whose contract changes incompatibly takes a
+  new token rather than redefining an existing one. This document deliberately does not restate the
+  token list inline: the registry file is the single enumeration, mirrored machine-readably by the
+  companion OpenAPI extension's `featureToken` enum.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/
