@@ -1045,7 +1045,12 @@ claim a level it does not provide. From weakest to strongest:
   optional and advertised, so a server that omits them remains conformant at the best-effort behavior
   described above.
 * **atomic-invocation** — additionally, all data a single verb invocation mutates is atomic: it
-  commits on normal return and is discarded on trap or limit failure.
+  commits on normal return and is discarded on trap or limit failure. At this level a server MUST
+  NOT admit the `object-cas` compare-and-swap within an invocation — the call MUST fail without
+  writing — and MUST NOT advertise the `object-cas` feature: a compare-and-swap commits against
+  committed state synchronously and therefore cannot join a buffered frame. A server MAY re-admit
+  it at this level only by committing the compare-and-swap atomically with the invocation's write
+  set.
 * **transactional** — additionally, a same-server composition tree ({{composition}}) executes as one
   atomic, serializable transaction (mirroring the single shared budget); a conflict between
   concurrent invocations is resolved by aborting and optionally retrying one, and an unresolved
@@ -1226,6 +1231,7 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `invalid-call-graph` | 400 | a function declared a call to an action at deploy |
 | `unauthorized` | 401 | authentication required (or invalid credential) |
 | `unsupported-feature` | 501 | optional feature/level not supported |
+| `unsupported-consistency` | 501 | operation not admitted at the server's consistency level (e.g. `object-cas` under `atomic-invocation`) |
 | `conflict` | 409 | unresolved write conflict (transactional level) |
 | `precondition-failed` | 412 | an `If-Match`/`If-None-Match` precondition failed |
 | `property-final` | 409 | write to a write-once (`final`) data property |

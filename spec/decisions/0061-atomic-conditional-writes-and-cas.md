@@ -23,6 +23,14 @@
   dangling membership id on Fs/Mem, a failure class `conditional` mode cannot produce for the same
   shape. Downstream evidence, repro pointers, and a suggested (partial) commit-order hardening are
   recorded in ADR-0046's Amendment (2026-08-07).
+- **Amended 2026-08-08 — the `atomic-invocation` interaction is now ruled, normatively
+  (resolving the 2026-08-07 field note).** The "always commits synchronously … even under the
+  `atomic-invocation` level" clause of decision 3 is narrowed: under `atomic-invocation` a host
+  MUST refuse `set-at-if` (guest-visible code `unsupported-consistency`) and MUST NOT advertise
+  `object-cas`, rather than commit a CAS reference ahead of its buffered referent. At every
+  level where the method is admitted — including `conditional`, the reference host's default —
+  this ADR's contract is unchanged, verbatim. Ruling of record: ADR-0046's Amendment
+  (2026-08-08); re-admission path (the write-intent journal) recorded there.
 
 ## Context
 
