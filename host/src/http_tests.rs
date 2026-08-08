@@ -124,6 +124,7 @@ fn mk_state_bound(
         accessor_dispatch: true,
         lifecycle_hooks: true,
         policy_inheritance: false,
+        governed_creation: false,
         events_enabled: true,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
         // registration records; tests drive sweeps/delivery via the test seams
@@ -403,6 +404,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         accessor_dispatch: true,
         lifecycle_hooks: false,
         policy_inheritance: false,
+        governed_creation: false,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
@@ -3132,6 +3134,255 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
     assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
 }
 
+// ---- Governed creation over HTTP (ADR-0085) --------------------------------
+
+#[tokio::test]
+async fn governed_creation_discovery_gated_by_flag() {
+    // OFF (either inheritance off, or inheritance on but the gate itself off):
+    // the `governed-creation` feature token is absent.
+    let off = auth_state();
+    let (_, disc_off) = get(&off, "/.well-known/restact").await;
+    assert!(
+        !disc_off.contains("governed-creation"),
+        "token absent with both flags off: {disc_off}"
+    );
+    let inherit_only = auth_state_inherit();
+    let (_, disc_inherit_only) = get(&inherit_only, "/.well-known/restact").await;
+    assert!(
+        !disc_inherit_only.contains("governed-creation"),
+        "token absent with inheritance on but the gate itself off: {disc_inherit_only}"
+    );
+
+    // ON: the token is advertised.
+    let on = auth_state_governed();
+    let (_, disc_on) = get(&on, "/.well-known/restact").await;
+    assert!(
+        disc_on.contains("governed-creation"),
+        "token advertised when the gate is on: {disc_on}"
+    );
+}
+
+#[tokio::test]
+async fn governed_creation_end_to_end_matrix() {
+    let st = auth_state_governed();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+
+    // A bare create at a path NO anchor covers, with NO $policy in the write:
+    // refused (403), never the pre-ADR-0085 204.
+    assert_eq!(
+        put_json_as(&st, "/v1/zzz/never/seen", &alice, br#"{"body":"squat"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_as(&st, "/v1/zzz/never/seen", &alice).await.0,
+        StatusCode::NOT_FOUND,
+        "the refused create must not exist"
+    );
+
+    // Self-anchoring, MARKED: the creating write's OWN $policy (inherit:true)
+    // admits the create; the new object becomes a governing anchor for its
+    // own subtree.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws3",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws3/child", &alice, br#"{"body":"under the new anchor"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_as(&st, "/v1/ws3/child", &carol).await.0,
+        StatusCode::NOT_FOUND,
+        "ws3 governs its own subtree now that it's a marked self-anchor"
+    );
+    assert_eq!(get_as(&st, "/v1/ws3/child", &bob).await.0, StatusCode::OK);
+
+    // Self-anchoring, UNMARKED: an explicit but unmarked own $policy also
+    // admits the create (ADR-0085 D1's deliberate loosening) — but it governs
+    // only itself, not a subtree.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/plain2",
+            &alice,
+            br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get(&st, "/v1/plain2").await.0,
+        StatusCode::OK,
+        "the unmarked self-anchoring record's own public-read policy took effect"
+    );
+    // A policy-less child under the unmarked record is NOT governed by it — the
+    // gate itself still applies (no anchor covers the child either), so a bare
+    // create there is refused just like any other bare create.
+    assert_eq!(
+        put_json_as(&st, "/v1/plain2/child", &bob, br#"{"body":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "an UNMARKED self-anchor does not extend governance to its children"
+    );
+
+    // Rule 5 unaffected: a marked anchor from an EARLIER, ordinary flow (own
+    // $policy write, same shape as ADR-0062's matrix) still governs exactly as
+    // without the gate.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws4",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws4/pages/p1", &carol, br#"{"body":"sneak"}"#).await,
+        StatusCode::NOT_FOUND,
+        "stranger create under a governed anchor is still absent-indistinguishable"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws4/pages/p1", &bob, br#"{"body":"legit"}"#).await,
+        StatusCode::NO_CONTENT,
+        "editor create under a governed anchor is admitted exactly as without the gate"
+    );
+}
+
+/// Flag OFF (byte-identity leg): the SAME seed and requests the ON matrix
+/// refuses now succeed exactly as pre-ADR-0085 — proving the gate changes
+/// nothing when disabled. Every pre-existing green test in this file (none of
+/// which sets `RESTACT_GOVERNED_CREATION`) is the other half of this proof.
+#[tokio::test]
+async fn governed_creation_flag_off_leg_is_byte_identical_over_http() {
+    let st = auth_state_inherit(); // inheritance on, governed_creation OFF (default)
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/zzz/never/seen", &alice, br#"{"body":"squat"}"#).await,
+        StatusCode::NO_CONTENT,
+        "gate off: the same bare ungoverned create that ADR-0085 refuses succeeds unconditionally"
+    );
+}
+
+/// The atomic-invocation commit (ADR-0046) + the buffer-time early gate both
+/// honor ADR-0085: a verb's FOREIGN `set-at` create at a path no anchor covers
+/// is refused (the whole invocation traps — D3, verbs can never self-anchor
+/// since they can never write `$policy`), while the SAME shape under a
+/// governed anchor commits normally. `invoke` writes ONLY a foreign path (no
+/// bound `obj.set`, so the bound object is never part of the commit set —
+/// this isolates the FOREIGN creation gate from the bound-instance one, which
+/// has its own coverage in `governed_creation_bound_set_create_refuses_ungoverned`).
+#[tokio::test]
+async fn governed_creation_atomic_foreign_create_refuses_ungoverned() {
+    let st = match js_atomic_governed_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    let src = r#"function invoke(i){
+        obj.setAt(String(i), "x", "y");
+        return "ok";
+    }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=gc:atomic&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // Foreign target is UNGOVERNED (no anchor, no $policy — a verb can never
+    // supply one): the invocation traps and the foreign object never lands.
+    let (s, b) = post_as(&st, "/v1/gc:atomic", &alice, b"zzz/never/seen").await;
+    assert_ne!(s, StatusCode::OK, "the ungoverned foreign create must trap: {b}");
+    assert_eq!(get_as(&st, "/v1/zzz/never/seen", &alice).await.0, StatusCode::NOT_FOUND);
+
+    // Foreign target IS under a governed anchor: commits normally, unaffected.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws5",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = post_as(&st, "/v1/gc:atomic", &alice, b"ws5/child").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(get_as(&st, "/v1/ws5/child", &alice).await.0, StatusCode::OK);
+}
+
+/// The non-atomic buffered BOUND `object.set` commit path (ADR-0035-adjacent,
+/// the conditional-consistency default) also honors ADR-0085: a bound verb
+/// creating its own (ungoverned) backing object via `obj.set` has the write
+/// silently dropped (best-effort, per-key commit — not a trap), while the same
+/// shape under a governed anchor lands normally.
+#[tokio::test]
+async fn governed_creation_bound_set_create_refuses_ungoverned() {
+    let st = match js_governed_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    let src = r#"function invoke(i){ obj.set("body", "hi"); return "ok"; }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=zzz/never/seen:make&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // The invocation itself succeeds (best-effort commit, not a trap) but the
+    // bound object is never actually created — the create was dropped.
+    let (s, b) = post_as(&st, "/v1/zzz/never/seen:make", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        get_as(&st, "/v1/zzz/never/seen", &alice).await.0,
+        StatusCode::NOT_FOUND,
+        "the bound create was silently dropped (ungoverned, gate on)"
+    );
+
+    // Under a governed anchor, the same shape lands.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws6",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws6/thing:make&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/ws6/thing:make", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(get_as(&st, "/v1/ws6/thing", &alice).await.0, StatusCode::OK);
+}
+
 /// ADR-0064 (amends ADR-0062): rewriting/re-marking/un-marking/clearing a
 /// governing ANCHOR's own `$policy` is a MANAGE act requiring the anchor's own
 /// owner, not mere `write`-list membership — closing the seizure hole where a
@@ -5700,6 +5951,54 @@ fn js_atomic_state() -> Option<Arc<AppState>> {
     Some(st)
 }
 
+/// Like `js_atomic_state`, ALSO with prefix-policy inheritance + the
+/// governed-creation gate on (ADR-0085), via the executor + `AppState` test
+/// seams (no process-env mutation, which would race parallel tests).
+fn js_atomic_governed_state() -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_atomic_invocation(true);
+    exec.set_policy_inheritance(true);
+    exec.set_governed_creation(true);
+    let mut st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let s = Arc::get_mut(&mut st).expect("sole owner (bootstrap took no second ref)");
+    s.policy_inheritance = true;
+    s.governed_creation = true;
+    Some(st)
+}
+
+/// Like `js_auth_state` (conditional consistency, the default — NOT atomic),
+/// with prefix-policy inheritance + the governed-creation gate on (ADR-0085).
+fn js_governed_state() -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    exec.set_governed_creation(true);
+    let mut st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let s = Arc::get_mut(&mut st).expect("sole owner (bootstrap took no second ref)");
+    s.policy_inheritance = true;
+    s.governed_creation = true;
+    Some(st)
+}
+
 #[tokio::test]
 async fn js_tier_discovery_and_invocation() {
     let st = match js_state() {
@@ -6037,6 +6336,30 @@ fn auth_state_inherit() -> Arc<AppState> {
     // The fresh Arc has a single owner here; flip the discovery-advert flag to match
     // the executor seam (production sets both from `RESTACT_POLICY_INHERITANCE`).
     Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    st
+}
+
+/// An HS256-auth state with BOTH prefix-policy inheritance (ADR-0062) AND the
+/// governed-creation gate (ADR-0085) enabled, via the executor test seam (no
+/// process-global env, which would race parallel tests). Production refuses to
+/// boot with the gate on and inheritance off (D2); this helper always sets both,
+/// so it can never construct the misconfigured combination the boot check exists
+/// to reject.
+fn auth_state_governed() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    exec.set_governed_creation(true);
+    let mut st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    // The fresh Arc has a single owner here; flip both discovery-advert flags to
+    // match the executor seam (production sets all four from the two env vars).
+    let s = Arc::get_mut(&mut st).expect("sole owner");
+    s.policy_inheritance = true;
+    s.governed_creation = true;
     st
 }
 
@@ -6436,6 +6759,7 @@ fn oidc_state() -> Arc<AppState> {
         accessor_dispatch: true,
         lifecycle_hooks: true,
         policy_inheritance: false,
+        governed_creation: false,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),

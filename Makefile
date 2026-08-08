@@ -161,6 +161,10 @@ accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb
 policy-inheritance-test: build ## Prefix-inherited object policy (marked anchors govern descendants), both backends + flag-off parity (ADR-0062)
 	./scripts/policy-inheritance-test.sh
 
+.PHONY: governed-creation-test
+governed-creation-test: build ## Governed creation gate (an ungoverned create needs a $policy of its own), both backends + gate-off parity + the boot interlock (ADR-0085)
+	./scripts/governed-creation-test.sh
+
 .PHONY: lifecycle-test
 lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
 	./scripts/lifecycle-test.sh
@@ -202,7 +206,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation + mcp black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation + mcp black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -210,6 +214,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/object-binding-test.sh
 	./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
+	./scripts/governed-creation-test.sh
 	./scripts/native-test.sh
 	./scripts/binary-test.sh
 	./scripts/lifecycle-test.sh

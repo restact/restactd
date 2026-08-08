@@ -163,6 +163,11 @@ impl WasmtimeExecutor {
             // byte-identical to today. The same env reaches the isolation worker
             // (not stripped at spawn), so parent and worker resolve identically.
             policy_inheritance: policy_inheritance_from_env(),
+            // Governed creation (ADR-0085), opt-in via RESTACT_GOVERNED_CREATION
+            // =1/true. Off by default → check_creation_gate's ungoverned branch is
+            // unconditional first-writer-owns, byte-identical to before this ADR.
+            // The same env reaches the isolation worker (not stripped at spawn).
+            governed_creation: governed_creation_from_env(),
         };
         let exec = Self { ctx, store };
         exec.load_from_store();

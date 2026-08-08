@@ -171,6 +171,15 @@ struct ExecCtx {
     /// byte-identical. Read once here (like `atomic_invocation`); the same env
     /// reaches the isolation worker at spawn, so both backends resolve identically.
     policy_inheritance: bool,
+    /// `RESTACT_GOVERNED_CREATION=1` (ADR-0085): when true, `check_creation_gate`'s
+    /// ungoverned branch (no marked anchor covers the path) additionally requires
+    /// the creating write itself to establish an explicit `$policy` — a create
+    /// that does neither is refused (`403`) rather than admitted by today's
+    /// unconditional first-writer-owns. Requires `policy_inheritance` (checked at
+    /// boot, `serve()`); false (the default) keeps `check_creation_gate`'s
+    /// ungoverned branch byte-identical to before this ADR. Read once here (like
+    /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
+    governed_creation: bool,
 }
 
 impl ExecCtx {
@@ -544,13 +553,16 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
-                    // Governed-tree creation admission (ADR-0062 rule 5): if this
-                    // bound `set` is creating the object under a marked anchor, the
-                    // runs-as-caller must be admitted by the anchor's `write` policy.
-                    // Drop the whole write if denied (best-effort commit). No-op when
-                    // ungoverned / feature off / already owned.
+                    // Governed-tree creation admission (ADR-0062 rule 5, extended by
+                    // ADR-0085): if this bound `set` is creating the object under a
+                    // marked anchor, the runs-as-caller must be admitted by the
+                    // anchor's `write` policy; with no anchor and the ADR-0085 gate
+                    // on, a verb can never self-anchor (verbs never write `$policy`,
+                    // R2) so the create refuses. Drop the whole write if denied
+                    // (best-effort commit). No-op when governed-tree-admitted /
+                    // gate off / already owned.
                     if created {
-                        if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal) {
+                        if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
                             eprintln!(
                                 "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
                                 d.object_path
@@ -722,15 +734,20 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
                 .collect();
             if let Some(op) = p.object_path {
-                // Creation-admission for a governed tree (ADR-0062 rule 5): a
-                // verb's foreign first write under a marked anchor needs the
-                // anchor's `write` policy to admit the runs-as-caller. No-op when
-                // ungoverned / feature off / already owned. A verb never writes
-                // `$policy` (set-at rejects reserved names), so the effective policy
-                // suffices; `policy_write_authorized=false` here.
+                // Creation-admission for a governed tree (ADR-0062 rule 5, extended
+                // by ADR-0085): a verb's foreign first write under a marked anchor
+                // needs the anchor's `write` policy to admit the runs-as-caller;
+                // with no anchor and the ADR-0085 gate on, a verb can never self-
+                // anchor (verbs never write `$policy`, set-at rejects reserved
+                // names) so `incoming.contains_key("$policy")` is always false
+                // here — the create refuses, same as the effective-policy check
+                // just below always sees `policy_write_authorized=false`. `merged`
+                // at this point is still the pre-fold reload (`incoming` is not
+                // merged in until after this check succeeds), so it is exactly the
+                // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
                 if let Err(e) = ctx
-                    .check_creation_gate(op, &merged, principal)
+                    .check_creation_gate(op, &merged, principal, incoming.contains_key("$policy"))
                     .and_then(|()| {
                         data::check_object_write(
                             &ctx.registry,
@@ -1007,14 +1024,17 @@ impl HostState {
         };
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
-        // Governed-tree creation admission (ADR-0062 rule 5) + object-level write
-        // gate on the EFFECTIVE policy (own/inherited/default). A verb never writes
-        // `$policy`, so `policy_write_authorized=false`. Re-checked authoritatively
-        // under the object lock at commit; this is the early buffer-time rejection.
+        // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
+        // + object-level write gate on the EFFECTIVE policy (own/inherited/
+        // default). A verb never writes `$policy`, so `policy_write_authorized=
+        // false` and `incoming.contains_key("$policy")` is always false — under
+        // the ADR-0085 gate an ungoverned foreign create by a verb always
+        // refuses. Re-checked authoritatively under the object lock at commit;
+        // this is the early buffer-time rejection.
         {
             let effective = ctx.effective_object_policy(&path, &buf.attrs);
             let checked = ctx
-                .check_creation_gate(&path, &buf.attrs, &self.principal)
+                .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
@@ -1981,6 +2001,15 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_policy_inheritance(&mut self, on: bool) {
         self.ctx.policy_inheritance = on;
+    }
+
+    /// Override the governed-creation gate (ADR-0085). Production derives it from
+    /// `RESTACT_GOVERNED_CREATION` in `new()`; this test-only seam flips the gate
+    /// without touching process-global env (which would race parallel tests).
+    /// Also used by the in-crate HTTP tests via `AppState`.
+    #[cfg(test)]
+    pub fn set_governed_creation(&mut self, on: bool) {
+        self.ctx.governed_creation = on;
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset

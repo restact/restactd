@@ -155,6 +155,16 @@ jobs:
       # No scripting tier / example wasm required. Mirror of `make suites`.
       - name: prefix-inherited object policy (ADR-0062)
         run: bash scripts/policy-inheritance-test.sh
+      # Governed creation (ADR-0085): a first write at a path no marked anchor
+      # governs is refused unless the write itself establishes an explicit
+      # $policy (self-anchoring, marked or unmarked) — closing the ADR-0062
+      # retroactivity residual (an ungoverned create born world-readable and
+      # owned by whoever got there first). Both backends + a gate-off leg +
+      # the D2 boot interlock (the gate without RESTACT_POLICY_INHERITANCE=1
+      # refuses to start). No scripting tier / example wasm required. Mirror
+      # of `make suites`.
+      - name: governed creation gate (ADR-0085)
+        run: bash scripts/governed-creation-test.sh
       # Native (host-implemented) verbs + register_route custom routes (ADR-0052):
       # discovery, native dispatch + accessor dispatch, native object WRITES (incl.
       # worker→shared-store persistence under isolation), the ordered sys:query verb,

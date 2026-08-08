@@ -803,12 +803,15 @@ impl ExecCtx {
             if let Some(pre) = &precondition {
                 self.check_precondition(object_path, principal, &fresh, pre)?;
             }
-            // Creation-admission (ADR-0062 rule 5): a first write under a marked
-            // anchor requires the anchor's `write` policy to admit the writer,
-            // BEFORE first-writer-owns assigns `$owner`. No-op when ungoverned /
-            // feature off / already-owned. Placed after the precondition so a CAS
-            // create under a governed anchor still passes the admission gate.
-            self.check_creation_gate(object_path, &fresh, principal)?;
+            // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
+            // write under a marked anchor requires the anchor's `write` policy to
+            // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
+            // anchor and the ADR-0085 gate on, admission instead requires the
+            // creating write's OWN `incoming` to establish `$policy`
+            // (self-anchoring). No-op when governed-tree-admitted / gate off /
+            // already-owned. Placed after the precondition so a CAS create under a
+            // governed anchor still passes the admission gate.
+            self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
             // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
             // ADR-0064): a `$policy` write on a governed descendant requires the
             // anchor's owner (Manage), not mere write access, AND — separately —
@@ -904,10 +907,15 @@ impl ExecCtx {
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             created = attrs.is_empty();
             let owner_existing = attrs.get("$owner").cloned();
-            // Creation-admission for a governed tree (ADR-0062 rule 5): a first
-            // write under a marked anchor needs the anchor's `write` policy.
-            // No-op when ungoverned / feature off / already owned.
-            self.check_creation_gate(path, &attrs, principal)?;
+            // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
+            // ADR-0085): a first write under a marked anchor needs the anchor's
+            // `write` policy. A binary PUT can never carry `$policy` (it has no
+            // JSON attrs of its own to inspect), so the ADR-0085 self-anchoring
+            // branch is structurally unavailable here — an ungoverned-path blob
+            // create refuses under the gate, exactly like any other ungoverned
+            // create with no `$policy` in its write. No-op when governed-tree-
+            // admitted / gate off / already owned.
+            self.check_creation_gate(path, &attrs, principal, false)?;
             // Object-level write gate on the EFFECTIVE policy (own, inherited, or
             // default) for an already-owned object; an unowned object's first
             // writer owns it (the creation gate above governs the tree case).
@@ -1543,21 +1551,35 @@ impl ExecCtx {
         self.object_read_allowed(path, &attrs, principal)
     }
 
-    /// Creation-admission gate for a governed tree (ADR-0062 rule 5): a FIRST
-    /// write (object creation) at a path under a marked anchor requires that
-    /// anchor's `write` policy to admit the writer, BEFORE first-writer-owns
-    /// assigns `$owner`. `current` is the object's pre-merge attrs (empty/unowned
-    /// on a genuine first write). A no-op — `Ok(())` — when the feature is off,
-    /// the object already exists (owned), or no marked anchor governs the path
-    /// (today's ungated first-writer-owns). A denial is **absent-indistinguishable
-    /// from the read side**: a writer the anchor also denies READ gets `NotFound`
-    /// (the same 404 a GET would yield, no existence/governance oracle); a writer
-    /// who may read but not write gets an honest `Forbidden`.
+    /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by
+    /// ADR-0085's governed-creation gate: a FIRST write (object creation) at a
+    /// path under a marked anchor requires that anchor's `write` policy to admit
+    /// the writer, BEFORE first-writer-owns assigns `$owner`. `current` is the
+    /// object's pre-merge attrs (empty/unowned on a genuine first write).
+    /// `incoming_has_policy` is whether the creating write's OWN incoming attrs
+    /// (not `current`) contain a `$policy` key — the self-anchoring test ADR-0085
+    /// adds; every verb-tier call site passes `false` (verbs can never write
+    /// `$policy`, ADR-0062 R2), so this parameter only ever matters at a
+    /// data-plane PUT / `object.set-at` call site.
+    ///
+    /// A no-op — `Ok(())` — when the object already exists (owned). When NO
+    /// marked anchor governs the path: with `RESTACT_GOVERNED_CREATION` off (the
+    /// default), today's ungated first-writer-owns, byte-identical to before
+    /// ADR-0085; when on, admitted only if `incoming_has_policy` (self-anchoring),
+    /// else refused `403` (branch 3, ADR-0085 D1/D5 — no anchor exists to mirror
+    /// a 404 against, so the refusal is a plain Forbidden, never NotFound).
+    ///
+    /// Under a marked anchor (rule 5, unaffected by the flag either way): a
+    /// denial is **absent-indistinguishable from the read side**: a writer the
+    /// anchor also denies READ gets `NotFound` (the same 404 a GET would yield,
+    /// no existence/governance oracle); a writer who may read but not write gets
+    /// an honest `Forbidden`.
     pub(crate) fn check_creation_gate(
         &self,
         object_path: &str,
         current: &BTreeMap<String, String>,
         principal: &Principal,
+        incoming_has_policy: bool,
     ) -> std::result::Result<(), InvokeError> {
         // Only a genuine first write (no owner yet) is creation; an owned object's
         // writes are gated by the ordinary write path. `$owner` present ⇒ exists.
@@ -1565,7 +1587,15 @@ impl ExecCtx {
             return Ok(());
         }
         let Some((anchor, a_attrs)) = self.nearest_marked_anchor(object_path) else {
-            return Ok(()); // ungoverned → today's first-writer-owns, unchanged.
+            // Ungoverned: today's first-writer-owns, UNLESS the governed-creation
+            // gate (ADR-0085) is on and the creating write doesn't self-anchor.
+            if self.governed_creation && !incoming_has_policy {
+                return Err(InvokeError::Forbidden(format!(
+                    "creating '{object_path}' requires a governing anchor or a \
+                     '$policy' in the creating write"
+                )));
+            }
+            return Ok(());
         };
         let owner = a_attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
         let policy = crate::store::object_policy_from_attrs(&a_attrs);
@@ -3046,6 +3076,138 @@ mod tests {
         exec.object_put("ws/b1", &alice(), open, None).expect("anchor owner may manage the child policy");
         // And now the child is public (the override took effect).
         assert!(exec.object_get("ws/b1", &Principal::anonymous()).is_some());
+    }
+
+    // ---- ADR-0085: governed creation (an ungoverned create needs a $policy) ----
+
+    /// A host with BOTH prefix-policy inheritance AND the governed-creation gate
+    /// enabled (ADR-0085 D2's boot interlock — the gate requires inheritance).
+    fn exec_governed() -> WasmtimeExecutor {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_governed_creation(true);
+        exec
+    }
+
+    #[test]
+    fn governed_creation_flag_off_is_byte_identical() {
+        // policy_inheritance ON, governed_creation OFF (the default): a bare
+        // create at a path NO anchor covers succeeds for any principal, exactly
+        // as pre-ADR-0085 — the gate must be an opt-in addition, not a change to
+        // the inheritance feature's own default behavior.
+        let exec = exec_inherit();
+        let mut a = BTreeMap::new();
+        a.insert("body".to_string(), "whatever".to_string());
+        exec.object_put("zzz/never/seen", &bob(), a, None)
+            .expect("gate off: an ungoverned bare create is unconditionally admitted");
+        assert_eq!(exec.object_owner("zzz/never/seen").as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn governed_creation_refuses_bare_ungoverned_create() {
+        // Gate ON, no anchor governs the path, and the write carries no $policy:
+        // refused (ADR-0085 D1 branch 3 / D5 — a plain 403, never 404, since no
+        // anchor exists to mirror a read-denial 404 against).
+        let exec = exec_governed();
+        let mut a = BTreeMap::new();
+        a.insert("body".to_string(), "sneak".to_string());
+        match exec.object_put("zzz/never/seen", &bob(), a, None) {
+            Err(InvokeError::Forbidden(msg)) => {
+                assert!(
+                    msg.contains("zzz/never/seen") && msg.contains("governing anchor") && msg.contains("$policy"),
+                    "message should name the path and the two admitted shapes: {msg}"
+                );
+            }
+            other => panic!("expected Forbidden (403), got {other:?}"),
+        }
+        assert!(
+            exec.object_owner("zzz/never/seen").is_none(),
+            "the refused create must not exist"
+        );
+    }
+
+    #[test]
+    fn governed_creation_admits_self_anchoring_marked() {
+        // Gate ON, no anchor governs the path, but the CREATING WRITE carries its
+        // own `$policy` (marked `inherit:true`): admitted (self-anchoring),
+        // first-writer-owns stamps $owner, and — because it's MARKED — it also
+        // becomes a governing anchor for its own subtree.
+        let exec = exec_governed();
+        let mut a = BTreeMap::new();
+        a.insert("$policy".to_string(), policy_json(true, &["owner"], &["owner"], &["owner"]));
+        exec.object_put("ws2", &bob(), a, None).expect("self-anchoring create is admitted");
+        assert_eq!(exec.object_owner("ws2").as_deref(), Some("bob"));
+        // A subsequent policy-less descendant is governed by ws2 (marked anchor).
+        let (anchor, _) = exec.ctx.nearest_marked_anchor("ws2/child").expect("ws2 is now an anchor");
+        assert_eq!(anchor, "ws2");
+    }
+
+    #[test]
+    fn governed_creation_admits_self_anchoring_unmarked() {
+        // Gate ON, no anchor governs the path, the creating write carries an
+        // EXPLICIT but UNMARKED `$policy` (no `inherit:true`): admitted — the
+        // gate does not require the strict-marked reading (ADR-0085 D1's
+        // deliberate loosening from the consumer ruling's literal wording) —
+        // but it does NOT become a governing anchor (it self-governs only
+        // itself, ADR-0062's own unmarked-anchor rule).
+        let exec = exec_governed();
+        let mut a = BTreeMap::new();
+        a.insert("$policy".to_string(), policy_json(false, &["public"], &["owner"], &["owner"]));
+        exec.object_put("plain", &bob(), a, None).expect("unmarked self-anchoring create is admitted");
+        assert_eq!(exec.object_owner("plain").as_deref(), Some("bob"));
+        assert!(
+            exec.ctx.nearest_marked_anchor("plain/child").is_none(),
+            "an UNMARKED self-anchoring record governs only itself, not a subtree"
+        );
+    }
+
+    #[test]
+    fn governed_creation_rule5_unaffected_under_gate() {
+        // Gate ON, a marked anchor DOES govern the path: rule 5 applies exactly
+        // as without the gate (byte-identical branch — ADR-0085 D6). Mirrors
+        // `creation_gate_admits_editor_denies_stranger` but with the gate on.
+        let exec = exec_governed();
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))]);
+        let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+        let mut a = BTreeMap::new();
+        a.insert("body".to_string(), "sneak".to_string());
+        match exec.object_put("ws/new1", &carol, a, None) {
+            Err(InvokeError::NotFound) => {}
+            other => panic!("stranger create under a governed anchor must still be NotFound, got {other:?}"),
+        }
+        let mut b = BTreeMap::new();
+        b.insert("body".to_string(), "legit".to_string());
+        exec.object_put("ws/new2", &bob(), b, None).expect("editor admitted to create under the gate too");
+        assert_eq!(exec.object_owner("ws/new2").as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn governed_creation_blob_create_refuses_ungoverned_under_gate() {
+        // A binary PUT can never carry `$policy` — the self-anchoring branch is
+        // structurally unavailable to it, so an ungoverned blob create always
+        // refuses under the gate; a governed one proceeds under rule 5 unaffected.
+        let exec = exec_governed();
+        match exec.object_put_blob("zzz/blob", &bob(), "application/octet-stream", vec![1, 2, 3]) {
+            Err(InvokeError::Forbidden(_)) => {}
+            other => panic!("ungoverned blob create must refuse under the gate, got {other:?}"),
+        }
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))]);
+        exec.object_put_blob("ws/blob", &bob(), "application/octet-stream", vec![4, 5, 6])
+            .expect("a governed-anchor blob create is unaffected by the gate");
+    }
+
+    #[test]
+    fn governed_creation_existing_object_write_unaffected() {
+        // The gate governs CREATION only (ADR-0085 D7 — no migration, no
+        // retro-enforcement): a write to a PRE-EXISTING ungoverned object (however
+        // it was born) is untouched by the gate.
+        let exec = exec_governed();
+        seed(&exec, "zzz/pre-existing", "alice", &[("body", "old")]);
+        let mut a = BTreeMap::new();
+        a.insert("body".to_string(), "new".to_string());
+        exec.object_put("zzz/pre-existing", &alice(), a, None)
+            .expect("a write to an already-owned object skips the creation gate entirely");
     }
 
     // ---- ADR-0064: manage-gated ANCHOR $policy rewrite (self, not descendant) ----
