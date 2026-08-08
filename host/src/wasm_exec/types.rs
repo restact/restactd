@@ -290,6 +290,24 @@ pub fn policy_inheritance_from_env() -> bool {
     )
 }
 
+/// Is the governed-creation gate enabled (ADR-0085, `RESTACT_GOVERNED_CREATION
+/// =1/true`)? Read from ONE source by both the engine (`ExecCtx::governed_creation`,
+/// consulted inside `check_creation_gate`) and discovery (the `governed-creation`
+/// feature token) so the advert can't drift from the behavior. Off by default →
+/// `check_creation_gate`'s ungoverned branch stays today's unconditional
+/// first-writer-owns, so an unconfigured host is byte-identical to before this
+/// ADR. The same env reaches the isolation worker (not stripped at spawn), so
+/// parent and worker resolve identically — no separate mirroring is needed.
+pub fn governed_creation_from_env() -> bool {
+    matches!(
+        std::env::var("RESTACT_GOVERNED_CREATION")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true")
+    )
+}
+
 /// Is `token` a syntactically valid `*:<verbName>` compose pattern (ADR-0043)?
 /// The verb name follows the same camelCase grammar as a deployable verb name.
 pub fn is_valid_call_pattern(token: &str) -> bool {

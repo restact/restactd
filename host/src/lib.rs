@@ -765,6 +765,30 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
 async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
+    // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
+    // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
+    // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
+    // (the ancestor walk is itself feature-gated), so EVERY create would be
+    // "ungoverned" and — since verbs can never write `$policy` (ADR-0062 R2) —
+    // every verb-driven create on the host would refuse. That is not a posture
+    // anyone configures on purpose; it looks like protection and behaves like an
+    // outage, so it never boots rather than run silently in that shape. This
+    // check runs ONLY here, in the parent's `serve()` — never on the
+    // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
+    // `serve` is ever called), matching the existing fatal-exit precedents below
+    // (`open_backends`'s bad `RESTACT_DATABASE_URL`, `select_fs_coordinator`'s
+    // lock-establishment failure) which are also parent-only for the same reason.
+    if crate::wasm_exec::governed_creation_from_env()
+        && !crate::wasm_exec::policy_inheritance_from_env()
+    {
+        eprintln!(
+            "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 \
+             (ADR-0085) — without it every create would be judged \"ungoverned\" and, \
+             since verbs can never write $policy, every verb-driven create would \
+             refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"
+        );
+        std::process::exit(1);
+    }
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1023,6 +1047,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         // Prefix-inherited object policy (ADR-0062): the discovery advert, from the
         // same env source the engine's resolver reads, so they can't disagree.
         policy_inheritance: crate::wasm_exec::policy_inheritance_from_env(),
+        // Governed creation (ADR-0085): the discovery advert, from the same env
+        // source the engine's gate reads, so they can't disagree.
+        governed_creation: crate::wasm_exec::governed_creation_from_env(),
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.

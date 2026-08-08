@@ -180,6 +180,13 @@ pub(crate) struct AppState {
     /// resolver behavior and a parallel test can't flip it mid-flight. Off by
     /// default → the token is omitted and discovery is byte-identical to before.
     pub(crate) policy_inheritance: bool,
+    /// The governed-creation gate (ADR-0085, `RESTACT_GOVERNED_CREATION`).
+    /// Captured ONCE at construction (mirrors the executor's own
+    /// `ExecCtx::governed_creation`, from the same env source) so discovery's
+    /// `governed-creation` feature token can't drift from the engine's gate and a
+    /// parallel test can't flip it mid-flight. Off by default → the token is
+    /// omitted and discovery is byte-identical to before.
+    pub(crate) governed_creation: bool,
     /// Registered schedules + topic subscriptions (ADR-0045): the live registry
     /// the firing loops consult, persistence (`registrations.json`), and the
     /// env-configured bounds.

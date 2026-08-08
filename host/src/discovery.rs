@@ -213,6 +213,19 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.policy_inheritance {
         features.push("object-policy-inheritance");
     }
+    // Governed creation (ADR-0085): a first write at a path no marked anchor
+    // governs is refused unless the write itself establishes `$policy`
+    // (self-anchoring). Advertised only when `RESTACT_GOVERNED_CREATION` enables
+    // it (which itself requires policy_inheritance — the boot interlock, D2) —
+    // off by default, so an unconfigured host's discovery is byte-identical.
+    // Captured on `AppState` at construction from the same env source the
+    // engine's gate uses, so the advert can't drift from the behavior. A client
+    // that creates-then-PUTs-`$policy` as two steps must merge them into one
+    // write on a gated host, which is exactly the contract change this token
+    // exists to advertise (ADR-0085 D4).
+    if state.governed_creation {
+        features.push("governed-creation");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     serde_json::json!({
