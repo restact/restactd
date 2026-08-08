@@ -1,7 +1,66 @@
 # ADR-0051 — Host capability tier: a brokered, gated provider model (the `capability` interface)
 
-- Status: proposed
+- Status: **rejected** (2026-08-08)
 - Date: 2026-06-19
+
+> **Rejected 2026-08-08 — not superseded.** No later ADR replaces this design, so
+> `superseded by ADR-NNNN` would name a record that does not exist; the honest status is that the
+> proposal was declined. Nothing here was ever implemented (there is no `wit/capability.wit`, no
+> broker, no `host-capabilities` token in discovery), and the downstream consumer whose secrets
+> requirement was the last live driver ruled on 2026-08-08 that it would not use this vehicle.
+> Leaving the record at `proposed` invited a future session to build it in good faith.
+>
+> **Why it was declined, on the merits.** Weighed against the founding design goals, this design
+> imports three structures the rest of the protocol does not have: a **provider namespace outside
+> the object-and-verb tree** (draft §Protocol Overview: one organizing structure, a tree of
+> objects); a **second authorization kernel** — grant bands, a deployer-gated grant evaluator, and a
+> `POST …:verb/grants` approval route alongside canonical `$policy` (draft §Authorization: one
+> canonical policy model, of which the MOO profile is a projection and never a second model); and a
+> **refusal of the layered-WIT door** that concepts.md §6 and draft §wit-contract already provide
+> for exactly this purpose — a new, individually gated interface per ability, bound to its own
+> feature token. The scope-glob grant strings (`http: ["https://*/*"]`, `secrets: ["stripe/*"]`) are
+> a policy language parallel to the canonical matchers rather than an expression of them. See
+> [ADR-0079](0079-fresh-key-deploy-authorization.md) for the posture this repo has since taken
+> consistently: expose existing authority, never mint a second kernel.
+>
+> **What is NOT rejected** is the problem: a verb still cannot reach outside the system. A future
+> outbound-ability design should arrive as individually gated interfaces under the existing door,
+> with authority expressed in `$policy` terms — and should start from the salvage below, which is
+> the part of this ADR that survives review intact.
+
+## Salvage — the parts a future design should reuse
+
+These four are design inputs for any future per-ability gated interface. They are recorded here
+rather than left buried in a rejected record, because each is independently sound and was arrived at
+by real analysis; discarding them with the framing would cost the analysis, not just the text.
+
+1. **The SSRF / egress-allowlist verification list** (§Verification). Deny-by-default reach; an
+   in-list URL admitted and an out-of-list one refused with a distinct code; link-local and
+   cloud-metadata addresses blocked. Any egress ability needs exactly this list on day one.
+2. **Safe/effectful purity classification** (§6). Every outbound operation is classed `safe`
+   (side-effect-free, cacheable) or `effectful`; a `function` frame may call only `safe` ops, an
+   `effectful` call from a function is `403 forbidden-side-effect`, and deploy rejects a function
+   whose declared set includes an effectful op. This is the existing C2 rule (draft §Verb
+   invocation) extended to a new surface rather than a new rule — it belongs to whatever outbound
+   ability ships first.
+3. **The Tier-0/1/2 metering ladder** (§6). Tier 0 = what the host can always observe with zero
+   provider cooperation (call count, wall time, bytes, concurrency); Tier 1 = an operator cost
+   weight over the Tier-0 primitives, which makes an uncooperative back end fully metered by proxy;
+   Tier 2 = a cooperating provider's self-reported usage, overriding the estimate. The load-bearing
+   split is that **safety bounds** (rate, wall-time, concurrency caps) need no cooperation and never
+   degrade, while only **accounting accuracy** benefits from it — plus reserve-then-reconcile, so a
+   conservative estimate is debited before the call and trued up after. This is the concrete answer
+   to draft §Security Considerations' denial-of-wallet requirement for spending caps applied before
+   dispatch to a metered back end.
+4. **Destination-affinity secret injection** (§3). A secret is never handed to the guest: the verb
+   emits a reference (`${secret:stripe/key}`), the host resolves it, and it is injected **only** for
+   a destination within the verb's own egress allowlist — ideally with per-secret affinity, so
+   `stripe/key` can only ever travel to `api.stripe.com`. Injection-only (no raw read) plus scoped
+   egress is what makes exfiltration structurally impossible rather than merely disallowed.
+
+The **rejected** framing is everything else: the broker as a parallel policy decision point, the
+grant bands and their approval route, the provider namespace, and `host-capabilities` as an umbrella
+token.
 
 ## Context
 
