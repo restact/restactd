@@ -2,6 +2,14 @@
 
 - Status: accepted
 - Date: 2026-07-13
+- **Disambiguation: this number is used twice.** Two ADRs were numbered 0057 on branches that
+  merged independently. This one is the windowed-quota record; the other is
+  [`0057-presentation-verbs-normative.md`](0057-presentation-verbs-normative.md) (presentation
+  verbs promoted to normative + the UI Catalog Node Types registry, dated 2026-07-14). They are
+  unrelated. **Neither is renumbered** — both are cited by number from other ADRs, the draft, the
+  registries and downstream repos, and renumbering would silently redirect every one of those
+  citations. Cite this one as "ADR-0057 (windowed quota)" where the context does not already make
+  it unambiguous.
 
 ## Context
 

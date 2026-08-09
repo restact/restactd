@@ -1,6 +1,10 @@
 # ADR-0078 — `viewEmbed` gains `chrome: "none"` (amends ADR-0068; a dated v0.10 amendment, no version bump)
 
-- Status: proposed (awaiting the consumer owner's approval of the exact wording, then this repo's ruling)
+- Status: **accepted 2026-08-08** (a stale status line, not a fresh ruling: both conditions the
+  old line named were met on 2026-08-04 — the consumer's owner approved the exact wording verbatim
+  and this repo merged it as PR #42 / `ce181f3`, landing the `chrome` row, the "Embedded chrome"
+  paragraph and the Since tag in `spec/registries/ui-catalog-nodes.md`. Only the status line was
+  left behind. Batch-flipped with ADR-0071 and ADR-0080.)
 - Date: 2026-08-04
 
 ## Context

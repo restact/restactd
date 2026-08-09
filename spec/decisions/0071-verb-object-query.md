@@ -1,6 +1,12 @@
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
-- Status: proposed
+- Status: **accepted 2026-08-08** (a stale status line, not a fresh ruling: shipped in full and
+  advertised long before this flip — the `verb-object-query` token is pushed unconditionally by
+  `host/src/discovery.rs`, `object.query` is in `wit/object.wit` with an `obj.query(opts)`
+  js-runner binding and a `restact_sdk::object::query` wrapper, the draft's §Object Data Access
+  carries the normative MUST-clamp / MUST-paginate-off-the-cursor rules, and
+  `scripts/query-test.sh` runs on both executor backends in CI's `suites` job. Batch-flipped with
+  ADR-0078 and ADR-0080; the ADR-0060/ADR-0079 failure mode recurring.)
 - Date: 2026-07-26
 
 ## Context

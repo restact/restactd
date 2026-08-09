@@ -566,6 +566,27 @@ only), are unchanged by inheritance. When the feature is enabled, `?meta=policy`
 effective policy came from; the `raw=1` view is unchanged (the object's own stored record, including
 an `inherit` marker if present).
 
+**Governed creation (OPTIONAL, feature `governed-creation`).** The creation rule above governs only
+paths a governing anchor reaches; where none does, first-writer-owns applies and the omitted-policy
+defaults ({{authz}}) make the new object world-readable and owned by whoever wrote first. On a
+multi-principal deployment that is a squatting surface at every never-yet-written path. A server MAY
+therefore support a stricter regime, advertised as the `governed-creation` feature and available
+only on a server that also supports prefix inheritance. Under it, a write that would create an
+object is admitted only if **either** a governing anchor reaches the path (in which case the rule
+above applies unchanged) **or** that same write itself carries an explicit `$policy` for the object
+being created — the object self-governs from birth. A creating write satisfying neither MUST be
+refused with `403`, and MUST NOT be refused with `404`: there is no anchor whose read-denial a
+not-found could mirror, and a server without the feature already discloses strictly more through the
+same probe. An explicit `$policy` satisfies the rule whether or not it is a governing anchor
+(`inherit: true`); requiring the marked form would make every seeded intermediate parent an anchor
+and thereby block the very descendant creations it was seeded to permit.
+
+This is a **client-observable change to the calling convention**, which is why it takes a feature
+token rather than being a silent operator setting: a client that creates an object and then writes
+its `$policy` as a second request MUST merge them into a single creating write when the token is
+advertised. The feature governs creation only — it applies no retroactive requirement to objects
+that already exist, and does not change reads, deletes, ownership transfer, or policy management.
+
 ## Optional JSON:API representation
 
 A server MAY offer the JSON:API media type {{JSONAPI}} (`application/vnd.api+json`) as a
@@ -656,7 +677,13 @@ The standard host interfaces are defined as a WebAssembly Interface Types (WIT) 
 capability manifest, statically inspectable from the component without running it. The package
 **evolves additively**: a new capability is a NEW interface (and a NEW WIT *world* composing it) added
 to the package WITHOUT removing or changing any existing interface, so a component built against an
-earlier interface set keeps linking. Each interface is bound to a **feature token** ({{iana}}); a
+earlier interface set keeps linking. An existing interface MAY equally gain a NEW method under the
+same rule and for the same reason — nothing existing is removed or altered, so every already-compiled
+component still links — provided the new method is bound to its own feature token: a component that
+imports it cannot link on a server that lacks it, so an author must be able to gate *deployment*, not
+merely use, on the method's presence. Whether an ability arrives as a new interface or as a new
+method on an existing one is a question of where it belongs, not of what the additivity rule permits.
+Each interface, and each separately tokened method, is bound to a **feature token** ({{iana}}); a
 server advertises the interfaces it grants in discovery ({{discovery}}), so a client can determine
 **before upload** whether a component's imported interfaces are all supported (an unsupported import
 is rejected with `403` at upload, never a silent link failure). A server MUST NOT make a
@@ -777,7 +804,15 @@ server that permits composition MUST enforce all of the following:
    invalid-call-graph`) a *function* that declares one; the runtime function→action refusal
    remains the backstop.
 2. **Attenuation.** A called verb MUST execute with authority no greater than the caller's
-   (consistent with {{exec-identity}}); composition MUST NOT escalate authority.
+   (consistent with {{exec-identity}}); composition MUST NOT escalate authority. The one exception
+   is the gated authority switch {{exec-identity}} itself sanctions: a called verb that carries the
+   OPTIONAL `runs_as=owner` opt-in executes with its owner's attenuated authority, which may exceed
+   the caller's. That is not an escape from this rule but the same deliberate, deploy-time,
+   descriptor-advertised setuid grant, subject in a composed frame to every constraint
+   {{exec-identity}} places on it directly — the owner made the opt-in, the callee's execute policy
+   is still evaluated against the real caller, and cost still lands on the real caller. Absent such
+   an opt-in on the callee itself, this rule is unconditional; a caller can never confer authority
+   it does not hold.
 3. **Shared budget.** All invocations in a single request tree MUST draw from one shared resource
    budget; a sub-invocation MUST NOT receive a fresh budget. This is the primary defense against
    amplification and denial-of-wallet via deep or wide call trees.
@@ -1161,6 +1196,23 @@ capability advertises it in discovery ({{discovery}}); a deployment MAY disable 
 in which case the capability and the SSE surface ({{event-sse}}) are both withdrawn and the
 discovery token is omitted.
 
+**Reserved host topics.** A server MAY publish its own operational lifecycle events — a checkpoint
+starting and finishing, for instance — on topics in a **reserved namespace** of its own. Such a
+topic is deliberately NOT a client-addressable object path: it is distinguished by a syntactic form
+the path grammar ({{addressing}}) cannot produce, so that the rule above ("the topic MUST be a
+client-addressable object path") makes the namespace unspeakable by a verb's `publish` and by the
+data plane alike. That is what keeps it a one-way channel — by construction, rather than by an ACL
+that could be misconfigured. The reference host reserves paths whose first segment begins with `@`
+(for example `@host/checkpoint`).
+
+Because a reserved host topic has no backing object, the read gate of {{event-sse}} — the same
+authorization as reading the object — has nothing to evaluate. A server MUST NOT treat that as
+open: it MUST require an authenticated principal to subscribe to a reserved host topic, on any
+deployment where authentication is configured at all. Verb subscriptions ({{events}}) MAY bind a
+target verb to a reserved host topic and fire under registrant authority exactly as for any other
+topic. Both are read-side carve-ins only; neither creates a way to publish into the namespace. A
+server that reserves such a namespace MUST document the reserved form and the topics it publishes.
+
 A server that advertises the **`targeted-invalidation`** feature ({{discovery}}) MUST auto-publish
 the lifecycle event on every committed object mutation — a data-plane `PUT`/`DELETE` AND a verb's
 object capability (`set`/`set-at`, and delete where a deployment profile exposes one) alike, closing
@@ -1169,6 +1221,67 @@ object carrying at least an `object` member (the mutated object's path — the t
 turns on); a `subject` member (the triggering principal) MAY also be present. The event name is
 carried on the transport as usual ({{event-sse}}), never inside this payload as a separate
 requirement.
+
+### The read set of an invocation {#read-set-headers}
+
+The `targeted-invalidation` feature has a second, response-side half: scoped delivery is only useful
+to a client that knows **which objects a rendered view actually depends on**. A server that
+advertises the feature MUST report that dependency set on the response to an invocation whose
+representation is `application/vnd.restact.ui+json` (presentation verbs), using the response header
+
+~~~
+Restact-Read-Set: <path>[, <path>]*
+~~~
+
+whose value is a comma-separated list of object paths ({{addressing}}). The set is
+**server-observed, not verb-declared**: it names the object paths the invocation read through the
+object-data capability ({{object-data}}), including reads served by a page-granular query. A verb
+declares nothing and needs no change to be covered; a server MUST NOT populate this header from any
+value the verb or the request supplied, because a client uses it to decide what to re-fetch.
+
+The header is host-asserted metadata and MUST be carried as a response header, never injected into
+the verb-authored representation: the document is untrusted verb output, and a client MUST NOT read
+invalidation scoping out of it.
+
+**Disclosure filter, applied first.** The emitted set MUST contain only paths the **requesting
+principal** could itself read directly — the same existence-and-read gate a data-plane `GET` on that
+path would apply, evaluated against the requester, not against a switched execution principal
+({{exec-identity}}). A view running under `runs_as=owner` or registrant authority may legitimately
+read objects its caller cannot; reporting those paths would disclose their existence and full path
+to that caller. The consequence is stated plainly: such a caller's view is under-invalidated on
+exactly those objects and refreshes on the coarser ladder instead — staleness, never disclosure.
+
+**Bounds and overflow.** A server MUST bound the header. The bound for this version is **32 paths
+and 2 KiB of header value, whichever binds first** (a bound chosen to stay well inside the header
+budgets of ordinary reverse proxies). When the filtered set exceeds either bound, the server MUST
+omit `Restact-Read-Set` and instead emit
+
+~~~
+Restact-Read-Set-Coarse: <path>
+~~~
+
+whose value is the **deepest common ancestor of the already-filtered set** and means "any change
+under this path invalidates this response". The coarse form MUST be a single, plain, grammar-valid
+object path: never a wildcard or pattern form (the path grammar admits none, so a client validating
+the value — as it MUST, both values being server-sent data — would reject it and silently fall back
+to no invalidation at all), and never a truncated list (which would silently under-invalidate). The
+exact/coarse distinction is carried by the **header name**, never by the value's grammar. The
+filter-before-ancestor ordering is normative: computing the ancestor over an unfiltered set would
+reintroduce, as a prefix, exactly the disclosure the filter removed.
+
+**Absent rather than empty, and absent rather than wrong.** Neither header has an empty form. A
+server MUST omit both when it has nothing correct to report — an invocation that read no object at
+all, a response replayed from an idempotency record rather than freshly computed, a filtered set
+with no common ancestor to coarsen to, or any condition under which the server knows its observation
+was incomplete. A client MUST treat the absence of both headers as "scope unknown" and fall back to
+whatever unscoped refresh it would have performed without this feature; a server MUST NOT emit a
+narrower value than it can justify, since an under-stated read set is silently stale rendering,
+which is the failure this feature exists to prevent.
+
+Both header names are outside the CORS-safelist, so a server that supports browser clients
+({{security}}) MUST expose them via `Access-Control-Expose-Headers` alongside the other REST/ACT
+response headers it exposes. A server that does not advertise `targeted-invalidation` emits neither
+header, and a client that does not see the token MUST NOT rely on them.
 
 ## Delivering events to clients (SSE) {#event-sse}
 
@@ -1357,15 +1470,12 @@ This document requests the following registrations (details to be completed in a
 * A **"REST/ACT Source Languages"** registry mapping source media types to handling requirements
   ({{languages}}), registration policy Specification Required.
 * A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
-  discovery ({{conformance}}, {{discovery}}), registration policy Specification Required, seeded with:
-  `data-plane`, `data-properties`, `object-data-access`, `object-listing`, `object-query`,
-  `verb-object-query`, `object-self-path`,
-  `binary-values`, `object-policy`, `object-policy-read`, `property-inheritance`, `code-management`,
-  `source-languages`, `composition`, `active-properties`, `set-list-accessors`,
-  `bare-path-accessor-dispatch`, `conditional-requests`, `atomic-conditional`, `object-cas`,
-  `async-operations`, `query-input`, `caller-identity`, `object-binding`,
-  `object-policy-inheritance`, `lifecycle-hooks`,
-  `event-subscriptions`, `presentation-verbs`, `openapi-document`, and `targeted-invalidation`.
+  discovery ({{conformance}}, {{discovery}}), registration policy Specification Required; initial
+  entries in `spec/registries/feature-tokens.md`. A token names one independently-observable
+  optional behavior, names are permanent, and a feature whose contract changes incompatibly takes a
+  new token rather than redefining an existing one. This document deliberately does not restate the
+  token list inline: the registry file is the single enumeration, mirrored machine-readably by the
+  companion OpenAPI extension's `featureToken` enum.
 * A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/

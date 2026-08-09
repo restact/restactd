@@ -73,6 +73,18 @@ interface object {
    that the `0.1.0` package gains an interface without a version bump; this is an explicit, additive
    exception to the freeze, taken because a bump would break linking.
 
+   > **Annotation, 2026-08-08 (historical note; the decision above is unchanged).** What this
+   > sub-decision called "an explicit, additive exception to the freeze" did not stay an exception —
+   > it became the doctrine. Draft §The guest contract (WIT) now states the general rule this case
+   > first exercised: the package evolves additively, by a new interface *or* a new method on an
+   > existing one, with no version bump, provided the addition is bound to its own feature token
+   > (because a component importing it cannot link on an older server). Every later growth of the
+   > guest contract has taken this path — ADR-0027's `groups()` (`caller-groups`), ADR-0033's
+   > `set-at`/`shape`, ADR-0061's `set-at-if` (`object-cas`), ADR-0071's `query`
+   > (`verb-object-query`), ADR-0080's `path` (`object-self-path`). A reader arriving here should
+   > take this passage as the origin of that rule, not as a one-off carve-out later work departed
+   > from.
+
 2. **Component write lifecycle is deadlock-safe, not transactional.** The core-module path holds a
    per-object lock across its whole load→run→persist cycle; that is safe only because core modules
    are leaf-only (no composition). Components **can** compose, and `compose.invoke` runs the nested
