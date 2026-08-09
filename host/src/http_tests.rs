@@ -7517,6 +7517,75 @@ async fn atomic_invocation_commits_all_or_nothing() {
 }
 
 #[tokio::test]
+async fn atomic_invocation_refuses_set_at_if() {
+    // ADR-0046's amendment (2026-08-08): `set-at-if` is refused inside an
+    // atomic-invocation frame — no compare, no write — because ADR-0061's
+    // always-synchronous CAS commit cannot join a buffered frame (a mere trap,
+    // no crash needed, would otherwise durably commit a CAS reference ahead of
+    // its still-buffered referent; see ADR-0046's 2026-08-07 amendment). The
+    // guest sees `unsupported-consistency` and the target property is never
+    // created.
+    let st = match js_atomic_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // Catch the host error INLINE (rather than letting it trap the invocation)
+    // so this proves `set-at-if` ITSELF performs no compare and no write —
+    // independent of the atomic frame's own separate all-or-nothing
+    // discard-on-trap mechanism.
+    let src = r#"function invoke(i){
+        try {
+            obj.setAtIf("cas/refused", "v", "X", undefined);
+            return "no-error";
+        } catch (e) {
+            return String((e && e.message) || "");
+        }
+    }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=cas:refused&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (s, b) = post_as(&st, "/v1/cas:refused", &alice, b"go").await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "the invocation itself must not trap: {b}"
+    );
+    assert!(
+        b.contains("unsupported-consistency"),
+        "the guest must see the unsupported-consistency code: {b}"
+    );
+
+    // No compare, no write: the target property was never created.
+    let (s, _) = get_as(&st, "/v1/cas/refused", &alice).await;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "set-at-if under atomic-invocation must write nothing"
+    );
+}
+
+// NOTE: the token-withdrawal half (discovery omits `object-cas` at the
+// `atomic-invocation` level) is deliberately NOT an in-crate unit test here.
+// Discovery's `"consistency"` field — and, by this amendment, the `object-cas`
+// gate beside it — reads `consistency_from_env()` LIVE from the process
+// environment (ADR-0046's own anti-drift pattern: the advert and the engine's
+// commit strategy share one source), not a per-`AppState` captured flag the
+// `js_atomic_state()` test seam can override. Mutating `RESTACT_CONSISTENCY`
+// process-wide would race every other parallel `#[tokio::test]` in this crate
+// (the same reason `set_atomic_invocation`/`set_hooks_enabled` exist as
+// seams in the first place). Covered instead by `scripts/atomic-test.sh`,
+// which starts its own subprocess per consistency level.
+
+#[tokio::test]
 async fn py_caller_identity() {
     // The Python tier exposes the same caller identity via the `caller` host
     // dataclass: caller.subject() / .is_anonymous() / .roles() / .claim(name).

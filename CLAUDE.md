@@ -210,7 +210,10 @@ of ONE subscription — the publish→fire→publish loop bound, default 1000),
 write set (bound instance + bound shared + foreign `set-at` targets, which are then buffered instead
 of committing mid-invocation) commits together under sorted per-key locks at frame success and is
 discarded in full on a trap or any commit-time refusal; reaches the isolation worker via env, so both
-backends commit identically; crash atomicity (an FsStore journal) is deferred),
+backends commit identically; crash atomicity (an FsStore journal) is deferred. At `atomic-invocation`
+the host REFUSES `set-at-if` (`unsupported-consistency`, no compare, no write) and withdraws the
+`object-cas` discovery token — ADR-0046's 2026-08-08 amendment; a synchronous CAS commit cannot join
+a buffered frame, and re-admission awaits the write-intent journal),
 `RESTACT_ADMIN_RESET` (ADR-0047: enable the operator clean-reset `POST /admin/reset` for the
 comma-separated subject matchers, e.g. `role:admin` or `public`; unset → the route 404s and the
 `admin-reset` discovery token is omitted; a reset wipes ALL tenant state and re-runs the startup

@@ -89,15 +89,28 @@ interface object {
     /// The compare + write are ONE atomic step under the target object's write lock
     /// (the same lock `set-at`/`PUT` take), so two racing CAS writers can never both
     /// succeed. It ALWAYS commits SYNCHRONOUSLY — a CAS against committed state is
-    /// meaningless if buffered — so, unlike the bound-object `set` and unlike a
-    /// foreign `set-at` under the `atomic-invocation` level (both buffered), it is an
-    /// explicit external effect even when `path` is the verb's OWN bound object, and
-    /// it is NOT part of the invocation's atomic write set (it is not rolled back if
-    /// the invocation later traps). Same authorization core as `set-at` — the
+    /// meaningless if buffered — so, unlike the bound-object `set` (buffered), it is
+    /// an explicit external effect even when `path` is the verb's OWN bound object,
+    /// and it is NOT part of the invocation's atomic write set (it is not rolled back
+    /// if the invocation later traps). Same authorization core as `set-at` — the
     /// cross-object write-policy intersection, the target property's write ACL +
     /// `final`, the object `$policy.write`, first-writer-owns, and the per-object
     /// size caps — so it never writes what the caller could not. Rejects the reserved
     /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
+    ///
+    /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
+    /// amendment, 2026-08-08): while an invocation executes at that level, this
+    /// call fails with `unsupported-consistency` and performs no compare and no
+    /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+    /// it would durably commit a CAS *reference* mid-frame while its buffered
+    /// *referent* waits for frame end, so a mere trap (no crash needed) could
+    /// manufacture a durable dangling reference. The host also withdraws the
+    /// `object-cas` feature token at that level, so the incompatibility is
+    /// discoverable before any call. A future write-intent journal admits CAS
+    /// into the atomic write set and lifts this refusal (additive: no
+    /// conformant guest can depend on it). At every OTHER level — including
+    /// `conditional`, the reference host's default — this method's contract is
+    /// exactly as described above, unchanged.
     set-at-if: func(path: string, name: string, value: string,
                     expected: option<string>) -> result<_, invocation-error>;
 

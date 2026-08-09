@@ -59,13 +59,6 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // because the reference host always locks (per-key in-process, or a
         // `pg_advisory_lock` on PostgreSQL) on every backend.
         "atomic-conditional",
-        // Verb-tier per-property compare-and-swap (ADR-0061): the `object.set-at-if`
-        // capability method (and its `obj.setAtIf` script binding) — write iff the
-        // property's current committed value equals the expected value, atomic under
-        // the object write lock, `precondition-failed` on mismatch. A SEPARATE token
-        // from `atomic-conditional` because a component importing `set-at-if` cannot
-        // link on an older host (the `object-binary` precedent).
-        "object-cas",
         "async-operations",
         "data-properties",
         "object-data-access",
@@ -225,6 +218,21 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // exists to advertise (ADR-0085 D4).
     if state.governed_creation {
         features.push("governed-creation");
+    }
+    // Verb-tier per-property compare-and-swap (ADR-0061): the `object.set-at-if`
+    // capability method (and its `obj.setAtIf` script binding) — write iff the
+    // property's current committed value equals the expected value, atomic under
+    // the object write lock, `precondition-failed` on mismatch. A SEPARATE token
+    // from `atomic-conditional` because a component importing `set-at-if` cannot
+    // link on an older host (the `object-binary` precedent). Withdrawn at the
+    // `atomic-invocation` consistency level (ADR-0046's amendment, 2026-08-08):
+    // a synchronous CAS cannot join a buffered frame, so the host refuses the
+    // call outright at that level (`wasm_exec.rs`'s `set_at_if`) and this token
+    // must not advertise a capability it refuses. Reads the SAME
+    // `consistency_from_env()` seam as the `"consistency"` field below, so the
+    // advert cannot drift from the behavior.
+    if crate::wasm_exec::consistency_from_env() != "atomic-invocation" {
+        features.push("object-cas");
     }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);

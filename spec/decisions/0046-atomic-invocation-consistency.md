@@ -140,4 +140,60 @@ here blocks a downstream consumer today. The same evaluation also hit `MAX_FOREI
 with a legitimate ~151-object import frame — noted only as evaluation context; the bound's
 memory/lock-set rationale stands.
 
+## Amendment (2026-08-08) — normative: `set-at-if` is refused inside an atomic frame; the `atomic-invocation` level and the `object-cas` feature are mutually exclusive until the write-intent journal admits CAS into the atomic write set
+
+**This amendment changes the decision's contract** (unlike the 2026-08-07 amendment, which was
+observation-only). It resolves the contract conflict that amendment recorded: under this level's
+buffering, [ADR-0061](0061-atomic-conditional-writes-and-cas.md)'s always-synchronous
+`set-at-if` durably commits a CAS *reference* mid-frame while its buffered *referent* waits for
+frame end, so a mere trap — no crash required — manufactures a durable dangling reference
+(mechanism 1 in the 2026-08-07 amendment; field evidence there). Ruled with the downstream
+evaluator's evidence on the table (2026-08-08, tabularasa M17 T17.6 / G2).
+
+1. **Refusal at the call site.** While an invocation executes at the `atomic-invocation` level,
+   a call to `set-at-if` MUST fail with a host error (guest-visible code
+   `unsupported-consistency`, message naming the level and this amendment's journal condition)
+   and MUST perform no compare and no write. Every other level is unchanged: wherever
+   `set-at-if` is admitted, ADR-0061's synchronous-commit contract stands as written.
+2. **Discovery stays honest.** A host whose advertised consistency level is `atomic-invocation`
+   MUST NOT advertise the `object-cas` feature token. The token emission and the refusal read
+   the same `consistency_from_env()` seam this ADR already uses for the commit strategy, so the
+   advert cannot drift from the behavior. `atomic-conditional` is unaffected — the data-plane
+   `If-Match` path is not part of any invocation frame. Component **linking** is unaffected:
+   the WIT interface still exports the function; the token remains the availability signal, and
+   the runtime refusal is its backstop.
+3. **What this narrows, stated plainly.** At the `atomic-invocation` level the host now offers
+   no lost-update-free collection primitive: a buffered read-modify-write of a JSON-encoded
+   membership list is last-writer-wins at frame commit (the commit-time re-check is an
+   authorization re-check, not a version check). The level is therefore suitable for
+   single-writer and structural frame-atomic workloads, and is NOT currently suitable for
+   ADR-0061's motivating create-then-CAS-append pattern. This is an honest narrowing, not a
+   regression: the composition it withdraws did not provide the CAS guarantee it appeared to —
+   it provided a durable dangling reference on trap.
+4. **The journal lifts the refusal.** The recorded end state (DEFERRED.md's write-intent-journal
+   rows) is that CAS intents join the atomic write set — validated against committed state when
+   called (the synchronous retry signal survives for call-time conflicts), re-validated and
+   committed atomically with the frame's writes at frame end, under a journal that also closes
+   this ADR's crash-apply residual (both mechanisms of the 2026-08-07 amendment). When that
+   lands, this refusal is removed in the same change, and the changed conflict-surfacing
+   semantics (a conflict arising between call and commit propagates after guest return) get
+   their own ADR — they alter ADR-0061's observable retry contract and deserve their own
+   conformance work. Re-admission is additive: no conformant guest can depend on a refusal.
+5. **Spec text.** The Draft's §consistency-txn `atomic-invocation` bullet gains: *"At this level
+   a server MUST NOT admit the `object-cas` compare-and-swap within an invocation — the call
+   MUST fail without writing — and MUST NOT advertise the `object-cas` feature: a
+   compare-and-swap commits against committed state synchronously and therefore cannot join a
+   buffered frame. A server MAY re-admit it at this level only by committing the compare-and-swap
+   atomically with the invocation's write set."* The `conditional` bullet's `object-cas`
+   sentence is unchanged.
+6. **WIT surface.** `wit/object.wit`'s `set-at-if` doc comment replaces the "even … under the
+   `atomic-invocation` level" clause with this refusal contract. The function signature is
+   unchanged — no WIT break, no world change.
+
+Coverage: `scripts/atomic-test.sh` gains (red-first) the refusal leg (atomic env → `setAtIf`
+fails with the code above and writes nothing), the token-withdrawal leg (atomic env → discovery
+omits `object-cas`; default env → token present and CAS behavior byte-identical), on both
+backends. `cas-test.sh`, `OPT/ATOMICCOND-01/02`, and `CONS/ATOMIC-DISCARD` are unaffected (all
+run at `conditional` or key on the advertised level).
+
 [ADR-0013]: 0013-consistency-and-transactions.md

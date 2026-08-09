@@ -12,7 +12,14 @@
 #       neither object is created/half-written;
 #   (4) a successful invocation commits the whole set, with in-flight
 #       read-your-writes on the buffered foreign path;
-#   (5) the same matrix under process isolation (the env reaches the worker).
+#   (5) the same matrix under process isolation (the env reaches the worker);
+#   (6) ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED inside an
+#       atomic-invocation frame — no compare, no write, guest-visible code
+#       `unsupported-consistency` — and discovery WITHDRAWS the `object-cas`
+#       token at that level, off the same `consistency_from_env()` seam as the
+#       `"consistency"` field itself, on both backends;
+#   (7) the default (`conditional`) host still advertises `object-cas` and
+#       `obj.setAtIf` still behaves exactly as before (unaffected).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -47,6 +54,20 @@ start_host() {
 # The "trade": a bound write + a foreign set-at, then an optional abort.
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
 
+# A single-shot CAS verb that CATCHES the host error inline (rather than
+# letting it trap the invocation), so the returned body proves `set-at-if`
+# ITSELF performed no compare and no write — independent of the atomic
+# frame's own separate all-or-nothing discard-on-trap mechanism. The host
+# error's structured code rides SOH-delimited inside `e.message` (no `.code`
+# property on either scripting tier — ADR-0061's 2026-07-28 amendment).
+CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
+
+# The ordinary (default-level) CAS verb, unchanged from cas-test.sh's own
+# fixture — used here only to prove the default level's `obj.setAtIf` is
+# byte-identical after this amendment, not to duplicate cas-test.sh's fuller
+# concurrency coverage.
+CAS_SWAP='function invoke(i){ var p=JSON.parse(i); obj.setAtIf("cas/slot","v",String(p.val), p.exp===null?undefined:String(p.exp)); return "ok"; }'
+
 # matrix <label> — the discard-on-trap / commit-on-success assertions.
 matrix() {
   local p="$1"
@@ -62,6 +83,14 @@ matrix() {
   body "[$p] success returns the buffered foreign read" "alice" -X POST --data-binary 'ok' "$B/v1/bank:trade"
   body "[$p] bound write committed"   '"gold":"10"'      "$B/v1/bank"
   body "[$p] foreign write committed" '"holder":"alice"' "$B/v1/vault/1"
+
+  # ── ADR-0046's amendment: set-at-if is refused inside an atomic frame ──────
+  say "[$p] set-at-if refused inside the atomic frame (no compare, no write)"
+  code "[$p] deploy cas:refused" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$CAS_REFUSED" "$B/v1/modules?verb=cas:refused&kind=action&lang=text/javascript"
+  code "[$p] the invocation itself does not trap (200)" 200 -X POST --data-binary 'go' "$B/v1/cas:refused"
+  body "[$p] the guest sees unsupported-consistency" "unsupported-consistency" -X POST --data-binary 'go' "$B/v1/cas:refused"
+  code "[$p] set-at-if wrote nothing (404)" 404 "$B/v1/cas/refused"
 }
 
 say "Build host"
@@ -71,14 +100,35 @@ cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 
 say "Default host advertises conditional (no behavior change)"
 start_host || exit 1
 body "discovery advertises conditional" '"consistency":"conditional"' "$B/.well-known/restact"
+# (7) default env: object-cas still advertised, obj.setAtIf still byte-identical.
+body "default host still advertises object-cas" '"object-cas"' "$B/.well-known/restact"
+code "[default] deploy cas:swap" 201 -X POST -H 'Content-Type: text/javascript' \
+  --data-binary "$CAS_SWAP" "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript"
+body "[default] CAS create-if-absent"    "ok"  -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
+body "[default] cas/slot is A"           '"v":"A"' "$B/v1/cas/slot"
+body "[default] CAS matching-value swap" "ok"  -X POST --data '{"exp":"A","val":"B"}' "$B/v1/cas:swap"
+code "[default] CAS stale expected still 412" 412 -X POST --data '{"exp":"A","val":"C"}' "$B/v1/cas:swap"
 
 say "Atomic-invocation, in-process backend"
 start_host RESTACT_CONSISTENCY=atomic-invocation || exit 1
 body "discovery advertises atomic-invocation" '"consistency":"atomic-invocation"' "$B/.well-known/restact"
+# (6) the withdrawn token: same seam as the "consistency" field, so the advert
+# can't drift from the runtime refusal below.
+g="$(curl -gs "$B/.well-known/restact")"
+case "$g" in
+  *'"object-cas"'*) bad "[inproc] atomic-invocation discovery must OMIT object-cas: $g" ;;
+  *) ok "[inproc] atomic-invocation discovery omits object-cas" ;;
+esac
+body "[inproc] atomic-conditional is unaffected" '"atomic-conditional"' "$B/.well-known/restact"
 matrix "inproc"
 
 say "Atomic-invocation under process isolation (the env reaches the worker)"
 start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process || exit 1
+g="$(curl -gs "$B/.well-known/restact")"
+case "$g" in
+  *'"object-cas"'*) bad "[isolation] atomic-invocation discovery must OMIT object-cas: $g" ;;
+  *) ok "[isolation] atomic-invocation discovery omits object-cas" ;;
+esac
 matrix "isolation"
 
 say "Results: $PASS passed, $FAIL failed"

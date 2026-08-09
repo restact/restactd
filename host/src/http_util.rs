@@ -103,6 +103,10 @@ fn restact_status(code: &str) -> StatusCode {
         } // 403
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
+        // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
+        // amendment, 2026-08-08): the level/feature is not admitted, same
+        // family as `unsupported-feature`.
+        "unsupported-consistency" => StatusCode::NOT_IMPLEMENTED,     // 501
         "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
         "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
         "not-found" => StatusCode::NOT_FOUND,                          // 404
@@ -224,6 +228,10 @@ mod tests {
         assert_eq!(restact_status("composition-cycle"), StatusCode::LOOP_DETECTED);
         assert_eq!(restact_status("property-final"), StatusCode::CONFLICT);
         assert_eq!(restact_status("not-found"), StatusCode::NOT_FOUND);
+        // `set-at-if` refused under `atomic-invocation` (ADR-0046's amendment,
+        // 2026-08-08) — same family as `unsupported-feature`.
+        assert_eq!(restact_status("unsupported-feature"), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);

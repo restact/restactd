@@ -1273,13 +1273,34 @@ impl rest_act::plugin::object::Host for HostState {
                 format!("function '{}' may not write object data", self.verb),
             ));
         }
-        // ADR-0061: `set-at-if` ALWAYS commits synchronously, even for the verb's OWN
-        // bound object and even under the `atomic-invocation` level — a CAS against
-        // committed state is meaningless if buffered. So, unlike `set-at`, there is no
-        // bound-object → buffered-`set` reroute and no atomic-invocation buffering: the
-        // compare + write happen as one atomic step under the target's write lock, an
-        // explicit external effect that is not rolled back if the invocation later
-        // traps. Gated exactly as `set-at` (cross-object write-policy intersection).
+        // ADR-0046's amendment (2026-08-08): `set-at-if` is REFUSED while this
+        // invocation executes at the `atomic-invocation` level — no compare, no
+        // write. A CAS against committed state cannot join a buffered frame:
+        // ADR-0061's always-synchronous commit would otherwise durably land a
+        // CAS *reference* mid-frame while its buffered *referent* waits for
+        // frame end, so a mere trap (no crash needed) could manufacture a
+        // durable dangling reference. The refusal is interim by declaration —
+        // the write-intent journal (DEFERRED.md) lifts it by admitting CAS
+        // into the atomic write set. Discovery withdraws the `object-cas`
+        // token at this same level (`discovery.rs`, same `consistency_from_env()`
+        // seam) so the incompatibility is discoverable before any call.
+        if self.ctx.atomic_invocation {
+            return Err(ie(
+                "unsupported-consistency",
+                "set-at-if is not admitted under the atomic-invocation level; \
+                 a compare-and-swap commits synchronously and cannot join a \
+                 buffered frame — see ADR-0046's amendment (the write-intent \
+                 journal re-admits it)"
+                    .to_string(),
+            ));
+        }
+        // ADR-0061: at every OTHER level `set-at-if` ALWAYS commits synchronously,
+        // even for the verb's OWN bound object — a CAS against committed state is
+        // meaningless if buffered. So, unlike `set-at`, there is no bound-object →
+        // buffered-`set` reroute: the compare + write happen as one atomic step
+        // under the target's write lock, an explicit external effect that is not
+        // rolled back if the invocation later traps. Gated exactly as `set-at`
+        // (cross-object write-policy intersection).
         self.ctx
             .object_set_at_if(&path, &name, value, expected, &self.principal)
             .map_err(invoke_error_to_ie)
