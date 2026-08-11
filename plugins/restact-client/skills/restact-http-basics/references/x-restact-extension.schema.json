@@ -95,7 +95,8 @@
         "openapi-document",
         "presentation-verbs",
         "targeted-invalidation",
-        "governed-creation"
+        "governed-creation",
+        "secrets-management"
       ]
     },
     "world": {
