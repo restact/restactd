@@ -32,6 +32,7 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+miss() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — did NOT want *$w*, got '$g'";; *) ok "$d";; esac; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
@@ -69,11 +70,20 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] native accessor dispatch (notes/{id}:get)" '"path":"notes/5"' -X GET "$B/v1/notes/5"
   # The accessor sets no per-invocation Content-Type → falls back to deploy `produces`.
   hdr  "[$label] accessor Content-Type falls back to produces" "application/json" -X GET "$B/v1/notes/5"
+  # ADR-0077 amendment 2 (the object-index cache's freshness bargain), end to end.
+  # `GET /v1` is served by the PARENT's own store — under isolation it is the ONE
+  # index read that does not happen inside the worker — so listing it BEFORE the
+  # worker creates `ctr/1` warms the parent's cached parse of `objects.json`. If the
+  # generation stamp did not retire that parse on worker reap, the assertion below
+  # would see a listing that predates the object (review OPS-1). Ordering matters:
+  # this listing must stay ahead of the `ctr/1:bump` calls.
+  miss "[$label] GET /v1 has no ctr/1 yet (warms the parent's index cache)" '"ctr/1"' -X GET "$B/v1"
   # A native ACTION WRITES object data; the write persists — and under isolation the
   # worker writes to the SHARED store, which the parent's GET then reads back.
   body "[$label] native action bumps counter"             '"count":1' -X POST "$B/v1/ctr/1:bump"
   body "[$label] native action accumulates (shared store)" '"count":2' -X POST "$B/v1/ctr/1:bump"
   body "[$label] native write is visible to the data plane" '"count":"2"' -X GET "$B/v1/ctr/1"
+  body "[$label] parent GET /v1 lists the object the worker created" '"ctr/1"' -X GET "$B/v1"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only
