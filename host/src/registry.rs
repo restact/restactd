@@ -60,6 +60,12 @@ pub struct DeployedVerb {
     /// execute policy is still checked against the real caller, and billing
     /// stays the caller's. Default false = today's runs-as-caller.
     pub runs_as_owner: bool,
+    /// The invoker grant (ADR-0084): this verb may read `identity.invoker()` —
+    /// the frame originator of an authority-switched invocation — opted in at
+    /// deploy with `?invoker=1`. Deny-by-default: false means `invoker()`
+    /// returns none in every frame this verb runs in, regardless of whether an
+    /// ancestor frame switched authority.
+    pub invoker_grant: bool,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
@@ -110,6 +116,8 @@ pub struct VerbInfo {
     pub data_properties: Vec<PropertyDef>,
     /// Runs-as-owner (ADR-0044), surfaced in discovery as `runsAs: "owner"`.
     pub runs_as_owner: bool,
+    /// The invoker grant (ADR-0084), surfaced in discovery as `invoker: true`.
+    pub invoker_grant: bool,
 }
 
 struct Entry {
@@ -376,6 +384,7 @@ impl Registry {
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
+                    invoker_grant: e.dv.invoker_grant,
                 });
             }
         }
@@ -406,6 +415,7 @@ impl Registry {
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
+                    invoker_grant: e.dv.invoker_grant,
                 }
             })
             .collect();
@@ -539,6 +549,7 @@ mod tests {
             produces: None,
             data_properties: vec![],
             runs_as_owner: false,
+            invoker_grant: false,
             native: None,
         }
     }

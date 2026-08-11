@@ -101,6 +101,11 @@ pub struct DeploymentRecord {
     // (today's runs-as-caller), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runs_as_owner: bool,
+    // The invoker grant (ADR-0084): the verb may read `identity.invoker()`,
+    // opted in at deploy (`?invoker=1`). Absent in older manifests → false
+    // (deny-by-default), so pre-existing records are unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invoker_grant: bool,
 }
 
 /// Persisted form of a declared data property (policy::PropertyDef). ACL subjects
@@ -1881,6 +1886,7 @@ mod tests {
             source_sha256: None,
             data_properties: vec![],
             runs_as_owner: false,
+            invoker_grant: false,
         }
     }
 

@@ -115,6 +115,15 @@ impl NativeCtx {
     pub fn claim(&self, name: &str) -> Option<String> {
         self.inner.principal.claims.get(name).cloned()
     }
+    /// The frame originator (ADR-0084), deny-by-default: `None` unless this
+    /// native verb was registered with `invoker_grant: true` (`NativeVerbSpec`),
+    /// mirroring the deploy-time `?invoker=1` grant an uploaded verb opts into.
+    pub fn invoker(&self) -> Option<String> {
+        if !self.inner.invoker_granted {
+            return None;
+        }
+        self.inner.invoker.subject.clone()
+    }
 
     // ---- representation negotiation (ADR-0052 Phase 4) -------------------------
 
@@ -238,6 +247,9 @@ pub struct NativeVerbSpec {
     pub produces: Option<String>,
     pub data_properties: Vec<crate::policy::PropertyDef>,
     pub runs_as_owner: bool,
+    /// The invoker grant (ADR-0084): whether this native verb may read
+    /// `identity.invoker()`. Default false (deny-by-default).
+    pub invoker_grant: bool,
 }
 
 impl NativeVerbSpec {
@@ -255,6 +267,7 @@ impl NativeVerbSpec {
             produces: None,
             data_properties: Vec::new(),
             runs_as_owner: false,
+            invoker_grant: false,
         }
     }
 }
@@ -281,6 +294,7 @@ impl WasmtimeExecutor {
             produces: spec.produces,
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
+            invoker_grant: spec.invoker_grant,
             native: Some(handler),
         };
         self.ctx.registry.insert(object_path, verb, dv);

@@ -43,6 +43,11 @@ pub(crate) struct UploadParams {
     /// `owner` (setuid-style: the verb executes with its OWNER's authority; the
     /// uploader opts their own authority in). Anything else → 400.
     runs_as: Option<String>,
+    /// The invoker grant (ADR-0084): `1` opts this verb into reading
+    /// `identity.invoker()` — the frame originator of an authority-switched
+    /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
+    /// deploy-time-only idiom exactly; anything but `1` → 400.
+    invoker: Option<String>,
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -266,6 +271,21 @@ pub(crate) async fn upload_module(
             )
         }
     };
+    // The invoker grant (ADR-0084): mirrors `runs_as=owner`'s deploy-time idiom
+    // exactly — an explicit opt-in by the uploader (who IS the owner at a fresh
+    // deploy). Only the one canonical token is accepted.
+    let invoker_grant = match p.invoker.as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(other) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("invoker must be '1' (got '{other}')"),
+                &p.verb,
+            )
+        }
+    };
 
     let opts = DeployOptions {
         kind,
@@ -278,6 +298,7 @@ pub(crate) async fn upload_module(
         grant_event,
         produces: p.produces.clone(),
         runs_as_owner,
+        invoker_grant,
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -368,6 +389,30 @@ pub(crate) async fn upload_module(
                         code: "forbidden",
                         detail: format!(
                             "'{verb}' runs as its owner; only the owner may replace its code"
+                        ),
+                    });
+                }
+                // D2, mirrored for the invoker grant (ADR-0084): granting
+                // frame-originator visibility is the reading verb's OWNER's
+                // decision (the grant is descriptor-visible precisely so a
+                // caller can trust who chose it), so a write-grantee may
+                // neither set it on a fresh replacement nor swap the code
+                // under a preserved grant.
+                if opts.invoker_grant {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: "invoker exposes the frame originator; only the owner may \
+                                 grant it"
+                            .to_string(),
+                    });
+                }
+                if reg.invoker_grant {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: format!(
+                            "'{verb}' is granted invoker; only the owner may replace its code"
                         ),
                     });
                 }
@@ -584,13 +629,29 @@ pub(crate) fn property_op(
             // ordinary code replacement. `verb_info` is the same ancestor-resolved
             // lookup `policy` above came from, so an inherited route's own
             // override (not some ancestor's) governs, exactly as `write` already does.
-            let resolved_runs_as_owner =
-                state.exec.verb_info(route).map(|i| i.runs_as_owner).unwrap_or(false);
+            let resolved_info = state.exec.verb_info(route);
+            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
             if resolved_runs_as_owner && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
                 return problem(
                     StatusCode::FORBIDDEN,
                     "forbidden",
                     format!("'{route}' runs as its owner; only the owner may replace its code"),
+                    route,
+                );
+            }
+            // D3, mirrored for the invoker grant (ADR-0084): `PUT :verb/code`
+            // takes no query params, so it can only PRESERVE an existing grant
+            // (`replace_code`/`replace_source` in manage.rs copy `dv.invoker_grant`
+            // forward) — but a write-grantee replacing the code under a preserved
+            // grant would let their own (unreviewed by the owner) code read the
+            // frame originator, same hazard as runs-as-owner code replacement.
+            let resolved_invoker_grant =
+                resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
+            if resolved_invoker_grant && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is granted invoker; only the owner may replace its code"),
                     route,
                 );
             }

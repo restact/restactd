@@ -237,6 +237,13 @@ pub struct DeployOptions {
     /// Runs-as-owner (ADR-0044): deploy the verb to execute with its OWNER's
     /// authority (setuid-style opt-in via `?runs_as=owner`). Default false.
     pub runs_as_owner: bool,
+    /// The invoker grant (ADR-0084): deploy the verb able to read
+    /// `identity.invoker()` — the frame originator of an authority-switched
+    /// invocation — opted in via `?invoker=1`. Deny-by-default; absent/false
+    /// means `invoker()` returns none in every frame this verb runs in.
+    /// Descriptor-visible (`invoker: true`) so a caller can inspect the grant
+    /// before invoking. Default false.
+    pub invoker_grant: bool,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →

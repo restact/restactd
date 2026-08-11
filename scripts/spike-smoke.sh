@@ -658,6 +658,11 @@ check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-kn
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
+# identity.invoker() (ADR-0084): the frame-originator accessor, deny-by-default
+# behind a deploy-time grant. Just the discovery token here — the full grant
+# matrix (unswitched-equals-subject, non-re-anchor, ungranted -> none, per-frame
+# grant, the descriptor field) is in-crate + conformance coverage.
+check_body "discovery advertises identity-invoker" "identity-invoker" "$B/.well-known/restact"
 check_code "anonymous groups -> 200 (empty)" 200 -X POST --data-binary 'groups' "$B/v1/who:me"
 # Per-instance `prop:` matcher (ADR-0042) — advertised; the authenticated
 # addressee scenario is covered by the in-crate + conformance suites.

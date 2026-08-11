@@ -135,6 +135,7 @@ impl WasmtimeExecutor {
             grant_event,
             produces,
             runs_as_owner,
+            invoker_grant,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -190,6 +191,7 @@ impl WasmtimeExecutor {
             imports: imports.clone(),
             source_sha256: None,
             runs_as_owner,
+            invoker_grant,
         };
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
@@ -222,6 +224,7 @@ impl WasmtimeExecutor {
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
+                invoker_grant,
                 native: None,
             },
         );
@@ -263,6 +266,8 @@ impl WasmtimeExecutor {
             // side-effect gates are unreachable; the most restrictive kind anyway.
             kind: VerbKind::Function,
             principal: Principal::anonymous(),
+            invoker: Principal::anonymous(),
+            invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false },
             fan_out: 0,
             data: None,
@@ -288,6 +293,7 @@ impl WasmtimeExecutor {
             grant_event,
             produces,
             runs_as_owner,
+            invoker_grant,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -369,6 +375,7 @@ impl WasmtimeExecutor {
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
             runs_as_owner,
+            invoker_grant,
         };
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
@@ -391,6 +398,7 @@ impl WasmtimeExecutor {
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
+                invoker_grant,
                 native: None,
             },
         );

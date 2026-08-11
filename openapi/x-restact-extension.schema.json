@@ -81,6 +81,7 @@
         "property-inheritance",
         "caller-identity",
         "caller-groups",
+        "identity-invoker",
         "prop-matchers",
         "compose-patterns",
         "runs-as-owner",
@@ -304,6 +305,10 @@
           "description": "Execution authority (ADR-0044, feature `runs-as-owner`): `owner` = the verb executes with its OWNER's authority (setuid-style deploy opt-in; the execute policy still gates the real caller, and cost stays the caller's). Absent or `caller` = runs-as-caller (the default).",
           "type": "string",
           "enum": ["caller", "owner"]
+        },
+        "invoker": {
+          "description": "The invoker grant (ADR-0084, feature `identity-invoker`): `true` = this verb was deployed with `?invoker=1` and may read `identity.invoker()` — the frame originator of an authority-switched invocation (`runsAs: \"owner\"`, or the synthesized registrant for a server-initiated tree). Deny-by-default: absent or `false` = not granted, so `identity.invoker()` returns none in every frame this verb runs in.",
+          "type": "boolean"
         },
         "description": { "type": "string" }
       },

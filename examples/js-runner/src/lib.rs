@@ -24,7 +24,10 @@
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
 //! enforced by the host exactly as for a hand-written wasm verb; `caller` is
-//! ambient (read-only, no grant), like `log`.
+//! ambient (read-only, no grant), like `log`. The ONE exception is
+//! `caller.invoker()` (ADR-0084): unlike every other `caller.*` binding, it is
+//! NOT ambient — the host returns `null` unless this verb was deployed with
+//! the `?invoker=1` grant.
 #[allow(warnings)]
 mod bindings;
 
@@ -389,6 +392,11 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         })?,
     )?;
     caller.set("claim", Function::new(ctx.clone(), |name: String| identity::claim(&name))?)?;
+    // invoker() (ADR-0084): UNLIKE every other `caller.*` binding above, this
+    // one is NOT ambient — the host returns null unless THIS verb was deployed
+    // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
+    // deny-by-default, so the binding is a plain passthrough like `subject()`.
+    caller.set("invoker", Function::new(ctx.clone(), || identity::invoker())?)?;
     g.set("caller", caller)?;
     Ok(())
 }

@@ -22,6 +22,7 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve_exact(op, v).map(|dv| crate::executors::ExactRegistration {
             policy: dv.policy.clone(),
             runs_as_owner: dv.runs_as_owner,
+            invoker_grant: dv.invoker_grant,
             is_native: dv.native.is_some(),
         })
     }
@@ -73,6 +74,7 @@ impl WasmtimeExecutor {
                 grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
                 runs_as_owner: dv.runs_as_owner,
+                invoker_grant: dv.invoker_grant,
             },
         ))
     }
@@ -102,6 +104,7 @@ impl WasmtimeExecutor {
                 grant_event: dv.granted_event,
                 produces: dv.produces.clone(),
                 runs_as_owner: dv.runs_as_owner,
+                invoker_grant: dv.invoker_grant,
             },
         ))
     }
@@ -139,6 +142,7 @@ impl WasmtimeExecutor {
                         grant_event: dv.granted_event,
                         produces: dv.produces.clone(),
                         runs_as_owner: dv.runs_as_owner,
+                        invoker_grant: dv.invoker_grant,
                     },
                 )
                 .map(|_| ()),
@@ -163,6 +167,7 @@ impl WasmtimeExecutor {
                     grant_event: dv.granted_event,
                     produces: dv.produces.clone(),
                     runs_as_owner: dv.runs_as_owner,
+                    invoker_grant: dv.invoker_grant,
                 },
             )
             .map(|_| ()),

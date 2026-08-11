@@ -773,9 +773,14 @@ verb, through an `identity` capability interface the verb imports (OPTIONAL feat
 
 Unlike composition and object-data access, this capability is **ambient**: it conveys no authority
 beyond what the caller already holds (the verb executes *as* this caller), so a server SHOULD link it
-without a separate grant or attenuation, and the value flows unchanged to composed sub-invocations. A
-server MUST NOT expose, through this interface, any identity other than the request's runs-as-caller
-principal. A verb still imports the interface to use it, so it remains visible in the verb's
+without a separate grant or attenuation, and the value flows unchanged to composed sub-invocations.
+A server MAY additionally expose, through this interface, the **frame originator** of an
+authority-switched invocation ({{exec-identity}}), as an OPTIONAL feature (token
+`identity-invoker`). This exposure is NOT ambient: it MUST be granted at deploy time on the
+reading verb, MUST be advertised in that verb's descriptor so callers can inspect it before
+invoking, and MUST return none where it has not been granted. Apart from this explicitly granted
+value, a server MUST NOT expose through this interface any identity other than the request's
+runs-as-caller principal. A verb still imports the interface to use it, so it remains visible in the verb's
 capability manifest.
 
 # Resource Limits {#limits}

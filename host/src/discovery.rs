@@ -105,6 +105,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // (ADR-0027 addendum). A separate token because a component importing
         // `groups` cannot link on an older host that only has the original five.
         "caller-groups",
+        // `identity.invoker()` — the frame originator of an authority-switched
+        // invocation, under a deploy-time grant (ADR-0084). Also added to the
+        // identity interface post-freeze, so a component importing `invoker`
+        // cannot link on an older host — the token says the server implements
+        // the METHOD at all; the per-verb `?invoker=1` grant (descriptor field
+        // `invoker: true`) separately says THIS verb may read a value through
+        // it. Unconditional, like `caller-groups` and `runs-as-owner`.
+        "identity-invoker",
         // Per-instance `prop:<name>` subject matcher in property ACLs and object
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
@@ -376,6 +384,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // its owner's authority, not theirs. Absent = the runs-as-caller default.
     if vi.runs_as_owner {
         desc["runsAs"] = serde_json::Value::String("owner".into());
+    }
+    // The invoker grant (ADR-0084): advertised so a caller can inspect, BEFORE
+    // invoking, that this verb reads the frame originator — the descriptor-
+    // visibility half of the deny-by-default contract. Absent/false = not
+    // granted (identity.invoker() returns none in every frame this verb runs).
+    if vi.invoker_grant {
+        desc["invoker"] = serde_json::Value::Bool(true);
     }
     // A verb whose name is a reserved data-method is a representation accessor
     // (ADR-0012/ADR-0031); tag its `role` so the descriptor satisfies the schema's
