@@ -168,6 +168,14 @@ impl WasmtimeExecutor {
             // unconditional first-writer-owns, byte-identical to before this ADR.
             // The same env reaches the isolation worker (not stripped at spawn).
             governed_creation: governed_creation_from_env(),
+            // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
+            // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
+            // worker — mirrors `governed_creation` above. The backend handle
+            // itself is NOT set here (it doesn't exist until `serve()`'s boot
+            // interlock runs, after this constructor returns); see
+            // `set_secrets_backend`.
+            secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
+            secrets_backend: None,
         };
         let exec = Self { ctx, store };
         exec.load_from_store();

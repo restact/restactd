@@ -90,6 +90,16 @@ pub(crate) fn data_plane_op(
             object_path,
         );
     }
+    // ADR-0087 D4: is `object_path` under the configured secrets mount? `None`
+    // (the feature not configured, the default) makes this always `false` —
+    // byte-identical to before this ADR. Computed once here since both PUT
+    // (create/rotate + the reserved-member refusals) and DELETE (purge-before-
+    // reference) branch on it.
+    let mount_match = state
+        .secrets_mount
+        .as_deref()
+        .map(|pattern| crate::secrets::mount_matches(pattern, object_path))
+        .unwrap_or(false);
     match *method {
         Method::GET => {
             // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
@@ -192,6 +202,17 @@ pub(crate) fn data_plane_op(
                     .as_deref()
                     .map(|c| !is_json_media_type(c))
                     .unwrap_or(false);
+            // ADR-0087 R1: a non-JSON (blob) PUT on a mount path is refused — a
+            // blob is content-addressed stored bytes, i.e. a persisted value,
+            // exactly what this mount exists to prevent.
+            if is_binary && mount_match {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "a binary (non-JSON) PUT is refused on a secrets mount path (ADR-0087)".into(),
+                    object_path,
+                );
+            }
             if is_binary {
                 let tenant = principal.label();
                 let n = body.len() as u64;
@@ -237,6 +258,84 @@ pub(crate) fn data_plane_op(
                     object_path,
                 );
             };
+            // ADR-0087 D4/R1: on a mount path, `version` is mediation-owned and
+            // NEVER caller-writable — on every PUT, value-bearing or not.
+            // Checked before ANYTHING else on a mount path so a client can never
+            // observe a partial merge of it.
+            if mount_match && obj.contains_key("version") {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "'version' is mediation-owned on a secrets mount and cannot be set directly (ADR-0087)".into(),
+                    object_path,
+                );
+            }
+            // ADR-0087 D4/R1: a body carrying `value` on a mount path is the
+            // mediated create/rotate — `value` forwards to the backend and is
+            // zeroized; it is NEVER merged into the ordinary per-key loop below
+            // (which would otherwise silently persist it as a plain string
+            // property, exactly the exposure this feature exists to remove). A
+            // body WITHOUT `value` on a mount path is an ordinary object write
+            // of non-reserved members (R1 — load-bearing: the grant flow's
+            // `$policy` PUT must keep working unchanged) and falls through to
+            // the loop below untouched.
+            if mount_match {
+                if let Some(value_v) = obj.get("value") {
+                    // R2/D6.3: the mediation never accepts caller-supplied
+                    // `$`-members alongside `value` — refused outright rather
+                    // than silently stripped, so a confused/malicious client
+                    // never sees a PARTIAL success (e.g. `value` rotated but
+                    // `$policy` silently dropped).
+                    if obj.keys().any(|k| k.starts_with('$')) {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT (ADR-0087)".into(),
+                            object_path,
+                        );
+                    }
+                    let Some(value_str) = value_v.as_str() else {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            "'value' must be a string".into(),
+                            object_path,
+                        );
+                    };
+                    let mut other = std::collections::BTreeMap::new();
+                    for (k, v) in obj {
+                        if k == "value" {
+                            continue;
+                        }
+                        match v.as_str() {
+                            Some(s) => {
+                                other.insert(k.clone(), s.to_string());
+                            }
+                            None => {
+                                return problem(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid-input",
+                                    format!("property '{k}' must be a string value"),
+                                    object_path,
+                                )
+                            }
+                        }
+                    }
+                    let tenant = principal.label();
+                    if let Some(hit) = state.exec.quota_exceeded(tenant) {
+                        return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
+                    }
+                    let value_bytes = zeroize::Zeroizing::new(value_str.as_bytes().to_vec());
+                    return match state.exec.secret_mount_put(object_path, principal, value_bytes, other)
+                    {
+                        Ok(_was_created) => {
+                            state.exec.quota_debit(tenant, 0);
+                            empty_response(StatusCode::NO_CONTENT)
+                        }
+                        Err(e) => invoke_error_to_problem(object_path, e),
+                    };
+                }
+            }
             let mut incoming = std::collections::BTreeMap::new();
             for (k, v) in obj {
                 // `$policy` is the one reserved field a client may write: the object
@@ -356,6 +455,18 @@ pub(crate) fn data_plane_op(
             // auth. A coupled object-binding mode (ADR-0030) additionally cascades to
             // the verbs bound exactly here plus their shared state, fail-closed if any
             // is foreign-owned; `implicit` deletes only data.
+            //
+            // ADR-0087 D4/R5: on a mount path, DELETE purges the backend FIRST,
+            // then removes the reference — `secret_mount_delete` owns that
+            // ordering (and its own authorization pre-check) entirely; it is
+            // not just `object_delete` with an extra step, so it is dispatched
+            // here instead of falling through.
+            if mount_match {
+                return match state.exec.secret_mount_delete(object_path, principal) {
+                    Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                    Err(e) => invoke_error_to_problem(object_path, e),
+                };
+            }
             let cascade = state.object_binding.is_coupled();
             match state.exec.object_delete(object_path, principal, cascade, if_match.as_deref()) {
                 // The `onDelete` hook (registrant authority + event auto-publish,

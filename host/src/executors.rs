@@ -355,4 +355,24 @@ pub trait Executor: Send + Sync {
     /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
     /// no-op; the in-process executor tallies it.
     fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
+
+    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `value`
+    /// forwards to the configured backend and is zeroized; the persisted
+    /// object write carries metadata only. Callers (`data_plane.rs`) invoke
+    /// this ONLY when the request path matches the configured mount
+    /// (`AppState::secrets_mount`) — both implementors always resolve to the
+    /// parent's single configured backend (or fail with `InvokeError::Trap` if
+    /// somehow called with none configured, which the caller's own mount check
+    /// makes unreachable in practice).
+    fn secret_mount_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: std::collections::BTreeMap<String, String>,
+    ) -> Result<bool, InvokeError>;
+
+    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
+    /// backend before removing the reference.
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError>;
 }

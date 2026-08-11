@@ -87,6 +87,11 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
             (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code, detail)
         }
         Trap(m) => (StatusCode::INTERNAL_SERVER_ERROR, "trap".into(), format!("guest trapped: {m}")),
+        // ADR-0087 R5: the secrets backend was unreachable at runtime — 503,
+        // never a fallback to storing the value. `unavailable` is minted under
+        // the frozen draft §Errors table's own extension point ("Additional
+        // values MAY be registered", {{iana}}) — not new protocol grammar.
+        Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
     }
 }
 
@@ -110,6 +115,8 @@ fn restact_status(code: &str) -> StatusCode {
         "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
         "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
         "not-found" => StatusCode::NOT_FOUND,                          // 404
+        // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
+        "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)

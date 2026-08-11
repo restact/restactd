@@ -456,6 +456,10 @@ pub enum InvokeError {
     Remote { status: u16, code: String, detail: String },
     /// The guest trapped, or instantiation failed.
     Trap(String),
+    /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
+    /// configured backend at runtime → `503`, never a fallback to storing the
+    /// value. Carries the operation + secret NAME only — never material.
+    Unavailable(String),
 }
 
 impl std::fmt::Display for InvokeError {
@@ -478,6 +482,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
+            InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
         }
     }
 }
