@@ -27,12 +27,15 @@ default = []
 # Off by default: a plain `cargo build` gains zero new dependencies. Enable with
 # `cargo build --features postgres`; select it at runtime via `RESTACT_DATABASE_URL`.
 postgres = ["dep:sqlx"]
-# Optional OpenBao secrets backend (ADR-0087, the `postgres` precedent above: off
-# by default, zero new dependencies in a plain build). Empty at this rev — the
-# adapter is a later tranche; the feature exists now purely so
-# `RESTACT_SECRETS_URL=https://…` without it compiled in can be a FATAL boot
-# check today (`host/src/secrets.rs`), rather than a behavior this ADR's
-# tranche (b) would have to retrofit as a breaking change.
+# Optional OpenBao secrets backend (ADR-0087 D2, tranche b: the `postgres`
+# precedent above — off by default, zero new dependencies in a plain build).
+# `ureq` + rustls are ALREADY unconditional host dependencies (they back OIDC
+# JWKS fetch, `host/src/oidc.rs`), so this feature adds no new crate at all —
+# it gates only `host/src/secrets_openbao.rs`'s adapter code and
+# `host/src/secrets.rs`'s selection logic that constructs it. Without this
+# feature, `RESTACT_SECRETS_URL=https://…` is a FATAL boot check
+# (`host/src/secrets.rs`) rather than silently falling back to storing values in
+# the object store.
 openbao = []
 
 [dependencies]

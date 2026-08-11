@@ -91,13 +91,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fi
 
 # 5) Native host binary (the shipped artifact) — LAST, because it is the only
-# step that varies with WITH_PG (see the layer-sharing note above).
+# step that varies with WITH_PG / WITH_OPENBAO (see the layer-sharing note above).
 # `WITH_PG=true` compiles the optional PostgreSQL active-active backend
-# (ADR-0050; the default build is unchanged).
+# (ADR-0050); `WITH_OPENBAO=true` compiles the optional OpenBao secrets backend
+# (ADR-0087 D2, tranche b). Both default off — the default build is unchanged.
 ARG WITH_PG=false
+ARG WITH_OPENBAO=false
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build -p restact-host --release $([ "$WITH_PG" = true ] && echo --features postgres) && \
+    cargo build -p restact-host --release \
+      $([ "$WITH_PG" = true ] && echo --features postgres) \
+      $([ "$WITH_OPENBAO" = true ] && echo --features openbao) && \
     cp target/release/restact-host /restact-host
 
 # ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------

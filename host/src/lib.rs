@@ -68,6 +68,15 @@ mod request;
 // D2b conformance suite either way.
 #[allow(dead_code)]
 mod secrets;
+// The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
+// `openbao` Cargo feature (the `postgres`/`mod pg` precedent just above), so a
+// default build's dependency graph and binary are unchanged. Same `dead_code`
+// posture as `secrets` above — `put`/`resolve`/etc. gain a real caller once the
+// mediated mount (D4, tranche c) lands; today it's reached only via
+// `secrets::open_secrets_backend_from_env`'s boot-time construct-then-`ping()`.
+#[cfg(feature = "openbao")]
+#[allow(dead_code)]
+mod secrets_openbao;
 mod shared_state;
 mod site;
 mod store;
