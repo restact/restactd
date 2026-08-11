@@ -1977,6 +1977,7 @@ mod tests {
             produces: None,
             data_properties: vec![prop],
             runs_as_owner: false,
+            invoker_grant: false,
             native: None,
         }
     }
@@ -2435,6 +2436,7 @@ mod tests {
             grant_event: true,
             produces: None,
             runs_as_owner: false,
+            invoker_grant: false,
         }
     }
 

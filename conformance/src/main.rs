@@ -1559,6 +1559,70 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             "needs a JS source tier + RESTACT_TOKEN_GROUPS",
         ),
     }
+
+    // identity.invoker() (ADR-0084, feature `identity-invoker`): the frame
+    // originator of an authority-switched invocation, deny-by-default behind
+    // the deploy-time `?invoker=1` grant. The load-bearing contrast: under a
+    // `runs_as=owner` switch, subject() reports the switched authority while
+    // invoker() reports the REAL caller who triggered it — proving invoker is
+    // NOT just another name for subject(), and that the grant is real (an
+    // otherwise-identical ungranted verb reads none for the same caller).
+    if has_js {
+        r.run("IDENT/INVOKER", "§Caller identity", Level::Optional("identity-invoker"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let probe = br#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=inv:who&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            // bob triggers alice's setuid+granted verb: the frame runs AS
+            // alice (subject), but invoker names the REAL trigger, bob.
+            let resp = c.send("POST", "/v1/inv:who", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp, 200)
+                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            // The descriptor advertises the grant BEFORE a caller invokes.
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            status(&d, 200)?;
+            let v: serde_json::Value =
+                serde_json::from_str(&d.body).map_err(|e| format!("discovery JSON: {e}"))?;
+            let entry = v["verbs"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["route"] == "inv:who"))
+                .ok_or("inv:who missing from discovery")?;
+            if entry["verb"]["invoker"] != true {
+                return Err(format!("descriptor must advertise invoker:true: {entry}"));
+            }
+            // Deny-by-default control: the SAME script, setuid but WITHOUT the
+            // grant, must read none for the SAME real caller — proving the
+            // null above is the grant working, not a broken accessor.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=inv:whoUngranted&kind=action&runs_as=owner&lang=text/javascript",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let resp2 = c.send(
+                "POST",
+                "/v1/inv:whoUngranted",
+                &[("authorization", bh.as_str())],
+                Some(b"x"),
+            )?;
+            status(&resp2, 200)
+                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+        });
+    } else {
+        r.skip("IDENT/INVOKER", "§Caller identity", "needs a JS source tier");
+    }
 }
 
 // ---- reporting ------------------------------------------------------------

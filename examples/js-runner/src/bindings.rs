@@ -874,15 +874,28 @@ pub mod rest_act {
             /// The compare + write are ONE atomic step under the target object's write lock
             /// (the same lock `set-at`/`PUT` take), so two racing CAS writers can never both
             /// succeed. It ALWAYS commits SYNCHRONOUSLY — a CAS against committed state is
-            /// meaningless if buffered — so, unlike the bound-object `set` and unlike a
-            /// foreign `set-at` under the `atomic-invocation` level (both buffered), it is an
-            /// explicit external effect even when `path` is the verb's OWN bound object, and
-            /// it is NOT part of the invocation's atomic write set (it is not rolled back if
-            /// the invocation later traps). Same authorization core as `set-at` — the
+            /// meaningless if buffered — so, unlike the bound-object `set` (buffered), it is
+            /// an explicit external effect even when `path` is the verb's OWN bound object,
+            /// and it is NOT part of the invocation's atomic write set (it is not rolled back
+            /// if the invocation later traps). Same authorization core as `set-at` — the
             /// cross-object write-policy intersection, the target property's write ACL +
             /// `final`, the object `$policy.write`, first-writer-owns, and the per-object
             /// size caps — so it never writes what the caller could not. Rejects the reserved
             /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
+            ///
+            /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
+            /// amendment, 2026-08-08): while an invocation executes at that level, this
+            /// call fails with `unsupported-consistency` and performs no compare and no
+            /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+            /// it would durably commit a CAS *reference* mid-frame while its buffered
+            /// *referent* waits for frame end, so a mere trap (no crash needed) could
+            /// manufacture a durable dangling reference. The host also withdraws the
+            /// `object-cas` feature token at that level, so the incompatibility is
+            /// discoverable before any call. A future write-intent journal admits CAS
+            /// into the atomic write set and lifts this refusal (additive: no
+            /// conformant guest can depend on it). At every OTHER level — including
+            /// `conditional`, the reference host's default — this method's contract is
+            /// exactly as described above, unchanged.
             pub fn set_at_if(
                 path: &str,
                 name: &str,
@@ -2033,6 +2046,72 @@ pub mod rest_act {
                     result7
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The frame originator (ADR-0084): the subject on whose behalf this whole
+            /// invocation TREE runs — the principal against which the outermost
+            /// authority-switched frame's execute policy was checked (`runs-as-owner`,
+            /// or the synthesized registrant for a server-initiated tree), threaded
+            /// unchanged through every descendant frame including a nested switch. In a
+            /// tree with no authority switch, equals `subject()`.
+            ///
+            /// UNLIKE every other method on this interface, this one is NOT ambient: it
+            /// is deny-by-default and returns none unless the READING verb was deployed
+            /// with the `?invoker=1` grant (set by the verb's own owner, at deploy time,
+            /// advertised in that verb's descriptor as `invoker: true`). Also none when
+            /// the frame originator is anonymous. Host-asserted; never derived from
+            /// request input — safe to use as an authorization or accounting input,
+            /// unlike any in-band field. Advertised as the `identity-invoker` feature.
+            pub fn invoker() -> Option<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/identity@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "invoker"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result6 = match l2 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                _rt::string_lift(bytes5)
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result6
+                }
+            }
         }
         /// Composition capability: lets a verb invoke ANOTHER verb.
         ///
@@ -2321,8 +2400,8 @@ pub(crate) use __export_plugin_object_compose_event_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1505] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xcf\x0a\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1517] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xdb\x0a\x01A\x02\x01\
 A\x14\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
@@ -2343,20 +2422,20 @@ shape-at\x01\x18\x01p}\x01o\x02s\x19\x01k\x1a\x01@\0\0\x1b\x04\0\x09get-bytes\x0
 \x1c\x01@\x01\x04paths\0\x1b\x04\0\x0cget-bytes-at\x01\x1d\x01k\x07\x01@\x06\x06\
 prefixs\x08order-by\x0f\x0adescending\x7f\x09predicate\x1e\x05limity\x06cursor\x0c\
 \0\x0e\x04\0\x05query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x03\x01B\
-\x0c\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymou\
+\x0d\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymou\
 s\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\
-\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x03\0\x1erest-ac\
-t:plugin/identity@0.1.0\x05\x04\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x05\
-\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\
-\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\
-\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x06\x03\0\x07payload\x03\0\x05\x03\0\
-\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\
-\x09\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03\
-log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0a\x01j\x01\x07\x01\x08\x01\
-@\x01\x05input\x07\0\x0b\x04\0\x06invoke\x01\x0c\x04\01rest-act:plugin/plugin-ob\
-ject-compose-event@0.1.0\x04\0\x0b!\x01\0\x1bplugin-object-compose-event\x03\0\0\
-\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bind\
-gen-rust\x060.41.0";
+\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07invoker\
+\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x04\x02\x03\0\0\x07payload\x01\
+B\x07\x02\x03\x02\x01\x05\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10\
+invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\
+\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x06\x03\0\
+\x07payload\x03\0\x05\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-lev\
+el\x01B\x04\x02\x03\x02\x01\x09\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\
+\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0a\
+\x01j\x01\x07\x01\x08\x01@\x01\x05input\x07\0\x0b\x04\0\x06invoke\x01\x0c\x04\01\
+rest-act:plugin/plugin-object-compose-event@0.1.0\x04\0\x0b!\x01\0\x1bplugin-obj\
+ect-compose-event\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-compone\
+nt\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

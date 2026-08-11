@@ -1,6 +1,14 @@
 # ADR-0084 — `identity.invoker()`: the host-asserted frame originator, under a deploy-time grant (feature `identity-invoker`)
 
-- Status: proposed (an incoming design ask from two downstream consumers; no implementation)
+- Status: accepted 2026-08-10 — implemented on branch `feat/identity-invoker-adr-0084`,
+  [PR #62](https://github.com/cognitivegears/restact/pull/62) (T18.11): the host-side grant
+  storage + frame-originator tracking (`invoke_core`'s `invoker` thread, never reassigned by a
+  `runs_as_owner` switch), the `wit/identity.wit` + js-runner `caller.invoker()` binding (real
+  `js_runner.wasm` rebuild), descriptor visibility (`invoker: true`), discovery gating
+  (`identity-invoker`, unconditional), the ADR's own test matrix (9 in-crate tests + a
+  conformance check, both executor backends), and the draft §Caller Identity sentence landed
+  verbatim. **Merge is pending Chris's byte-for-byte verification of that sentence** per the
+  standing spec-change protocol — do not merge PR #62 until that review lands.
 - Date: 2026-08-07
 - Revised: 2026-08-08 — **the deploy-time grant variant is now the proposal**, replacing the
   original ambient shape (which this ADR had itself pre-offered the grant as fallback for). See

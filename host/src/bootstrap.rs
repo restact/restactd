@@ -70,6 +70,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             grant_event: true,
             produces: None,
             runs_as_owner: false,
+            invoker_grant: false,
         },
     )?;
     ensure_backing_object(state, "demo:other");
@@ -87,6 +88,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             grant_event: true,
             produces: None,
             runs_as_owner: false,
+            invoker_grant: false,
         },
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
@@ -188,6 +190,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 grant_event: true,
                 produces: None,
                 runs_as_owner: false,
+                invoker_grant: false,
             },
         ) {
             Ok(_) => done.push(*route),
@@ -232,6 +235,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
                 grant_event: true,
                 produces: None,
                 runs_as_owner: false,
+                invoker_grant: false,
             },
         ) {
             Ok(_) => done.push(*route),
@@ -283,6 +287,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
                 grant_event: true,
                 produces: Some(produces.to_string()),
                 runs_as_owner: false,
+                invoker_grant: false,
             },
         ) {
             Ok(_) => true,

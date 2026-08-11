@@ -4643,6 +4643,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_event: false,
         produces: None,
         runs_as_owner: false,
+        invoker_grant: false,
     };
     let n = 10_000_000u64;
 
@@ -7198,6 +7199,378 @@ async fn wildcard_compose_and_runs_as_owner() {
         StatusCode::BAD_REQUEST,
         "runs_as=root must be rejected: {b}"
     );
+}
+
+// =========================================================================
+// The frame originator — `identity.invoker()` under a deploy-time grant
+// (ADR-0084, feature `identity-invoker`)
+// =========================================================================
+
+/// Reports both the ACTIVE principal (`caller.subject()`) and the frame
+/// originator (`caller.invoker()`) as one JSON document, so every assertion
+/// pins the exact contrast between the two.
+const INVOKER_JS: &str = r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
+
+#[tokio::test]
+async fn invoker_equals_subject_in_an_unswitched_tree() {
+    // Rule 2: "total within a granted frame, never trap" — in a tree with NO
+    // authority switch, invoker() equals subject() for every caller, granted
+    // and not-a-setuid-frame alike.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=plain/{id}:where&kind=function&lang=text/javascript&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get_as(&st, "/v1/plain/x1:where", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#, "alice: invoker == subject");
+    let (_, b) = get_as(&st, "/v1/plain/x1:where", &bob).await;
+    assert_eq!(b, r#"{"subj":"bob","inv":"bob"}"#, "bob: invoker == subject too");
+}
+
+#[tokio::test]
+async fn invoker_is_none_for_an_anonymous_originator() {
+    // Rule 2: anonymous originator -> none, matching subject()'s own convention.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=anon/{id}:where&kind=function&lang=text/javascript&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get(&st, "/v1/anon/x1:where").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, r#"{"subj":null,"inv":null}"#, "anonymous: invoker is none");
+}
+
+#[tokio::test]
+async fn invoker_is_the_frame_originator_not_the_active_principal() {
+    // The load-bearing contrast (rule 1): under a `runs_as=owner` switch,
+    // subject() reports the SWITCHED authority (the owner), while invoker()
+    // reports the REAL caller who triggered the switch — the "who approved
+    // this" value an audit trail needs, not the "who has authority now" value
+    // subject() already gives.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // bob triggers alice's setuid verb: the frame runs AS alice, but invoker()
+    // still names bob — the real trigger, not the code's authority.
+    let (s, b) = get_as(&st, "/v1/rao/x1:where", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"subj":"alice","inv":"bob"}"#,
+        "the frame acts as alice; the originator is bob"
+    );
+    // alice invoking her own setuid verb: authority and origin coincide (the
+    // one genuinely ambiguous case the ADR calls harmless).
+    let (_, b) = get_as(&st, "/v1/rao/x2:where", &alice).await;
+    assert_eq!(b, r#"{"subj":"alice","inv":"alice"}"#);
+    // Anonymous can still trigger it (execute policy defaults to public): the
+    // frame still runs as alice, but the anonymous originator reads none —
+    // ANONYMOUS overrides even a switched, granted frame (rule 2).
+    let (_, b) = get(&st, "/v1/rao/x3:where").await;
+    assert_eq!(
+        b, r#"{"subj":"alice","inv":null}"#,
+        "anonymous originator reads none even through a switch"
+    );
+}
+
+#[tokio::test]
+async fn invoker_is_none_when_the_verb_lacks_the_grant() {
+    // Deny-by-default (rule 3 / the grant's own point): a `runs_as=owner` verb
+    // that never opted into `?invoker=1` reads none for EVERY caller —
+    // indistinguishable from an anonymous originator, by design, on EVERY
+    // path (direct invocation here; composition + accessor dispatch below).
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        // Deliberately NO `invoker=1` — otherwise identical to the granted case.
+        "verb=rao2/{id}:where&kind=function&lang=text/javascript&runs_as=owner",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get_as(&st, "/v1/rao2/x1:where", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"subj":"alice","inv":null}"#,
+        "ungranted: the frame still switches, but invoker() stays none"
+    );
+    // POSITIVE CONTROL: the same script, granted, at a sibling route DOES
+    // report bob — pinning that the null above is the grant, not a broken probe.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=rao2/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, b) = get_as(&st, "/v1/rao2/x1:granted", &bob).await;
+    assert_eq!(b, r#"{"subj":"alice","inv":"bob"}"#, "control: granted -> bob");
+}
+
+#[tokio::test]
+async fn invoker_does_not_re_anchor_on_a_nested_switch() {
+    // The other load-bearing case (rule 1's whole argument): a SECOND
+    // `runs_as=owner` frame deeper in the tree must NOT re-anchor invoker() to
+    // the intermediate frame's owner — it stays the tree's real ROOT caller
+    // through every switch, however many.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let charlie = mint(r#"{"sub":"charlie","exp":9999999999}"#);
+    // The INNER frame: charlie's own setuid, granted verb.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=nest/{id}:inner&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        &charlie,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // The OUTER frame: alice's own setuid verb, composing into charlie's.
+    let outer = r#"function invoke(i){ return compose("nest/x9:inner", i); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner",
+        &alice,
+        "text/javascript",
+        outer,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // bob triggers the OUTER frame (switches to alice), which composes into
+    // the INNER frame (switches AGAIN, to charlie). The inner frame's own
+    // subject is charlie (its own switch); its invoker is STILL bob — the
+    // very first, outermost caller — never re-anchored to alice.
+    let (s, b) = get_as(&st, "/v1/:outer", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"subj":"charlie","inv":"bob"}"#,
+        "a nested switch must not re-anchor the frame originator"
+    );
+}
+
+#[tokio::test]
+async fn invoker_reads_the_registrant_in_a_server_initiated_tree() {
+    // Rule 3: a lifecycle hook has no external caller — its originator is the
+    // REGISTRANT (the hook's own owner), never whoever's write happened to
+    // trigger it. Bob's PUT fires alice's hook; the hook must report ALICE,
+    // not bob — bob is invisible inside a server-initiated tree.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let hook = r#"function invoke(i){
+        obj.setAt("hookwitness", "saw", JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}));
+        return "ok";
+    }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hki/{id}:onCreate&kind=action&lang=text/javascript&invoker=1",
+        &alice,
+        "text/javascript",
+        hook,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let s = put_json_as(&st, "/v1/hki/z1", &bob, br#"{"v":"1"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, b) = get(&st, "/v1/hookwitness").await;
+    assert!(
+        b.contains(r#""saw":"{\"subj\":\"alice\",\"inv\":\"alice\"}""#),
+        "the hook's originator is its OWN registrant (alice), never bob's triggering write: {b}"
+    );
+}
+
+#[tokio::test]
+async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
+    // Rule 4: the grant is a property of the READING verb's OWN deploy, not
+    // inherited down (or up) a compose tree — in EITHER direction.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let dave = mint(r#"{"sub":"dave","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // (a) A GRANTED callee composed into by an UNGRANTED caller still reads
+    // the originator — the caller's own lack of a grant doesn't withhold it.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=frm/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        &dave,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let ungranted_caller = r#"function invoke(i){ return compose("frm/x1:granted", i); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted",
+        &alice,
+        "text/javascript",
+        ungranted_caller,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get_as(&st, "/v1/:ungrantedCaller", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"subj":"dave","inv":"bob"}"#,
+        "a granted callee reads the originator regardless of its caller's own grant"
+    );
+
+    // (b) The converse: an UNGRANTED callee composed into by a GRANTED caller
+    // still reads none — a caller's own grant does not extend to its callee.
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=frm/{id}:ungranted&kind=function&lang=text/javascript&runs_as=owner",
+        &dave,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let granted_caller = r#"function invoke(i){ return compose("frm/x2:ungranted", i); }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted",
+        &alice,
+        "text/javascript",
+        granted_caller,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, b) = get_as(&st, "/v1/:grantedCaller", &bob).await;
+    assert_eq!(
+        b, r#"{"subj":"dave","inv":null}"#,
+        "an ungranted callee reads none even under a granted caller"
+    );
+}
+
+#[tokio::test]
+async fn invoker_resolves_through_accessor_dispatch() {
+    // A bare-path GET dispatches to the `:get` accessor, which still resolves
+    // through the same `invoke_core` spine — the originator survives.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=acc3/{id}:get&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = get_as(&st, "/v1/acc3/x1", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b, r#"{"subj":"alice","inv":"bob"}"#,
+        "accessor dispatch still resolves the frame originator"
+    );
+}
+
+#[tokio::test]
+async fn invoker_grant_is_descriptor_visible() {
+    // ADR-0084's disclosure argument rests entirely on this: a caller can
+    // inspect the grant BEFORE invoking. Advertised as `invoker: true`;
+    // absent (not `false`) when not granted, mirroring `runsAs`'s own
+    // absent-means-default convention.
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=desc:granted&kind=function&lang=text/javascript&invoker=1",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=desc:ungranted&kind=function&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        INVOKER_JS,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = |route: &str| {
+        v["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["route"] == route)
+            .unwrap_or_else(|| panic!("{route} missing from discovery: {disc}"))
+            .clone()
+    };
+    assert_eq!(entry("desc:granted")["verb"]["invoker"], true, "{disc}");
+    assert!(
+        entry("desc:ungranted")["verb"].get("invoker").is_none(),
+        "ungranted must OMIT the field, not carry `invoker:false`: {disc}"
+    );
+
+    // The discovery-wide token also advertises the capability's mere presence.
+    assert!(disc.contains("identity-invoker"), "{disc}");
 }
 
 #[tokio::test]

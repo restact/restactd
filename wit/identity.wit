@@ -49,6 +49,22 @@ interface identity {
     /// stringified to match the `claim:<k>=<v>` matcher), or none if absent.
     /// Array/object claims are not exposed here.
     claim: func(name: string) -> option<string>;
+
+    /// The frame originator (ADR-0084): the subject on whose behalf this whole
+    /// invocation TREE runs — the principal against which the outermost
+    /// authority-switched frame's execute policy was checked (`runs-as-owner`,
+    /// or the synthesized registrant for a server-initiated tree), threaded
+    /// unchanged through every descendant frame including a nested switch. In a
+    /// tree with no authority switch, equals `subject()`.
+    ///
+    /// UNLIKE every other method on this interface, this one is NOT ambient: it
+    /// is deny-by-default and returns none unless the READING verb was deployed
+    /// with the `?invoker=1` grant (set by the verb's own owner, at deploy time,
+    /// advertised in that verb's descriptor as `invoker: true`). Also none when
+    /// the frame originator is anonymous. Host-asserted; never derived from
+    /// request input — safe to use as an authorization or accounting input,
+    /// unlike any in-band field. Advertised as the `identity-invoker` feature.
+    invoker: func() -> option<string>;
 }
 
 /// The minimal `plugin` world plus the read-only caller identity. A leaf verb

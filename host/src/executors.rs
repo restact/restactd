@@ -40,6 +40,12 @@ pub struct ExactRegistration {
     /// A non-owner may never replace a runs-as-owner registration's code, and
     /// may never set `runs_as=owner` on a replacement (D2).
     pub runs_as_owner: bool,
+    /// Whether the registration carries the invoker grant (ADR-0084), mirroring
+    /// `runs_as_owner`'s D2 treatment: a non-owner may never replace an
+    /// invoker-granted registration's code, and may never set `?invoker=1` on a
+    /// replacement — granting frame-originator visibility is the reading verb's
+    /// OWNER's decision, not a write-grantee's.
+    pub invoker_grant: bool,
     /// Whether the registration found is a NATIVE default (ADR-0052) rather than
     /// a previously uploaded verb. Informational — the write-ACL gate applies
     /// identically either way (stock natives ship anonymous-owned, so they are

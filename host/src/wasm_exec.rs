@@ -448,7 +448,21 @@ struct HostState {
     /// Semantics).
     kind: VerbKind,
     /// The request's caller principal (runs-as-caller; threaded down the tree).
+    /// Reassigned to the owner's synthesized principal on a `runs_as_owner`
+    /// frame (ADR-0044) — unlike `invoker` below, which is NEVER reassigned.
     principal: Principal,
+    /// The frame originator (ADR-0084): the tree's ROOT principal — the real
+    /// caller, or the synthesized registrant for a server-initiated tree — set
+    /// once in `run_tree` and threaded UNCHANGED through every descendant frame,
+    /// including through a nested `runs_as_owner` switch. In a tree with no
+    /// authority switch this is always identical to `principal`. Read through
+    /// `identity.invoker()`, gated by `invoker_granted` below.
+    invoker: Principal,
+    /// Whether THIS frame's verb was deployed with the invoker grant
+    /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
+    /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
+    /// `identity.invoker()` returns `none` unless this is true.
+    invoker_granted: bool,
     /// This invocation's effective (attenuated) capability set (E-3).
     effective: CapSet,
     /// Sub-invocations this instance has started.
@@ -902,6 +916,18 @@ impl rest_act::plugin::identity::Host for HostState {
     fn claim(&mut self, name: String) -> Option<String> {
         self.principal.claims.get(&name).cloned()
     }
+    // invoker() — ADR-0084, the ONE method on this interface that is NOT
+    // ambient: deny-by-default, gated on THIS frame's own deploy-time grant
+    // (`invoker_granted`, from `?invoker=1`), never on an ancestor's. Returns
+    // none for an ungranted verb (indistinguishable from an anonymous
+    // originator, by design — the descriptor is where the honest signal lives)
+    // and for an anonymous originator regardless of grant.
+    fn invoker(&mut self) -> Option<String> {
+        if !self.invoker_granted {
+            return None;
+        }
+        self.invoker.subject.clone()
+    }
 }
 
 // compose.invoke — gated, budgeted, deny-by-default composition. NOT linked via
@@ -950,6 +976,7 @@ impl HostState {
             &self.pool,
             &self.call_stack,
             &self.principal,
+            &self.invoker,
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
@@ -1655,6 +1682,7 @@ struct CallerCtx {
 
 /// Instantiate + invoke `verb` from the registry, debiting the shared `pool`.
 /// Used for both the request root and every composed sub-invocation.
+#[allow(clippy::too_many_arguments)]
 fn invoke_core(
     ctx: &ExecCtx,
     route: &str,
@@ -1662,6 +1690,13 @@ fn invoke_core(
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
+    // The frame originator (ADR-0084): the tree's ROOT principal, set once by
+    // `run_tree` and passed down UNCHANGED by every recursive call in this
+    // function (including the one just below `principal`'s own runs_as_owner
+    // reassignment) — never re-derived, never switched. This is what makes
+    // "total within a granted frame, no re-anchor on nested switch" true by
+    // construction rather than by a separate bookkeeping pass.
+    invoker: &Principal,
     caller: CallerCtx,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
@@ -1738,8 +1773,8 @@ fn invoke_core(
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
         return invoke_native(
-            ctx, route, &dv, &def_path, input, pool, call_stack, principal, effective, native_fn,
-            request,
+            ctx, route, &dv, &def_path, input, pool, call_stack, principal, invoker, effective,
+            native_fn, request,
         );
     }
 
@@ -1824,6 +1859,8 @@ fn invoke_core(
                 verb: route.to_string(),
                 kind: dv.kind,
                 principal: principal.clone(),
+                invoker: invoker.clone(),
+                invoker_granted: dv.invoker_grant,
                 effective,
                 fan_out: 0,
                 data,
@@ -1920,6 +1957,7 @@ fn invoke_native(
     pool: &Arc<AtomicU64>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
+    invoker: &Principal,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
@@ -1962,6 +2000,8 @@ fn invoke_native(
         verb: route.to_string(),
         kind: dv.kind,
         principal: principal.clone(),
+        invoker: invoker.clone(),
+        invoker_granted: dv.invoker_grant,
         effective,
         fan_out: 0,
         data,
@@ -2140,12 +2180,20 @@ fn run_tree(
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
     // (`invoke`/`invoke_metered`).
+    //
+    // The frame originator (ADR-0084) starts as THIS tree's own root principal:
+    // for an ordinary HTTP request that's the real runs-as-caller principal; for
+    // a server-initiated tree (a lifecycle hook, schedule, or subscription
+    // firing) the caller here is already the synthesized registrant (rule 3) —
+    // either way, `invoker` and `principal` are the SAME value at the root, and
+    // `invoke_core` never re-derives `invoker` from anything but this call.
     let result = invoke_core(
         ctx,
         route,
         input,
         &pool,
         &call_stack,
+        principal,
         principal,
         CallerCtx {
             caps: CapSet::all(),

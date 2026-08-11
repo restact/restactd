@@ -542,6 +542,7 @@ mod tests {
             grant_event: true,
             produces: Some("text/plain".to_string()),
             runs_as_owner: false,
+            invoker_grant: false,
         }
     }
 
