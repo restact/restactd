@@ -54,12 +54,19 @@ services:
   # shared volume — the exact credential shape RESTACT_SECRETS_TOKEN_FILE
   # requires (ADR-0087 D2/D3: "never inline env"). Runs once, then exits; `host`
   # waits for it via `service_completed_successfully`.
+  #
+  # Owned by uid:gid 10001:999 — the SAME non-root `restact` user the runtime
+  # image's `USER restact` directive drops to (Dockerfile). Writing the file as
+  # root without matching ownership leaves it 0600-but-unreadable to that user
+  # (a real failure hit running this harness: "Permission denied (os error
+  # 13)") — `check_secure_permissions`'s refusal is about GROUP/OTHER bits, not
+  # ownership, so this is a compose-harness concern, not a host-code one.
   token-writer:
     image: busybox:1
     environment:
       DEV_ROOT_TOKEN: *dev-root-token
     command: >
-      sh -c "printf '%s' \"$$DEV_ROOT_TOKEN\" > /shared/token && chmod 600 /shared/token"
+      sh -c "printf '%s' \"$$DEV_ROOT_TOKEN\" > /shared/token && chown 10001:999 /shared/token && chmod 600 /shared/token"
     volumes:
       - openbao-token:/shared
 
