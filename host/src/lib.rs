@@ -58,6 +58,16 @@ mod quota;
 mod registrations;
 mod registry;
 mod request;
+// The `SecretsBackend` trait + file backend (ADR-0087 D1/D2) are the backend seam
+// for a later tranche's mediated mount (D4); only `open_secrets_backend_from_env`
+// and its boot-time `ping()` are called from this tranche's `serve()`. The rest
+// (put/meta/delete/resolve, `label`, the base64/permission helpers `write_map`
+// and friends) look unused today exactly the way `wasm_exec::native` did before
+// its embedding API had a caller — they become live once the mediated mount
+// tranche wires them up. Non-test code is exercised by `secrets::tests` and the
+// D2b conformance suite either way.
+#[allow(dead_code)]
+mod secrets;
 mod shared_state;
 mod site;
 mod store;
@@ -789,6 +799,15 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
+    // Secrets backend selection + boot interlock (ADR-0087 D3, tranche a): a
+    // misconfigured RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
+    // unreachable/unusable backend, or an OpenBao URL this binary can't yet serve)
+    // is fatal here rather than discovered on first use — same posture as
+    // `open_backends`'s bad RESTACT_DATABASE_URL below. The resulting handle is
+    // intentionally NOT retained yet: no HTTP/mediation surface exists at this
+    // rev (D4's mediated mount is a later tranche, which will thread this into
+    // `AppState`); this call exists purely for the fail-fast check.
+    let _ = crate::secrets::open_secrets_backend_from_env();
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
