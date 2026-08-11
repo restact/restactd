@@ -80,6 +80,39 @@ const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
 
+/// Retires the parent's cached parse of shared on-disk state the moment a worker
+/// subprocess is gone (ADR-0077 amendment 2). A worker opens its own `Store` over
+/// the SAME data dir, so anything it wrote must become visible to the parent
+/// (review OPS-1) — and process exit is the parent's *provable* signal that such a
+/// write COMPLETED, where the file-metadata fingerprint the first attempt reached
+/// for could only guess.
+///
+/// It is a guard rather than a bare call so that every post-spawn exit fires it:
+/// the happy path, the four early-return I/O failures, the timeout kill, and a
+/// panic. [`fire`](Self::fire) is called explicitly right after the wait loop —
+/// before the worker's events are republished and before its response is returned
+/// — so no client-observable effect of a worker's write can precede the
+/// invalidation. Dropping without having fired fires it then.
+struct ReapGuard<'a> {
+    store: &'a dyn crate::store::Store,
+    fired: bool,
+}
+
+impl ReapGuard<'_> {
+    fn fire(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            self.store.note_foreign_write();
+        }
+    }
+}
+
+impl Drop for ReapGuard<'_> {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 pub struct ProcessExecutor {
     inner: WasmtimeExecutor,
     /// The durable data dir handed to the worker as `RESTACT_DATA_DIR`. `None` when the
@@ -157,6 +190,11 @@ impl ProcessExecutor {
             Ok(c) => c,
             Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0),
         };
+        // From here on a worker process EXISTS and may write the shared store, so
+        // every exit from this function must retire the parent's cached parse of it
+        // (ADR-0077 amendment 2). The guard covers the early I/O failures and the
+        // timeout kill below; the happy path fires it explicitly, earlier.
+        let mut reap = ReapGuard { store: self.inner.store().as_ref(), fired: false };
 
         // Send the request and close stdin so the worker's `read_to_end` returns.
         match child.stdin.take() {
@@ -213,6 +251,11 @@ impl ProcessExecutor {
                 }
             }
         };
+
+        // The worker is gone: retire the parent's cached object-index parse BEFORE
+        // anything a client could observe (the events republished below, the
+        // response returned after) can depend on it.
+        reap.fire();
 
         let out = match reader.join() {
             Ok(b) => b,
@@ -488,7 +531,7 @@ impl Executor for ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::FsStore;
+    use crate::store::{FsStore, Store};
     use crate::wasm_exec::Limits;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
@@ -719,6 +762,62 @@ mod tests {
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+    /// must retire the parent's cached parse of the shared object index, because a
+    /// worker opens its own `FsStore` over the same data dir and may have written
+    /// it (review OPS-1 — the freshness requirement the companion cache was
+    /// declined on the first time).
+    ///
+    /// Observed by the parse COUNT rather than by a worker that writes: it isolates
+    /// exactly the link this test owns — that `run_in_worker` reaches
+    /// `Store::note_foreign_write` when a real spawned process exits. That the
+    /// invalidation then restores freshness is pinned at the store layer
+    /// (`fsstore_index_cache_yields_to_a_reaped_workers_write`), and end to end over
+    /// HTTP by `scripts/native-test.sh`'s process-isolation matrix.
+    #[test]
+    fn reaping_a_worker_retires_the_parents_cached_object_index() {
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let concrete = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store: Arc<dyn crate::store::Store> = concrete.clone();
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        pe.deploy("pw:reap", &demo, opts()).expect("deploy");
+
+        // Warm the parent's cache, then confirm it really is warm — otherwise the
+        // assertion after the worker run could pass for the wrong reason.
+        let _ = concrete.list_objects().unwrap();
+        let warm = concrete.index_parses();
+        let _ = concrete.list_objects().unwrap();
+        assert_eq!(concrete.index_parses(), warm, "the parent's index cache is not engaged");
+
+        pe.invoke("pw:reap", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+            .expect("worker invoke");
+
+        let _ = concrete.list_objects().unwrap();
+        assert_eq!(
+            concrete.index_parses(),
+            warm + 1,
+            "the parent served a cached object index across a worker's whole \
+             lifetime — a worker write would have been invisible (review OPS-1)"
+        );
     }
 
     #[test]

@@ -2037,6 +2037,14 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.clone()
     }
 
+    /// The backing store — the SAME `Arc` `ExecCtx` holds. `ProcessExecutor` needs
+    /// it to announce a reaped worker's writes (`Store::note_foreign_write`,
+    /// ADR-0077 amendment 2): a worker is a separate process writing the same data
+    /// dir, so the parent's cached object-index parse must be retired when one exits.
+    pub(crate) fn store(&self) -> &Arc<dyn VerbStore> {
+        &self.store
+    }
+
     /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
     /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
     /// isolation worker); this test-only seam builds an executor with hooks disabled

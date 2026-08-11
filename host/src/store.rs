@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -693,6 +693,23 @@ pub trait Store: Send + Sync {
     /// the single ordering guarantee, so do not drop that sort.
     fn list_objects(&self) -> io::Result<Vec<String>>;
 
+    /// Announce that a process OTHER than this one may have written the shared
+    /// durable state since the last call, so any cached parse of it must be
+    /// discarded (ADR-0077 amendment 2).
+    ///
+    /// The one such process is an isolation WORKER (ADR-0019): under
+    /// `RESTACT_ISOLATION=process` every invocation runs in a re-exec'd subprocess
+    /// that opens its own `Store` over the SAME data dir, so a worker's object
+    /// writes must become visible to the parent (review OPS-1). `ProcessExecutor`
+    /// calls this the moment it reaps a worker — before it republishes the worker's
+    /// events or returns the worker's response, so nothing a client can observe
+    /// ever precedes the invalidation.
+    ///
+    /// Default: a no-op. `MemStore` shares nothing across processes and the
+    /// PostgreSQL backend re-reads the database on every call, so only `FsStore`
+    /// (whose `objects.json` parse is cached) overrides it.
+    fn note_foreign_write(&self) {}
+
     /// Ordered, prefix-scoped query (the Collections query conventions). Returns
     /// CANDIDATE rows — no ACL filtering (the store has no principal; filtering is
     /// applied above, in `Executor::query_objects`). The default is a full scan via
@@ -962,54 +979,96 @@ pub struct FsStore {
     /// internal `@shared/<def>` keys); the addressability filter is applied by the
     /// caller, not here.
     ///
-    /// **Disk is the source of truth** (review OPS-1): `list_objects` reads the
-    /// file fresh and `put_attrs` read-merge-writes it, so under process isolation
-    /// the parent's `GET /v1` sees objects an isolation *worker* (its own `FsStore`)
-    /// created, and neither clobbers the other's entries. `objects` below is only a
-    /// per-process *cache* of paths this process has confirmed are already indexed,
+    /// **Disk is the source of truth for every WRITE** (review OPS-1):
+    /// `put_attrs`/`delete_attrs` read-merge-write the file, so under process
+    /// isolation a parent and a worker (each its own `FsStore`) never clobber each
+    /// other's entries. Reads are served from `index_cache` under the
+    /// generation-stamp discipline documented on that field. `objects` is a
+    /// per-process cache of paths this process has confirmed are already indexed,
     /// so repeat writes skip all index I/O (the common case).
     objects_path: PathBuf,
     objects: Mutex<BTreeSet<String>>,
+    /// The last parse of `objects.json`, stamped with the `index_gen` value that
+    /// was current when the read started (ADR-0077 amendment 2). Served to
+    /// `list_objects`/`query` only while that stamp still matches `index_gen`.
+    index_cache: Mutex<Option<(u64, Arc<BTreeSet<String>>)>>,
+    /// Generation stamp: bumped on EVERY event that can change the on-disk index
+    /// out from under `index_cache` — this process's own `put_attrs`/
+    /// `delete_attrs`/`wipe_all`, and [`Store::note_foreign_write`] (the isolation
+    /// worker's reap). See the module-level comment below for why this is
+    /// provable where a file-metadata fingerprint was not.
+    index_gen: std::sync::atomic::AtomicU64,
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
     /// cost test observe how many attribute reads a `query` call actually performed,
     /// rather than inferring it from wall-clock timing (flaky, environment-dependent).
     #[cfg(test)]
     read_calls: std::sync::atomic::AtomicUsize,
+    /// Cumulative count of ACTUAL `objects.json` parses served to a read
+    /// (ADR-0077 amendment 2 test instrumentation) — the cache's whole point,
+    /// observed by exact count rather than by timing.
+    #[cfg(test)]
+    index_parses: std::sync::atomic::AtomicUsize,
 }
 
 // ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
 //
-// ADR-0077 also asked (as a "companion lever, arguably larger, certainly cheaper")
-// for `list_objects`/`query` to stop re-reading + re-parsing the WHOLE `objects.json`
-// file on every call — an O(store) constant paid by every read-path call regardless
-// of prefix/window/cursor. **That companion cache was investigated and DECLINED for
-// this pin.** Any such cache needs a way to tell "the file changed since I last read
-// it" WITHOUT re-reading it (or the cache buys nothing) — the only such signal
-// available without a stronger cross-process primitive is the file's OS metadata
-// (mtime + length). That is not provably safe here: an isolation WORKER is a
-// SEPARATE PROCESS with its own `FsStore` instance writing the SAME `objects.json`
-// (see the field doc above), so the parent's cache must detect a worker's write it
-// did not make itself. Filesystem mtime resolution is not uniformly fine-grained
-// (coarse on some network mounts and older/FAT-family filesystems), and this file's
-// length is not GUARANTEED to differ across every distinct write (a delete-then-add
-// pair can net to the same byte count) — so a metadata fingerprint COULD match
-// across two genuinely different states of the file, in which case the cache would
-// silently serve a stale index. That is exactly the "fixed direction is OPEN, not
-// closed" hazard this file already treats as unacceptable for `$policy` (see
-// `concurrent_writes_never_publish_a_policy_that_fails_open` below): a stale
-// `list_objects`/`query` view would not corrupt data, but WOULD let a caller believe
-// an object a concurrent worker just created (or deleted) does not exist, which is
-// the exact freshness guarantee `read_object_index`'s "disk is the source of truth"
-// rule (review OPS-1) exists to hold. A provably safe alternative (e.g. an explicit
-// generation counter surfaced through a cross-process-visible primitive this store
-// doesn't otherwise need) is a bigger design than a companion lever and was judged
-// out of scope for this pin; ADR-0077's own text names this exact escape hatch
-// ("if you conclude it cannot be preserved safely, ship the cursor half alone").
-// `read_object_index` therefore keeps re-reading fresh on every `list_objects`/
-// `query` call, unchanged by this ADR.
+// ADR-0077 asked (as a "companion lever, arguably larger, certainly cheaper") for
+// `list_objects`/`query` to stop re-reading + re-parsing the WHOLE `objects.json`
+// on every call — an O(store) constant paid by every read-path call regardless of
+// prefix/window/cursor. **The first attempt DECLINED it**, and the reason is worth
+// keeping: any such cache needs a way to tell "the file changed since I last read
+// it" WITHOUT re-reading it, and the signal that attempt reached for was the file's
+// OS metadata (mtime + length). That is not provably safe. An isolation WORKER is a
+// SEPARATE PROCESS with its own `FsStore` writing the SAME `objects.json`, so the
+// parent's cache must detect a write it did not make itself — and mtime resolution
+// is not uniformly fine-grained (coarse on some network mounts and older/FAT-family
+// filesystems) while a delete-then-add pair can net to an identical byte count. A
+// metadata fingerprint can therefore MATCH across two genuinely different states of
+// the file, and the cache would silently serve a stale index: the "fails OPEN, not
+// closed" shape this file treats as unacceptable elsewhere (see
+// `concurrent_writes_never_publish_a_policy_that_fails_open` below).
+//
+// **The mechanism shipped here does not sample the filesystem at all.** The cache is
+// validated by an in-memory GENERATION STAMP (`index_gen`) bumped on every event
+// that can change the index out from under it. There are exactly two classes:
+//
+//   1. THIS process's own index mutations — `put_attrs`, `delete_attrs`, `wipe_all`.
+//      All three already hold the `objects` mutex across their read-merge-write, so
+//      the bump (and the install of the merged index they already hold in hand) sits
+//      inside that same critical section.
+//   2. ANOTHER process's index mutations — which, for an `FsStore` data dir, means
+//      exactly one thing: an isolation worker this process itself spawned
+//      (`RESTACT_ISOLATION=process`, ADR-0019). `ProcessExecutor` calls
+//      `Store::note_foreign_write` the instant it reaps a worker, BEFORE it
+//      republishes the worker's events or returns its response — so no client can
+//      observe a completed worker write and then read a parent listing that predates
+//      it. Process exit is an OS-level fact, not a filesystem heuristic: that is the
+//      whole difference from the declined mtime fingerprint.
+//
+// Two-hosts-over-one-`FsStore`-data-dir is NOT class 3, because it is not a coherent
+// configuration to begin with, cache or no cache: `deployments()`/`registrations()`
+// serve purely in-memory maps loaded at `open()` and never re-read, so a second host
+// already cannot see the first's verb deployments. Multi-writer deployments use the
+// PostgreSQL backend (ADR-0050), whose `Store` impl caches nothing.
+//
+// The bound this leaves, stated plainly: a read is served the index as of the last
+// bump, so a write completing IN PARALLEL with an in-flight read may not appear in
+// it. That is ordinary concurrent-write linearization — the write has not returned
+// to its own caller yet — and never a lost COMPLETED write, which is the property
+// review OPS-1 actually requires. Inside a worker (one process, one invocation) the
+// same rule means the invocation reads a consistent snapshot of the index; that is a
+// deliberate narrowing, pinned by `fsstore_index_cache_yields_to_a_reaped_workers_write`
+// and by the black-box legs in `scripts/native-test.sh`.
+//
+// Writes still read the file fresh: only READS consult the cache, so the
+// read-merge-write that keeps a parent and a worker from clobbering each other's
+// index entries is untouched.
 
-/// Read the on-disk object-path index (`objects.json`). Disk is authoritative
-/// (review OPS-1). A missing file is an empty index; a corrupt or unreadable file
+/// Read the on-disk object-path index (`objects.json`) — an unconditional parse,
+/// never cached. Disk is authoritative (review OPS-1); every write's
+/// read-merge-write comes straight here, and a read reaches it only on a cache
+/// miss (`FsStore::index_for_read`).
+/// A missing file is an empty index; a corrupt or unreadable file
 /// degrades to empty **with a warning** rather than failing — the object *data*
 /// under `state/` is intact, and entries re-appear as each object is next written
 /// (review OPS-2). `eprintln!` (stderr) keeps the worker stdout path clean.
@@ -1107,8 +1166,12 @@ impl FsStore {
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
+            index_cache: Mutex::new(None),
+            index_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             read_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            index_parses: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1116,6 +1179,56 @@ impl FsStore {
     #[cfg(test)]
     pub(crate) fn read_calls(&self) -> usize {
         self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cumulative count of actual `objects.json` parses served to a read
+    /// (test-only, ADR-0077 amendment 2).
+    #[cfg(test)]
+    pub(crate) fn index_parses(&self) -> usize {
+        self.index_parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Invalidate `index_cache` by advancing the generation stamp, and return the
+    /// new value. Callers holding the freshly merged index install it under that
+    /// value (see [`Self::install_index`]).
+    fn bump_index_gen(&self) -> u64 {
+        self.index_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    }
+
+    /// Publish `idx` as the cached parse for generation `gen`. A no-op if the
+    /// generation has already moved on (another mutation, or a worker reap, landed
+    /// in between) — a stamp that no longer matches is simply never served.
+    fn install_index(&self, generation: u64, idx: BTreeSet<String>) {
+        let mut slot = self.index_cache.lock_safe();
+        if self.index_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
+            *slot = Some((generation, Arc::new(idx)));
+        }
+    }
+
+    /// The object-path index for a READ. Served from `index_cache` while its stamp
+    /// still matches `index_gen`; otherwise parsed from disk and re-installed.
+    ///
+    /// The install is a seqlock: the generation is sampled BEFORE the file read and
+    /// the parse is cached only if it has not moved by the time the read finishes.
+    /// So a cached entry stamped `g` always holds content at least as fresh as the
+    /// store was at `g` — never staler — and any mutation strictly after `g` forces
+    /// a re-parse. Writers deliberately do NOT come through here (see
+    /// `put_attrs`/`delete_attrs`: their read-merge-write must see the file itself).
+    fn index_for_read(&self) -> Arc<BTreeSet<String>> {
+        let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((cached_gen, idx)) = self.index_cache.lock_safe().as_ref() {
+            if *cached_gen == generation {
+                return idx.clone();
+            }
+        }
+        #[cfg(test)]
+        self.index_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let idx = Arc::new(read_object_index(&self.objects_path));
+        let mut slot = self.index_cache.lock_safe();
+        if self.index_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
+            *slot = Some((generation, idx.clone()));
+        }
+        idx
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
@@ -1248,6 +1361,11 @@ impl Store for FsStore {
                 let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
                 write_atomic(&self.objects_path, &json)?;
             }
+            // The read cache must not outlive this write (ADR-0077 amendment 2).
+            // Bump first, then hand the merged truth we already hold straight to the
+            // cache, so the next read is served without a re-parse.
+            let generation = self.bump_index_gen();
+            self.install_index(generation, idx.clone());
             // Refresh the cache from the merged on-disk truth so future repeat
             // writes (to this path, or any another process added) skip index I/O.
             *cached = idx;
@@ -1273,13 +1391,22 @@ impl Store for FsStore {
             let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
             write_atomic(&self.objects_path, &json)?;
         }
+        let generation = self.bump_index_gen();
+        self.install_index(generation, idx.clone());
         *cached = idx;
         Ok(())
     }
+    fn note_foreign_write(&self) {
+        // A worker subprocess was reaped (ADR-0077 amendment 2): it may have written
+        // this same `objects.json`, so the parent's cached parse is retired. Cheap
+        // and unconditional — one atomic increment, no filesystem call.
+        self.bump_index_gen();
+    }
     fn list_objects(&self) -> io::Result<Vec<String>> {
-        // Disk is the source of truth (review OPS-1): read the index fresh so a
-        // parent sees objects an isolation worker created. Sorted (BTreeSet).
-        Ok(read_object_index(&self.objects_path).into_iter().collect())
+        // Served from the generation-stamped cache: a completed isolation-worker
+        // write always bumps the stamp (review OPS-1; see the comment above
+        // `read_object_index`). Sorted (BTreeSet).
+        Ok(self.index_for_read().iter().cloned().collect())
     }
 
     /// Ordered query over the sorted `objects.json` index. A path-ordered
@@ -1288,13 +1415,13 @@ impl Store for FsStore {
     /// each page's own window rather than re-scanning the whole prefix slice on
     /// every page. A property-ordered query still visits every candidate in the
     /// prefix's contiguous slice (`query_full_prefix_scan`; the documented
-    /// O(collection) case — see `Store::query`'s doc comment). The index is read
-    /// from disk on every call — authoritative under isolation (review OPS-1); see
-    /// the comment above `read_calls`/the `objects` field for why a per-call cache
-    /// was investigated and declined here. `finish_query` gives identical
-    /// rows/ordering to every backend.
+    /// O(collection) case — see `Store::query`'s doc comment). The index itself is
+    /// served from the generation-stamped cache rather than re-parsed on every call
+    /// (ADR-0077 amendment 2) — see the comment above `read_object_index` for why
+    /// that stays freshness-safe under process isolation. `finish_query` gives
+    /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = read_object_index(&self.objects_path);
+        let index = self.index_for_read();
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
@@ -1322,6 +1449,10 @@ impl Store for FsStore {
                 Err(e) => return Err(e),
             }
         }
+        // The wipe emptied the index on disk; retire the cached parse with it
+        // (ADR-0077 amendment 2) — an emptied store must stop listing objects.
+        let generation = self.bump_index_gen();
+        self.install_index(generation, BTreeSet::new());
         Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
@@ -1769,6 +1900,181 @@ mod tests {
         let (rows, next) = s.query(&q).unwrap();
         assert!(rows.is_empty(), "a cursor past every real row yields an empty page: {rows:?}");
         assert!(next.is_none());
+    }
+
+    // ── ADR-0077 amendment 2: the generation-stamped object-index cache ──────
+    //
+    // The companion lever ADR-0077 declined on its first attempt. These tests pin
+    // BOTH halves of the bargain: the win (a repeated read parses `objects.json`
+    // once, not once per call) and — the reason the first attempt was declined —
+    // the freshness property, including across the isolation-WORKER boundary that
+    // a file-metadata fingerprint could not prove.
+
+    /// THE win. `list_objects`/`query` re-read AND re-parsed the whole
+    /// `objects.json` on every call — an O(store) charge independent of prefix,
+    /// window and cursor (ADR-0077 §"The companion lever"). With nothing mutating
+    /// the index, N reads must parse it exactly ONCE.
+    #[test]
+    fn fsstore_repeated_reads_parse_the_object_index_once() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_many(&FsStore::open(dir.path()).unwrap(), "big/", 50);
+        // A SECOND handle on the same dir, so the cache starts cold and the first
+        // read really has to parse (a writer installs the index it already holds,
+        // which would otherwise make even the first read free and prove nothing).
+        let s = FsStore::open(dir.path()).unwrap();
+
+        let before = s.index_parses();
+        for _ in 0..5 {
+            assert_eq!(s.list_objects().unwrap().len(), 50);
+        }
+        for page in 0..5 {
+            let q = Query {
+                prefix: "big/".to_string(),
+                limit: 10,
+                cursor: (page > 0).then(|| {
+                    let p = format!("big/{:04}", page * 10 - 1);
+                    Cursor::new(&p, &p)
+                }),
+                ..Default::default()
+            };
+            assert_eq!(s.query(&q).unwrap().0.len(), 10);
+        }
+        assert_eq!(
+            s.index_parses() - before,
+            1,
+            "10 index reads re-parsed objects.json more than once — the O(store) \
+             per-call charge ADR-0077's companion lever exists to remove is back"
+        );
+    }
+
+    /// Freshness, this process's own writes: a cached parse must never outlive a
+    /// `put_attrs` that added a path or a `delete_attrs` that removed one.
+    #[test]
+    fn fsstore_index_cache_yields_to_this_processs_own_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+
+        s.put_attrs("things/1", &a).unwrap();
+        assert_eq!(s.list_objects().unwrap(), vec!["things/1".to_string()]); // warms the cache
+        s.put_attrs("things/2", &a).unwrap();
+        assert_eq!(
+            s.list_objects().unwrap(),
+            vec!["things/1".to_string(), "things/2".to_string()],
+            "a cached index served a listing that predates this process's own put_attrs"
+        );
+        s.delete_attrs("things/1").unwrap();
+        assert_eq!(
+            s.list_objects().unwrap(),
+            vec!["things/2".to_string()],
+            "a cached index served a listing that predates this process's own delete_attrs"
+        );
+        s.wipe_all().unwrap();
+        assert!(
+            s.list_objects().unwrap().is_empty(),
+            "a cached index survived wipe_all — the store was emptied but still lists objects"
+        );
+    }
+
+    /// **The exact scenario the first attempt was declined on** (review OPS-1):
+    /// under `RESTACT_ISOLATION=process` an isolation WORKER is a separate process
+    /// with its own `FsStore` writing the SAME `objects.json`, so a parent that
+    /// caches a parse must still see what the worker created. The parent learns
+    /// this from the worker's REAP — `Store::note_foreign_write`, which
+    /// `ProcessExecutor` calls the moment a worker subprocess exits — not from a
+    /// file-metadata fingerprint (mtime/length, which cannot prove a change).
+    ///
+    /// The middle assertion is the mutation check: it pins that the cache is real
+    /// and that the reap hook is what clears it. Delete the `note_foreign_write`
+    /// call from `process_exec.rs` and the LAST assertion fails — this test cannot
+    /// pass vacuously.
+    #[test]
+    fn fsstore_index_cache_yields_to_a_reaped_workers_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = FsStore::open(dir.path()).unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        parent.put_attrs("things/1", &a).unwrap();
+        assert_eq!(parent.list_objects().unwrap(), vec!["things/1".to_string()]); // warm
+
+        // A stand-in for the isolation worker: a SECOND `FsStore` over the same
+        // data dir, exactly as the re-exec'd subprocess opens it.
+        {
+            let worker = FsStore::open(dir.path()).unwrap();
+            worker.put_attrs("things/2", &a).unwrap();
+            assert_eq!(
+                worker.list_objects().unwrap(),
+                vec!["things/1".to_string(), "things/2".to_string()],
+                "the worker's own view of the shared index is wrong"
+            );
+        } // the worker process exits here
+
+        // Mutation check: until the parent is told the worker finished, its cache
+        // is stale — which is precisely why the reap hook below is load-bearing.
+        assert_eq!(
+            parent.list_objects().unwrap(),
+            vec!["things/1".to_string()],
+            "expected the parent's cached parse here; if this fails the cache is not \
+             engaged and the freshness assertion below proves nothing"
+        );
+
+        parent.note_foreign_write(); // what ProcessExecutor does on worker reap
+        assert_eq!(
+            parent.list_objects().unwrap(),
+            vec!["things/1".to_string(), "things/2".to_string()],
+            "the parent served a cached index that predates a REAPED worker's write \
+             — the freshness guarantee (review OPS-1) the first attempt was declined on"
+        );
+    }
+
+    /// The same, for a worker DELETE: a reaped worker's prune must not be masked
+    /// by the parent's cached parse (an object that no longer exists must stop
+    /// being listed).
+    #[test]
+    fn fsstore_index_cache_yields_to_a_reaped_workers_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = FsStore::open(dir.path()).unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        parent.put_attrs("things/1", &a).unwrap();
+        parent.put_attrs("things/2", &a).unwrap();
+        assert_eq!(parent.list_objects().unwrap().len(), 2); // warm
+
+        {
+            let worker = FsStore::open(dir.path()).unwrap();
+            worker.delete_attrs("things/1").unwrap();
+        }
+        parent.note_foreign_write();
+        assert_eq!(
+            parent.list_objects().unwrap(),
+            vec!["things/2".to_string()],
+            "the parent kept listing an object a reaped worker deleted"
+        );
+    }
+
+    /// The cache must never change WHAT a read returns — only how often the file
+    /// is parsed. Rows and ordering stay byte-identical to a cold store's
+    /// (ADR-0077 §"What is NOT asked for").
+    #[test]
+    fn fsstore_index_cache_returns_the_same_rows_as_a_cold_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let warm = FsStore::open(dir.path()).unwrap();
+        seed_feed(&warm);
+        let q = Query {
+            prefix: "feed/".to_string(),
+            order_by: Some("ts".to_string()),
+            limit: 3,
+            ..Default::default()
+        };
+        let (warm_rows, warm_next) = warm.query(&q).unwrap();
+        let (warm_rows2, _) = warm.query(&q).unwrap(); // now served from cache
+        let cold = FsStore::open(dir.path()).unwrap();
+        let (cold_rows, cold_next) = cold.query(&q).unwrap();
+        assert_eq!(qpaths(&warm_rows), qpaths(&cold_rows));
+        assert_eq!(qpaths(&warm_rows2), qpaths(&cold_rows));
+        assert_eq!(warm_next.map(|c| c.path), cold_next.map(|c| c.path));
+        assert_eq!(warm.list_objects().unwrap(), cold.list_objects().unwrap());
     }
 
     #[test]

@@ -10,6 +10,11 @@
   O(collection), now documented plainly on `Store::query` (this ADR's own "partial fix … worth
   shipping alone" clause + its decline-documentation clause for the hard case). See the amendment
   at the end of this file.
+- Amended: 2026-08-11 — the companion cache **ships**, on a second attempt that replaces the
+  declined file-metadata fingerprint with an in-memory **generation stamp**. The 2026-08-08 decline
+  stands on its own terms (mtime + length cannot prove a change); this amendment does not overturn
+  it, it removes the filesystem from the freshness question entirely. See the second amendment at
+  the end of this file.
 
 ## Context
 
@@ -250,3 +255,121 @@ property values — the hard case this ADR explicitly declined to build for this
 `store::tests::fsstore_query_out_of_scope_cursor_falls_back_safely`, and
 `wasm_exec::data::tests::query_objects_capped_resume_does_not_reread_attrs_before_the_cursor` — all
 by `get_attrs` CALL COUNT (exact and portable), not wall-clock timing.
+
+## Amendment (2026-08-11) — the companion cache ships: a generation stamp, not a file fingerprint
+
+**Why re-attempt.** The 2026-08-08 amendment shipped the cursor half and declined the companion
+cache. It was right about the mechanism it examined and wrong about nothing — but it named its own
+escape hatch: *"a provably safe alternative (e.g. an explicit generation counter surfaced through a
+cross-process-visible primitive this store doesn't otherwise need) is a bigger design than a
+companion lever and was judged out of scope for this pin."* This amendment ships that alternative,
+and it turns out **no new cross-process primitive is needed** — the host already owns the only
+signal required.
+
+### The mechanism
+
+`FsStore` gains an in-memory generation stamp (`index_gen`) and a stamped cache of the parsed
+`objects.json` (`index_cache`). `list_objects`/`query` serve the cached parse while the stamp still
+matches; otherwise they parse and re-install. The stamp is bumped on **every** event that can change
+the index out from under the cache, and there are exactly two classes of them:
+
+1. **This process's own mutations** — `put_attrs`, `delete_attrs`, `wipe_all`. All three already
+   hold the `objects` mutex across their read-merge-write, so the bump — and the install of the
+   merged index they already hold in hand, which makes the *next* read free too — sits inside that
+   same critical section.
+2. **Another process's mutations.** For an `FsStore` data dir that means exactly one thing: an
+   isolation worker this process itself spawned (ADR-0019). `ProcessExecutor` calls the new
+   `Store::note_foreign_write` the instant it reaps a worker — **before** it republishes the
+   worker's events and **before** it returns the worker's response, so nothing a client can observe
+   about a completed worker write ever precedes the invalidation. It is wired as a `Drop` guard
+   created immediately after `spawn`, fired explicitly on the happy path, so the four early-return
+   I/O failures, the timeout kill and a panic all fire it too.
+
+**This is why it answers the decline directly.** The declined design asked the *filesystem* whether
+a file had changed and could not get a trustworthy answer (coarse mtime; a delete-then-add pair
+netting to an identical length). This design never asks. Process exit is an OS-level fact the parent
+already synchronises on to build its response. A reader can therefore not be stale about a
+**completed** foreign write, by construction rather than by fingerprint.
+
+Reads take the cache; **writes still read the file fresh**. The read-merge-write that keeps a parent
+and a worker from clobbering each other's index entries (review OPS-1) is untouched.
+
+### Why "two hosts over one data dir" is not a third class
+
+It is not a coherent configuration to begin with, cache or no cache: `deployments()` and
+`registrations()` serve purely in-memory maps loaded at `open()` and never re-read, so a second host
+over the same `FsStore` root already cannot see the first's verb deployments. `write_atomic`'s
+unique temp names defend against that interleave because the defence is free, not because the
+configuration is supported. Multi-writer deployments are the PostgreSQL backend (ADR-0050), whose
+`Store` impl caches nothing and takes the default no-op `note_foreign_write`.
+
+### The bound, stated plainly
+
+A read is served the index as of the last bump, so a write completing **in parallel with an
+in-flight read** may not appear in it. That is ordinary concurrent-write linearization — the write
+has not returned to its own caller — and is never a lost *completed* write, which is the property
+review OPS-1 actually requires. Inside a worker (one process, one invocation, then exit) the same
+rule means an invocation reads a consistent snapshot of the index rather than re-sampling it per
+call. That is a deliberate narrowing of a previously incidental behaviour, and it is recorded here
+rather than discovered later.
+
+### Cost evidence (measured, not asserted)
+
+Apple M4 Pro (14 cores, 48 GiB, macOS 26.5.2), this repo at this branch, `--release` unless stated.
+
+**The removed constant, isolated** — 50 index reads, `objects.json` written directly at each size:
+
+| objects | `objects.json` | uncached read | cached read |
+|---|---|---|---|
+| 1,000 | 14 KB | 0.318 ms/call | ~0 |
+| 5,000 | 70 KB | 0.653 ms/call | ~0 |
+| 20,000 | 280 KB | 2.575 ms/call | ~0 |
+| 50,000 | 700 KB | 6.791 ms/call | ~0 |
+
+Linear in store size, exactly the O(store) shape this ADR named — and **unbounded**: it is the one
+cost that grows with data the request never touches.
+
+**End to end, release A/B over HTTP** — one seeded 5,000-object store, copied per run, walked by
+`GET /v1?pageSize=10` (501 pages = 501 parent-side index reads), median of 5 trials, two rounds:
+
+| build | round 1 | round 2 |
+|---|---|---|
+| baseline (per-call re-parse) | 2,063.4 ms | 2,050.5 ms |
+| with the cache | 1,717.4 ms | 1,631.4 ms |
+
+≈350–420 ms off a ~2 s walk (**17–20%**), i.e. ≈0.70–0.84 ms per index read — agreeing with the
+isolated 0.653 ms/call at the same size. A request that makes few index reads sees proportionally
+little: the same 5,000-object store walked at the default page size (6 pages) moves 330 → 326 ms,
+inside the noise. **The lever is per-index-read and additive; it is not a multiplier on anything.**
+
+### A number this amendment declines to inherit
+
+The re-attempt was scheduled on a consumer report of a ~1.9× loss at 5,000 rows attributed to the
+per-call re-parse. Measured here, the re-parse at 5,000 objects is **0.65 ms/call release** and
+**4.36 ms/call debug** — a 6.7× build-profile gap on this specific cost. A ~1.9× end-to-end gap
+therefore cannot be attributed to the re-parse from a release build at that scale, and a consumer
+holding such a number should re-measure on a release host before quoting it — the same trap this
+ADR's own Context section flagged for the earlier 1.48× figure. The cache ships on the argument this
+ADR has made throughout — **removing an unbounded O(store) constant, i.e. scale-independence** — not
+on that number.
+
+### Test surface
+
+- `store::tests::fsstore_repeated_reads_parse_the_object_index_once` — the win, by exact parse
+  count (10 reads → 1 parse), on a cold second handle so a writer's install cannot make it vacuous.
+- `store::tests::fsstore_index_cache_yields_to_this_processs_own_writes` —
+  `put_attrs`/`delete_attrs`/`wipe_all` freshness.
+- `store::tests::fsstore_index_cache_yields_to_a_reaped_workers_write` / `…_delete` — **the exact
+  scenario the first attempt was declined on**, with a mutation check in the middle asserting the
+  cache really is engaged, so the freshness assertion cannot pass vacuously.
+- `store::tests::fsstore_index_cache_returns_the_same_rows_as_a_cold_store` — rows, ordering and
+  cursor identical to a cold store's (§"What is NOT asked for").
+- `process_exec::tests::reaping_a_worker_retires_the_parents_cached_object_index` — through the
+  **real** spawned `restact-host` subprocess, that `run_in_worker` reaches `note_foreign_write`.
+- `scripts/native-test.sh` process-isolation matrix — end to end over HTTP: the parent's `GET /v1`
+  is listed *before* a worker creates `ctr/1` (warming its cache) and must list it *after*.
+
+Every one of these was mutation-checked: disabling the reap hook fails the `process_exec` test and
+the `native-test.sh` leg (the parent's `GET /v1` never lists the worker-created object — the exact
+staleness bug, reproduced on demand); removing the own-write bump fails the own-writes test; making
+the cache never serve fails both the win test and the engaged-cache mutation check.
