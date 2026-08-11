@@ -423,6 +423,21 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming, if_match)
     }
+    // ADR-0087: the mediated secrets mount is parent-side state (the backend
+    // handle lives only on the parent's WasmtimeExecutor, exactly like the
+    // registry + store above) — delegate to `inner` rather than a worker.
+    fn secret_mount_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: std::collections::BTreeMap<String, String>,
+    ) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put(object_path, principal, value, other)
+    }
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(object_path, principal)
+    }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
         &self,

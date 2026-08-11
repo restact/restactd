@@ -6,6 +6,7 @@
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
 use super::*;
+use zeroize::Zeroizing;
 
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
 /// call is running inside a verb invocation that has a live [`crate::request`]
@@ -21,6 +22,21 @@ use super::*;
 fn observe_read(path: &str) {
     if let Some(r) = crate::request::current() {
         r.record_read(path);
+    }
+}
+
+/// ADR-0087 D8: a coarse, metadata-safe outcome label for an audit record —
+/// distinguishes an authorization denial from a backend-unreachable failure
+/// from a plain host fault, WITHOUT ever including the error's own detail
+/// string (which is safe today — no `InvokeError` message this mediation
+/// produces ever carries the value — but this keeps the audit surface immune
+/// to that becoming true by accident in some future edit).
+fn audit_outcome(e: &InvokeError) -> &'static str {
+    match e {
+        InvokeError::Forbidden(_) => "denied",
+        InvokeError::NotFound => "not-found",
+        InvokeError::Unavailable(_) => "backend-error",
+        _ => "error",
     }
 }
 
@@ -384,6 +400,203 @@ impl WasmtimeExecutor {
         );
         Ok(())
     }
+
+    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the
+    /// mediation's entire authority-bearing logic. `value` forwards to the
+    /// configured backend (bumping its version) and is zeroized; the object
+    /// write that lands carries metadata only (R1). `other` is the request
+    /// body's non-reserved, non-`value` members — `data_plane_op` has already
+    /// refused any `$`-prefixed name alongside `value` (R2) and refused
+    /// `version` outright, so `other` never collides with what this method
+    /// itself manages.
+    ///
+    /// Routes through the SAME per-object write lock, creation-admission gate,
+    /// and manage-tightening checks an ordinary `$policy`-bearing PUT would
+    /// clear (`check_creation_gate`, `authorize_governed_policy_write`,
+    /// `authorize_marked_self_policy_rewrite`, `check_object_write`) — so ACL,
+    /// governed-creation admission (D6: a mediated creation self-anchors under
+    /// branch 2, and a marked anchor makes it a manage act reserved to the
+    /// anchor's owner), size caps, and lifecycle hook/event firing (R6) all
+    /// apply exactly as they do to any other object write (D5's "for free"
+    /// claim) — reused, not reimplemented.
+    ///
+    /// Authorization is decided against a PLACEHOLDER incoming map carrying the
+    /// real key NAMES (`version`, `$create_time`, `$update_time`, and — only on
+    /// a genuine creation — `$policy`) but not yet the real backend-derived
+    /// VALUES: `check_object_write` decides purely on names, never values, so
+    /// this is exactly the decision the real map would produce, without
+    /// forwarding `value` to the backend until the write is known to be
+    /// authorized (R5: no side effect for a refused write). The backend forward
+    /// itself happens INSIDE the same lock that serializes every writer of this
+    /// reference, so the persisted `version` can never desync from the
+    /// backend's own counter under a race.
+    pub fn secret_mount_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: Zeroizing<Vec<u8>>,
+        other: BTreeMap<String, String>,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let backend = self.ctx.secrets_backend.clone().ok_or_else(|| {
+            InvokeError::Trap("secrets mount is not configured on this host".into())
+        })?;
+        let caller = principal.label().to_string();
+        let mut was_created = false;
+        let result = self.ctx.coordinator.with_locks(&[object_path], &mut || {
+            let mut fresh = self
+                .ctx
+                .store
+                .get_attrs(object_path)
+                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+            was_created = !fresh.contains_key("$owner");
+
+            // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
+            // ordinary PUT: a mediated creation self-anchors (D6.1) because it
+            // is ABOUT to establish its own `$policy` below.
+            self.ctx
+                .check_creation_gate(object_path, &fresh, principal, was_created)?;
+
+            // D6.2/D6.3: the SAME manage-tightening gate an ordinary
+            // `$policy`-bearing PUT would clear — under a marked anchor this
+            // makes the creation a manage act reserved to the ANCHOR's owner.
+            // Evaluated BEFORE any backend I/O so a refused create never
+            // rotates the backend. Never runs on a rotation (`was_created`
+            // false): R2/D6.3 — post-birth, `$`-member writes stay off the
+            // mediated PUT path entirely.
+            let policy_write_authorized = if was_created {
+                let governed_descendant =
+                    self.ctx.authorize_governed_policy_write(object_path, principal)?;
+                let marked_self =
+                    self.ctx
+                        .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)?;
+                governed_descendant || marked_self
+            } else {
+                false
+            };
+
+            let mut probe = other.clone();
+            probe.insert("version".to_string(), String::new());
+            if was_created {
+                probe.insert("$policy".to_string(), String::new());
+            }
+            let effective = self.ctx.effective_object_policy(object_path, &fresh);
+            check_object_write(
+                &self.ctx.registry,
+                object_path,
+                principal,
+                &fresh,
+                &probe,
+                &effective,
+                policy_write_authorized,
+            )?;
+            drop(effective);
+
+            // Authorized — now forward `value` to the backend (D1/R1).
+            let m = backend.put(object_path, &value).map_err(|e| {
+                InvokeError::Unavailable(format!(
+                    "secrets backend unreachable for '{object_path}': {e}"
+                ))
+            })?;
+
+            let mut incoming = other.clone();
+            incoming.insert("version".to_string(), m.version.to_string());
+            incoming.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(m.created_at_unix));
+            incoming.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(m.updated_at_unix));
+            if was_created {
+                incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+            }
+            for (name, val) in &incoming {
+                fresh.insert(name.clone(), val.clone());
+            }
+            fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+            check_object_size(&fresh)?;
+            self.ctx
+                .store
+                .put_attrs(object_path, &fresh)
+                .map_err(|e| InvokeError::Trap(e.to_string()))
+        });
+        // D8: every mediated operation — including denials — gets a
+        // metadata-only audit record (never a value, never a value length).
+        // The operation label distinguishes a genuine authorization/backend
+        // denial from a plain host fault (`Trap`), so the record is honest
+        // about WHAT happened without ever naming the material involved.
+        let op = if was_created { "create" } else { "rotate" };
+        match &result {
+            Ok(()) => crate::secrets::audit(op, object_path, &caller, "ok"),
+            Err(e) => crate::secrets::audit(op, object_path, &caller, audit_outcome(e)),
+        }
+        result?;
+        // The lock is released BEFORE firing hooks — the same ordering
+        // `write_object_props_pre` uses, for the same reentrancy reason.
+        on_object_write(&self.ctx, object_path, was_created, principal.subject.as_deref());
+        Ok(was_created)
+    }
+
+    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
+    /// backend FIRST (idempotent: an already-absent key counts as purged, so a
+    /// crashed half-delete can complete on retry), then remove the reference
+    /// exactly as an ordinary object `DELETE` (`object_delete`) — so ACL and
+    /// the `onDelete` hook (R6) apply unchanged. Refused before EITHER side
+    /// effect if this principal may not delete the reference at all (no
+    /// backend I/O for a doomed request) — the same oracle-avoidance
+    /// `object_delete` itself uses (a denied-but-readable caller gets an
+    /// honest Forbidden; a denied reader gets NotFound). This authorization
+    /// pre-check runs OUTSIDE the write lock (a benign TOCTOU, the same class
+    /// `object_directly_readable` already accepts elsewhere in this module) —
+    /// the actual reference removal still runs under the lock via
+    /// `object_delete`, so the final state is always consistent.
+    pub fn secret_mount_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let backend = self.ctx.secrets_backend.clone().ok_or_else(|| {
+            InvokeError::Trap("secrets mount is not configured on this host".into())
+        })?;
+        let attrs = self
+            .ctx
+            .store
+            .get_attrs(object_path)
+            .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+        if attrs.is_empty() {
+            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&InvokeError::NotFound));
+            return Err(InvokeError::NotFound);
+        }
+        let eff = self.ctx.effective_object_policy(object_path, &attrs);
+        if !eff.allows_delete(principal) {
+            // Oracle-avoidance mirrors `object_delete`'s own gate: a denied
+            // reader gets `NotFound` (indistinguishable from absent); a
+            // denied-but-readable caller gets an honest `Forbidden`.
+            let err = if eff.allows_read(principal) {
+                InvokeError::Forbidden(format!("'{}' may not delete '{object_path}'", principal.label()))
+            } else {
+                InvokeError::NotFound
+            };
+            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
+            return Err(err);
+        }
+        if let Err(e) = backend.delete(object_path) {
+            let err = InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"));
+            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
+            return Err(err);
+        }
+        let result = self.object_delete(object_path, principal, false, None);
+        match &result {
+            Ok(()) => crate::secrets::audit("delete", object_path, principal.label(), "ok"),
+            Err(e) => crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(e)),
+        }
+        result
+    }
 }
 
 /// Max direct children a single `shape`/`shape-at` call enumerates (MOD-D3) —
@@ -674,8 +887,21 @@ impl ExecCtx {
         let mut readable: BTreeMap<String, String> = BTreeMap::new();
         for (name, value) in attrs {
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
-            // the representation (concepts §13 / ADR-0023 / ADR-0031).
+            // the representation (concepts §13 / ADR-0023 / ADR-0031) — EXCEPT
+            // the founding `$create_time`/`$update_time` OUTPUT-ONLY system
+            // fields (draft §Representations: "RFC 3339 timestamps
+            // (output-only)"), which a server MAY surface in the representation
+            // when it writes them — unlike `$policy`/`$owner`, the draft does
+            // NOT exclude them (§Representations: "`$policy` and `$owner`...
+            // are NOT returned in the representation", implying other system
+            // fields a server chooses to surface ARE). Nothing in this host
+            // writes them except the mediated secrets mount (ADR-0087 R1), so
+            // this carve-out is inert on every other object — no other write
+            // path ever stores these two names, so no other GET can change.
             if is_reserved_property(name) {
+                if name == "$create_time" || name == "$update_time" {
+                    readable.insert(name.clone(), value.clone());
+                }
                 continue;
             }
             let permitted = match self.registry.resolve_property(object_path, name) {
@@ -1267,6 +1493,18 @@ impl ExecCtx {
                 "'{name}' is a reserved system field"
             )));
         }
+        // ADR-0087 R1 — see `object_set_at`'s identical check. This is the BOUND
+        // `object.set` path (and bound `object.set-at`, which routes through it),
+        // so it needs its own copy of the refusal.
+        if crate::secrets::is_mount_reserved_member(
+            self.secrets_mount_pattern.as_deref(),
+            object_path,
+            name,
+        ) {
+            return Err(Deny::Forbidden(format!(
+                "'{name}' is reserved on the secrets mount at '{object_path}' (ADR-0087)"
+            )));
+        }
         match self.registry.resolve_property(object_path, name) {
             Some((p, decl_owner, p_def_path)) => {
                 if p.scope == PropScope::Shared && p_def_path != def_path {
@@ -1333,6 +1571,19 @@ impl ExecCtx {
                 "'{name}' is a reserved system field"
             )));
         }
+        // ADR-0087 R1: `value`/`version` are mount-reserved on a configured
+        // secrets mount — no guest is ever on the value path, and `version` is
+        // mediation-owned (a write-granted verb could otherwise desync the
+        // reference from the backend). Checked here (not just at the data
+        // plane) so a verb-tier foreign write is refused identically whether it
+        // runs in-process or inside a RESTACT_ISOLATION=process worker (both
+        // read the SAME `secrets_mount_pattern`, inherited via env).
+        if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"
+            )));
+        }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
@@ -1367,6 +1618,13 @@ impl ExecCtx {
         if is_reserved_property(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
+            )));
+        }
+        // ADR-0087 R1 — see `object_set_at`'s identical check for the rationale.
+        if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"
             )));
         }
         let mut incoming = BTreeMap::new();
@@ -3654,5 +3912,369 @@ mod tests {
             !exec.object_readable_from_snapshot("ws2/note", snapshot, &carol()),
             "falls through to the anchor's grant, which denies carol"
         );
+    }
+
+    // ---- ADR-0087 D4-D8 (tranche c): the mediated mount ----
+
+    /// A minimal in-memory `SecretsBackend` mock for the mediation tests below —
+    /// full control over failure injection (`put`/`delete` can be forced to
+    /// error), which the real `FileSecretsBackend` doesn't offer without
+    /// corrupting an actual file on disk.
+    struct MockBackend {
+        // key -> (version, created_at_unix) — `updated_at_unix` is derived as
+        // `created_at_unix + version` so it strictly advances on rotation while
+        // staying EQUAL to `created_at_unix` at version 1 (birth), matching the
+        // real `FileSecretsBackend`'s semantics (`created_at_unix` fixed at
+        // first put, `updated_at_unix = now` every put).
+        versions: Mutex<HashMap<String, (u64, u64)>>,
+        fail: std::sync::atomic::AtomicBool,
+        put_calls: std::sync::atomic::AtomicU64,
+    }
+    impl MockBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                versions: Mutex::new(HashMap::new()),
+                fail: std::sync::atomic::AtomicBool::new(false),
+                put_calls: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn put_calls(&self) -> u64 {
+            self.put_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl crate::secrets::SecretsBackend for MockBackend {
+        fn put(&self, key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+            self.put_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("mock backend failure"));
+            }
+            let mut v = self.versions.lock().unwrap();
+            let created_at_unix = v.get(key).map(|&(_, c)| c).unwrap_or(1_700_000_000);
+            let version = v.get(key).map(|&(ver, _)| ver + 1).unwrap_or(1);
+            v.insert(key.to_string(), (version, created_at_unix));
+            Ok(crate::secrets::SecretMeta {
+                version,
+                created_at_unix,
+                updated_at_unix: created_at_unix + version - 1,
+            })
+        }
+        fn meta(&self, key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+            Ok(self.versions.lock().unwrap().get(key).map(|&(version, created_at_unix)| {
+                crate::secrets::SecretMeta {
+                    version,
+                    created_at_unix,
+                    updated_at_unix: created_at_unix + version - 1,
+                }
+            }))
+        }
+        fn delete(&self, key: &str) -> std::io::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("mock backend failure"));
+            }
+            self.versions.lock().unwrap().remove(key);
+            Ok(())
+        }
+        fn resolve(&self, _key: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+            Ok(None)
+        }
+        fn ping(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn label(&self) -> &'static str {
+            "mock (test)"
+        }
+    }
+
+    /// A host with the secrets mount configured (mount pattern + a fresh
+    /// `MockBackend`), inheritance OFF, governed-creation OFF — the plain case.
+    fn exec_secrets() -> (WasmtimeExecutor, Arc<MockBackend>) {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        let backend = MockBackend::new();
+        exec.set_secrets_backend(backend.clone());
+        (exec, backend)
+    }
+
+    const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";
+    const SENTINEL: &[u8] = b"sk_live_PLANTED_SENTINEL_never_persisted";
+
+    /// R1/D1: after a mediated PUT, the stored attrs carry metadata only — no
+    /// `value` key, and the sentinel value never appears anywhere in the
+    /// object's stored representation (byte-grep, not just key-absence).
+    #[test]
+    fn secret_mount_put_never_persists_the_value() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(SENTINEL.to_vec()), BTreeMap::new())
+            .expect("create");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert!(!attrs.contains_key("value"), "no 'value' key ever lands in storage");
+        for (k, v) in &attrs {
+            assert!(!v.as_bytes().windows(SENTINEL.len()).any(|w| w == SENTINEL), "key {k} leaked the sentinel");
+            assert_ne!(k, "value");
+        }
+    }
+
+    /// R1/D6/D5: a creating PUT stamps `version="1"`, `$create_time`/
+    /// `$update_time`, and the born-owner-only UNMARKED `$policy` — and
+    /// `$owner` becomes the creator (first-writer-owns, "for free" from the
+    /// shared write core).
+    #[test]
+    fn secret_mount_put_create_stamps_version_timestamps_and_birth_policy() {
+        let (exec, _backend) = exec_secrets();
+        let created = exec
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        assert!(created, "first put is a creation");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert_eq!(attrs.get("version").map(String::as_str), Some("1"));
+        assert_eq!(attrs.get("$owner").map(String::as_str), Some("alice"));
+        assert!(attrs.contains_key("$create_time"));
+        assert!(attrs.contains_key("$update_time"));
+        assert_eq!(attrs.get("$create_time"), attrs.get("$update_time"), "birth: created == updated");
+        let rec: crate::store::ObjectPolicyRecord =
+            serde_json::from_str(attrs.get("$policy").expect("stamped")).unwrap();
+        assert_eq!(rec.read, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+        assert_eq!(rec.delete, vec!["owner".to_string()]);
+        assert!(!rec.inherit, "D6.4: unmarked");
+    }
+
+    /// R1/D5: a second put ROTATES — version bumps, `$create_time` is
+    /// unchanged (birth-only), `$update_time` advances, and `$policy` is
+    /// UNTOUCHED (R2/D6.3: post-birth, `$`-members stay off the mediated PUT
+    /// path — the mediation never re-stamps on rotation).
+    #[test]
+    fn secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        let before = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        let rotated = exec
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .expect("rotate");
+        assert!(!rotated, "a second put on an existing reference is a rotation, not a creation");
+        let after = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert_eq!(after.get("version").map(String::as_str), Some("2"));
+        assert_eq!(before.get("$create_time"), after.get("$create_time"), "birth-only");
+        assert_eq!(before.get("$policy"), after.get("$policy"), "never re-stamped post-birth");
+    }
+
+    /// R1: a rotation carries `other` (non-reserved) members through, exactly
+    /// like an ordinary PUT would — the mediation only special-cases `value`.
+    #[test]
+    fn secret_mount_put_carries_other_members_through() {
+        let (exec, _backend) = exec_secrets();
+        let mut other = BTreeMap::new();
+        other.insert("label".to_string(), "Stripe live key".to_string());
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), other)
+            .expect("create");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert_eq!(attrs.get("label").map(String::as_str), Some("Stripe live key"));
+    }
+
+    /// R3: authorization is the reference's own effective `$policy` — a
+    /// stranger may not rotate (write-gated) or read (owner-only from birth).
+    #[test]
+    fn secret_mount_put_is_owner_gated_after_birth() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        let err = exec
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
+        // Metadata (e.g. `version`) is not readable by bob either — born
+        // owner-only, no grant issued.
+        assert!(exec.object_get(MOUNT_PATH, &bob()).is_none());
+        assert!(exec.object_get(MOUNT_PATH, &alice()).is_some());
+    }
+
+    /// R5: a refused write (unauthorized rotation attempt) never touches the
+    /// backend at all — authorization is checked BEFORE any backend I/O.
+    #[test]
+    fn secret_mount_put_refused_write_never_calls_the_backend() {
+        let (exec, backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        assert_eq!(backend.put_calls(), 1);
+        let _ = exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new());
+        assert_eq!(backend.put_calls(), 1, "the refused rotation must not have reached the backend");
+    }
+
+    /// R5: the backend unreachable at runtime → `Unavailable` (mapped to `503`
+    /// at the HTTP layer), never a fallback to storing the value — and the
+    /// object is left exactly as it was (no partial write).
+    #[test]
+    fn secret_mount_put_backend_failure_is_unavailable_and_leaves_no_partial_write() {
+        let (exec, backend) = exec_secrets();
+        backend.set_fail(true);
+        let err = exec
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
+        assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "no partial object was created");
+    }
+
+    // ---- D6: governed-creation interaction ----
+
+    /// D6.1/self-anchoring: gate ON, no marked anchor over the mount — the
+    /// mediated creation's OWN `$policy` (injected before `check_creation_gate`
+    /// runs) satisfies branch 2, admitted for ANY principal (no anchor to
+    /// restrict to).
+    #[test]
+    fn secret_mount_put_self_anchors_under_the_governed_creation_gate() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_governed_creation(true);
+        exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+        exec.set_secrets_backend(MockBackend::new());
+        exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("D6.1: a mediated creation self-anchors under the gate");
+        assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("bob"));
+    }
+
+    /// D6.2: under a MARKED anchor governing the mount, creating a secret is a
+    /// MANAGE act reserved to the ANCHOR's owner — an editor merely admitted to
+    /// the anchor's `write` list is refused, even though `check_creation_gate`
+    /// alone would have admitted them.
+    #[test]
+    fn secret_mount_put_under_a_marked_anchor_is_owner_only_even_for_a_write_admitted_editor() {
+        let (mut exec, _backend) = exec_secrets();
+        exec.set_policy_inheritance(true);
+        // alice owns the workspace anchor; bob is admitted to WRITE (editor) but
+        // is NOT the owner.
+        seed(
+            &exec,
+            "ws/w1",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        let err = exec
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .unwrap_err();
+        assert!(
+            matches!(err, InvokeError::Forbidden(_)),
+            "D6.2: an editor admitted to write may not CREATE a secret under a governed workspace, got {err:?}"
+        );
+        assert!(exec.object_owner(MOUNT_PATH).is_none(), "the refused create must not exist");
+        // The anchor's OWNER may.
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("D6.2: the anchor owner may create");
+        assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
+    }
+
+    // ---- R1: verb-tier refusal (both the bound-`set` and foreign paths) ----
+
+    #[test]
+    fn verb_tier_set_at_refuses_value_and_version_on_a_mount_path() {
+        let (exec, _backend) = exec_secrets();
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "value", "sneaky".to_string(), &alice());
+        assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "version", "99".to_string(), &alice());
+        assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
+        // A non-reserved name is unaffected.
+        exec.ctx
+            .object_set_at(MOUNT_PATH, "notes", "hi".to_string(), &alice())
+            .expect("a non-reserved name on a mount path is an ordinary write");
+    }
+
+    #[test]
+    fn verb_tier_set_at_if_refuses_value_and_version_on_a_mount_path() {
+        let (exec, _backend) = exec_secrets();
+        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "value", "sneaky".to_string(), None, &alice());
+        assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
+        let err = exec.ctx.object_set_at_if(MOUNT_PATH, "version", "99".to_string(), None, &alice());
+        assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
+    }
+
+    #[test]
+    fn verb_tier_refusal_is_off_when_no_mount_is_configured() {
+        // The default host (no `set_secrets_mount_pattern` call): `value`/
+        // `version` are ordinary undeclared property names, byte-identical to
+        // before this ADR.
+        let exec = exec_inherit();
+        exec.object_put("things/1", &alice(), BTreeMap::new(), None).unwrap();
+        exec.ctx
+            .object_set_at("things/1", "value", "ordinary".to_string(), &alice())
+            .expect("no mount configured: 'value' is just a property name");
+        exec.ctx
+            .object_set_at("things/1", "version", "1".to_string(), &alice())
+            .expect("no mount configured: 'version' is just a property name");
+    }
+
+    #[test]
+    fn verb_tier_refusal_requires_the_path_to_actually_match_the_mount() {
+        let (exec, _backend) = exec_secrets();
+        // A path that does NOT match the configured mount pattern: 'value' is
+        // just an ordinary property name there.
+        exec.ctx
+            .object_set_at("ws/w1/pages/1", "value", "ordinary".to_string(), &alice())
+            .expect("off-mount path: 'value' is unaffected");
+    }
+
+    // ---- R5: DELETE (purge-before-reference, idempotent purge, oracle-avoidance) ----
+
+    #[test]
+    fn secret_mount_delete_purges_backend_then_removes_the_reference() {
+        let (exec, backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
+        exec.secret_mount_delete(MOUNT_PATH, &alice()).expect("owner may delete");
+        assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+        assert!(exec.object_get(MOUNT_PATH, &alice()).is_none(), "reference removed");
+    }
+
+    /// R5: a purge of an ALREADY-absent backend key still succeeds (idempotent)
+    /// — so a crashed half-delete (backend purged, reference not yet removed)
+    /// can complete on retry.
+    #[test]
+    fn secret_mount_delete_is_idempotent_on_a_crashed_half_delete() {
+        let (exec, backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        // Simulate the crash: the backend was already purged directly, but the
+        // reference is still present (the half-delete this method must complete).
+        backend.versions.lock().unwrap().remove(MOUNT_PATH);
+        exec.secret_mount_delete(MOUNT_PATH, &alice())
+            .expect("idempotent purge lets the crashed half-delete complete");
+        assert!(exec.object_get(MOUNT_PATH, &alice()).is_none());
+    }
+
+    #[test]
+    fn secret_mount_delete_backend_failure_leaves_the_reference_untouched() {
+        let (exec, backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        backend.set_fail(true);
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
+        assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
+        assert!(exec.object_get(MOUNT_PATH, &alice()).is_some(), "R5: a failed purge leaves the reference");
+    }
+
+    /// R3/oracle-avoidance: a stranger with no read access to a born-private
+    /// reference gets `NotFound` (absent-indistinguishable), never a `Forbidden`
+    /// that would confirm the reference exists.
+    #[test]
+    fn secret_mount_delete_denies_a_stranger_as_not_found() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
+        assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
+        // The reference is untouched.
+        assert!(exec.object_get(MOUNT_PATH, &alice()).is_some());
+    }
+
+    #[test]
+    fn secret_mount_delete_of_a_never_created_reference_is_not_found() {
+        let (exec, _backend) = exec_secrets();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
+        assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
     }
 }

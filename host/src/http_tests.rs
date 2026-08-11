@@ -125,6 +125,7 @@ fn mk_state_bound(
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        secrets_mount: None,
         events_enabled: true,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
         // registration records; tests drive sweeps/delivery via the test seams
@@ -405,6 +406,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         lifecycle_hooks: false,
         policy_inheritance: false,
         governed_creation: false,
+        secrets_mount: None,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
@@ -6761,6 +6763,7 @@ fn oidc_state() -> Arc<AppState> {
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        secrets_mount: None,
         events_enabled: true,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
@@ -9282,5 +9285,287 @@ async fn self_path_under_accessor_dispatch_and_a_lifecycle_hook() {
     assert!(
         b.contains(r#""saw":"hk/z1""#),
         "hook self path is the mutated object: {b}"
+    );
+}
+
+// =========================================================================
+// The mediated secrets mount, over real HTTP (ADR-0087 D4-D8, tranche c)
+// =========================================================================
+
+const MOUNT_PATTERN: &str = "ws/{ws}/secrets/{name}";
+const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";
+const SENTINEL: &str = "sk_live_PLANTED_SENTINEL_never_persisted_or_returned";
+
+/// A minimal in-memory `SecretsBackend` for HTTP-level tests. Duplicated (not
+/// shared) from `wasm_exec::data::tests::MockBackend` — the two are sibling
+/// private test modules with no common exposed seam, and it is a handful of
+/// lines; see that module for the same shape at the engine level.
+struct TestSecretsBackend {
+    versions: std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+impl TestSecretsBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            versions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl crate::secrets::SecretsBackend for TestSecretsBackend {
+    fn put(&self, key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("mock backend failure"));
+        }
+        let mut v = self.versions.lock().unwrap();
+        let created_at_unix = v.get(key).map(|&(_, c)| c).unwrap_or(1_700_000_000);
+        let version = v.get(key).map(|&(ver, _)| ver + 1).unwrap_or(1);
+        v.insert(key.to_string(), (version, created_at_unix));
+        Ok(crate::secrets::SecretMeta { version, created_at_unix, updated_at_unix: created_at_unix + version - 1 })
+    }
+    fn meta(&self, key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(self.versions.lock().unwrap().get(key).map(|&(version, created_at_unix)| {
+            crate::secrets::SecretMeta { version, created_at_unix, updated_at_unix: created_at_unix + version - 1 }
+        }))
+    }
+    fn delete(&self, key: &str) -> std::io::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("mock backend failure"));
+        }
+        self.versions.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn resolve(&self, _key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+    fn ping(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "mock (http_tests)"
+    }
+}
+
+/// An HS256-auth state with the secrets mount configured — the executor test
+/// seam (`set_secrets_mount_pattern`/`set_secrets_backend`, no process-global
+/// env, which would race parallel tests) plus the matching `AppState` mirror
+/// (production sets both from the SAME env pair at boot), mirroring
+/// `auth_state_governed`'s established pattern.
+fn secrets_state() -> (Arc<AppState>, Arc<TestSecretsBackend>) {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    (st, backend)
+}
+
+/// D7: the `secrets-management` token is advertised iff a mount is configured.
+#[tokio::test]
+async fn secrets_management_token_gated_by_mount() {
+    let off = auth_state();
+    let (_, disc_off) = get(&off, "/.well-known/restact").await;
+    assert!(!disc_off.contains("secrets-management"), "token absent with no mount configured: {disc_off}");
+
+    let (on, _backend) = secrets_state();
+    let (_, disc_on) = get(&on, "/.well-known/restact").await;
+    assert!(disc_on.contains("secrets-management"), "token advertised once a mount is in service: {disc_on}");
+}
+
+/// R1/D1/D5: the value-absence proof — a mediated create's HTTP response body,
+/// the reference's own GET representation, and the raw stored attrs never
+/// contain the planted sentinel value anywhere, byte-grepped, not just by key
+/// name.
+#[tokio::test]
+async fn secret_mount_put_never_returns_or_persists_the_value() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let body = serde_json::json!({"value": SENTINEL}).to_string();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.into_bytes()))
+        .unwrap();
+    let (status, _headers, put_body) = send(&st, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        !put_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
+        "the PUT response body must never carry the value"
+    );
+
+    let (get_status, get_body) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert!(!get_body.contains(SENTINEL), "GET metadata must never carry the value: {get_body}");
+    assert!(!get_body.contains("\"value\""), "the representation must never carry a 'value' member: {get_body}");
+    // The founding system fields + the mediation-owned `version` member ARE
+    // part of the representation (D5's "for free" metadata).
+    assert!(get_body.contains("\"version\":\"1\""), "{get_body}");
+    assert!(get_body.contains("\"$create_time\""), "{get_body}");
+    assert!(get_body.contains("\"$update_time\""), "{get_body}");
+
+    // The FULL representation is exactly the three metadata members — not
+    // merely "no key named 'value'", but no unexpected key at all.
+    let repr: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+    let mut keys: Vec<&str> = repr.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["$create_time", "$update_time", "version"], "{get_body}");
+
+    // The strongest form of the proof lives at the engine level
+    // (`wasm_exec::data::tests::secret_mount_put_never_persists_the_value`),
+    // which byte-greps the RAW stored attrs directly (no ACL filter in the
+    // way) — `AppState::store` here is a separate bookkeeping handle
+    // (`/readyz`/checkpoint), not the executor's own object store, so it
+    // cannot repeat that proof from this side.
+}
+
+/// R1: `version` is mediation-owned — a data-plane PUT naming it (without
+/// `value`) is refused outright, on a mount path only.
+#[tokio::test]
+async fn secret_mount_put_version_without_value_is_refused() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let status = put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"version":"99"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Off a mount path, `version` remains an ordinary undeclared property name.
+    let status2 = put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, br#"{"version":"99"}"#).await;
+    assert_eq!(status2, StatusCode::NO_CONTENT, "off-mount: 'version' is unaffected");
+}
+
+/// R2/D6.3: `$`-prefixed members may never accompany `value` on the same PUT —
+/// refused outright, not silently stripped.
+#[tokio::test]
+async fn secret_mount_put_dollar_member_alongside_value_is_refused() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let body = serde_json::json!({"value": "x", "$policy": {"read": ["public"]}}).to_string();
+    let status = put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Nothing was created by the refused attempt.
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+/// R1: a non-JSON (blob) PUT on a mount path is refused.
+#[tokio::test]
+async fn secret_mount_put_blob_is_refused() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(SENTINEL.as_bytes().to_vec()))
+        .unwrap();
+    let (status, _, body) = send(&st, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        !body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
+        "a refused blob PUT must never echo the body back"
+    );
+}
+
+/// R1 (load-bearing): a non-value PUT on a mount path remains an ORDINARY
+/// object write of non-reserved members — the grant flow's `$policy` PUT (a
+/// SEPARATE request from the value-bearing create) keeps working unchanged.
+#[tokio::test]
+async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let body = serde_json::json!({"value": "sk_live_x"}).to_string();
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    // bob cannot read yet (born owner-only).
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND);
+    // alice grants bob read (a manage act on the reference's OWN write policy —
+    // the ordinary $policy channel, untouched by the mediation since this PUT
+    // carries no `value`).
+    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    assert_eq!(
+        put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, grant.as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await;
+    assert_eq!(status, StatusCode::OK, "bob can now read the metadata: {body}");
+    assert!(!body.contains("value"), "still metadata only: {body}");
+}
+
+/// R5: DELETE purges the backend then removes the reference.
+#[tokio::test]
+async fn secret_mount_delete_over_http() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let body = serde_json::json!({"value": "sk_live_x"}).to_string();
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
+    assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT);
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+/// R5: the backend unreachable at runtime → `503`, and the response body never
+/// carries the value that failed to persist.
+#[tokio::test]
+async fn secret_mount_put_backend_failure_is_503() {
+    let (st, backend) = secrets_state();
+    backend.set_fail(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let body = serde_json::json!({"value": SENTINEL}).to_string();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.into_bytes()))
+        .unwrap();
+    let (status, _, resp_body) = send(&st, req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !resp_body.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
+        "a 503 must never echo the value that failed to persist"
+    );
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "no partial write");
+}
+
+/// R1: an uploaded verb granted the `object` capability can never write
+/// `value`/`version` on a mount path — the shared write core's refusal
+/// (`wasm_exec::data`'s tests exercise the same core directly; this pins it
+/// reachable from a REAL deployed verb over `object.set-at`, using the
+/// project's own `obj-probe` example (`setat <path> <key> <value...>`,
+/// mirroring `object_capability_set_at_rejects_reserved_and_shared_namespaces`'s
+/// established deploy/invoke shape) if it is built.
+#[tokio::test]
+async fn secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
+
+    let cmd = format!("setat {MOUNT_PATH} value {SENTINEL}");
+    let (_, b1) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+    assert!(
+        b1.contains("forbidden") || b1.contains("ADR-0087"),
+        "'value' set-at on a mount path must be rejected: {b1}"
+    );
+    assert!(!b1.contains(SENTINEL), "{b1}");
+
+    let cmd2 = format!("setat {MOUNT_PATH} version 99");
+    let (_, b2) = post_as(&st, "/v1/tool:probe", &alice, cmd2.as_bytes()).await;
+    assert!(
+        b2.contains("forbidden") || b2.contains("ADR-0087"),
+        "'version' set-at on a mount path must be rejected: {b2}"
+    );
+
+    // Neither refused write created the reference.
+    assert_eq!(
+        get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0,
+        StatusCode::NOT_FOUND,
+        "nothing was created"
     );
 }

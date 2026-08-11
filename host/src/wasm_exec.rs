@@ -180,6 +180,23 @@ struct ExecCtx {
     /// ungoverned branch byte-identical to before this ADR. Read once here (like
     /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
     governed_creation: bool,
+    /// ADR-0087 D3: the configured secrets mount's route PATTERN
+    /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
+    /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
+    /// Read from the SAME source by both the parent and a
+    /// `RESTACT_ISOLATION=process` worker (the env reaches the worker at spawn,
+    /// mirroring `governed_creation`), so the R1 verb-tier `value`/`version`
+    /// refusal (`secrets::is_mount_reserved_member`) is enforced identically
+    /// wherever a verb actually executes. `None` (the default) makes every mount
+    /// check `false` — byte-identical to before this ADR.
+    secrets_mount_pattern: Option<String>,
+    /// ADR-0087 D4: the mediated mount's backend handle. `Some` ONLY on the
+    /// executor that serves the HTTP data plane (always the PARENT — a worker
+    /// never handles a data-plane PUT/DELETE, so `build_worker_executor` never
+    /// sets this; a worker's own `ExecCtx` leaves it `None`). Wired in by
+    /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
+    /// has boot-verified the backend — the executor already exists by then.
+    secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
 }
 
 impl ExecCtx {
@@ -1015,6 +1032,18 @@ impl HostState {
                 format!("'{name}' is a reserved system field"),
             ));
         }
+        // ADR-0087 R1 — see `object_set_at`'s identical check. This is the
+        // atomic-invocation buffered FOREIGN write path.
+        if crate::secrets::is_mount_reserved_member(
+            self.ctx.secrets_mount_pattern.as_deref(),
+            &path,
+            &name,
+        ) {
+            return Err(ie(
+                "forbidden",
+                format!("'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"),
+            ));
+        }
         let ctx = self.ctx.clone();
         let d = match self.data.as_mut() {
             Some(d) => d,
@@ -1543,6 +1572,10 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::Trap(m) => ie("trap", m),
+        // ADR-0087: the mediated mount is only reachable from the HTTP data
+        // plane (`data_plane.rs`), never from a guest's composed sub-invocation
+        // — this arm exists only so the match stays exhaustive.
+        InvokeError::Unavailable(m) => ie("unavailable", m),
     }
 }
 
@@ -2079,6 +2112,29 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_governed_creation(&mut self, on: bool) {
         self.ctx.governed_creation = on;
+    }
+
+    /// Override the configured secrets mount PATTERN (ADR-0087 D3). Production
+    /// derives it from `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` in `new()`;
+    /// this test-only seam sets the pattern the R1 verb-tier refusal checks
+    /// against without touching process-global env (which would race parallel
+    /// tests).
+    #[cfg(test)]
+    pub fn set_secrets_mount_pattern(&mut self, pattern: Option<String>) {
+        self.ctx.secrets_mount_pattern = pattern;
+    }
+
+    /// Wire the boot-verified secrets backend into the engine (ADR-0087 D3/D4),
+    /// AFTER the executor already exists — `serve()` opens the backend once the
+    /// executor is built (mirroring the other post-construction setters above,
+    /// which flip fields tests need without an env round-trip). Never called for
+    /// a worker's own executor: a worker never serves the HTTP data plane
+    /// (`build_worker_executor` leaves this unset, so `secrets_backend` stays
+    /// `None` there — the mediated PUT/DELETE trait methods are unreachable on
+    /// that path in the first place, since `data_plane.rs` only ever holds the
+    /// PARENT's `Arc<dyn Executor>`).
+    pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
+        self.ctx.secrets_backend = Some(backend);
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset

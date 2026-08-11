@@ -58,14 +58,16 @@ mod quota;
 mod registrations;
 mod registry;
 mod request;
-// The `SecretsBackend` trait + file backend (ADR-0087 D1/D2) are the backend seam
-// for a later tranche's mediated mount (D4); only `open_secrets_backend_from_env`
-// and its boot-time `ping()` are called from this tranche's `serve()`. The rest
-// (put/meta/delete/resolve, `label`, the base64/permission helpers `write_map`
-// and friends) look unused today exactly the way `wasm_exec::native` did before
-// its embedding API had a caller — they become live once the mediated mount
-// tranche wires them up. Non-test code is exercised by `secrets::tests` and the
-// D2b conformance suite either way.
+// The `SecretsBackend` trait + file backend (ADR-0087 D1/D2/D4): `put`/`delete`/
+// `ping`/`label` are live production callers now (the mediated mount,
+// `wasm_exec::data`'s `secret_mount_put`/`secret_mount_delete`, tranche c).
+// `meta`/`resolve` stay genuinely uncalled in production — `resolve()` is
+// host-internal-only for the future egress ADR's point-of-use resolution (no
+// caller exists at this rev, by design), and `meta()` has no caller because the
+// mediation reads the reference's OWN persisted metadata (`version`/
+// `$create_time`/`$update_time`) rather than round-tripping the backend for it.
+// Non-test code is exercised by `secrets::tests` and the D2b conformance suite
+// either way.
 #[allow(dead_code)]
 mod secrets;
 // The OpenBao adapter (ADR-0087 D2, tranche b): compiled only under the
@@ -808,15 +810,15 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
-    // Secrets backend selection + boot interlock (ADR-0087 D3, tranche a): a
-    // misconfigured RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
-    // unreachable/unusable backend, or an OpenBao URL this binary can't yet serve)
-    // is fatal here rather than discovered on first use — same posture as
-    // `open_backends`'s bad RESTACT_DATABASE_URL below. The resulting handle is
-    // intentionally NOT retained yet: no HTTP/mediation surface exists at this
-    // rev (D4's mediated mount is a later tranche, which will thread this into
-    // `AppState`); this call exists purely for the fail-fast check.
-    let _ = crate::secrets::open_secrets_backend_from_env();
+    // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
+    // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
+    // unreachable/unusable backend, or an OpenBao URL this binary can't yet
+    // serve) is fatal here rather than discovered on first use — same posture
+    // as `open_backends`'s bad RESTACT_DATABASE_URL below. Captured (not
+    // discarded, unlike tranche (a)): wired into `wexec` below via
+    // `set_secrets_backend`, once the executor exists, so the mediated mount
+    // (D4, tranche c) can reach it.
+    let secrets_backend = crate::secrets::open_secrets_backend_from_env();
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
@@ -839,7 +841,15 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config();
-    let wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
+    let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
+    // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
+    // mediated mount (D4) can reach it — a worker's own executor never gets
+    // this (`build_worker_executor` never calls it; a worker never serves the
+    // HTTP data plane, so `secret_mount_put`/`secret_mount_delete` are
+    // unreachable there in the first place).
+    if let Some(backend) = secrets_backend.clone() {
+        wexec.set_secrets_backend(backend);
+    }
     // Register host extensions (native verbs; ADR-0052) before the executor is moved
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
@@ -1078,6 +1088,12 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         // Governed creation (ADR-0085): the discovery advert, from the same env
         // source the engine's gate reads, so they can't disagree.
         governed_creation: crate::wasm_exec::governed_creation_from_env(),
+        // ADR-0087 D3/D7: the secrets mount pattern, from the SAME env source
+        // the engine's `ExecCtx::secrets_mount_pattern` reads (and, transitively,
+        // whether the boot-verified backend was actually opened above) — so
+        // discovery's `secrets-management` token and the data plane's own mount
+        // check can't drift from the engine or from each other.
+        secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.

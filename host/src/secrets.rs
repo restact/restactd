@@ -1,5 +1,4 @@
-//! External secrets backend seam (ADR-0087, tranches a + b — the backend seam and
-//! its two adapters; no HTTP/mediation surface yet).
+//! External secrets backend seam (two adapters) + its mediation (ADR-0087).
 //!
 //! Mirrors the shipped `trait Store` (`store.rs`) / `trait EventTransport`
 //! (`events.rs`) idiom: a host-internal, `Send + Sync`, synchronous `io::Result`
@@ -8,14 +7,21 @@
 //! rotatable resource whose VALUE never lands in the object store, a backup, an
 //! event payload, or a log line — see ADR-0087's Context for the full case.
 //!
-//! **This module has no caller reachable from a verb or an HTTP response.**
-//! `resolve()` exists for the future egress ADR's point-of-use resolution; nothing
-//! calls it at this rev. The mediated mount (D4), the discovery token (D7), and the
-//! audit records (D8) are a later tranche (c) — tranche a shipped the trait, the
-//! file backend (D2), env selection + the D3 boot interlocks, and the D2b
-//! conformance suite; tranche b (this change) adds the OpenBao adapter
-//! (`secrets_openbao.rs`, feature-gated) and wires `Selection::OpenBao` to
-//! actually construct + boot-verify it instead of being unconditionally fatal.
+//! **No guest verb, and no method on this module's own trait reachable from a
+//! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
+//! future egress ADR's point-of-use resolution; nothing calls it at this rev.
+//! `put`/`delete`/`ping`/`label` DO have live production callers now — the
+//! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
+//! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
+//! logic lives in `wasm_exec::data` (it needs the per-object write lock and the
+//! governed-creation/manage-tightening gates that live there); this module
+//! carries the two backend adapters (the file backend here (D2, tranche a); the
+//! OpenBao adapter in the feature-gated `secrets_openbao.rs`, tranche b) plus the
+//! mediation's STANDALONE, engine-free pieces the mediation and the data plane
+//! (`data_plane.rs`) both call: mount-pattern matching (`mount_matches`), the R1
+//! reserved-member predicate (`is_mount_reserved_member`), the D6 birth `$policy`
+//! stamp (`birth_policy_json`), RFC 3339 rendering (`rfc3339_utc`), and the D8
+//! audit line (`audit`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -523,6 +529,139 @@ fn open_openbao_backend(_url: String) -> Option<Arc<dyn SecretsBackend>> {
 }
 
 // ---------------------------------------------------------------------------
+// The mediated mount (ADR-0087 D4-D8, tranche c). Pure/standalone pieces live
+// here so they are unit-testable without the engine; the mediation's
+// authority-bearing logic (the per-object write lock, the creation gate, the
+// backend forward) lives in `wasm_exec::data` (`ExecCtx`/`WasmtimeExecutor`),
+// which is the only place that already holds the per-object write lock and the
+// governed-creation/manage-tightening gates this reuses rather than
+// reimplements (D5: "arrive from the founding spec for free").
+// ---------------------------------------------------------------------------
+
+/// ADR-0087 D3: `RESTACT_SECRETS_MOUNT`'s value, but ONLY when
+/// `RESTACT_SECRETS_URL` is ALSO set (the same both-or-neither rule `decide`
+/// enforces for the backend). Read from ONE source by every consumer that needs
+/// the mount PATTERN without needing the backend itself:
+/// `ExecCtx::secrets_mount_pattern` (R1's verb-tier `value`/`version` refusal,
+/// reachable identically in the parent AND a `RESTACT_ISOLATION=process`
+/// worker — the same env reaches the worker at spawn, mirroring
+/// `governed_creation_from_env`) and `AppState::secrets_mount` (D7's discovery
+/// token + the data-plane mediation's own mount check). A worker never runs
+/// `serve()`'s boot interlock, so it never re-validates the URL scheme/backend
+/// reachability here — by the time anything reads this, the parent's fail-fast
+/// boot check has already exited on any misconfiguration, so a clean
+/// `Some`/`None` pair is the only outcome a live process ever observes.
+pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
+    match (env_opt("RESTACT_SECRETS_URL"), env_opt("RESTACT_SECRETS_MOUNT")) {
+        (Some(_), Some(mount)) => Some(mount),
+        _ => None,
+    }
+}
+
+/// ADR-0087 D4: does concrete object path `path` match mount PATTERN `pattern`
+/// (the founding route-pattern grammar this host uses everywhere else: a
+/// `{...}`-wrapped segment matches any single non-empty segment, every other
+/// segment matches literally, and segment COUNTS must match exactly — a mount
+/// names one addressable object shape, e.g. `ws/{ws}/secrets/{name}`, never a
+/// subtree)? A standalone reimplementation rather than reusing
+/// `registry::pattern_matches` — that function's `Seg`/parsing types are
+/// private to the registry module, and the grammar itself is one well-
+/// established host convention, not new surface.
+pub(crate) fn mount_matches(pattern: &str, path: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let seg: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    pat.len() == seg.len() && pat.iter().zip(seg.iter()).all(|(p, s)| is_wild_segment(p) || p == s)
+}
+
+fn is_wild_segment(seg: &str) -> bool {
+    seg.len() > 2 && seg.starts_with('{') && seg.ends_with('}')
+}
+
+/// ADR-0087 R1: is `name` one of the two mount-reserved members (`value`,
+/// `version`) AND does `object_path` fall under the configured mount? Shared by
+/// every verb-tier write site (`object.set`'s bound path, `object.set-at`,
+/// `object.set-at-if`, and the atomic-invocation buffered foreign write) so the
+/// refusal is defined once and reads identically on every executor backend.
+/// `mount_pattern: None` (the feature not configured) makes this always
+/// `false` — byte-identical to before this ADR.
+pub(crate) fn is_mount_reserved_member(
+    mount_pattern: Option<&str>,
+    object_path: &str,
+    name: &str,
+) -> bool {
+    (name == "value" || name == "version")
+        && mount_pattern
+            .map(|pattern| mount_matches(pattern, object_path))
+            .unwrap_or(false)
+}
+
+/// ADR-0087 D6/R4: the born-owner-only, UNMARKED `$policy` stamp every
+/// mediated CREATION injects into its own creating write (never a second
+/// step) — `read`/`write`/`delete`: `["owner"]`. Unmarked (D6.4): a reference
+/// governs only itself, never a subtree. Serialized through the SAME
+/// `ObjectPolicyRecord` shape the ordinary client `$policy` write path uses
+/// (`data_plane.rs`), so the stored value round-trips through `?meta=policy`
+/// exactly like any other stored policy.
+pub(crate) fn birth_policy_json() -> String {
+    let rec = crate::store::ObjectPolicyRecord {
+        read: vec!["owner".to_string()],
+        write: vec!["owner".to_string()],
+        delete: vec!["owner".to_string()],
+        inherit: false,
+    };
+    serde_json::to_string(&rec).unwrap_or_default()
+}
+
+/// ADR-0087 R1/D5: an RFC 3339 (UTC, second precision, `Z` suffix) rendering of
+/// a unix-seconds timestamp — the founding draft's `$create_time`/
+/// `$update_time` system-field format (draft §Representations). Dependency-
+/// free: the host has no date/time crate in its default dependency tree (the
+/// `postgres`/`openbao` precedent — this feature must not tax a build that
+/// never configures a mount), so this hand-rolls the well-known
+/// days-since-epoch → civil-date algorithm (Howard Hinnant's `civil_from_days`,
+/// public domain, the same one libc++/abseil ship) rather than adding a crate
+/// for two output-only fields.
+pub(crate) fn rfc3339_utc(unix_secs: u64) -> String {
+    let secs = unix_secs as i64;
+    let days = secs.div_euclid(86400);
+    let time_of_day = secs.rem_euclid(86400);
+    let (h, m, s) = (time_of_day / 3600, (time_of_day / 60) % 60, time_of_day % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Howard Hinnant's `civil_from_days`: the proleptic-Gregorian civil date
+/// `(year, month, day)` for `z` days since the 1970-01-01 epoch. Pure integer
+/// arithmetic, correct for the full `i64` range this host will ever see
+/// (unix-seconds timestamps for centuries around the present).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// ADR-0087 D8: a metadata-only audit record for a mediated-mount operation —
+/// who, which secret NAME, which operation, outcome, when. **Never a value,
+/// never a value length.** The host's standard logging surface (stderr; not an
+/// SSE topic — R6's lifecycle events are the data-plane channel for that), so
+/// this is safe on the parent's stdout-unconstrained path (the mediation only
+/// ever runs in the server process — never the `RESTACT_WORKER` re-exec path,
+/// which never serves the HTTP data plane).
+pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str) {
+    eprintln!(
+        "secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}",
+        crate::store::now_unix()
+    );
+}
+
+// ---------------------------------------------------------------------------
 // D2b: the shared backend-conformance suite. Written once against the trait;
 // tranche (b) calls `conformance::run` again over the OpenBao adapter (under the
 // out-of-CI compose harness) — unchanged.
@@ -749,5 +888,112 @@ mod tests {
         std::env::remove_var("RESTACT_SECRETS_URL");
         std::env::remove_var("RESTACT_SECRETS_MOUNT");
         assert!(open_secrets_backend_from_env().is_none());
+    }
+
+    // ---- ADR-0087 D4-D8 (tranche c): the mediated mount's pure/standalone pieces ----
+
+    #[test]
+    fn secrets_mount_pattern_from_env_is_both_or_neither() {
+        // A single consolidated test (not several `#[test]` fns) — cargo test runs
+        // functions in parallel within one process, and every other case here
+        // mutates the SAME two process-global env vars `open_secrets_backend_from_env`
+        // also reads; interleaving would flake. Sequential steps within one
+        // function have no such race.
+        std::env::remove_var("RESTACT_SECRETS_URL");
+        std::env::remove_var("RESTACT_SECRETS_MOUNT");
+        assert_eq!(secrets_mount_pattern_from_env(), None, "both unset");
+
+        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
+        assert_eq!(secrets_mount_pattern_from_env(), None, "url only (partial)");
+        std::env::remove_var("RESTACT_SECRETS_URL");
+
+        std::env::set_var("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}");
+        assert_eq!(secrets_mount_pattern_from_env(), None, "mount only (partial)");
+
+        std::env::set_var("RESTACT_SECRETS_URL", "file:/tmp/x.json");
+        assert_eq!(
+            secrets_mount_pattern_from_env(),
+            Some("ws/{ws}/secrets/{name}".to_string()),
+            "both set"
+        );
+
+        std::env::remove_var("RESTACT_SECRETS_URL");
+        std::env::remove_var("RESTACT_SECRETS_MOUNT");
+        assert_eq!(secrets_mount_pattern_from_env(), None, "cleaned up back to unset");
+    }
+
+    #[test]
+    fn mount_matches_wildcards_one_segment_each() {
+        assert!(mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets/stripe-key"));
+        // Segment count must match exactly — a mount names one object shape,
+        // never a subtree.
+        assert!(!mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets"));
+        assert!(!mount_matches("ws/{ws}/secrets/{name}", "ws/w1/secrets/stripe-key/extra"));
+        // A literal segment must match literally.
+        assert!(!mount_matches("ws/{ws}/secrets/{name}", "app/w1/secrets/stripe-key"));
+        // A single-segment mount (`{name}` alone) matches a single-segment path.
+        assert!(mount_matches("{name}", "top-level-secret"));
+        assert!(!mount_matches("{name}", "a/b"));
+        // Empty/degenerate inputs never match (no segments on either side except
+        // both-empty, which — no mount pattern is ever the empty string in
+        // practice, but the function must not panic).
+        assert!(!mount_matches("ws/{ws}", ""));
+    }
+
+    #[test]
+    fn is_mount_reserved_member_gates_on_name_and_mount_match() {
+        let pat = Some("ws/{ws}/secrets/{name}");
+        assert!(is_mount_reserved_member(pat, "ws/w1/secrets/k", "value"));
+        assert!(is_mount_reserved_member(pat, "ws/w1/secrets/k", "version"));
+        // A non-reserved name is never caught, even under the mount.
+        assert!(!is_mount_reserved_member(pat, "ws/w1/secrets/k", "notes"));
+        // The mount pattern must actually match the path.
+        assert!(!is_mount_reserved_member(pat, "ws/w1/pages/k", "value"));
+        // No mount configured (`None`) → always false, byte-identical to before
+        // this ADR.
+        assert!(!is_mount_reserved_member(None, "ws/w1/secrets/k", "value"));
+    }
+
+    #[test]
+    fn birth_policy_json_is_owner_only_and_unmarked() {
+        let json = birth_policy_json();
+        let rec: crate::store::ObjectPolicyRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(rec.read, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+        assert_eq!(rec.delete, vec!["owner".to_string()]);
+        assert!(!rec.inherit, "D6.4: the stamp is UNMARKED — a reference governs only itself");
+    }
+
+    #[test]
+    fn rfc3339_utc_renders_known_timestamps() {
+        // Unix epoch.
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        // A well-known round value: 2000-01-01T00:00:00Z.
+        assert_eq!(rfc3339_utc(946_684_800), "2000-01-01T00:00:00Z");
+        // A leap-year boundary: 2000-02-29T00:00:00Z (2000 IS a leap year — divisible
+        // by 400).
+        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
+        // 2021-01-01T00:00:00Z.
+        assert_eq!(rfc3339_utc(1_609_459_200), "2021-01-01T00:00:00Z");
+        // Time-of-day component renders correctly, not just midnight.
+        assert_eq!(rfc3339_utc(1_609_459_200 + 3661), "2021-01-01T01:01:01Z");
+    }
+
+    #[test]
+    fn civil_from_days_round_trips_a_wide_span() {
+        // A pure sanity sweep: every day for ~50 years converts to a MONOTONICALLY
+        // increasing (y, m, d) with valid ranges — catches an off-by-one in the
+        // arithmetic that a handful of spot values could miss.
+        let mut prev: Option<(i64, u32, u32)> = None;
+        for days in 0..(365 * 50) {
+            let (y, m, d) = civil_from_days(days);
+            assert!((1..=12).contains(&m), "month out of range: {m}");
+            assert!((1..=31).contains(&d), "day out of range: {d}");
+            if let Some((py, pm, pd)) = prev {
+                let increased = (y, m, d) > (py, pm, pd);
+                assert!(increased, "dates must strictly increase: ({py},{pm},{pd}) -> ({y},{m},{d})");
+            }
+            prev = Some((y, m, d));
+        }
     }
 }

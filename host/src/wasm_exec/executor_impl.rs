@@ -217,4 +217,20 @@ impl Executor for WasmtimeExecutor {
     fn quota_debit_storage(&self, tenant: &str, bytes: u64) {
         WasmtimeExecutor::quota_debit_storage(self, tenant, bytes)
     }
+    fn secret_mount_put(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: BTreeMap<String, String>,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other)
+    }
+    fn secret_mount_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        WasmtimeExecutor::secret_mount_delete(self, object_path, principal)
+    }
 }
