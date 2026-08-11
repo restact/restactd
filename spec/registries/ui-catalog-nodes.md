@@ -20,8 +20,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0075](../decisions/0075-ui-catalog-v09-toolbar-menu.md),
 [ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md),
 [ADR-0078](../decisions/0078-viewembed-chrome-none.md),
-[ADR-0081](../decisions/0081-route-rule-empty-path.md), and
-[ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md).
+[ADR-0081](../decisions/0081-route-rule-empty-path.md),
+[ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md), and
+[ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -445,6 +446,7 @@ node is an inert placeholder on a pre-v0.6 client).
 | `toolbar` | v0.9 | provisional |
 | `menu` | v0.9 | provisional |
 | `externalLink` | v0.10 | provisional |
+| `diffView` | v0.12 | provisional |
 
 ## Node contracts
 
@@ -1274,3 +1276,29 @@ the unknown type — additive growth by construction; the registering consumer s
 server in lockstep, where the degradation carries no weight.
 
 Since: v0.10. Status: provisional.
+
+### `diffView`
+
+An ordered list of labeled before/after value pairs — a proposed or applied change presented
+for review.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `pairs` | `{label, old, new}`[] | no | One pair per entry, in input order: `label` is the pair's caption and `old`/`new` are the two compared values; each of the three members renders **as text** (text rule), and a nullish member renders as empty text, never the literal `"null"` (malformed-input rule). Each value renders as a single text run: the client MUST NOT parse, reformat, or diff the values — it MUST NOT compute or display intra-value differences (insertions, deletions, highlights); old and new are compared by the reader, not the client. The presentation MUST convey which value is the old and which the new (order, captions, or affordance — form and copy non-normative), and that distinction MUST NOT be conveyed by color alone. A nullish or malformed entry renders as an empty entry (empty label, empty old, empty new); any non-array value — **including array-likes such as strings** — is treated as `[]`, with no per-character or per-element coercion (malformed-input rule). |
+
+The registry assigns no meaning to an absent `old` or `new`: "this property was never set" is
+authoring vocabulary — the emitting verb chooses its placeholder — because a client-side
+absence convention would conflate "never set" with "set to the empty string", both real
+states one pair must be able to show honestly. An emitting verb that means to distinguish
+never-set from empty-string MUST NOT omit the side; the placeholder substitution is verb-side.
+
+Deliberately minimal at registration: no `edit`/`move`/`remove` facets — `diffView` joins
+neither the component-carrier list nor the facet-exclusion list (the `toolbar`/`menu`
+posture). A diff is a reviewing surface, and its commit affordances are ordinary `action`
+nodes beside it; facets are additive later if an application exercises them.
+
+Old-client degradation: a pre-v0.12 client renders the whole node as an inert placeholder
+naming the unknown type — additive growth by construction; the registering consumer ships
+client and server in lockstep, where the degradation carries no weight.
+
+Since: v0.12. Status: provisional.
