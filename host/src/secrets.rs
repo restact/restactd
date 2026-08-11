@@ -1,5 +1,5 @@
-//! External secrets backend seam (ADR-0087, tranche a — the backend seam only; no
-//! HTTP/mediation surface yet).
+//! External secrets backend seam (ADR-0087, tranches a + b — the backend seam and
+//! its two adapters; no HTTP/mediation surface yet).
 //!
 //! Mirrors the shipped `trait Store` (`store.rs`) / `trait EventTransport`
 //! (`events.rs`) idiom: a host-internal, `Send + Sync`, synchronous `io::Result`
@@ -11,9 +11,11 @@
 //! **This module has no caller reachable from a verb or an HTTP response.**
 //! `resolve()` exists for the future egress ADR's point-of-use resolution; nothing
 //! calls it at this rev. The mediated mount (D4), the discovery token (D7), and the
-//! audit records (D8) are a later tranche — this tranche ships only the trait, the
+//! audit records (D8) are a later tranche (c) — tranche a shipped the trait, the
 //! file backend (D2), env selection + the D3 boot interlocks, and the D2b
-//! conformance suite.
+//! conformance suite; tranche b (this change) adds the OpenBao adapter
+//! (`secrets_openbao.rs`, feature-gated) and wires `Selection::OpenBao` to
+//! actually construct + boot-verify it instead of being unconditionally fatal.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -221,11 +223,16 @@ impl SecretsBackend for FileSecretsBackend {
 /// Standard-alphabet, padded base64 — reuses the `base64` crate already in the
 /// dependency tree (it backs HS256/JWK decoding elsewhere in this host), so
 /// storing a value as JSON-safe text adds no new supply-chain surface.
-fn base64_encode(bytes: &[u8]) -> String {
+///
+/// `pub(crate)` (not private): the OpenBao adapter (`secrets_openbao.rs`, tranche
+/// b) uses the exact same `value_b64` convention over KV v2's JSON body, so both
+/// backends encode/decode identically — one source of truth, not two copies that
+/// could drift (D2b's whole point).
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
 }
 
@@ -245,8 +252,13 @@ fn set_owner_only_permissions(_path: &Path) -> io::Result<()> {
 
 /// Refuse (D3: the caller treats this as fatal) if `path`, or its containing
 /// directory, admit group/other access. `path` must already exist.
+///
+/// `pub(crate)` (not private): the OpenBao adapter's token-file check
+/// (`secrets_openbao.rs`, tranche b) reuses this exact function rather than a
+/// second copy — ADR-0087 D2 states the token file gets "the same refusal the
+/// file backend carries".
 #[cfg(unix)]
-fn check_secure_permissions(path: &Path) -> io::Result<()> {
+pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let file_mode = fs::metadata(path)?.permissions().mode();
     if file_mode & 0o077 != 0 {
@@ -280,7 +292,7 @@ fn check_secure_permissions(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_secure_permissions(_path: &Path) -> io::Result<()> {
+pub(crate) fn check_secure_permissions(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the secrets file backend requires unix filesystem permissions (ADR-0087 D2)",
@@ -369,10 +381,16 @@ enum Selection {
     File(String),
     /// Exactly one of URL/mount set — never half-on.
     FatalPartialConfig,
-    /// `http(s)://` scheme selects OpenBao (tranche b). At this rev there is no
-    /// adapter regardless of whether the `openbao` feature is compiled; `compiled`
-    /// only changes which explanation is fatal.
-    FatalOpenBao { compiled: bool },
+    /// `http(s)://` scheme, and the `openbao` Cargo feature IS compiled: the raw
+    /// URL to open the OpenBao adapter against (tranche b). Whether the resulting
+    /// open/ping actually succeeds is NOT decided here — `decide` stays pure and
+    /// process::exit-free (see the doc comment above); `open_secrets_backend_from_env`
+    /// performs the (fallible, fatal-on-error) construction.
+    OpenBao(String),
+    /// `http(s)://` scheme, but the `openbao` Cargo feature is NOT compiled.
+    /// Deliberately fatal rather than a warning-and-fallback — see the message at
+    /// the call site.
+    FatalOpenBaoNotCompiled,
     /// Neither `file:`/`file://` nor `http(s)://`.
     FatalUnknownScheme(String),
 }
@@ -384,7 +402,11 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
             if let Some(rest) = u.strip_prefix("file://").or_else(|| u.strip_prefix("file:")) {
                 Selection::File(rest.to_string())
             } else if u.starts_with("http://") || u.starts_with("https://") {
-                Selection::FatalOpenBao { compiled: openbao_compiled }
+                if openbao_compiled {
+                    Selection::OpenBao(u.to_string())
+                } else {
+                    Selection::FatalOpenBaoNotCompiled
+                }
             } else {
                 Selection::FatalUnknownScheme(u.to_string())
             }
@@ -425,14 +447,8 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             );
             std::process::exit(1);
         }
-        Selection::FatalOpenBao { compiled: true } => {
-            eprintln!(
-                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but this build's \
-                 adapter is not implemented yet (ADR-0087 tranche b)"
-            );
-            std::process::exit(1);
-        }
-        Selection::FatalOpenBao { compiled: false } => {
+        Selection::OpenBao(url) => open_openbao_backend(url),
+        Selection::FatalOpenBaoNotCompiled => {
             eprintln!(
                 "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// \
                  scheme), but this binary was built without the `openbao` Cargo feature \
@@ -453,6 +469,57 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             std::process::exit(1);
         }
     }
+}
+
+/// Construct + boot-verify the OpenBao adapter (ADR-0087 D2/D3, tranche b) for a
+/// `Selection::OpenBao(url)`. Split out from `open_secrets_backend_from_env`'s
+/// match arm so the `#[cfg(feature = "openbao")]` / `#[cfg(not(...))]` split is
+/// contained to one small function — the `open_backends` `postgres`-feature
+/// precedent in `lib.rs`.
+///
+/// Reads `RESTACT_SECRETS_TOKEN_FILE` here (not in `decide`, which stays pure and
+/// env-var-free beyond its explicit parameters) — an unset, unreadable, or
+/// looser-than-0600 token file is FATAL (D3's dedicated row), exactly like a
+/// bad/unreachable OpenBao endpoint.
+#[cfg(feature = "openbao")]
+fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
+    let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
+        eprintln!(
+            "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but \
+             RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend \
+             credential is a token FILE, never inline env"
+        );
+        std::process::exit(1);
+    });
+    let backend =
+        crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
+            |e| {
+                eprintln!(
+                    "fatal: cannot open the OpenBao secrets backend at \
+                     RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
+                );
+                std::process::exit(1);
+            },
+        );
+    if let Err(e) = backend.ping() {
+        eprintln!("fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}");
+        std::process::exit(1);
+    }
+    println!("secrets: openbao backend at {url} (ADR-0087)");
+    Some(Arc::new(backend))
+}
+
+/// `decide` only returns `Selection::OpenBao` when it was called with
+/// `openbao_compiled: true` (see its match arm), and the sole caller,
+/// `open_secrets_backend_from_env`, always passes `cfg!(feature = "openbao")` —
+/// so this arm is unreachable in a build where the feature is off. Kept as a real
+/// function (not inlined into the match) so both cfg variants have the identical
+/// shape or the compiler catches drift.
+#[cfg(not(feature = "openbao"))]
+fn open_openbao_backend(_url: String) -> Option<Arc<dyn SecretsBackend>> {
+    unreachable!(
+        "Selection::OpenBao is only constructed when the `openbao` feature is compiled"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -643,14 +710,26 @@ mod tests {
     }
 
     #[test]
-    fn decide_is_fatal_for_an_http_scheme_url_regardless_of_the_openbao_feature() {
+    fn decide_is_fatal_for_an_http_scheme_url_when_openbao_is_not_compiled() {
         assert_eq!(
             decide(Some("https://vault.internal"), Some("ws/{ws}/secrets/{name}"), false),
-            Selection::FatalOpenBao { compiled: false }
+            Selection::FatalOpenBaoNotCompiled
         );
         assert_eq!(
-            decide(Some("http://127.0.0.1:8200"), Some("ws/{ws}/secrets/{name}"), true),
-            Selection::FatalOpenBao { compiled: true }
+            decide(Some("http://127.0.0.1:8200"), Some("ws/{ws}/secrets/{name}"), false),
+            Selection::FatalOpenBaoNotCompiled
+        );
+    }
+
+    #[test]
+    fn decide_selects_openbao_for_an_http_scheme_url_when_the_feature_is_compiled() {
+        assert_eq!(
+            decide(Some("https://vault.internal/secret"), Some("ws/{ws}/secrets/{name}"), true),
+            Selection::OpenBao("https://vault.internal/secret".to_string())
+        );
+        assert_eq!(
+            decide(Some("http://127.0.0.1:8200/secret"), Some("ws/{ws}/secrets/{name}"), true),
+            Selection::OpenBao("http://127.0.0.1:8200/secret".to_string())
         );
     }
 

@@ -1,0 +1,98 @@
+# Local development harness for the OpenBao secrets backend (ADR-0087 D2,
+# tranche b): ONE OpenBao dev-mode server + one REST/ACT host node configured to
+# use it as RESTACT_SECRETS_URL. Deliberately mirrors docker-compose.postgres.yml's
+# shape (same header structure, same "out of CI" posture) — see that file for the
+# active-active demo this one does NOT attempt to be.
+#
+#   docker compose -f docker-compose.openbao.yml up --build
+#
+# Then hit the host node on http://localhost:8080 — its boot log prints
+# `secrets: openbao backend at http://openbao:8200/secret (ADR-0087)` once the
+# D3 boot interlock (construct + authenticated ping()) succeeds. OpenBao itself
+# listens on http://localhost:8200 (DEV MODE: unsealed, single node, in-memory
+# storage — never a production posture) with KV v2 auto-mounted at "secret/"
+# (bao's dev-mode default mount). Stop with `down -v` (drops the token volume).
+#
+# This file is NEVER run by CI (ADR-0087 D2: "No CI dependency on OpenBao — the
+# compose harness is out-of-CI, exactly like the postgres one"); CI and every
+# deterministic leg run the file backend only. It exists for local development
+# and as the harness the D2b conformance suite is run against by hand — see
+# `host/src/secrets_openbao.rs`'s `openbao_conformance_against_a_live_compose_harness`
+# test, which points at this same OpenBao instance via
+# RESTACT_SECRETS_TEST_OPENBAO_URL / RESTACT_SECRETS_TEST_OPENBAO_TOKEN_FILE and
+# SKIPS (never fails) when those are unset — i.e. always, in CI.
+#
+# OpenBao (never HashiCorp Vault): MPL-2.0 under the Linux Foundation. Vault
+# itself has been BUSL-1.1 (not open source) since 2023 — see ADR-0087 D2's
+# license paragraph. Do not swap this image for a Vault one.
+#
+# The dev root token below is FIXED purely so this demo is reproducible without
+# a manual copy-paste step; it exists only inside this throwaway dev-mode
+# container and its own docker volume. Never reuse a fixed token outside local
+# dev, and never point this compose file at anything but a scratch OpenBao.
+x-dev-root-token: &dev-root-token "restact-dev-root-token"
+
+services:
+  openbao:
+    image: openbao/openbao:2
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: *dev-root-token
+      BAO_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports:
+      - "8200:8200"
+    # Dev-mode OpenBao mlocks memory by default; IPC_LOCK avoids requiring the
+    # container run privileged just to satisfy that.
+    cap_add:
+      - IPC_LOCK
+    healthcheck:
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Materializes the fixed dev root token as an owner-only (0600) FILE on a
+  # shared volume — the exact credential shape RESTACT_SECRETS_TOKEN_FILE
+  # requires (ADR-0087 D2/D3: "never inline env"). Runs once, then exits; `host`
+  # waits for it via `service_completed_successfully`.
+  #
+  # Owned by uid:gid 10001:999 — the SAME non-root `restact` user the runtime
+  # image's `USER restact` directive drops to (Dockerfile). Writing the file as
+  # root without matching ownership leaves it 0600-but-unreadable to that user
+  # (a real failure hit running this harness: "Permission denied (os error
+  # 13)") — `check_secure_permissions`'s refusal is about GROUP/OTHER bits, not
+  # ownership, so this is a compose-harness concern, not a host-code one.
+  token-writer:
+    image: busybox:1
+    environment:
+      DEV_ROOT_TOKEN: *dev-root-token
+    command: >
+      sh -c "printf '%s' \"$$DEV_ROOT_TOKEN\" > /shared/token && chown 10001:999 /shared/token && chmod 600 /shared/token"
+    volumes:
+      - openbao-token:/shared
+
+  host:
+    build:
+      context: .
+      args:
+        WITH_OPENBAO: "true"
+    environment:
+      RESTACT_SECRETS_URL: http://openbao:8200/secret
+      # The mediated-mount PATTERN (D4) has no HTTP surface yet at this pin
+      # (tranche c) — set here only because D3 requires both env vars together
+      # ("set both, or neither"); the host boots and the adapter is live, but no
+      # object path is natively mediated until tranche c lands.
+      RESTACT_SECRETS_MOUNT: "ws/{ws}/secrets/{name}"
+      RESTACT_SECRETS_TOKEN_FILE: /shared/token
+      RESTACT_BIND: 0.0.0.0:8080
+    ports:
+      - "8080:8080"
+    volumes:
+      - openbao-token:/shared:ro
+    depends_on:
+      openbao:
+        condition: service_healthy
+      token-writer:
+        condition: service_completed_successfully
+
+volumes:
+  openbao-token:
