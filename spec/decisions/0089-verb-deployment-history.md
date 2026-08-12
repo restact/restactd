@@ -1,6 +1,19 @@
 # ADR-0089 — Verb deployment history and rollback (feature `verb-history`)
 
-- Status: proposed
+- Status: accepted 2026-08-11 — implemented on branch `verb-history-impl`,
+  [PR #71](https://github.com/cognitivegears/restact/pull/71) (T19.11): the four additive
+  `DeploymentRecord` fields + `apply_history`'s push rule (D1/D2), `GET :verb/history` and
+  `POST :verb/rollback` on the verb-property plane (D3/D4), the full ADR-0060 D1+D2 write-ACL /
+  runs-as-owner / invoker-grant mirror on rollback (D5), the unconditional `verb-history` discovery
+  token (D6), and the draft §Verb declaration (deployment profile) normative text +
+  `spec/registries/verb-property-names.md` `history`/`rollback` rows, landing with this
+  implementing change per the ADR's own sequencing note. 22 new host-crate tests (9 unit, on
+  `DeploymentRecord::apply_history`; 16 HTTP-level, including a manually-verified-red membership
+  guard on `is_verb_mutation`; 1 cross-node peer-notification convergence test). **Merge is
+  pending** — opened during a repo CI outage (an account billing failure refuses jobs at start), so
+  local `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` (550
+  host-crate / 295 mcp / 1 doctest, all passing) stand in as the evidence; the PR body carries the
+  full local-verification transcript.
 - Date: 2026-08-11
 - Feature token: `verb-history` (new; Specification Required registry addition)
 
