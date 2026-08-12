@@ -96,7 +96,8 @@
         "presentation-verbs",
         "targeted-invalidation",
         "governed-creation",
-        "secrets-management"
+        "secrets-management",
+        "verb-history"
       ]
     },
     "world": {
