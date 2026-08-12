@@ -65,9 +65,11 @@ field, invisible to every existing path.
 
 (`ttl_seconds` optional, host-clamped.) Behavior:
 
-- **Authenticated only.** An anonymous caller is refused `401`. (In an anonymous-open
-  deployment the anonymous principal's own read rights are the ⊆ bound — minting is still an
-  attenuation; a host MAY refuse anonymous minting outright and the reference host does.)
+- **Authenticated only.** An anonymous caller is refused `401`, unconditionally — even though
+  the anonymous principal's own read rights would still be the ⊆ bound, minting is refused
+  outright: an unauthenticated mint surface collapses the per-principal rate limit into one
+  shared anonymous bucket, and an anonymous sub-token buys nothing an anonymous read cannot
+  already do.
 - **Scope ⊆ minter, enforced at mint.** The host checks that the calling principal can itself
   **read** `prefix` (the same read gate the data plane uses). A `prefix` the caller could not
   read is refused `403` — a sub-token can never be minted for something the minter cannot
