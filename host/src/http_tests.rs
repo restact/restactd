@@ -10338,11 +10338,27 @@ async fn mint_sub_token_as(
     serde_json::from_str(&b).unwrap()
 }
 
+/// L10 fix: the feature is advertised only when an HS256 issuer is
+/// configured — the mint endpoint 503s unconditionally without one, so
+/// advertising it on an anonymous-only deployment claimed a capability the
+/// host could never honor.
 #[tokio::test]
-async fn discovery_advertises_path_scoped_tokens_feature_token() {
-    let st = fresh_state();
+async fn discovery_advertises_path_scoped_tokens_feature_token_only_with_jwt_secret() {
+    let st = auth_state();
     let (_, disc) = get(&st, "/.well-known/restact").await;
     assert!(disc.contains("path-scoped-tokens"), "{disc}");
+    // L9: the TTL default/ceiling ride along with the feature token.
+    let v: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    assert_eq!(v["service"]["subTokenTtl"]["defaultSeconds"], 300);
+    assert_eq!(v["service"]["subTokenTtl"]["maxSeconds"], 900);
+
+    // L10 (the regression this test replaces): NO jwt secret configured →
+    // the token (and the TTL fields) must NOT be advertised.
+    let anon = fresh_state();
+    let (_, disc2) = get(&anon, "/.well-known/restact").await;
+    assert!(!disc2.contains("path-scoped-tokens"), "{disc2}");
+    let v2: serde_json::Value = serde_json::from_str(&disc2).unwrap();
+    assert!(v2["service"]["subTokenTtl"].is_null(), "{disc2}");
 }
 
 /// D2: anonymous mint is refused 401, unconditionally — even on an
@@ -10615,6 +10631,259 @@ async fn sub_token_alg_none_forgery_is_rejected() {
     let forged = format!("{h}.{p}.");
     let (s, b) = get_as(&st, "/v1/ws/1", &forged).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+}
+
+// =========================================================================
+// ADR-0092 v1 amendment — security fix pass (post-merge adversarial review):
+// a sub-token's ENTIRE authority is a direct GET/HEAD read of the stored
+// representation of an in-scope object; everything else is refused
+// structurally. See the dated addendum in
+// spec/decisions/0092-path-scoped-sub-tokens.md and `sub_tokens`'s module doc.
+// =========================================================================
+
+/// C1 (Critical): verb invocation is refused for a sub-token — even a plain
+/// GET (function) on a verb bound to an object strictly within the token's
+/// scope. Before this fix, the HTTP pre-gate only checked method + prefix on
+/// the OBJECT portion of `obj:verb`, so a GET verb call passed straight
+/// through into `invoke_op`; the guest bindings (`wasm_exec.rs`
+/// `query`/`get_at`) take arbitrary paths and, under `runs_as=owner`, execute
+/// with OWNER authority — able to read outside the prefix and hand it back to
+/// the (attacker-controlled) sandboxed frame holding the sub-token.
+#[tokio::test]
+async fn sub_token_cannot_invoke_a_verb_even_in_scope() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    // Sanity: the minter (ordinary bearer) CAN invoke it.
+    let (s, b) = get_as(&st, "/v1/ws/1:echo?input=echo%20hi", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, "hi");
+
+    // The sub-token may NOT invoke it, even though `ws/1` (the object portion
+    // of the route) is squarely in scope and the method is GET.
+    let (s, b) = get_as(&st, "/v1/ws/1:echo?input=echo%20hi", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "verb invocation must be refused for a sub-token: {b}");
+}
+
+/// H3/L14: the management plane's property reads — `:verb/history`,
+/// `:verb/code` — are refused for a sub-token, even on GET, even for a verb
+/// bound to an in-scope object. `:verb/history` was reachable pre-fix because
+/// its ONLY prior gate was "Write policy", never sub-token confinement, and
+/// the top-level pre-gate at the time was method+prefix only.
+#[tokio::test]
+async fn sub_token_cannot_read_verb_history_or_code() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    deploy_demo_as(&st, "verb=ws/1:echo&kind=function", &alice, &demo).await;
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    // Sanity: the minter can read both.
+    assert_eq!(get_as(&st, "/v1/ws/1:echo/history", &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, "/v1/ws/1:echo/code", &alice).await.0, StatusCode::OK);
+
+    let (s, b) = get_as(&st, "/v1/ws/1:echo/history", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, b) = get_as(&st, "/v1/ws/1:echo/code", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
+
+/// L13: `?meta=policy` (the manage-gated `$policy` read-back channel) is
+/// refused for a sub-token even for a fully in-scope GET.
+#[tokio::test]
+async fn sub_token_cannot_read_meta_policy_facet() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    // Sanity: the minter (owner → manage) can read it.
+    assert_eq!(get_as(&st, "/v1/ws/1?meta=policy", &alice).await.0, StatusCode::OK);
+
+    let (s, b) = get_as(&st, "/v1/ws/1?meta=policy", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
+
+/// M5: SSE subscribe (`Accept: text/event-stream`) is refused for a
+/// sub-token, even fully in-scope — a standing connection can outlive the
+/// token's own TTL bound, which is not "reading the stored representation".
+#[tokio::test]
+async fn sub_token_cannot_open_an_sse_stream() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/ws/1")
+        .header(header::AUTHORIZATION, format!("Bearer {sub}"))
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&b));
+}
+
+/// M6: a custom embedder-registered route (`HostBuilder::register_route`,
+/// e.g. a downstream `/chat` proxy) has NO authority for a sub-token —
+/// refused BEFORE the embedder's own handler runs, regardless of what that
+/// handler would otherwise do with `RouteContext`'s full `RouteExecutor`
+/// (read/write/query/invoke) and regardless of the embedder's own auth logic.
+#[tokio::test]
+async fn sub_token_cannot_reach_a_custom_embedder_route() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+
+    let mut builder = crate::HostBuilder::new().register_route(
+        "GET",
+        "/probe/custom",
+        std::sync::Arc::new(|_rc: crate::RouteContext| {
+            Ok(crate::RouteResponse::json(b"{\"ok\":true}".to_vec()))
+        }),
+    );
+    let routes = builder.take_routes();
+    let app = crate::build_router(st.clone(), routes);
+
+    // Sanity: an ordinary bearer reaches the handler.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/probe/custom")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A sub-token is refused BEFORE the handler ever runs.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/probe/custom")
+        .header(header::AUTHORIZATION, format!("Bearer {sub}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
+/// `ws/1-private` — byte-`starts_with` treated those as descendants; they are
+/// SIBLINGS. Regression test at the real HTTP surface (the segment-boundary
+/// unit tests in `sub_tokens.rs` pin the mechanism directly).
+#[tokio::test]
+async fn sub_token_sibling_prefix_denied_over_http() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/10", &alice, br#"{"name":"ten"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    let (s, b) = get_as(&st, "/v1/ws/1", sub).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = get_as(&st, "/v1/ws/10", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "ws/10 is a SIBLING of ws/1, not a descendant: {b}");
+}
+
+/// M7 regression at the real HTTP surface: an ORDINARY bearer whose `aud`
+/// claim is a spec-legal ARRAY (RFC 7519 §4.1.3) must still authenticate —
+/// an `Option<String>`-typed `aud` field previously 401ed it outright.
+#[tokio::test]
+async fn array_aud_ordinary_bearer_authenticates_over_http() {
+    let st = auth_state();
+    let token = mint(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/plain/1", &token, br#"{"k":"v"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = get_as(&st, "/v1/plain/1", &token).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// L11: `HEAD` mirrors `GET` (RFC 9110 §9.3.2) on the bare object path —
+/// including for a sub-token, whose confinement gate treats GET and HEAD
+/// identically. Not previously routed at all (`/v1/{*path}` had no `.head()`
+/// method); now additive for every principal.
+#[tokio::test]
+async fn head_mirrors_get_and_respects_sub_token_confinement() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    // Ordinary bearer: HEAD succeeds with an EMPTY body.
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/v1/ws/1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.is_empty(), "HEAD must never carry a body: {b:?}");
+
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+
+    // Sub-token: in-scope HEAD is allowed.
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/v1/ws/1")
+        .header(header::AUTHORIZATION, format!("Bearer {sub}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(b.is_empty());
+
+    // Sub-token: out-of-scope HEAD is refused, same as GET would be.
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/v1/ws/2")
+        .header(header::AUTHORIZATION, format!("Bearer {sub}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 /// Regression: every existing (ordinary-principal, non-sub-token) HTTP path in

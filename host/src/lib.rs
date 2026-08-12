@@ -1134,6 +1134,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     checkpoint::spawn_checkpoint_loop(state.clone());
 
+    // Captured BEFORE `state` moves into `build_router` below — `cors_layer`
+    // needs both to fully verify a sub-token bearer (H2), the same source
+    // `authenticate_request` itself reads.
+    let cors_jwt_secret = state.jwt_secret.clone();
+    let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router(state, custom_routes);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -1146,7 +1151,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer() {
+    let app = if let Some(cors) = cors_layer(cors_jwt_secret, cors_trusted_headers) {
         app.layer(cors)
     } else {
         app
@@ -1359,6 +1364,7 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         .route(
             "/v1/{*path}",
             get(handle_v1)
+                .head(handle_v1)
                 .post(handle_v1)
                 .put(handle_v1)
                 .patch(handle_v1)
@@ -1446,6 +1452,25 @@ fn custom_route_handler(
             let handler = handler.clone();
             async move {
                 let (parts, body) = req.into_parts();
+                // ADR-0092 v1 amendment (M6): a sub-token has NO authority on ANY
+                // embedder-registered custom route — refused BEFORE the embedder's
+                // own handler ever runs. `RouteContext` exposes the full
+                // `RouteExecutor` (read/write/query/invoke), and a handler resolves
+                // its own auth however it likes (a federation route verifies HTTP
+                // signatures, not bearers), so it cannot be trusted to individually
+                // re-derive sub-token confinement — the host enforces it centrally
+                // here instead. Deliberately does NOT propagate an authentication
+                // ERROR (invalid/expired token, wrong secret, no-such-scheme, ...) —
+                // only a request that actually, cryptographically VERIFIES as a
+                // sub-token is refused; anonymous, an ordinary bearer, or a token
+                // the embedder's own logic would reject differently all reach the
+                // handler exactly as before this fix (zero behavior change for
+                // every principal that isn't a genuine sub-token).
+                if let Ok(principal) = authenticate_request(&state, &parts.headers).await {
+                    if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
+                        return resp;
+                    }
+                }
                 // Bound the body read; an oversized body is a clean 413, not a silently
                 // empty request fed to the handler (B3).
                 let bytes = match axum::body::to_bytes(body, MAX_MODULE_BYTES + 2 * 1024 * 1024)
@@ -1567,7 +1592,10 @@ fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
 /// REST/ACT surface). `allow_credentials` is intentionally NEVER set: auth is by
 /// bearer token, not cookies, so no credentials are reflected — which is what keeps
 /// `*` legal (the CORS spec forbids `*` together with credentials).
-fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
+fn cors_layer(
+    jwt_secret: Option<Vec<u8>>,
+    trusted_headers: auth::TrustedHeaders,
+) -> Option<tower_http::cors::CorsLayer> {
     use axum::http::header::{
         AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
     };
@@ -1603,8 +1631,11 @@ fn cors_layer() -> Option<tower_http::cors::CorsLayer> {
             .filter(|s| !s.is_empty())
             .filter_map(|s| s.parse().ok())
             .collect();
+        let secret = jwt_secret.clone();
+        let trusted = trusted_headers.clone();
         AllowOrigin::predicate(move |origin_hdr, parts| {
-            configured.iter().any(|o| o == origin_hdr) || sub_tokens::null_origin_allowed(origin_hdr, parts)
+            configured.iter().any(|o| o == origin_hdr)
+                || sub_tokens::null_origin_allowed(origin_hdr, parts, secret.as_deref(), &trusted)
         })
     };
 
@@ -2364,10 +2395,39 @@ fn sse_subscribe(
     resp
 }
 
+/// Thin `HEAD` wrapper (L11): `/v1/{*path}` registers `HEAD` alongside the
+/// other methods so a plain in-scope GET-equivalent read is reachable by
+/// HEAD too (including for a sub-token, whose confinement gate treats GET and
+/// HEAD identically — see `sub_tokens::enforce_object_scope`). HEAD is
+/// normalized to GET for the ENTIRE inner dispatch (every branch — data
+/// plane, verb invocation, management, SSE negotiation, accessor dispatch —
+/// stays byte-identical to a real GET), then the response body is stripped
+/// here at the very end, mirroring ordinary HTTP HEAD semantics (RFC 9110
+/// §9.3.2: "identical to GET except no response content"). A non-HEAD
+/// request passes straight through unchanged.
+async fn handle_v1(
+    method: Method,
+    state: State<Arc<AppState>>,
+    path: Path<String>,
+    params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let is_head = method == Method::HEAD;
+    let eff_method = if is_head { Method::GET } else { method };
+    let resp = handle_v1_inner(eff_method, state, path, params, headers, body).await;
+    if is_head {
+        let (parts, _) = resp.into_parts();
+        Response::from_parts(parts, Body::empty())
+    } else {
+        resp
+    }
+}
+
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
-async fn handle_v1(
+async fn handle_v1_inner(
     method: Method,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
@@ -2389,11 +2449,26 @@ async fn handle_v1(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            // ADR-0092 D4: a path-scoped sub-token is confined to GET reads
-            // within its prefix — checked before anything else can run.
-            if let Some(resp) =
-                sub_tokens::enforce_object_scope(&principal, method == Method::GET, &path, &path)
-            {
+            // Classified up front (before the sub-token gate below needs
+            // them) so the v1 confinement amendment can refuse SSE/`?meta=`
+            // reads STRUCTURALLY rather than relying on the branches further
+            // down to individually remember to check `sub_scope`.
+            let wants_sse =
+                method == Method::GET && wants_event_stream(&headers) && state.events_enabled;
+            let wants_meta_facet = method == Method::GET && params.contains_key("meta");
+            // ADR-0092 D4 (v1-amended): a path-scoped sub-token's ENTIRE
+            // authority is a direct GET/HEAD read of the stored
+            // representation of an in-scope object — checked before anything
+            // else can run. See `sub_tokens`'s module doc for the full
+            // enforcement-scope rationale.
+            if let Some(resp) = sub_tokens::enforce_object_scope(
+                &principal,
+                &method,
+                &path,
+                wants_sse,
+                wants_meta_facet,
+                &path,
+            ) {
                 return resp;
             }
             // M3: when auth is configured, an anonymous caller may not mutate.
@@ -2408,7 +2483,7 @@ async fn handle_v1(
             // that gates the discovery `event-subscriptions` token and host
             // auto-publish. When disabled, a `text/event-stream` GET falls through to
             // the normal data-plane representation (the kill-switch is complete).
-            if method == Method::GET && wants_event_stream(&headers) && state.events_enabled {
+            if wants_sse {
                 let last_id = last_event_id(&headers, &params);
                 // ADR-0083 half 2: `?scope=subtree` opts this connection into
                 // descendant deliveries too (the ancestor-walk mechanism). Any other
@@ -2462,7 +2537,12 @@ async fn handle_v1(
             // composition, budget, and idempotency. The accessor's own `execute`
             // policy governs (the object-level override). Dispatch fires only when an
             // accessor is actually deployed, so default deployments are unchanged.
-            if state.accessor_dispatch {
+            //
+            // NEVER for a sub-scoped principal (v1 amendment): dispatching to an
+            // accessor is VERB invocation, which is refused for a sub-token
+            // unconditionally — an in-scope GET always falls through to the raw
+            // stored-representation read below instead.
+            if state.accessor_dispatch && principal.sub_scope.is_none() {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).
@@ -2558,11 +2638,16 @@ async fn handle_v1(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    // ADR-0092 D4: a path-scoped sub-token is confined to GET reads within its
-    // prefix — the object portion of the route (`obj`), not the whole
-    // `obj:verb[/property]` string, so a scope like `ws/1` still confines a
-    // verb call on `ws/1:render` or a property read on `ws/1:mint/code`.
-    if let Some(resp) = sub_tokens::enforce_object_scope(&principal, method == Method::GET, obj, &route) {
+    // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
+    // this arm at all — verb invocation (function via GET or action via
+    // POST) and every management-plane property read/write
+    // (`:verb/code|policy|props|history`) are refused unconditionally,
+    // regardless of method. A v1 sub-token's only permitted operation is a
+    // direct GET/HEAD on the BARE object path (the other arm of this
+    // function, above) — `obj:verb...` is never that, even when `obj` is
+    // itself in scope and the method is GET (closes C1/H3/L13/L14 — see
+    // `sub_tokens`'s module doc for the full reasoning).
+    if let Some(resp) = sub_tokens::deny_unscoped(&principal, &route) {
         return resp;
     }
 
@@ -2697,22 +2782,24 @@ mod cors_tests {
         // single test (set → assert → unset) to avoid cross-test env races. This
         // crate is edition 2021, so `set_var`/`remove_var` are safe (cf. site.rs).
         const VAR: &str = "RESTACT_CORS_ALLOW_ORIGIN";
+        let no_trusted = || auth::TrustedHeaders::default();
+        let cors_secret = b"cors-test-secret".to_vec();
 
         // 1. Unset → no layer.
         std::env::remove_var(VAR);
-        assert!(cors_layer().is_none(), "unset env var → CORS off");
+        assert!(cors_layer(None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
         std::env::set_var(VAR, "  ");
         assert!(
-            cors_layer().is_none(),
+            cors_layer(None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer().expect("set env var → CORS on");
+        let layer = cors_layer(None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -2752,7 +2839,7 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         std::env::set_var(VAR, "*");
-        let layer = cors_layer().expect("`*` → CORS on");
+        let layer = cors_layer(None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -2777,20 +2864,23 @@ mod cors_tests {
             "`*` → wildcard allow-origin"
         );
 
-        // 5. ADR-0092 D6: an explicit origin list (NOT `*`) still narrowly allows
-        // `Origin: null` for a sub-token request — declared at preflight
-        // (Access-Control-Request-Headers: authorization) and precisely, via the
-        // unverified `aud` peek, on the actual request — while an ORDINARY
-        // bearer from `Origin: null` gets no allowance, and credentials are
-        // never reflected either way (this layer never calls
-        // `.allow_credentials(true)`).
+        // 5. ADR-0092 D6 (v1-amended, H2 fix): an explicit origin list (NOT
+        // `*`) still narrowly allows `Origin: null` for a GENUINE sub-token
+        // read — declared at preflight (Access-Control-Request-Headers:
+        // authorization + Access-Control-Request-Method: GET/HEAD) and, on
+        // the actual request, only after FULL cryptographic verification
+        // against the real configured secret — while an ORDINARY bearer, a
+        // sub-token-SHAPED-but-wrongly-signed bearer, and a mutating method
+        // all get NO allowance, and credentials are never reflected either
+        // way (this layer never calls `.allow_credentials(true)`).
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer().expect("set env var → CORS on");
+        let layer = cors_layer(Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
 
-        // 5a. Preflight declaring an Authorization header, from Origin: null.
+        // 5a. Preflight declaring an Authorization header + a GET follow-up,
+        // from Origin: null.
         let resp = rt.block_on(async {
             app.clone()
                 .oneshot(
@@ -2811,18 +2901,40 @@ mod cors_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .and_then(|v| v.to_str().ok()),
             Some("null"),
-            "preflight declaring Authorization from Origin: null is allowed"
+            "preflight declaring Authorization + GET from Origin: null is allowed"
         );
         assert!(
             resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(),
             "never reflects credentials"
         );
 
-        // 5b. The actual request, carrying a real sub-token — allowed, no
-        // credential reflection.
+        // 5a-neg. H2: a preflight declaring a MUTATING follow-up method gets
+        // NO allowance — a v1 sub-token is read-only.
+        let resp = rt.block_on(async {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/v1")
+                        .header(header::ORIGIN, "null")
+                        .header("access-control-request-method", "PUT")
+                        .header("access-control-request-headers", "authorization")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "a preflight declaring PUT from Origin: null must NOT be allowed"
+        );
+
+        // 5b. The actual request, carrying a GENUINELY-signed sub-token —
+        // allowed, no credential reflection.
         let sub_token = crate::auth::mint_hs256(
             &serde_json::json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "ws/1", "exp": 9999999999u64}),
-            b"irrelevant-to-cors", // CORS peeks `aud` WITHOUT verifying signature
+            &cors_secret,
         );
         let resp = rt.block_on(async {
             app.clone()
@@ -2843,16 +2955,43 @@ mod cors_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .and_then(|v| v.to_str().ok()),
             Some("null"),
-            "an actual sub-token request from Origin: null is allowed"
+            "an actual, genuinely-signed sub-token request from Origin: null is allowed"
         );
         assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
 
-        // 5c. An ORDINARY bearer (no sub-token aud) from Origin: null gets NO
-        // allowance — the allowance is sub-token-specific, not a blanket null
-        // opening.
+        // 5b-neg. H2 core fix: a token SHAPED like a sub-token (right `aud`/
+        // `prefix`/`exp`) but signed with the WRONG key gets NO allowance —
+        // the pre-fix version of this test minted 5b/5c's tokens with a key
+        // CORS never checked at all, which is exactly the bug this closes.
+        let bogus_signed = crate::auth::mint_hs256(
+            &serde_json::json!({"sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "ws/1", "exp": 9999999999u64}),
+            b"attacker-does-not-know-the-real-secret",
+        );
+        let resp = rt.block_on(async {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/v1")
+                        .header(header::ORIGIN, "null")
+                        .header(header::AUTHORIZATION, format!("Bearer {bogus_signed}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "a sub-token-SHAPED bearer signed with the WRONG key must NOT be allowed"
+        );
+
+        // 5c. An ORDINARY bearer (no sub-token aud), genuinely signed, from
+        // Origin: null gets NO allowance — the allowance is sub-token-specific,
+        // not a blanket null opening.
         let ordinary = crate::auth::mint_hs256(
             &serde_json::json!({"sub": "alice", "exp": 9999999999u64}),
-            b"irrelevant-to-cors",
+            &cors_secret,
         );
         let resp = rt.block_on(async {
             app.clone()
@@ -2873,20 +3012,97 @@ mod cors_tests {
             "an ordinary bearer from Origin: null is NOT allowed"
         );
 
+        // 5c-neg. A mutating method on the actual request, even with a
+        // genuine sub-token bearer, gets NO allowance.
+        let resp = rt.block_on(async {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/v1")
+                        .header(header::ORIGIN, "null")
+                        .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "a PUT with a sub-token bearer from Origin: null is NOT allowed"
+        );
+
         // 5d. `Origin: null` with no Authorization at all — not allowed either.
         let resp = rt.block_on(async {
-            app.oneshot(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/v1")
+                        .header(header::ORIGIN, "null")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // 5e. H2 residual fix: a layer built with a configured TRUSTED
+        // forwarded-identity header refuses the allowance for a genuine
+        // sub-token bearer when THIS request also carries that trusted
+        // header — the real `authenticate_request` chain would serve it as
+        // the ambient full-authority principal, ignoring the sub-token
+        // bearer entirely, so CORS must not open the door for it either.
+        let trusted = auth::TrustedHeaders {
+            subject_header: Some("x-forwarded-user".into()),
+            ..Default::default()
+        };
+        let layer2 = cors_layer(Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let app2 = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer2);
+        let resp = rt.block_on(async {
+            app2.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/v1")
+                        .header(header::ORIGIN, "null")
+                        .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
+                        .header("x-forwarded-user", "ambient-admin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        assert!(
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "ambient trusted-header identity on this request must refuse the sub-token allowance"
+        );
+        // Sanity: the SAME layer, on a request WITHOUT the trusted header,
+        // still allows the genuine sub-token bearer normally.
+        let resp = rt.block_on(async {
+            app2.oneshot(
                 Request::builder()
                     .method("GET")
                     .uri("/v1")
                     .header(header::ORIGIN, "null")
+                    .header(header::AUTHORIZATION, format!("Bearer {sub_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap()
         });
-        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("null")
+        );
 
         // Clean up so other tests see the var unset.
         std::env::remove_var(VAR);
