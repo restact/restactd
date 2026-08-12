@@ -31,6 +31,10 @@
   local-verification transcript.
 - Date: 2026-08-11
 - Feature token: `verb-history` (new; Specification Required registry addition)
+- Amended: 2026-08-12 — `POST :verb/rollback` is exempt from the coupled-mode object-binding
+  gate's ancestor-ownership requirement (downstream finding, `cognitivegears/tabularasa` M19
+  T19.40); every other D4/D5 rule, and the object-binding gate for a REAL deploy, is unchanged.
+  See the amendment at the end of this file.
 
 ## Context
 
@@ -244,6 +248,82 @@ distinguishes "stale echo" from "that version's bytes are gone" for a client or 
   same authority that can already change the code, so it leaks nothing the caller could not
   cause. Gating it looser (execute/read) is rejected — subjects and code-evolution metadata
   are deployment-plane facts, not content.
+
+## Amendment (2026-08-12) — rollback is exempt from the object-binding gate's
+ancestor-ownership requirement, in every coupled mode
+
+**Downstream finding** (`cognitivegears/tabularasa`, M19 T19.40, ruled by its owner
+2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, `POST :verb/rollback` refused **any**
+non-owner caller regardless of a registration `write` grant, because D4's own text routes
+rollback through `deploy()`/`deploy_source()` and registers it in `is_verb_mutation`
+(`host/src/management.rs`), which — before this amendment — cleared the identical
+[ADR-0030] object-binding gate a real deploy clears, ancestor-ownership branch included. Live-
+confirmed three independent ways at pin `3b2f222`. This broke the granted-maintainer story D5's
+write-gating implies (a write-granted human could read history via `GET :verb/history` but not
+act on it via rollback) and left no human remediation path for an agent-deployed verb on an
+object the human doesn't own — exactly the shape a coupled binding mode with delegated write
+access is supposed to support.
+
+**The rule.** `POST :verb/rollback` is exempt from the object-binding gate's
+ancestor-ownership requirement in every binding mode (`auto-create` and `strict` — `implicit`
+was never coupled, so it was never in scope). Everything else in D4/D5 stands unchanged: the
+registration's `write` policy with the 401/403 split still gates rollback; the `runs_as_owner`
+and `invoker_grant` non-owner refusals (D5) still refuse a write-grantee exactly as before;
+rollback still never touches `owner`/`policy`; it is still quota-metered like any deploy; the
+expected-echo 409 (D4's TOCTOU rail) is untouched. `rollback` also **stays** in
+`property_op`'s `is_verb_mutation` list — it still clears the gate's other branches
+unconditionally: the unbound/root exemption, the wildcard-rooted (SEC-1) outright refusal, and
+the missing-ancestor existence check under `strict`/`auto-create`. Only the single branch where
+the ancestor object EXISTS and the caller does not own it is exempted for this one (prop,
+method) pair.
+
+**Security rationale.** [ADR-0030]'s object-binding gate exists to stop a caller from
+introducing NEW code onto a path it doesn't own — the gate's entire authority is "you may not
+put a program I've never seen onto my object." Rollback structurally cannot do that: its target
+is named by an **expected echo of a hash triple already recorded in that route's own history
+ring**, matched exactly (D4's stale-echo 409 rail) — the caller cannot name arbitrary bytes, only
+a version some write-authorized deploy (by the object's owner or a prior grantee) already put
+there. The worst a write-granted non-owner can do with rollback is **re-activate a prior version
+of the same verb** — a version already visible in `GET :verb/history`, attributed via
+`deployed_by`, and itself reversible by another rollback. That is a strictly SMALLER capability
+than deployment (`PUT :verb/code`, `POST /v1/modules`), which remains fully
+ancestor-ownership-gated by this amendment — a write-granted non-owner who can now roll a verb
+back still cannot install code the object's owner has never authorized.
+
+**Host change.** `host/src/management.rs`'s `object_binding_gate` gains a fifth parameter,
+`enforce_ancestor_ownership: bool`; every caller except `property_op`'s `("rollback", POST)` arm
+passes `true` (unchanged behavior — `upload_module`, and `PUT`/`DELETE :verb/code`, `PUT
+:verb/policy`, `PUT :verb/props`, all still ancestor-ownership-gated exactly as before). The
+gate's ancestor-exists-but-not-owned branch becomes `Some(_) if !enforce_ancestor_ownership =>
+GateDecision::Proceed`, evaluated strictly before the existing `Some(_) => Reject` arm; every
+other branch (the unbound-root exemption, the SEC-1 wildcard-rooted refusal, and the
+missing-ancestor `Strict`/`auto-create` existence check) is unconditional on the new parameter,
+so the exemption cannot widen by accident.
+
+**Test coverage.** The pre-amendment membership guard,
+`rollback_is_gated_by_object_binding_independent_of_verb_policy`, asserted a write-granted
+non-owner's rollback was `FORBIDDEN` on `auto-create` — the exact premise this amendment
+overturns. It is RENAMED to `rollback_object_binding_ownership_exempt_for_write_grantee` and its
+assertion flipped to pin the new behavior, rather than silently deleted. Three tests are new:
+`object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback` exercises the gate
+function directly (not through HTTP, since a verb cannot end up wildcard-rooted or object-less
+under a coupled mode via the HTTP surface — the deploy-time gate already refuses that
+registration) to pin that the exemption is scoped to exactly the ownership branch: a missing
+ancestor and a wildcard-rooted route are both still refused even when exempt, and a non-exempt
+caller (a real deploy) is refused exactly as before.
+`strict_binding_exempts_rollback_but_not_code_deploy_for_write_grantee` reproduces the live
+finding directly — `strict` binding, an ordinary (non-public) registration `write` grant, a
+non-owner rollback that now succeeds — and, in the same test, asserts the SAME caller is still
+refused a real `PUT :verb/code` on the same verb, pinning that the exemption does not leak from
+rollback to deployment. `scripts/auth-test.sh`'s ADR-0089 section gains the two black-box rows
+(granted-non-owner-rollback-succeeds, granted-non-owner-deploy-still-refuses) under a
+`strict`-binding host restart. The existing `runs_as_owner`/`invoker_grant`/anonymous refusal
+tests are unchanged and stay green — none of them exercise the ancestor-ownership branch this
+amendment touches.
+
+**Draft normative text.** {{verb-history}}'s rollback paragraph gains one MUST-level sentence
+stating the exemption; no other normative text in {{object-binding}} changes — the gate's
+ancestor-ownership requirement for deployment (`PUT …:verb/code`, fresh-key deploy) is untouched.
 
 [ADR-0030]: 0030-object-binding-modes.md
 [ADR-0060]: 0060-verb-redeploy-write-acl.md

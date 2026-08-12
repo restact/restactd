@@ -63,6 +63,15 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
   for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
+start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
+  # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
+  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+    RESTACT_OBJECT_BINDING=strict \
+    ./target/debug/restact-host >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  return 1
+}
 stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
 # code <desc> <want> <curl-args...>
@@ -199,6 +208,26 @@ code "stale echo (not a ring entry) -> 409" 409 "${AH[@]}" -X POST -H 'Content-T
 code "alice POST rollback (valid echo) -> 204" 204 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
   --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
 code "GET code after rollback -> 200"       200 -X GET "$B/v1/hist:op/code"
+stop_host
+
+say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
+start_host_strict_binding || { echo "host did not start under strict object-binding; see $LOG"; exit 2; }
+code "alice creates rbstrict/one (strict binding needs the object first)" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/v1/rbstrict/one"
+code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
+  "$B/v1/modules?verb=rbstrict/one:v&kind=action"
+code "alice PUT code v2 (identity-probe), giving history an entry -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
+code "alice grants bob an ordinary (non-public) write grant on the verb -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/rbstrict/one:v/policy"
+# The live-confirmed finding (tabularasa M19 T19.40): bob owns neither the
+# object nor the verb, but holds a write grant — rollback must succeed under
+# strict object-binding, not 403 on the ancestor-ownership check.
+code "bob POST rollback (write-granted, non-owner, strict binding) -> 204" 204 "${BH[@]}" -X POST \
+  -H 'Content-Type: application/json' --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/rbstrict/one:v/rollback"
+# The exemption must NOT leak to a real deploy on the same verb/caller.
+code "bob PUT code (write-granted, non-owner, strict binding) still -> 403" 403 "${BH[@]}" -X PUT \
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
 stop_host
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"
