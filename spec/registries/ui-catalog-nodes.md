@@ -22,8 +22,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0078](../decisions/0078-viewembed-chrome-none.md),
 [ADR-0081](../decisions/0081-route-rule-empty-path.md),
 [ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md),
-[ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md), and
-[ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md).
+[ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md),
+[ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md), and
+[ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -451,6 +452,7 @@ node is an inert placeholder on a pre-v0.6 client).
 | `externalLink` | v0.10 | provisional |
 | `diffView` | v0.12 | provisional |
 | `chartView` | v0.13 | provisional |
+| `sandboxIframe` | v0.14 | provisional |
 
 ## Node contracts
 
@@ -1360,3 +1362,55 @@ Old-client degradation: a pre-v0.13 client renders the whole node as an inert pl
 naming the unknown type — additive growth by construction; no discovery token, no gate.
 
 Since: v0.13. Status: provisional.
+
+### `sandboxIframe`
+
+The catalog's **single code-bearing exception** ([ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md)):
+author-supplied code (D3/WebGL/canvas — content the typed vocabulary cannot express) running in
+an **opaque-origin** `<iframe>`, contained so completely that the exception buys no capability
+beyond "display isolated content in a box." Every other node keeps the text rule and the
+external-link rule absolutely; nothing in this entry licenses any other node to emit markup,
+load a remote URL, or run code. The framed payload never enters the *embedding* document's DOM
+as markup — it becomes a separate opaque-origin document — so the embedder-side "no raw-HTML
+path" implementation posture is mechanically unchanged.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `payload` | string (object path) | yes | MUST pass the **path rule** before any fetch: the referenced **same-origin stored bytes** become the framed document under the sandbox envelope below. Missing or invalid → the node renders as an inert placeholder; no fetch, no iframe element. There is no author-supplied URL surface: external origins, `http(s)` URLs, and `data:` URIs are unrepresentable (the external-link rule's closure, preserved verbatim). |
+| `scope` | string (object path prefix) | yes | The subtree the frame's credential is confined to: the embedder mints an [ADR-0092] path-scoped, read-only, short-TTL sub-token for exactly this prefix (never a wider one). MUST pass the path rule; the client MAY additionally clamp it under its own embedder-defined containment policy, and on any validation or containment failure renders the node inert — never a widened or repaired scope. The value is data: it MUST never reach a class name, attribute, or markup. |
+| `title` | string | no | text node only (rendered in the embedder's own chrome, outside the frame). |
+
+**The sandbox envelope (normative).** The rendered element is an `<iframe>` with **exactly**
+`sandbox="allow-scripts"` — **no `allow-same-origin`** (its absence forces an opaque origin:
+the framed document cannot reach the embedder's origin, storage, cookies, or DOM; this is the
+containment, not optional and not togglable), and **no other sandbox token** (`allow-forms`,
+`allow-popups`, `allow-top-navigation`, `allow-modals`, `allow-pointer-lock`,
+`allow-downloads`, …). The iframe MUST carry `referrerpolicy="no-referrer"` and MUST NOT carry
+`allow` (Permissions-Policy delegation) for any feature. The payload is wrapped as the frame's
+document via `srcdoc` or a client-constructed `blob:` URL (either is conformant — both yield an
+opaque origin under this envelope; clients SHOULD prefer `blob:`).
+
+**The credential handoff (normative).** The frame receives data-fetch authority **only** via
+`postMessage` from the embedder: the embedder MUST NOT post anything until the frame first
+posts a `ready` message; on `ready` the embedder validates **source identity**
+(`event.source === frame.contentWindow` — the origin string is `"null"` for an opaque frame, so
+source identity, not origin string, is the guard), then posts **exactly** the [ADR-0092]
+sub-token and nothing else — never the embedder's primary bearer, shell state, storage
+contents, or DOM references. The frame fetches its scoped data cross-origin (`Origin: null`)
+under that credential. The node is renderable **only** where such a credential is obtainable
+(`path-scoped-tokens` advertised and the mint succeeds); otherwise it renders inert. There is
+**no** posture where the frame runs on the embedder's primary bearer.
+
+**Facets.** None minted at registration — no node-level `edit`, `move`, or `remove` (it joins
+neither carrier set; the `diffView` facetless posture). An embedding application's block
+machinery may place or remove the surface it embeds this node in at the app plane. There is no
+client-side editor or config form for this node. A future amendment may mint facets on their
+own merits.
+
+Old-client degradation: a pre-v0.14 client renders the whole node as an inert placeholder
+naming the unknown type — strictly safer than rendering; no discovery token of its own, no
+gate (the credential dependency above is [ADR-0092]'s token, not this node's).
+
+Since: v0.14. Status: provisional.
+
+[ADR-0092]: ../decisions/0092-path-scoped-sub-tokens.md
