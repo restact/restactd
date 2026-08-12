@@ -176,6 +176,29 @@ body "policy GET still owner alice"  "\"owner\":\"alice\"" -X GET "$B/v1/redeplo
 code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"execute":"public"}' "$B/v1/redeploy:op/policy"
 code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B/v1/redeploy:op/code"
+
+# PR #71 security review item 12: the draft's MUST-level text for
+# :verb/history and :verb/rollback needs black-box auth coverage, not just
+# in-crate tests — mirroring ADR-0060's own precedent (its "Redeploy honors
+# the write ACL" section immediately above this one).
+say "Verb deployment history and rollback (ADR-0089)"
+code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hist:op"
+DEMO_SHA="$(shasum -a 256 "$DEMO" | awk '{print $1}')"
+code "alice PUT code v2 (identity-probe) -> 204" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/hist:op/code"
+code "anonymous GET history -> 401"        401 -X GET "$B/v1/hist:op/history"
+code "bob GET history (write-gated, no grant) -> 403" 403 "${BH[@]}" -X GET "$B/v1/hist:op/history"
+body "alice GET history names the superseded sha256" "$DEMO_SHA" "${AH[@]}" -X GET "$B/v1/hist:op/history"
+code "anonymous POST rollback -> 401"      401 -X POST -H 'Content-Type: application/json' \
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
+code "bob POST rollback (no write grant) -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
+STALE="$(printf '0%.0s' $(seq 1 64))"
+code "stale echo (not a ring entry) -> 409" 409 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary "{\"sha256\":\"$STALE\"}" "$B/v1/hist:op/rollback"
+code "alice POST rollback (valid echo) -> 204" 204 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
+code "GET code after rollback -> 200"       200 -X GET "$B/v1/hist:op/code"
 stop_host
 
 say "Restart — policy + ownership persist (ADR-0016 + ADR-0017)"

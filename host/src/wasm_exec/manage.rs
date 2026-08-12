@@ -190,7 +190,18 @@ impl WasmtimeExecutor {
     /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
     /// verb is deployed there. Never blob bytes.
     pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
-        self.store.deployment(route).ok().flatten()
+        // `history` is a READ, like `code`/`meta`/`policy` GET: it resolves UP
+        // the ancestor walk to the EFFECTIVE (possibly inherited) definition —
+        // it does NOT create anything, so there is no shadow-on-write concern
+        // `replace_code`/`rollback` have. Before this fix, a concrete instance
+        // path of a wildcard verb (`widgets/7:poke`, defined only at
+        // `widgets/{id}:poke`) 404'd here — an exact string match against the
+        // store — while `GET :verb/code` 200'd (it resolves via the registry
+        // first). `resolve_defining_route` is the SAME helper `code` GET's
+        // MIN-10 `Content-Location` header uses, applied here to find the
+        // record to actually read (PR #71 security review item 7).
+        let defining = self.resolve_defining_route(route)?;
+        self.store.deployment(&defining).ok().flatten()
     }
 
     /// Roll a verb back to a prior deployment named by its full hash triple —
@@ -253,10 +264,18 @@ impl WasmtimeExecutor {
             let source = match self.store.get_blob(src_sha) {
                 Ok(Some(b)) => b,
                 _ => {
-                    return Some(Err(DeployError::Io(format!(
+                    // ADR-0089 D7: after `/admin/reset` or checkpoint-restore, a
+                    // history entry can legitimately name a blob that no longer
+                    // exists — an EXPECTED post-reset state, not a server fault.
+                    // 409/`conflict` (PR #71 review item 5): the same status the
+                    // stale-echo refusal above uses, since both are "the
+                    // requested rollback target cannot be satisfied against the
+                    // server's current state" — never 500, which would wrongly
+                    // suggest a transient/operator-fixable failure.
+                    return Some(Err(DeployError::Conflict(format!(
                         "rollback source blob '{src_sha}' is missing or failed \
-                         content-address verification"
-                    ))))
+                         content-address verification (that version's bytes are gone)"
+                    ))));
                 }
             };
             let media_type =
@@ -269,14 +288,21 @@ impl WasmtimeExecutor {
             let bytes = match self.store.get_blob(&target.sha256) {
                 Ok(Some(b)) => b,
                 _ => {
-                    return Some(Err(DeployError::Io(format!(
+                    // See the source branch above: 409/`conflict`, not 500.
+                    return Some(Err(DeployError::Conflict(format!(
                         "rollback code blob '{}' is missing or failed content-address \
-                         verification",
+                         verification (that version's bytes are gone)",
                         target.sha256
-                    ))))
+                    ))));
                 }
             };
-            Some(self.deploy(route, &bytes, base_opts(dv.source_media_type.clone())))
+            // The target is WASM (no source): the rebuilt record's
+            // `source_media_type` must say so explicitly — `dv.source_media_type`
+            // is the CURRENTLY LIVE registration's, which is stale/wrong here
+            // when the live verb is presently source-backed (PR #71 review item
+            // 9) and would otherwise leave `source_sha256: None` paired with a
+            // leftover `"text/javascript"`-style media type.
+            Some(self.deploy(route, &bytes, base_opts("application/wasm".to_string())))
         }
     }
 

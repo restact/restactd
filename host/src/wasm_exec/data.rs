@@ -2692,6 +2692,16 @@ mod tests {
         std::fs::read(p).ok()
     }
 
+    /// The shared JS interpreter runner component (ADR-0024), or `None` (skip)
+    /// if the example isn't built — for source-language rollback tests
+    /// (ADR-0089).
+    fn js_runner_component() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        std::fs::read(p).ok()
+    }
+
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
             kind: VerbKind::Action,
@@ -2820,6 +2830,139 @@ mod tests {
             node_b.verb_code("gizmos:run").map(|(_, sha)| sha),
             Some(demo_sha),
             "reload_route picks up the peer's rollback"
+        );
+    }
+
+    /// PR #71 security review item 4 — the "never resurrect a retired
+    /// runner" rule (ADR-0089 D4) was ASSERTED but never actually TESTED:
+    /// the existing HTTP-level source-rollback test only had ONE runner
+    /// registered, so "current runner" and "the entry's own runner sha256"
+    /// necessarily coincided and could never distinguish "reads the current
+    /// registration" from "reads (and happens to match) the entry's stashed
+    /// sha256". Proven directly here: corrupt the stored history entry's
+    /// `sha256` (the runner hash at supersession time) to a value that names
+    /// NO blob anywhere in the store, then roll back to it by echoing that
+    /// exact (bogus) triple. If the source branch of `rollback` ever called
+    /// `get_blob` on `target.sha256`, this fails loud; it must instead
+    /// succeed — proving the source branch reads only `source_sha256` +
+    /// `source_media_type` and resolves the runner through the CURRENT
+    /// registration, never through the entry's own (retired) one.
+    #[test]
+    fn rollback_source_never_reads_the_entrys_runner_sha256() {
+        let js_runner = match js_runner_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        exec.register_script_runtime("text/javascript", &js_runner).expect("register runner");
+
+        let v1_src: &[u8] = b"function invoke(i){ return \"v1\"; }";
+        let v2_src: &[u8] = b"function invoke(i){ return \"v2\"; }";
+        let src_opts = crate::wasm_exec::DeployOptions {
+            source_media_type: "text/javascript".to_string(),
+            ..deploy_opts()
+        };
+        exec.deploy_source("rb:src", v1_src, src_opts.clone()).expect("deploy v1");
+        let v1_source_sha = crate::store::sha256_hex(v1_src);
+        exec.deploy_source("rb:src", v2_src, src_opts).expect("deploy v2 (code change)");
+
+        // Corrupt the stored history entry's runner sha256 to a value that
+        // names NO blob anywhere in the store.
+        let mut rec = store.deployment("rb:src").unwrap().expect("record exists");
+        assert_eq!(rec.history.len(), 1);
+        assert_eq!(rec.history[0].source_sha256.as_deref(), Some(v1_source_sha.as_str()));
+        let bogus_runner_sha = "f".repeat(64);
+        rec.history[0].sha256 = bogus_runner_sha.clone();
+        store.put_deployment(&rec).expect("persist the corrupted entry");
+        assert!(
+            store.get_blob(&bogus_runner_sha).unwrap().is_none(),
+            "the bogus sha256 truly names no blob"
+        );
+
+        // Roll back, echoing the (bogus) sha256 the corrupted entry now
+        // carries — if the source branch ever called
+        // get_blob(target.sha256), this panics via .expect() below.
+        let info = exec
+            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None)
+            .expect("rollback finds the existing verb")
+            .expect("rollback succeeds without ever reading the entry's (bogus) runner sha256");
+        // deploy_source reports the SOURCE hash (v1's), confirming the rebind
+        // actually landed v1's source, not a no-op.
+        assert_eq!(info.sha256, v1_source_sha);
+        assert_eq!(
+            exec.verb_source("rb:src").map(|(_, sha, _)| sha),
+            Some(v1_source_sha),
+            "the live record now binds v1's source"
+        );
+        assert_eq!(
+            exec.invoke("rb:src", None, &Principal::anonymous(), b"x".to_vec()).ok(),
+            Some(b"v1".to_vec()),
+            "behavior is genuinely restored, not just a status success"
+        );
+    }
+
+    /// PR #71 security review item 9: rolling back a CURRENTLY source-backed
+    /// verb to an OLDER wasm entry (a route that started wasm, was later
+    /// redeployed as source, and now rolls back to its pre-source history)
+    /// must leave `source_media_type: "application/wasm"` alongside the
+    /// (correctly reset) `source_sha256: None` — not a stale leftover of the
+    /// CURRENT live registration's media type (e.g. `"text/javascript"`),
+    /// which the wasm branch of `rollback` used to copy forward from `dv`
+    /// unconditionally.
+    #[test]
+    fn rollback_wasm_target_of_a_source_backed_verb_clears_source_media_type() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let js_runner = match js_runner_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        exec.register_script_runtime("text/javascript", &js_runner).expect("register runner");
+
+        // v1: wasm.
+        exec.deploy("rb:mixed", &demo, deploy_opts()).expect("deploy v1 (wasm)");
+        let demo_sha = crate::store::sha256_hex(&demo);
+
+        // v2: a code-shape change to source, at the SAME route — pushes the
+        // wasm v1 into history with source_sha256: None.
+        let src_opts = crate::wasm_exec::DeployOptions {
+            source_media_type: "text/javascript".to_string(),
+            ..deploy_opts()
+        };
+        exec.deploy_source("rb:mixed", b"function invoke(i){ return \"v2\"; }", src_opts)
+            .expect("deploy v2 (source)");
+        let rec = store.deployment("rb:mixed").unwrap().expect("record exists");
+        assert!(rec.source_sha256.is_some(), "the live registration is now source-backed");
+        assert_eq!(rec.history.len(), 1);
+        assert_eq!(rec.history[0].sha256, demo_sha);
+        assert_eq!(rec.history[0].source_sha256, None, "the v1 entry is a wasm entry");
+
+        // Roll back to v1 (wasm) — the CURRENT live registration is source-backed
+        // (source_media_type "text/javascript") right up until this call.
+        exec.rollback("rb:mixed", &demo_sha, None, None, None)
+            .expect("rollback finds the verb")
+            .expect("rollback to the wasm entry succeeds");
+
+        let after = store.deployment("rb:mixed").unwrap().expect("record still exists");
+        assert_eq!(after.source_sha256, None, "wasm target: source_sha256 correctly cleared");
+        assert_eq!(
+            after.source_media_type, "application/wasm",
+            "wasm target: source_media_type must NOT be left at the prior live \
+             registration's \"text/javascript\" — that pairs None with a lie"
         );
     }
 

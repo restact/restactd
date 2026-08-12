@@ -179,12 +179,31 @@ impl DeploymentRecord {
     ///
     /// Push rule (D2): a history entry is pushed, and `deployed_by`/
     /// `code_deployed_at_unix` refreshed, IFF the effective hash triple
-    /// (`sha256`, `source_sha256`, `source_media_type`) changed from `prior`.
-    /// Otherwise (a policy/props/meta rewrite that re-persists the same code)
-    /// both fields — and the history ring itself — are carried forward from
-    /// `prior` unchanged; nothing is pushed. `first_deployed_at_unix` is set
-    /// once, at fresh-key creation, and is NEVER touched again regardless of
-    /// which branch runs.
+    /// changed from `prior`. Otherwise (a policy/props/meta rewrite that
+    /// re-persists the same code) both fields — and the history ring itself
+    /// — are carried forward from `prior` unchanged; nothing is pushed.
+    /// `first_deployed_at_unix` is set once, at fresh-key creation, and is
+    /// NEVER touched again regardless of which branch runs.
+    ///
+    /// "The effective hash triple" is **not** simply `(sha256, source_sha256,
+    /// source_media_type)` compared verbatim (PR #71 security review item 2):
+    /// for a source-language verb, `sha256` names the SHARED RUNNER, which is
+    /// host-integrity infrastructure re-registered at startup — it can change
+    /// (a runner rebuild across a version bump) with NO change to the verb's
+    /// own source at all. Comparing it as part of the triple would make the
+    /// very next `PUT :verb/policy` on every source verb after any runner
+    /// rebuild look like a code change: it would push a phantom history
+    /// entry, overwrite `deployed_by` with the policy editor (not the code's
+    /// actual deployer), and reset `code_deployed_at_unix` — all three
+    /// outcomes D2 forbids for a policy-only rewrite. So: when EITHER side of
+    /// the comparison is source-backed (`source_sha256.is_some()`), the
+    /// triple comparison is `(source_sha256, source_media_type)` only — the
+    /// verb's actual semantic unit; `sha256` (the runner) is excluded. When
+    /// NEITHER side is source-backed (an ordinary wasm verb, both before and
+    /// after), the comparison is `sha256` alone, unchanged from before. A
+    /// verb REPRESENTATION change (wasm → source or source → wasm on the same
+    /// route) is still correctly detected: `source_sha256` itself flips
+    /// between `None` and `Some`, which the source-backed comparison catches.
     pub fn apply_history(&mut self, prior: Option<&DeploymentRecord>, deployed_by_now: Option<String>) {
         let now = now_unix();
         let prior = match prior {
@@ -200,11 +219,12 @@ impl DeploymentRecord {
         };
         self.first_deployed_at_unix = prior.first_deployed_at_unix;
         self.history = prior.history.clone();
-        let triple_changed = (prior.sha256.as_str(), prior.source_sha256.as_deref(), prior.source_media_type.as_str())
-            != (self.sha256.as_str(), self.source_sha256.as_deref(), self.source_media_type.as_str());
+        let triple_changed = code_identity(&prior.sha256, prior.source_sha256.as_deref(), &prior.source_media_type)
+            != code_identity(&self.sha256, self.source_sha256.as_deref(), &self.source_media_type);
         if !triple_changed {
             self.code_deployed_at_unix = prior.code_deployed_at_unix;
             self.deployed_by = prior.deployed_by.clone();
+            self.dedupe_live_from_history();
             return;
         }
         self.code_deployed_at_unix = Some(now);
@@ -222,6 +242,44 @@ impl DeploymentRecord {
             },
         );
         self.history.truncate(HISTORY_LIMIT);
+        self.dedupe_live_from_history();
+    }
+
+    /// Invariant (PR #71 security review item 6): the ring never holds an
+    /// entry whose code identity duplicates the record's OWN (now-live)
+    /// identity. Without this, a multi-hop rollback sequence (roll back past
+    /// more than one superseded version) can leave an older entry sitting in
+    /// the ring that happens to equal whatever the rollback just made live —
+    /// so re-echoing that same (now-live) triple would silently 204/no-op
+    /// through the residual entry instead of refusing 409 like every other
+    /// "echo names the current live state, not a ring entry" attempt does.
+    /// Called after every `history` mutation in `apply_history` so the
+    /// invariant holds unconditionally, not just on the push path.
+    fn dedupe_live_from_history(&mut self) {
+        let live = code_identity(&self.sha256, self.source_sha256.as_deref(), &self.source_media_type);
+        self.history.retain(|e| {
+            code_identity(&e.sha256, e.source_sha256.as_deref(), e.source_media_type.as_deref().unwrap_or(""))
+                != live
+        });
+    }
+}
+
+/// The comparison key for "what code is this?" — ADR-0089's effective hash
+/// triple, normalized: a wasm identity is `sha256` alone; a source-backed
+/// identity is `(source_sha256, source_media_type)`, deliberately excluding
+/// the shared-runner `sha256` (PR #71 security review item 2 — see
+/// `DeploymentRecord::apply_history`'s doc comment for why). Shared by the
+/// triple-changed test and the ring's live-entry dedup (item 6).
+#[derive(PartialEq, Eq, Debug)]
+enum CodeIdentity<'a> {
+    Wasm(&'a str),
+    Source(&'a str, &'a str),
+}
+
+fn code_identity<'a>(sha256: &'a str, source_sha256: Option<&'a str>, source_media_type: &'a str) -> CodeIdentity<'a> {
+    match source_sha256 {
+        Some(s) => CodeIdentity::Source(s, source_media_type),
+        None => CodeIdentity::Wasm(sha256),
     }
 }
 
@@ -2466,6 +2524,58 @@ mod tests {
         assert_eq!(e.source_media_type.as_deref(), Some("text/javascript"));
     }
 
+    /// PR #71 security review item 2 (the runner-upgrade phantom code
+    /// change): a source verb's `sha256` names the SHARED RUNNER, not the
+    /// verb's own code — so a runner rebuild (the `source_sha256`/
+    /// `source_media_type` held IDENTICAL, only the runner `sha256` moving,
+    /// exactly what happens on the downstream's normal rev-bump cadence)
+    /// MUST NOT register as a code change: no push, `deployed_by` untouched,
+    /// `code_deployed_at_unix` untouched. This is what a bare
+    /// `PUT :verb/policy` on an existing source verb does after ANY runner
+    /// rebuild — `set_policy` re-runs `deploy_source` with the CURRENT
+    /// runner resolution, so its `sha256` differs from the stored record's
+    /// even though nothing about THIS verb changed.
+    #[test]
+    fn apply_history_runner_upgrade_alone_is_not_a_code_change() {
+        let mut prior = rec("a:b", "runner-sha-OLD");
+        prior.source_sha256 = Some("src-1".to_string());
+        prior.source_media_type = "text/javascript".to_string();
+        prior.deployed_by = Some("alice".to_string());
+        prior.code_deployed_at_unix = Some(100);
+        prior.first_deployed_at_unix = Some(100);
+
+        // Same source, same media type — ONLY the runner sha256 moved (a
+        // rebuild between the original deploy and this policy rewrite).
+        let mut next = rec("a:b", "runner-sha-NEW");
+        next.source_sha256 = Some("src-1".to_string());
+        next.source_media_type = "text/javascript".to_string();
+        // The caller here is whoever is doing the (policy) rewrite, NOT the
+        // code's original deployer — proving it is correctly IGNORED.
+        next.apply_history(Some(&prior), Some("bob".to_string()));
+
+        assert!(
+            next.history.is_empty(),
+            "a runner-sha-only difference must push NOTHING: {:?}",
+            next.history
+        );
+        assert_eq!(
+            next.deployed_by.as_deref(),
+            Some("alice"),
+            "deployed_by must stay the actual code's deployer, not whoever rewrote policy \
+             after a runner rebuild"
+        );
+        assert_eq!(
+            next.code_deployed_at_unix,
+            Some(100),
+            "code_deployed_at_unix must not reset on a runner-only difference"
+        );
+        assert_eq!(next.first_deployed_at_unix, Some(100));
+        // The CURRENT triple's reported sha256 still reflects the actual
+        // (new) runner in service — only the HISTORY/attribution bookkeeping
+        // treats it as unchanged, not the live record's own `sha256` field.
+        assert_eq!(next.sha256, "runner-sha-NEW");
+    }
+
     /// Anonymous deploys record `deployed_by` absent, never fabricated.
     #[test]
     fn apply_history_anonymous_deploy_leaves_deployed_by_absent() {
@@ -2502,6 +2612,63 @@ mod tests {
             !next.history.iter().any(|e| e.sha256 == oldest.sha256),
             "the oldest entry is dropped to make room"
         );
+    }
+
+    /// PR #71 security review item 6 (the idempotent-rollback asymmetry): a
+    /// multi-hop rollback sequence (roll back past the MOST RECENT superseded
+    /// version to an older one) must never leave the ring holding an entry
+    /// that duplicates the code identity `apply_history` just made live —
+    /// otherwise a client re-echoing that live triple would find it "in the
+    /// ring" and silently no-op (204) through the stale residual, instead of
+    /// getting the SAME 409 every other "echo names the live state" attempt
+    /// gets. Sequence: C is superseded by B, B by A (live=A, history=[B, C]);
+    /// roll back PAST B, straight to C.
+    #[test]
+    fn apply_history_rollback_past_a_ring_entry_dedupes_it_from_the_result() {
+        // live = A; history = [B, C] (B is the most recent supersession, C
+        // before it) — the shape after two ordinary code changes: C -> B -> A.
+        let mut live_a = rec("a:b", "sha-A");
+        live_a.history = vec![
+            DeploymentHistoryEntry {
+                sha256: "sha-B".to_string(),
+                source_sha256: None,
+                source_media_type: None,
+                kind: "action".to_string(),
+                deployed_by: None,
+                code_deployed_at_unix: None,
+                superseded_at_unix: 2,
+            },
+            DeploymentHistoryEntry {
+                sha256: "sha-C".to_string(),
+                source_sha256: None,
+                source_media_type: None,
+                kind: "action".to_string(),
+                deployed_by: None,
+                code_deployed_at_unix: None,
+                superseded_at_unix: 1,
+            },
+        ];
+
+        // Roll back to C: the caller's rollback() implementation would build
+        // a record for C and call apply_history(Some(&live_a), ..) — mirror
+        // that here directly (apply_history is exactly what wires the ring).
+        let mut rolled_back_to_c = rec("a:b", "sha-C");
+        rolled_back_to_c.apply_history(Some(&live_a), None);
+
+        // A (the rolled-back-FROM state) is pushed; the ring must NOT still
+        // contain C — C is now LIVE, not a superseded entry.
+        assert!(
+            !rolled_back_to_c.history.iter().any(|e| e.sha256 == "sha-C"),
+            "the ring must never duplicate the record's own live identity: {:?}",
+            rolled_back_to_c.history
+        );
+        assert!(
+            rolled_back_to_c.history.iter().any(|e| e.sha256 == "sha-A"),
+            "the rolled-back-FROM state (A) IS pushed: {:?}",
+            rolled_back_to_c.history
+        );
+        // B is untouched — still an ordinary (non-live, non-duplicated) entry.
+        assert!(rolled_back_to_c.history.iter().any(|e| e.sha256 == "sha-B"));
     }
 
     /// `DeploymentHistoryEntry`/the new `DeploymentRecord` fields round-trip
