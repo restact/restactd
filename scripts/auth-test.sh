@@ -208,6 +208,43 @@ code "stale echo (not a ring entry) -> 409" 409 "${AH[@]}" -X POST -H 'Content-T
 code "alice POST rollback (valid echo) -> 204" 204 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
   --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
 code "GET code after rollback -> 200"       200 -X GET "$B/v1/hist:op/code"
+
+# Black-box coverage for the new mint endpoint + enforcement gate, mirroring
+# the verb-history section's own precedent immediately above (real host
+# binary + curl, not just in-crate tests).
+say "Path-scoped sub-tokens (ADR-0092)"
+command -v jq >/dev/null 2>&1 || { echo "this section needs jq to parse the mint response"; exit 2; }
+code "alice creates tok/ws1 (default policy: public read)" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"name":"one"}' "$B/v1/tok/ws1"
+code "alice creates tok/ws2, owner-only read" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"secret":"yes","$policy":{"read":["owner"]}}' "$B/v1/tok/ws2"
+code "anonymous mint -> 401"        401 -X POST -H 'Content-Type: application/json' \
+  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
+code "bob mint for alice's owner-only ws2 -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary '{"prefix":"tok/ws2"}' "$B/v1/tokens/sub"
+code "bob mint for a never-created prefix -> 403" 403 "${BH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary '{"prefix":"tok/never"}' "$B/v1/tokens/sub"
+SUBTOK_JSON="$(curl -gs "${AH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub")"
+SUBTOK="$(printf '%s' "$SUBTOK_JSON" | jq -r '.token')"
+case "$SUBTOK_JSON" in
+  *'"read_only":true'*) ok "mint response is read_only:true";;
+  *) bad "mint response missing read_only:true — got $SUBTOK_JSON";;
+esac
+[ -n "$SUBTOK" ] && [ "$SUBTOK" != "null" ] && ok "mint returned a token" || bad "no token in $SUBTOK_JSON"
+SH=(-H "Authorization: Bearer $SUBTOK")
+code "sub-token reads in-scope tok/ws1 -> 200"      200 "${SH[@]}" -X GET "$B/v1/tok/ws1"
+code "sub-token reads OUTSIDE its scope -> 403"     403 "${SH[@]}" -X GET "$B/v1/tok/ws2"
+code "sub-token WRITE, even in-scope -> 403"        403 "${SH[@]}" -X PUT -H 'Content-Type: application/json' \
+  --data-binary '{"name":"changed"}' "$B/v1/tok/ws1"
+code "sub-token DELETE, even in-scope -> 403"       403 "${SH[@]}" -X DELETE "$B/v1/tok/ws1"
+code "sub-token cannot deploy a verb -> 403"        403 "${SH[@]}" -X POST --data-binary @"$DEMO" \
+  "$B/v1/modules?verb=tok/ws1:op"
+code "sub-token cannot mint a further sub-token -> 403" 403 "${SH[@]}" -X POST -H 'Content-Type: application/json' \
+  --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
+code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/v1"
+# The underlying object is untouched by every refused sub-token mutation.
+body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "$B/v1/tok/ws1"
 stop_host
 
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"

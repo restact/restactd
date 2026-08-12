@@ -226,6 +226,9 @@ pub(crate) struct AppState {
     /// today's fully-generated document; `Some(base)` → each request MERGES it
     /// with the live generated parts (`openapi_doc::merge_openapi_base`).
     pub(crate) openapi_base: Option<serde_json::Value>,
+    /// Per-principal mint rate limit for `POST /v1/tokens/sub` (ADR-0092 D2).
+    /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
+    pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
 }
 
 impl AppState {

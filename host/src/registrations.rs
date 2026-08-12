@@ -271,6 +271,14 @@ async fn create_registration(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: schedule/subscription registration is never permitted for a
+    // sub-token — a leaked sub-token would otherwise let its holder register a
+    // trigger that later fires as the FULL-AUTHORITY minting registrant
+    // (`registrant_principal` reconstructs from just the stored owner subject,
+    // with no scope memory), defeating the credential's attenuation entirely.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &Method::POST) {
         return resp;
     }
@@ -442,6 +450,11 @@ async fn list_registrations(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: no per-object prefix to confine a sub-token to — see the
+    // module doc / the `create_registration` gate above for the same rule.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
     let owner = principal.label();
     let mut items: Vec<serde_json::Value> = state
         .regs
@@ -473,6 +486,11 @@ async fn registration_item(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: no per-object prefix to confine a sub-token to — see the
+    // module doc / the `create_registration` gate above for the same rule.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
         return resp;
     }

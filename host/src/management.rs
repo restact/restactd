@@ -203,6 +203,10 @@ pub(crate) async fn upload_module(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: verb deployment is never permitted for a sub-token.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &p.verb) {
+        return resp;
+    }
     // M3: on a server with auth configured, an anonymous caller may not deploy —
     // otherwise it owns the verb as "anonymous" and any other anonymous caller could
     // then seize it (the verb policy's `owner` matcher admits all anonymous).

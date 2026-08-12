@@ -149,6 +149,7 @@ fn mk_state_bound(
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
         openapi_base: None,
+        sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
     })
 }
 
@@ -422,6 +423,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
+        sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
     })
 }
 
@@ -4452,6 +4454,7 @@ fn subj(s: &str) -> crate::auth::Principal {
         roles: vec![],
         groups: vec![],
         claims: std::collections::BTreeMap::new(),
+        sub_scope: None,
     }
 }
 
@@ -7527,6 +7530,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
+        sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
     })
 }
 
@@ -10316,4 +10320,318 @@ async fn secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb()
         StatusCode::NOT_FOUND,
         "nothing was created"
     );
+}
+
+// =========================================================================
+// ADR-0092: path-scoped sub-tokens (`POST /v1/tokens/sub`)
+// =========================================================================
+
+/// Mint a sub-token via the real endpoint; asserts 200 and returns the parsed
+/// response body.
+async fn mint_sub_token_as(
+    state: &Arc<AppState>,
+    token: &str,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    let (s, b) = post_as(state, "/v1/tokens/sub", token, body.to_string().as_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+#[tokio::test]
+async fn discovery_advertises_path_scoped_tokens_feature_token() {
+    let st = fresh_state();
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("path-scoped-tokens"), "{disc}");
+}
+
+/// D2: anonymous mint is refused 401, unconditionally — even on an
+/// otherwise-open (anonymous-only) deployment, since minting is authenticated
+/// only regardless of what the anonymous principal could itself read.
+#[tokio::test]
+async fn sub_token_mint_refuses_anonymous_unconditionally() {
+    let st = auth_state();
+    let (s, b) = post(&st, "/v1/tokens/sub", br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+}
+
+/// D2: the mint's own load-bearing attenuation check — a `prefix` the CALLER
+/// cannot itself read is refused 403, checked against LIVE policy.
+#[tokio::test]
+async fn sub_token_mint_refuses_a_prefix_the_caller_cannot_read() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"secret","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Bob cannot read ws/1 (owner-only) — minting for it is refused.
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &bob, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    // Alice, the owner, CAN read it — minting succeeds.
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// A prefix that doesn't exist at all as an object is indistinguishable from
+/// "exists but unreadable" (the same `Executor::object_get` gate `GET
+/// /v1/<path>` itself uses) — fail closed, mint refused.
+#[tokio::test]
+async fn sub_token_mint_refuses_a_nonexistent_prefix() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"never/created"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
+
+#[tokio::test]
+async fn sub_token_mint_requires_a_nonempty_prefix() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":""}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, b"not json").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+/// D2: `ttl_seconds` — default 300s when absent, an in-range request honored,
+/// an over-ceiling request CLAMPED to 900s (never refused).
+#[tokio::test]
+async fn sub_token_mint_ttl_default_and_clamped() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let now = crate::store::now_unix();
+
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let exp = v["expires_at"].as_u64().unwrap();
+    assert!(
+        exp >= now + 295 && exp <= now + 305,
+        "default TTL ~300s, got {v}"
+    );
+
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1", "ttl_seconds": 200})).await;
+    let exp = v["expires_at"].as_u64().unwrap();
+    assert!(exp >= now + 195 && exp <= now + 205, "requested 200s honored, got {v}");
+
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1", "ttl_seconds": 5000})).await;
+    let exp = v["expires_at"].as_u64().unwrap();
+    assert!(
+        exp >= now + 895 && exp <= now + 905,
+        "over-ceiling 5000s CLAMPED to 900s, never refused; got {v}"
+    );
+
+    assert_eq!(v["prefix"], "ws/1");
+    assert_eq!(v["read_only"], true);
+    assert!(v["token"].is_string());
+}
+
+/// D2: per-principal rate limit — the (host-constant) window cap admits N
+/// mints, then refuses with 429 (and a `Retry-After`); a DIFFERENT principal
+/// has its own independent budget.
+#[tokio::test]
+async fn sub_token_mint_rate_limited_per_principal() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"x"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let mut last_status = StatusCode::OK;
+    for _ in 0..40 {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/tokens/sub")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::from(br#"{"prefix":"ws/1"}"#.to_vec()))
+            .unwrap();
+        let (s, h, b) = send(&st, req).await;
+        last_status = s;
+        if s == StatusCode::TOO_MANY_REQUESTS {
+            assert!(h.get(header::RETRY_AFTER).is_some(), "{}", String::from_utf8_lossy(&b));
+            break;
+        }
+    }
+    assert_eq!(last_status, StatusCode::TOO_MANY_REQUESTS, "budget exhausted within 40 attempts");
+
+    // Bob, a DIFFERENT principal, is unaffected by alice's exhausted budget —
+    // an independent window (ws/1 is default public-read, so bob CAN read it
+    // and mint succeeds, proving the rate limiter — not the read gate — is
+    // what's being exercised here).
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &bob, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::OK, "bob has his own independent rate-limit budget: {b}");
+}
+
+/// D3/D4: an in-scope GET reads exactly as the minter's own read would (here,
+/// the default public-read object); an out-of-scope GET is refused
+/// structurally, independent of the target's own `$policy` (a SIBLING object,
+/// also public, is still denied).
+#[tokio::test]
+async fn sub_token_read_in_scope_ok_out_of_scope_denied() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1/pages/2", &alice, br#"{"title":"p2"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    let (s, b) = get_as(&st, "/v1/ws/1", sub).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = get_as(&st, "/v1/ws/1/pages/2", sub).await;
+    assert_eq!(s, StatusCode::OK, "a descendant of the prefix is in scope: {b}");
+    let (s, b) = get_as(&st, "/v1/ws/2", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a sibling outside the prefix is denied: {b}");
+}
+
+/// D3: `$policy`-gated content resolves under the MINTER's `owner`/`sub:`
+/// authority (an in-scope read of an owner-only object the minter owns still
+/// succeeds), but NOT under a role/group/scope grant the minter also holds —
+/// the sub-token carries only `subject`, never the minter's other claims
+/// (the conservative, attenuation-only reading — see `auth::sub_token_principal`).
+#[tokio::test]
+async fn sub_token_read_resolves_owner_matcher_but_not_role_matcher() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999,"roles":["editor"]}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"secret":"yes","$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/2",
+            &alice,
+            br#"{"secret":"yes","$policy":{"read":["role:editor"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let v1 = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let (s, b) = get_as(&st, "/v1/ws/1", v1["token"].as_str().unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "owner matcher resolves via subject: {b}");
+
+    let v2 = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/2"})).await;
+    let (s, b) = get_as(&st, "/v1/ws/2", v2["token"].as_str().unwrap()).await;
+    // A policy-denied read is absent-indistinguishable (404, not 403) — the
+    // house convention this codebase applies everywhere (no owner/existence
+    // oracle under auth; see e.g. the `mail/3` non-addressee case above).
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "role:editor does NOT resolve for a sub-token, though alice (the minter) holds it: {b}"
+    );
+}
+
+/// D4.2: ANY non-read action is refused for a sub-token, unconditionally —
+/// even where the MINTER (the underlying full principal) could perform it.
+#[tokio::test]
+async fn sub_token_denies_write_and_delete_even_where_minter_could() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+
+    // Alice (the minter) COULD write/delete ws/1 — the sub-token may not.
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", sub, br#"{"name":"changed"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(delete_as(&st, "/v1/ws/1", sub).await, StatusCode::FORBIDDEN);
+    // The object is intact — the refused sub-token delete truly did nothing.
+    let (s, _) = get_as(&st, "/v1/ws/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "object still exists after the refused sub-token delete");
+}
+
+/// D5: a sub-token may not mint a further sub-token (scope-laundering /
+/// depth-attack foreclosure) — refused 403, the same "no per-object surface"
+/// rule that gates every other non-data-plane endpoint for a sub-token.
+#[tokio::test]
+async fn sub_token_cannot_mint_a_further_sub_token() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+    let (s, b) = post_as(&st, "/v1/tokens/sub", sub, br#"{"prefix":"ws/1"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
+
+/// D4: expiry is enforced exactly like an ordinary bearer's (reuses
+/// `verify_hs256` unchanged) — a sub-token past its `exp` is refused, not
+/// silently treated as in-scope.
+#[tokio::test]
+async fn sub_token_past_expiry_is_refused() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Hand-mint an already-expired sub-token with the SAME test secret (mirrors
+    // `mint()`'s raw-HS256 idiom; the real endpoint always mints unexpired, so an
+    // expiry test must build the token directly).
+    let expired = mint(r#"{"sub":"alice","aud":"restact-subtoken","prefix":"ws/1","exp":100}"#);
+    let (s, b) = get_as(&st, "/v1/ws/1", &expired).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+}
+
+/// D3: alg-confusion / wrong-secret protections apply identically to a
+/// sub-token-shaped payload — inherited unchanged from `verify_hs256`
+/// (`auth.rs`'s own unit tests pin the mechanism directly; this pins it
+/// reachable end-to-end over the real HTTP surface for THIS credential shape).
+#[tokio::test]
+async fn sub_token_alg_none_forgery_is_rejected() {
+    let st = auth_state();
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(
+        r#"{"sub":"alice","aud":"restact-subtoken","prefix":"ws/1","exp":9999999999}"#,
+    );
+    let forged = format!("{h}.{p}.");
+    let (s, b) = get_as(&st, "/v1/ws/1", &forged).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+}
+
+/// Regression: every existing (ordinary-principal, non-sub-token) HTTP path in
+/// this file is otherwise unaffected — the full `cargo test --lib` run (which
+/// includes every test in this file) is the actual proof; this one test just
+/// pins that a plain bearer's data-plane read/write round-trip is byte-for-byte
+/// what it was before this feature existed.
+#[tokio::test]
+async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/plain/1", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = get_as(&st, "/v1/plain/1", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b.contains("\"k\":\"v\""), "{b}");
+    assert_eq!(delete_as(&st, "/v1/plain/1", &alice).await, StatusCode::NO_CONTENT);
 }

@@ -346,6 +346,11 @@ pub(crate) async fn list_operations(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: async operations have no per-object prefix to confine a
+    // sub-token to — refused outright (see `sub_tokens`'s module doc).
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, "/operations") {
+        return resp;
+    }
     let mine: Vec<serde_json::Value> = state
         .shared
         .op_list(principal.label())
@@ -367,6 +372,11 @@ pub(crate) async fn get_operation(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: async operations have no per-object prefix to confine a
+    // sub-token to — refused outright (see `sub_tokens`'s module doc).
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
     let not_found = || {
         problem(
             StatusCode::NOT_FOUND,
@@ -392,6 +402,11 @@ pub(crate) async fn cancel_operation(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: async operations have no per-object prefix to confine a
+    // sub-token to — refused outright (see `sub_tokens`'s module doc).
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
     match state.shared.op_cancel(&id, principal.label()) {
         Some(op) => json_response(StatusCode::OK, operation_json(&id, &op)),
         // Non-owner or absent: indistinguishable (404), so an id isn't a handle.
