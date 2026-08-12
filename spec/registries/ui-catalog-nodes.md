@@ -21,8 +21,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0076](../decisions/0076-ui-catalog-v010-external-link.md),
 [ADR-0078](../decisions/0078-viewembed-chrome-none.md),
 [ADR-0081](../decisions/0081-route-rule-empty-path.md),
-[ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md), and
-[ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md).
+[ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md),
+[ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md), and
+[ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -169,7 +170,9 @@ plus `callout` and the thirteen component carriers, since a v0.8 amendment, 2026
 registration); **block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
 `image`, `callout`, `divider` (plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the
 `viewEmbed` entry; plus the same thirteen component carriers, since the same v0.8 amendment;
-plus `externalLink`, since its v0.10 registration).
+plus `externalLink`, since its v0.10 registration; plus `chartView`, since its v0.13
+registration — block-capable **only**, deliberately not edit-capable: see the `chartView`
+entry).
 Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
 edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
@@ -447,6 +450,7 @@ node is an inert placeholder on a pre-v0.6 client).
 | `menu` | v0.9 | provisional |
 | `externalLink` | v0.10 | provisional |
 | `diffView` | v0.12 | provisional |
+| `chartView` | v0.13 | provisional |
 
 ## Node contracts
 
@@ -1302,3 +1306,57 @@ naming the unknown type — additive growth by construction; the registering con
 client and server in lockstep, where the degradation carries no weight.
 
 Since: v0.12. Status: provisional.
+
+### `chartView`
+
+A verb-declared chart over verb-supplied values: one of four frozen kinds, a shared x domain,
+and one or more index-aligned numeric series. A fifth kind is a future registry amendment,
+never a config knob. All fields are subject to the registry's standing rules (additive-only,
+malformed-input never-throw, non-array → `[]`, text rule, identity rule).
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `kind` | `"bar"` \| `"line"` \| `"area"` \| `"scatter"` | yes | unknown value → the node renders as the inert unknown placeholder |
+| `title` | string | no | text node only |
+| `x` | `{label?: string, values: (string\|number)[]}` | yes | the shared domain; labels/values reaching the DOM are text nodes only |
+| `series` | `[{label?: string, values: (number\|null)[]}]` | yes | index-aligned with `x.values`; the shorter length governs; `null`/non-finite → no mark (a gap), never a fabricated point |
+| `yLabel` | string | no | text node only |
+| `yMin`, `yMax` | number | no | may **widen** the y domain, never silently clip (the union rule below) |
+
+**Normative content vs non-normative form.** Normative: every finite numeric value in a
+rendered series maps to exactly one mark; marks are ordered by x index; the y scale is
+**linear**; a bar chart's baseline is zero; series-to-mark correspondence is stable within a
+render; every verb-supplied string reaches the DOM as text content only. The client computes
+**no new information**: no aggregation, no comparison, no trend/regression, no binning, no
+inferred axes — `kind`, axes, series names, and every value are verb-declared. Non-normative:
+palette, typography, exact geometry, gridlines, tick count/placement, legend layout (tick
+labels are numeral formatting of positions on the declared linear scale, not new
+information). Animation: none.
+
+**The y domain rule.** Effective domain = the union of the data extent and any declared
+`yMin`/`yMax` (plus zero for `bar`). Declared bounds can widen the view; they can never
+silently clip data — clipping semantics are how charts lie, and the union rule deletes the
+question.
+
+**Conformance floor.** A conforming client MUST handle at least 8 series and 1000 points per
+series; beyond its caps it MUST indicate truncation as visible text, never silently drop. For
+`scatter`, `x.values` must be numeric; non-numeric x values there produce gaps, the same rule
+as y.
+
+**The shell-built-SVG posture (a named precedent).** This is the first registry node whose
+client obligation includes emitting **non-text DOM** (SVG elements) from verb data. The text
+rule is untouched because no verb string ever reaches markup: strings become text nodes;
+numbers reach attributes only after numeric validation. The normative implementation posture:
+SVG is built exclusively by trusted shell code via `createElementNS`/`setAttribute` against a
+fixed tag/attribute allowlist; no string-built markup path may exist.
+
+**Facets.** `chartView` is page content, and joins the **block-capable** carrier set at
+registration: it may carry `move` and `remove` (including the positional commit form) under
+the unchanged facet contracts. It is deliberately **not** edit-capable — chart specs are
+verb/agent-authored, and there is no in-place edit posture in v1; `edit` is additive later
+under its own amendment.
+
+Old-client degradation: a pre-v0.13 client renders the whole node as an inert placeholder
+naming the unknown type — additive growth by construction; no discovery token, no gate.
+
+Since: v0.13. Status: provisional.
