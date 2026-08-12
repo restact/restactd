@@ -78,6 +78,7 @@ fn verb_limit_ceiling() -> Limits {
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
+#[derive(Debug)]
 pub(crate) enum GateDecision {
     /// Allowed (exempt, or the object exists and the caller owns it).
     Proceed,
@@ -106,11 +107,29 @@ pub(crate) enum GateDecision {
 /// exempt entirely. Existence + ownership come from a single `object_owner` read
 /// (one small state file), not an O(N) index scan (PERF-2). Under the
 /// anonymous-open default every caller is `anonymous`, so the check is transparent.
+///
+/// `enforce_ancestor_ownership` (ADR-0089 amendment, 2026-08-12): when `false`, the
+/// ANCESTOR-OWNERSHIP branch below (the object exists but the caller doesn't own it)
+/// is skipped — every other branch (the unbound/root exemption, the wildcard-rooted
+/// SEC-1 refusal, and the missing-ancestor existence check) is unaffected. The ONLY
+/// caller that passes `false` is `property_op`'s `("rollback", POST)` arm: rollback
+/// can only rebind a verb's code to a hash triple already recorded in that route's
+/// OWN history, named by an unforgeable expected-echo of the target — it can never
+/// introduce code the caller doesn't already hold a write grant for, so the reason
+/// this gate exists (stopping a caller from introducing new code onto an object it
+/// doesn't own) does not apply to it. A write-granted non-owner's worst case is
+/// re-activating a prior version of the SAME verb — visible in history, attributed
+/// (`deployed_by`), and itself reversible by another rollback — strictly smaller
+/// than deployment, which stays ancestor-ownership-gated (`enforce_ancestor_ownership:
+/// true` everywhere else, including `upload_module` and every other verb-mutating
+/// property write). See the ADR-0089 amendment section for the downstream finding
+/// this closes.
 pub(crate) fn object_binding_gate(
     binding: crate::policy::ObjectBinding,
     exec: &dyn crate::executors::Executor,
     principal: &Principal,
     route: &str,
+    enforce_ancestor_ownership: bool,
 ) -> GateDecision {
     if !binding.is_coupled() {
         return GateDecision::Proceed;
@@ -139,6 +158,9 @@ pub(crate) fn object_binding_gate(
     // owner (avoid an owner/existence oracle under auth — SEC-4).
     match exec.object_owner(&obj) {
         Some(owner) if owner.as_str() == principal.label() => GateDecision::Proceed,
+        // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
+        // ownership specifically — see the doc comment above.
+        Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
         Some(_) => GateDecision::Reject {
             status: StatusCode::FORBIDDEN,
             code: "forbidden",
@@ -425,7 +447,7 @@ pub(crate) async fn upload_module(
                 opts.policy = reg.policy.clone();
             }
         }
-        let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb) {
+        let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
             }
@@ -561,9 +583,18 @@ pub(crate) fn property_op(
     // `notify_registry_change` — so it MUST join this list (D4's own text: "an
     // unregistered verb-mutating (prop, method) pair silently skips that gate,
     // which is the known footgun and gets its own test" — see
-    // `object_binding_gate_guards_verb_writes_independent_of_verb_policy`, which
-    // exercises `rollback` alongside the others). `history` (GET) is a read and
-    // deliberately excluded, exactly like `code`/`policy`/`meta` GET above it.
+    // `object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback` and
+    // `rollback_object_binding_ownership_exempt_for_write_grantee`, which pin what
+    // membership still buys rollback post-amendment). `history` (GET) is a read
+    // and deliberately excluded, exactly like `code`/`policy`/`meta` GET above it.
+    //
+    // ADR-0089 amendment (2026-08-12): rollback stays in this list — it still
+    // clears the wildcard-rooted (SEC-1) refusal and the missing-ancestor
+    // existence check below — but is EXEMPT from the gate's ancestor-OWNERSHIP
+    // branch specifically, since it can only rebind code to a hash triple already
+    // recorded in this route's own history, named by an unforgeable expected-echo:
+    // it can never introduce code the caller isn't already write-granted for. See
+    // `object_binding_gate`'s own doc comment for the full rationale.
     let is_verb_mutation = matches!(
         (prop, method),
         ("code", &Method::PUT)
@@ -573,7 +604,14 @@ pub(crate) fn property_op(
             | ("rollback", &Method::POST)
     );
     if is_verb_mutation {
-        match object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route) {
+        let enforce_ancestor_ownership = prop != "rollback";
+        match object_binding_gate(
+            state.object_binding,
+            state.exec.as_ref(),
+            principal,
+            route,
+            enforce_ancestor_ownership,
+        ) {
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
             GateDecision::AutoCreate(obj) => {
                 return problem(

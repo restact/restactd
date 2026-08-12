@@ -1777,18 +1777,32 @@ async fn history_unaffected_by_a_policy_only_rewrite() {
     assert_eq!(after["deployedBy"], before["deployedBy"]);
 }
 
-/// D4/object-binding — the membership mandate: `rollback` performs the SAME
-/// code-rebind operation `PUT :verb/code` does (through `deploy`), so it MUST
-/// be in `is_verb_mutation`'s (prop, method) list, or the coupled-mode object
-/// gate silently never applies to it. This EXTENDS the existing drift guard
-/// (`object_binding_gate_guards_verb_writes_independent_of_verb_policy`) rather
-/// than duplicating its setup — if `("rollback", POST)` is ever dropped from
-/// `is_verb_mutation`, THIS assertion is the one that fails (bob's rollback,
-/// under a world-writable verb policy, would fall through to the verb's own
-/// `write` check — which passes — instead of being blocked by the object gate,
-/// so the status would come back something other than 403).
+/// D4/object-binding — **AMENDMENT (2026-08-12): superseded.** Before the
+/// amendment, this test asserted bob's rollback here was `FORBIDDEN` — the
+/// coupled-mode object gate's ancestor-ownership requirement blocked ANY
+/// non-owner rollback regardless of a registration `write` grant. The
+/// downstream owner ruled that finding a defect (tabularasa M19 T19.40,
+/// live-confirmed three independent ways at pin `3b2f222`): it broke the
+/// granted-maintainer story ADR-0089 D5's write-gating implies, and left no
+/// human remediation path for agent-deployed verbs. The fix exempts
+/// `rollback` from the object gate's ancestor-OWNERSHIP branch specifically
+/// (rollback can only rebind to a hash triple already recorded in the
+/// route's own history, named by an unforgeable expected-echo — it can never
+/// introduce code the caller doesn't already have a write grant for, so the
+/// object gate's reason for existing, stopping the introduction of new code
+/// onto an object the caller doesn't own, doesn't apply to it). This test is
+/// RENAMED (was `rollback_is_gated_by_object_binding_independent_of_verb_policy`)
+/// and its assertion FLIPPED to pin the new, correct behavior, rather than
+/// silently deleting the old one — see the ADR-0089 amendment section for the
+/// full rationale. What remains true about `is_verb_mutation` membership is
+/// pinned separately, not here:
+/// `object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback`
+/// (below) exercises the gate function directly to show the exemption is
+/// narrow — the existence check and the wildcard-rooted (SEC-1) refusal are
+/// both UNCHANGED for rollback, and a non-exempt caller (a real deploy) is
+/// still refused exactly as before.
 #[tokio::test]
-async fn rollback_is_gated_by_object_binding_independent_of_verb_policy() {
+async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let wc = require!(read_artifact(WC), "word_count.wasm");
     let store = Arc::new(MemStore::new());
@@ -1803,8 +1817,8 @@ async fn rollback_is_gated_by_object_binding_independent_of_verb_policy() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     assert_eq!(upload_as(&st, "verb=obr:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     assert_eq!(put_code_as(&st, "/v1/obr:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
-    // Open the verb's OWN write policy to the world — the object gate must
-    // stand on its own, not lean on this.
+    // Open the verb's OWN write policy to the world — bob's rollback is
+    // authorized by THIS grant, not by owning the object.
     let open = Request::builder()
         .method("PUT")
         .uri("/v1/obr:v/policy")
@@ -1818,9 +1832,139 @@ async fn rollback_is_gated_by_object_binding_independent_of_verb_policy() {
     let (s, b) = rollback_as(&st, "/v1/obr:v/rollback", &bob, &demo_sha, None, None).await;
     assert_eq!(
         s,
+        StatusCode::NO_CONTENT,
+        "bob is write-granted on the verb; the object gate's ancestor-ownership requirement is \
+         exempt for rollback in every binding mode (ADR-0089 amendment 2026-08-12): {b}"
+    );
+}
+
+/// The exemption above (ADR-0089 amendment 2026-08-12) is scoped to exactly
+/// ONE branch of `object_binding_gate` — the ancestor-OWNERSHIP mismatch.
+/// Every other branch is unaffected for rollback: the Strict-mode
+/// missing-ancestor refusal and the wildcard-rooted (SEC-1) refusal both
+/// still fire, and the non-exempt (real deploy/property-write) path is
+/// completely untouched. Exercised against `object_binding_gate` directly
+/// rather than through HTTP: a verb can't actually END UP wildcard-rooted or
+/// object-less under a coupled binding mode via the HTTP surface (the
+/// deploy-time gate already refuses that registration in the first place —
+/// see `strict_binding_gates_wildcard_routes_on_their_concrete_ancestor`), so
+/// the only way either shape could meet a rollback in practice is an
+/// operator flipping `RESTACT_OBJECT_BINDING` across a restart on a host with
+/// pre-existing data — a scenario this pins as a function-level invariant
+/// rather than simulating a restart.
+#[tokio::test]
+async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback() {
+    use crate::management::{object_binding_gate, GateDecision};
+
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
+    let bob = crate::auth::Principal { subject: Some("bob".to_string()), ..Default::default() };
+
+    // Alice owns the concrete object; bob owns nothing.
+    exec.object_put("gate/one", &alice, Default::default(), None).expect("object_put");
+
+    // Non-exempt (a real deploy/property write, enforce_ancestor_ownership=true):
+    // unowned object -> still Reject.
+    match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "gate/one:v", true) {
+        GateDecision::Reject { status, .. } => assert_eq!(status, StatusCode::FORBIDDEN),
+        other => panic!("non-exempt caller must still be refused ownership: {other:?}"),
+    }
+
+    // Exempt (rollback, enforce_ancestor_ownership=false): the SAME unowned
+    // object -> now Proceed.
+    match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "gate/one:v", false) {
+        GateDecision::Proceed => {}
+        other => panic!("rollback must be exempt from ancestor ownership: {other:?}"),
+    }
+
+    // Exempt, but the object doesn't exist at all -> the EXISTENCE gate is
+    // untouched, still Reject under Strict.
+    match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "gate/missing:v", false) {
+        GateDecision::Reject { status, code, .. } => {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(code, "object-binding");
+        }
+        other => panic!("a missing ancestor must still be refused even when exempt: {other:?}"),
+    }
+
+    // Exempt, but the route is wildcard-rooted (no concrete ancestor at all)
+    // -> SEC-1's outright refusal is untouched.
+    match object_binding_gate(crate::policy::ObjectBinding::Strict, &exec, &bob, "{id}:v", false) {
+        GateDecision::Reject { status, code, .. } => {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(code, "object-binding");
+        }
+        other => panic!("a wildcard-rooted route must still be refused even when exempt: {other:?}"),
+    }
+
+    // The object's owner proceeds regardless of the enforcement flag either way.
+    for enforce_ancestor_ownership in [false, true] {
+        match object_binding_gate(
+            crate::policy::ObjectBinding::Strict,
+            &exec,
+            &alice,
+            "gate/one:v",
+            enforce_ancestor_ownership,
+        ) {
+            GateDecision::Proceed => {}
+            other => panic!(
+                "the object's owner must proceed regardless of \
+                 enforce_ancestor_ownership={enforce_ancestor_ownership}: {other:?}"
+            ),
+        }
+    }
+}
+
+/// The exact live-confirmed scenario (downstream: tabularasa M19 T19.40,
+/// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
+/// non-owner caller holding an ORDINARY registration `write` grant on the
+/// verb (not the object, and not a public grant) may roll it back — the
+/// exemption holds under `strict`, not just `auto-create` (the previous test
+/// above uses `auto-create`; this is the mode the live finding was against).
+/// The exemption is narrow: the SAME caller, on the SAME verb, is still
+/// refused a REAL code replacement (`PUT :verb/code`) — proving the
+/// exemption does not leak from rollback to deployment.
+#[tokio::test]
+async fn strict_binding_exempts_rollback_but_not_code_deploy_for_write_grantee() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Strict requires the object to exist before a verb can be deployed on it.
+    assert_eq!(
+        put_json_as(&st, "/v1/strictrb/one", &alice, br#"{"title":"alice's"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        upload_as(&st, "verb=strictrb/one:v&kind=action", &alice, &demo).await.0,
+        StatusCode::CREATED
+    );
+    // Give history something to roll back to.
+    assert_eq!(put_code_as(&st, "/v1/strictrb/one:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+    // An ORDINARY registration write grant — not public, not object ownership.
+    assert_eq!(
+        put_json_as(&st, "/v1/strictrb/one:v/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, b) = rollback_as(&st, "/v1/strictrb/one:v/rollback", &bob, &demo_sha, None, None).await;
+    assert_eq!(
+        s,
+        StatusCode::NO_CONTENT,
+        "bob holds a write grant on the verb; strict object-binding's ancestor-ownership \
+         requirement is exempt for rollback (ADR-0089 amendment 2026-08-12): {b}"
+    );
+
+    // The exemption must NOT leak to a real deploy on the same object/verb/caller.
+    assert_eq!(
+        put_code_as(&st, "/v1/strictrb/one:v/code", &bob, &demo).await,
         StatusCode::FORBIDDEN,
-        "the object gate must block bob's rollback on a foreign object regardless of the \
-         verb's own (now-public) write policy: {b}"
+        "a write-granted non-owner must still be refused a real code replacement under strict \
+         object-binding — the exemption is rollback-only, never real deploys"
     );
 }
 

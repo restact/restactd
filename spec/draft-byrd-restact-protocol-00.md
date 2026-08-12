@@ -695,7 +695,11 @@ the runtime is host-provided infrastructure a server may have since upgraded. If
 executable or source cannot be retrieved, the server MUST fail the request rather than silently no-op.
 Because a rollback IS a code replacement, it is authorized identically to `PUT …:verb/code`
 ({{verb-properties}}) — including the runs-as-owner and, where supported, invoker-grant
-({{caller-identity}}) restriction to the owner — and it MUST itself push the ROLLED-BACK-FROM
+({{caller-identity}}) restriction to the owner — except that, under a coupled object-binding mode
+({{object-binding}}), a server MUST exempt rollback from that mode's ancestor-ownership
+requirement, since a rollback can only rebind code to a hash triple already recorded in the
+route's own history, named by an exact expected echo, and therefore never introduces code the
+caller was not already authorized to install. It MUST itself push the ROLLED-BACK-FROM
 version into history, so that rolling forward again is simply another rollback. A rollback MUST NOT
 change the verb's owner or policy, and MUST NOT accept parameters that would.
 
