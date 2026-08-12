@@ -388,12 +388,14 @@ Because a verb is an object, its facets are addressed as properties and operated
 HTTP methods. This is how a client reads, uploads, or removes a verb's program and metadata:
 
 ~~~
-GET    /obj:verb/code     read code (Accept picks the form)
-PUT    /obj:verb/code     replace code (Content-Type=language; see below for create)
-DELETE /obj:verb/code     remove the verb on this object
-GET    /obj:verb/policy   read the authorization policy
-PUT    /obj:verb/policy   replace the authorization policy
-GET    /obj:verb/meta     read metadata (owner, limits, caps, graph)
+GET    /obj:verb/code       read code (Accept picks the form)
+PUT    /obj:verb/code       replace code (Content-Type=language; see below for create)
+DELETE /obj:verb/code       remove the verb on this object
+GET    /obj:verb/policy     read the authorization policy
+PUT    /obj:verb/policy     replace the authorization policy
+GET    /obj:verb/meta       read metadata (owner, limits, caps, graph)
+GET    /obj:verb/history    read deployment history (OPTIONAL; {{verb-history}})
+POST   /obj:verb/rollback   roll code back to a prior deployment (OPTIONAL; {{verb-history}})
 ~~~
 
 `code`, `policy`, and `meta` are RECOMMENDED, registered conventional property names; they are NOT
@@ -404,6 +406,11 @@ implementation-defined verb properties are permitted but MUST NOT use a register
 different purpose. A client MUST discover supported properties and methods via `OPTIONS`
 ({{discovery}}) rather than assuming them. Access to each property is governed by the verb's policy
 ({{authz}}) using property-specific actions (e.g. `read-code`, `write-code`).
+
+**Deployment history and rollback (OPTIONAL, feature `verb-history`).** `history` and `rollback`
+are a further pair of registered property names, reserved for the OPTIONAL Deployment History and
+Rollback profile ({{verb-history}}): a server that does not support the profile MUST NOT define
+either name for any other purpose.
 
 # Verb Resolution and Inheritance {#resolution}
 
@@ -650,6 +657,47 @@ runs-as-owner — or setting `runs_as=owner` on a replacement — is making the 
 ({{exec-identity}}) and MUST be performed by the owner. Registering at a route with no
 existing definition on that exact path pattern creates the verb; the deployer becomes its
 owner ({{authz}}).
+
+## Deployment history and rollback (OPTIONAL, feature `verb-history`) {#verb-history}
+
+Because every code replacement ({{verb-properties}}) simply overwrites a verb's registration, an
+implementation that retains no further record makes a bad redeploy unrecoverable in place and
+attributes no deployer identity distinct from the (possibly unchanged) owner. A server MAY support
+this OPTIONAL profile, advertised via the `verb-history` feature token ({{discovery}}), to make
+deployment reversible without a client round-trip of code bytes.
+
+**History.** A server supporting this profile MUST maintain, per verb registration, a bounded,
+newest-first history of the deployments a code replacement has SUPERSEDED, and MUST expose it via
+`GET …:verb/history`. Each entry MUST identify the superseded version's full **hash triple** — the
+executable's content address, and, for a source-language verb ({{languages}}), the source's content
+address together with its media type — and SHOULD additionally record the deployer's identity, when
+the code landed, and when it was superseded. A history entry MUST NOT be pushed when a property
+write does not change the effective hash triple (for example, a policy-only replacement of
+`policy`): pushing on every unrelated write would make the history record cost unbounded in the
+number of touches rather than the number of code changes. The response MUST NOT include the code's
+bytes; access is governed by the verb's `write` action ({{authz}}), since a principal entitled to
+replace the code is already entitled to see its lineage, while a principal that may merely `execute`
+the verb MUST NOT. A server MAY bound the retained history to a fixed depth per registration,
+discarding the oldest entries first, and MUST document that bound.
+
+**Rollback.** A server supporting this profile SHOULD expose `POST …:verb/rollback` to rebind a
+verb's code to a version named in its own history. The request body MUST supply an **expected echo**
+of the target entry's full hash triple; the server MUST refuse the request (`409`) if no entry in
+the CURRENT history matches the echo exactly — a stale echo (superseded again since the client last
+read `history`, or naming an entry evicted by the retention bound) MUST be refused rather than
+silently applied to a different version, so a concurrent redeploy cannot be raced into a rollback the
+client did not intend. A rollback of a **wasm** verb rebinds `code` to the named executable
+directly. A rollback of a **source-language** verb MUST re-run source deployment ({{languages}})
+against the server's CURRENT runtime registered for the entry's source media type, using the
+entry's stored source — it MUST NOT reinstate whatever runtime component was current when that
+source was originally deployed, since a source-language verb's semantic identity is its source, and
+the runtime is host-provided infrastructure a server may have since upgraded. If either the target
+executable or source cannot be retrieved, the server MUST fail the request rather than silently no-op.
+Because a rollback IS a code replacement, it is authorized identically to `PUT …:verb/code`
+({{verb-properties}}) — including the runs-as-owner and, where supported, invoker-grant
+({{caller-identity}}) restriction to the owner — and it MUST itself push the ROLLED-BACK-FROM
+version into history, so that rolling forward again is simply another rollback. A rollback MUST NOT
+change the verb's owner or policy, and MUST NOT accept parameters that would.
 
 # Capability Model {#capabilities}
 

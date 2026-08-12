@@ -52,11 +52,14 @@ impl WasmtimeExecutor {
     }
 
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
-    /// policy/grant. Returns None if the verb does not exist.
+    /// policy/grant. Returns None if the verb does not exist. `deployed_by`
+    /// (ADR-0089) is the identity performing THIS replace call — recorded only
+    /// if the code actually changed (see `DeploymentRecord::apply_history`).
     pub fn replace_code(
         &self,
         route: &str,
         wasm: &[u8],
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -75,18 +78,20 @@ impl WasmtimeExecutor {
                 produces: dv.produces.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                deployed_by,
             },
         ))
     }
 
     /// Replace a source-language verb's source (ADR-0024), preserving its
     /// kind/limits/policy/grants and binding to the runtime for `media_type`.
-    /// None if the verb does not exist.
+    /// None if the verb does not exist. `deployed_by` — see `replace_code`.
     pub fn replace_source(
         &self,
         route: &str,
         source: &[u8],
         media_type: &str,
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -105,16 +110,21 @@ impl WasmtimeExecutor {
                 produces: dv.produces.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                deployed_by,
             },
         ))
     }
 
     /// Replace a verb's policy, preserving its code/kind/limits/grant. Returns
-    /// None if the verb does not exist.
+    /// None if the verb does not exist. `deployed_by` is the caller performing
+    /// this policy rewrite — it is passed through to `deploy`/`deploy_source`
+    /// but, per ADR-0089 D2, is discarded there in favor of the prior record's
+    /// `deployed_by` (the code is unchanged, so its deployer of record is too).
     pub fn set_policy(
         &self,
         route: &str,
         policy: Policy,
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -143,6 +153,7 @@ impl WasmtimeExecutor {
                         produces: dv.produces.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
+                        deployed_by,
                     },
                 )
                 .map(|_| ()),
@@ -168,10 +179,105 @@ impl WasmtimeExecutor {
                     produces: dv.produces.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
+                    deployed_by,
                 },
             )
             .map(|_| ()),
         )
+    }
+
+    /// The full deployment record at EXACT `route` — current triple, owner,
+    /// attribution, and the bounded history ring (ADR-0089 D3). `None` if no
+    /// verb is deployed there. Never blob bytes.
+    pub fn verb_history(&self, route: &str) -> Option<DeploymentRecord> {
+        self.store.deployment(route).ok().flatten()
+    }
+
+    /// Roll a verb back to a prior deployment named by its full hash triple —
+    /// `(sha256, source_sha256, source_media_type)` — which MUST currently
+    /// appear in `route`'s history ring (ADR-0089 D4). Refuses
+    /// (`DeployError::Conflict`) a stale echo that no longer matches any entry
+    /// (a concurrent redeploy shifted history). `None` if the verb does not
+    /// exist. Preserves the CURRENTLY REGISTERED kind/limits/call-graph/
+    /// policy/grants exactly as `replace_code`/`replace_source` do — rollback
+    /// rebinds code and nothing else (D5); it is never a policy or ownership
+    /// channel. `deployed_by` is the caller performing the rollback.
+    pub fn rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+        deployed_by: Option<String>,
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        let rec = match self.store.deployment(route) {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
+        };
+        let target = match rec.history.iter().find(|e| {
+            e.sha256 == target_sha256
+                && e.source_sha256.as_deref() == target_source_sha256
+                && e.source_media_type.as_deref() == target_source_media_type
+        }) {
+            Some(t) => t.clone(),
+            None => {
+                return Some(Err(DeployError::Conflict(
+                    "rollback target does not match any entry currently in the deployment \
+                     history (it may have been superseded by a concurrent deploy)"
+                        .to_string(),
+                )))
+            }
+        };
+        let base_opts = |source_media_type: String| DeployOptions {
+            kind: dv.kind,
+            limits: dv.limits,
+            allowed_calls: dv.allowed_calls.clone(),
+            source_media_type,
+            policy: dv.policy.clone(),
+            grant_compose: dv.granted_compose,
+            grant_data: dv.granted_data,
+            grant_event: dv.granted_event,
+            produces: dv.produces.clone(),
+            runs_as_owner: dv.runs_as_owner,
+            invoker_grant: dv.invoker_grant,
+            deployed_by: deployed_by.clone(),
+        };
+        if let Some(src_sha) = &target.source_sha256 {
+            // Source-language verb: re-run the source-deploy path against the
+            // CURRENT runner for its media type — never resurrect the prior
+            // runner blob (runners are host-integrity artifacts, re-registered
+            // at startup; the semantic unit of a source verb is its source).
+            let source = match self.store.get_blob(src_sha) {
+                Ok(Some(b)) => b,
+                _ => {
+                    return Some(Err(DeployError::Io(format!(
+                        "rollback source blob '{src_sha}' is missing or failed \
+                         content-address verification"
+                    ))))
+                }
+            };
+            let media_type =
+                target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
+            Some(self.deploy_source(route, &source, base_opts(media_type)))
+        } else {
+            // Wasm verb: rebind `code` to the prior blob. `get_blob` re-verifies
+            // the content address on read, so a corrupted/missing blob fails
+            // loud here rather than silently no-op'ing (ADR-0089 D7).
+            let bytes = match self.store.get_blob(&target.sha256) {
+                Ok(Some(b)) => b,
+                _ => {
+                    return Some(Err(DeployError::Io(format!(
+                        "rollback code blob '{}' is missing or failed content-address \
+                         verification",
+                        target.sha256
+                    ))))
+                }
+            };
+            Some(self.deploy(route, &bytes, base_opts(dv.source_media_type.clone())))
+        }
     }
 
     /// Remove a verb (its `code` property → the verb on that object). Returns

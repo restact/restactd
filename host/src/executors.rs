@@ -130,19 +130,33 @@ pub trait Executor: Send + Sync {
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
 
     /// Replace an existing verb's code, preserving its other metadata.
-    fn replace_code(&self, route: &str, wasm: &[u8]) -> Option<Result<DeployInfo, DeployError>>;
+    /// `deployed_by` (ADR-0089) is the identity performing this replace call.
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        deployed_by: Option<String>,
+    ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace a source-language verb's source (ADR-0024), preserving its other
-    /// metadata and binding to the runtime for `media_type`.
+    /// metadata and binding to the runtime for `media_type`. `deployed_by` —
+    /// see `replace_code`.
     fn replace_source(
         &self,
         route: &str,
         source: &[u8],
         media_type: &str,
+        deployed_by: Option<String>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
-    /// Replace an existing verb's policy.
-    fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>>;
+    /// Replace an existing verb's policy. `deployed_by` — see `replace_code`
+    /// (ADR-0089 D2 discards it here since the code itself is unchanged).
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+    ) -> Option<Result<(), DeployError>>;
 
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;
@@ -153,6 +167,23 @@ pub trait Executor: Send + Sync {
         route: &str,
         props: Vec<PropertyDefRecord>,
     ) -> Option<Result<(), DeployError>>;
+
+    /// The full deployment record at EXACT `route` — current triple, owner,
+    /// attribution, and the bounded history ring (ADR-0089 D3). Never blob
+    /// bytes.
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord>;
+
+    /// Roll `route` back to a prior deployment named by its full hash triple,
+    /// which must currently appear in its history ring (ADR-0089 D4). See
+    /// `WasmtimeExecutor::rollback`'s doc comment for the full contract.
+    fn rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+        deployed_by: Option<String>,
+    ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. Returns true if it existed.
     fn remove(&self, route: &str) -> bool;

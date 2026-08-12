@@ -2114,6 +2114,18 @@ impl WasmtimeExecutor {
         self.ctx.governed_creation = on;
     }
 
+    /// Override the per-tenant fuel/calls quota caps (ADR-0089's deploy-metering
+    /// tests need a tiny, deterministic cap). Production derives quotas from
+    /// `RESTACT_QUOTA_FUEL`/`RESTACT_QUOTA_CALLS` in `new()`; this test-only seam
+    /// replaces the ledger with an explicit one (a fresh, empty tally) without
+    /// touching process-global env — which would race every OTHER test's `new()`
+    /// call under `cargo test`'s default parallelism (see `set_policy_inheritance`
+    /// above for the same hazard on a different knob).
+    #[cfg(test)]
+    pub fn set_quotas(&mut self, max_fuel: Option<u64>, max_calls: Option<u64>) {
+        self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
+    }
+
     /// Override the configured secrets mount PATTERN (ADR-0087 D3). Production
     /// derives it from `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` in `new()`;
     /// this test-only seam sets the pattern the R1 verb-tier refusal checks

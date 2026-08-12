@@ -2682,6 +2682,16 @@ mod tests {
         std::fs::read(p).ok()
     }
 
+    /// A SECOND, distinct component (word-count) — for tests that need two
+    /// different code bodies at the same route (ADR-0089's history/rollback
+    /// cases). `None` (skip) if the example isn't built.
+    fn word_count_component() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/word-count/target/wasm32-wasip1/release/word_count.wasm");
+        std::fs::read(p).ok()
+    }
+
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
             kind: VerbKind::Action,
@@ -2695,6 +2705,7 @@ mod tests {
             produces: None,
             runs_as_owner: false,
             invoker_grant: false,
+            deployed_by: None,
         }
     }
 
@@ -2747,6 +2758,69 @@ mod tests {
         node_b.reload_all();
         assert_eq!(node_b.resolve_kind("gadgets:run"), Some(VerbKind::Action), "reload_all adds");
         assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
+    }
+
+    /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
+    /// `registry.insert` + `notify_registry_change` path an ordinary redeploy
+    /// takes (D4's own text: "a direct write would leave PG peer nodes serving
+    /// old code"). Proven the same way `reload_route_and_reload_all_converge_a_
+    /// peer_change` proves it for an ordinary deploy: node A rolls back, and
+    /// node B — sharing A's store, standing in for a PostgreSQL peer — picks up
+    /// the SAME durable record (the rolled-back sha256) once it reloads.
+    #[test]
+    fn rollback_on_one_node_is_visible_to_a_peer_after_reload_route() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let wc = match word_count_component() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) word_count.wasm unavailable");
+                return;
+            }
+        };
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let node_a = WasmtimeExecutor::new(store.clone()).expect("node A");
+        let node_b = WasmtimeExecutor::new(store).expect("node B");
+
+        node_a.deploy("gizmos:run", &demo, deploy_opts()).expect("deploy v1 on A");
+        let demo_sha = crate::store::sha256_hex(&demo);
+        node_a.deploy("gizmos:run", &wc, deploy_opts()).expect("deploy v2 (code change) on A");
+        let wc_sha = crate::store::sha256_hex(&wc);
+        assert_eq!(node_a.verb_code("gizmos:run").map(|(_, sha)| sha), Some(wc_sha.clone()));
+
+        // B is stale until it reloads (same convergence contract as a plain deploy).
+        node_b.reload_route("gizmos:run");
+        assert_eq!(node_b.verb_code("gizmos:run").map(|(_, sha)| sha), Some(wc_sha));
+
+        // A rolls back to v1 (demo) — this MUST persist + notify exactly like a
+        // redeploy, or B would never converge on it below.
+        let result = node_a
+            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()))
+            .expect("rollback finds the existing verb")
+            .expect("rollback succeeds: the target is a valid history entry");
+        assert_eq!(result.sha256, demo_sha);
+        assert_eq!(node_a.verb_code("gizmos:run").map(|(_, sha)| sha), Some(demo_sha.clone()));
+
+        // B is stale immediately after A's rollback...
+        assert_ne!(
+            node_b.verb_code("gizmos:run").map(|(_, sha)| sha),
+            Some(demo_sha.clone()),
+            "B has not reloaded yet"
+        );
+        // ...and converges once it does — proving the rollback's durable write
+        // is the SAME one the cross-node reload path reads, exactly like an
+        // ordinary redeploy's.
+        node_b.reload_route("gizmos:run");
+        assert_eq!(
+            node_b.verb_code("gizmos:run").map(|(_, sha)| sha),
+            Some(demo_sha),
+            "reload_route picks up the peer's rollback"
+        );
     }
 
     // ---- ADR-0061: atomic conditional writes (If-Match) + per-property CAS -------

@@ -77,23 +77,26 @@ impl Executor for WasmtimeExecutor {
         &self,
         route: &str,
         wasm: &[u8],
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_code(self, route, wasm)
+        WasmtimeExecutor::replace_code(self, route, wasm, deployed_by)
     }
     fn replace_source(
         &self,
         route: &str,
         source: &[u8],
         media_type: &str,
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_source(self, route, source, media_type)
+        WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by)
     }
     fn set_policy(
         &self,
         route: &str,
         policy: Policy,
+        deployed_by: Option<String>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        WasmtimeExecutor::set_policy(self, route, policy)
+        WasmtimeExecutor::set_policy(self, route, policy, deployed_by)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         WasmtimeExecutor::verb_props(self, route)
@@ -104,6 +107,26 @@ impl Executor for WasmtimeExecutor {
         props: Vec<PropertyDefRecord>,
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_properties(self, route, props)
+    }
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        WasmtimeExecutor::verb_history(self, route)
+    }
+    fn rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+        deployed_by: Option<String>,
+    ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        WasmtimeExecutor::rollback(
+            self,
+            route,
+            target_sha256,
+            target_source_sha256,
+            target_source_media_type,
+            deployed_by,
+        )
     }
     fn remove(&self, route: &str) -> bool {
         WasmtimeExecutor::remove(self, route)

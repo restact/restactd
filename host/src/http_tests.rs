@@ -1559,6 +1559,465 @@ async fn native_shadow_requires_native_write_acl() {
 }
 
 // =========================================================================
+// ADR-0089 — verb deployment history and rollback
+// =========================================================================
+
+/// `PUT :verb/rollback`-equivalent helper: POST a JSON echo body as a bearer
+/// principal. Returns (status, body).
+async fn rollback_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    sha256: &str,
+    source_sha256: Option<&str>,
+    source_media_type: Option<&str>,
+) -> (StatusCode, String) {
+    let mut body = serde_json::json!({ "sha256": sha256 });
+    if let Some(s) = source_sha256 {
+        body["sourceSha256"] = serde_json::Value::String(s.to_string());
+    }
+    if let Some(m) = source_media_type {
+        body["sourceMediaType"] = serde_json::Value::String(m.to_string());
+    }
+    post_as(state, uri, token, body.to_string().as_bytes()).await
+}
+
+/// D1/D3 — after a code change, `GET :verb/history` reports the current
+/// triple + owner + attribution stamps + exactly one ring entry naming the
+/// SUPERSEDED version — and the response never carries blob bytes (the wasm
+/// magic bytes appear nowhere in it).
+#[tokio::test]
+async fn history_get_returns_triple_owner_stamps_and_ring_never_blob_bytes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=hist:a", &alice, &demo).await;
+    let demo_sha = crate::store::sha256_hex(&demo);
+    assert_eq!(put_code_as(&st, "/v1/hist:a/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let wc_sha = crate::store::sha256_hex(&wc);
+
+    let (s, b) = get_as(&st, "/v1/hist:a/history", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Never blob bytes: the wasm magic number never appears in the response.
+    assert!(!b.contains("\0asm"), "history response must never carry blob bytes: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["route"], "hist:a");
+    assert_eq!(v["owner"], "alice");
+    assert_eq!(v["sha256"], wc_sha, "the CURRENT triple, after the code change");
+    assert_eq!(v["deployedBy"], "alice");
+    assert!(v.get("sourceSha256").is_none(), "a wasm verb has no source representation");
+    assert!(v["firstDeployedAtUnix"].is_u64());
+    assert!(v["codeDeployedAtUnix"].is_u64());
+    let hist = v["history"].as_array().expect("history array");
+    assert_eq!(hist.len(), 1, "exactly one entry: {hist:?}");
+    assert_eq!(hist[0]["sha256"], demo_sha, "the SUPERSEDED (prior) triple");
+    assert_eq!(hist[0]["kind"], "action");
+    assert_eq!(hist[0]["deployedBy"], "alice");
+    assert!(hist[0].get("sourceSha256").is_none());
+    assert!(hist[0]["supersededAtUnix"].is_u64());
+}
+
+/// D3 ACL — history is gated on `write`, the same 401/403 split every other
+/// management-plane read enforces: anonymous is refused authentication, a
+/// non-owner with only (public) `execute` is refused authorization.
+#[tokio::test]
+async fn history_get_401_anonymous_403_execute_only_principal() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=hist:acl", &alice, &demo).await;
+
+    // Anonymous: unauthenticated -> 401 (auth is configured on this host).
+    let (s, _) = get(&st, "/v1/hist:acl/history").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // bob is neither owner nor write-grantee — default policy's `execute` is
+    // public (he COULD invoke the verb) but `write` is owner-only, and D3
+    // gates history on `write`, not `execute`.
+    let (s, _) = get_as(&st, "/v1/hist:acl/history", &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = post_as(&st, "/v1/hist:acl", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "bob CAN execute — history is gated on write, not execute");
+
+    // alice (owner) may read it.
+    assert_eq!(get_as(&st, "/v1/hist:acl/history", &alice).await.0, StatusCode::OK);
+}
+
+/// A policy-only rewrite pushes NOTHING to history (D2): after `PUT
+/// :verb/policy`, the ring is still empty and `codeDeployedAtUnix` is
+/// unchanged — verified at the HTTP layer, end to end.
+#[tokio::test]
+async fn history_unaffected_by_a_policy_only_rewrite() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=hist:pol", &alice, &demo).await;
+    let (_, before) = get_as(&st, "/v1/hist:pol/history", &alice).await;
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+
+    assert_eq!(
+        put_json_as(&st, "/v1/hist:pol/policy", &alice, br#"{"execute":"public"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+
+    let (_, after) = get_as(&st, "/v1/hist:pol/history", &alice).await;
+    let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert!(after["history"].as_array().unwrap().is_empty());
+    assert_eq!(after["codeDeployedAtUnix"], before["codeDeployedAtUnix"]);
+    assert_eq!(after["firstDeployedAtUnix"], before["firstDeployedAtUnix"]);
+    assert_eq!(after["deployedBy"], before["deployedBy"]);
+}
+
+/// D4/object-binding — the membership mandate: `rollback` performs the SAME
+/// code-rebind operation `PUT :verb/code` does (through `deploy`), so it MUST
+/// be in `is_verb_mutation`'s (prop, method) list, or the coupled-mode object
+/// gate silently never applies to it. This EXTENDS the existing drift guard
+/// (`object_binding_gate_guards_verb_writes_independent_of_verb_policy`) rather
+/// than duplicating its setup — if `("rollback", POST)` is ever dropped from
+/// `is_verb_mutation`, THIS assertion is the one that fails (bob's rollback,
+/// under a world-writable verb policy, would fall through to the verb's own
+/// `write` check — which passes — instead of being blocked by the object gate,
+/// so the status would come back something other than 403).
+#[tokio::test]
+async fn rollback_is_gated_by_object_binding_independent_of_verb_policy() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(upload_as(&st, "verb=obr:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    assert_eq!(put_code_as(&st, "/v1/obr:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    // Open the verb's OWN write policy to the world — the object gate must
+    // stand on its own, not lean on this.
+    let open = Request::builder()
+        .method("PUT")
+        .uri("/v1/obr:v/policy")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"write":"public"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, open).await.0, StatusCode::NO_CONTENT);
+
+    let demo_sha = crate::store::sha256_hex(&demo);
+    let (s, b) = rollback_as(&st, "/v1/obr:v/rollback", &bob, &demo_sha, None, None).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the object gate must block bob's rollback on a foreign object regardless of the \
+         verb's own (now-public) write policy: {b}"
+    );
+}
+
+/// D4 — the expected-echo TOCTOU rail: a target that does not name an entry
+/// CURRENTLY in the ring is refused 409-class, never silently ignored or
+/// treated as a no-op. Covers both "never existed" and "existed but the ring
+/// already moved past it" (only the newest `HISTORY_LIMIT` are kept).
+#[tokio::test]
+async fn rollback_stale_echo_refuses_409() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:stale", &alice, &demo).await;
+
+    // A sha256 that has never appeared in this route's history at all.
+    let (s, b) =
+        rollback_as(&st, "/v1/rb:stale/rollback", &alice, &"0".repeat(64), None, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
+
+    // The CURRENT sha256 is not a ring entry either (nothing has superseded it
+    // yet) — rolling back "to what's already live" is not a valid target.
+    let demo_sha = crate::store::sha256_hex(&demo);
+    let (s, b) = rollback_as(&st, "/v1/rb:stale/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+}
+
+/// D4 wasm shape — rollback rebinds `code` to the prior blob and restores
+/// OBSERVABLE behavior: invoking the route after rollback behaves like the
+/// prior version again, not like the version that superseded it.
+#[tokio::test]
+async fn rollback_wasm_restores_observable_behavior() {
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // V1 = word-count, deployed as a function so we can GET it with a body.
+    deploy_demo_as(&st, "verb=rb:wasm&kind=function", &alice, &wc).await;
+    let invoke = || {
+        Request::builder()
+            .method("GET")
+            .uri("/v1/rb:wasm")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .body(Body::from(&b"the quick brown fox jumps"[..]))
+            .unwrap()
+    };
+    let (s, _, b) = send(&st, invoke()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).contains('5'), "word count: {}", String::from_utf8_lossy(&b));
+    let wc_sha = crate::store::sha256_hex(&wc);
+
+    // V2 = demo, a code replacement on the SAME route (kind stays `function`).
+    // demo.wasm doesn't speak word-count's protocol at all under this input, so
+    // it need not even return 200 — the point is its behavior visibly differs
+    // from word-count's (never "200 + a 5-word count" too).
+    assert_eq!(put_code_as(&st, "/v1/rb:wasm/code", &alice, &demo).await, StatusCode::NO_CONTENT);
+    let (s2, _, b2) = send(&st, invoke()).await;
+    assert!(
+        !(s2 == StatusCode::OK && String::from_utf8_lossy(&b2).contains('5')),
+        "demo's response must differ from word-count's: {s2} {}",
+        String::from_utf8_lossy(&b2)
+    );
+
+    // Roll back to V1 (word-count) by its full triple.
+    let (s, body) = rollback_as(&st, "/v1/rb:wasm/rollback", &alice, &wc_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+
+    // Observable behavior is restored: word-count's output is back.
+    let (s, _, b3) = send(&st, invoke()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&b3).contains('5'),
+        "word-count behavior restored after rollback: {}",
+        String::from_utf8_lossy(&b3)
+    );
+}
+
+/// D4 source shape — a source-language verb rolls back to a PRIOR SOURCE,
+/// re-run against the CURRENT runner (never a resurrected old runner blob),
+/// restoring observable behavior.
+#[tokio::test]
+async fn rollback_source_restores_behavior_via_current_runner() {
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    let v1_src = r#"function invoke(i){ return "v1"; }"#;
+    let (s, b) =
+        upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v1_sha = crate::store::sha256_hex(v1_src.as_bytes());
+    let (s, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, "v1");
+
+    let v2_src = r#"function invoke(i){ return "v2"; }"#;
+    let (s, b) = upload_src_as(&st, "verb=rb:src&kind=action&lang=text/javascript", &alice, "text/javascript", v2_src)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
+    assert_eq!(b, "v2");
+
+    // The history entry names the SOURCE hash (v1) — echo it, plus the source
+    // media type (the full triple D4 requires).
+    let (_, hist) = get_as(&st, "/v1/rb:src/history", &alice).await;
+    let hist: serde_json::Value = serde_json::from_str(&hist).unwrap();
+    let entries = hist["history"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["sourceSha256"], v1_sha);
+    assert_eq!(entries[0]["sourceMediaType"], "text/javascript");
+    let runner_sha_at_v1 = entries[0]["sha256"].as_str().unwrap().to_string();
+    // The CURRENT runner is the SAME shared runner (only one is registered in
+    // this test) — rollback must bind to the current registration, not resurrect
+    // a stashed one, so the two coincide here; the contract is exercised by the
+    // rollback call itself using the runner-independent echo shape.
+    let _ = runner_sha_at_v1;
+
+    let (s, body) = rollback_as(
+        &st,
+        "/v1/rb:src/rollback",
+        &alice,
+        entries[0]["sha256"].as_str().unwrap(),
+        Some(&v1_sha),
+        Some("text/javascript"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+
+    let (_, b) = post_as(&st, "/v1/rb:src", &alice, b"x").await;
+    assert_eq!(b, "v1", "source-verb behavior restored after rollback");
+}
+
+/// Roll-forward is just another rollback (the Consequences note): rolling back
+/// TWICE (once to undo, once to redo) works because a rollback itself pushes
+/// the rolled-back-FROM state into history (D2's "pushed like any other code
+/// change").
+#[tokio::test]
+async fn rollback_of_a_rollback_is_just_another_rollback() {
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:fwd", &alice, &wc).await;
+    let wc_sha = crate::store::sha256_hex(&wc);
+    assert_eq!(put_code_as(&st, "/v1/rb:fwd/code", &alice, &demo).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    // Roll back to wc.
+    let (s, b) = rollback_as(&st, "/v1/rb:fwd/rollback", &alice, &wc_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, code_sha) = {
+        let (s, h, _) = send(
+            &st,
+            Request::builder().method("GET").uri("/v1/rb:fwd/code").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        (s, h.get(header::ETAG).unwrap().to_str().unwrap().trim_matches('"').to_string())
+    };
+    assert_eq!(code_sha, wc_sha);
+
+    // demo (the rolled-back-FROM state) is now itself a ring entry — roll
+    // "forward" back to it.
+    let (_, hist) = get_as(&st, "/v1/rb:fwd/history", &alice).await;
+    let hist: serde_json::Value = serde_json::from_str(&hist).unwrap();
+    let entries = hist["history"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["sha256"] == demo_sha),
+        "the rolled-back-from state must itself be in history: {entries:?}"
+    );
+    let (s, b) = rollback_as(&st, "/v1/rb:fwd/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+}
+
+/// D5 — a rollback on a runs-as-owner verb is refused to a non-owner
+/// write-grantee, mirroring ADR-0060 D3's rule for `PUT :verb/code` exactly.
+#[tokio::test]
+async fn rollback_runs_as_owner_verb_only_owner_may_roll_back() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:rao&runs_as=owner", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/rb:rao/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_code_as(&st, "/v1/rb:rao/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    let (s, b) = rollback_as(&st, "/v1/rb:rao/rollback", &bob, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    let (s, b) = rollback_as(&st, "/v1/rb:rao/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+}
+
+/// D5 — a rollback on an invoker-granted verb is refused to a non-owner
+/// write-grantee, mirroring ADR-0084's D3 extension of the same rule.
+#[tokio::test]
+async fn rollback_invoker_grant_verb_only_owner_may_roll_back() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:inv&invoker=1", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/rb:inv/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_code_as(&st, "/v1/rb:inv/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    let (s, b) = rollback_as(&st, "/v1/rb:inv/rollback", &bob, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    let (s, b) = rollback_as(&st, "/v1/rb:inv/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+}
+
+/// D5 positive case — an ordinary write-grantee (no runs-as-owner / invoker
+/// grant in play) MAY roll back, exactly as they may `PUT :verb/code`; the
+/// rollback preserves the verb's policy verbatim (never a policy channel).
+#[tokio::test]
+async fn rollback_by_ordinary_write_grantee_allowed_and_preserves_policy() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:grant", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/rb:grant/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_code_as(&st, "/v1/rb:grant/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    let (s, b) = rollback_as(&st, "/v1/rb:grant/rollback", &bob, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let (_, pol) = get(&st, "/v1/rb:grant/policy").await;
+    assert!(pol.contains("\"owner\":\"alice\""), "owner unchanged by rollback: {pol}");
+    assert!(
+        pol.contains("\"sub:bob\""),
+        "the write grant itself is untouched by rollback: {pol}"
+    );
+}
+
+/// D5 — anonymous is refused authentication (401), same split as every other
+/// mutating property write on an auth-configured host.
+#[tokio::test]
+async fn rollback_anonymous_401() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=rb:anon", &alice, &demo).await;
+    assert_eq!(put_code_as(&st, "/v1/rb:anon/code", &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    let (s, b) =
+        post(&st, "/v1/rb:anon/rollback", serde_json::json!({ "sha256": demo_sha }).to_string().as_bytes())
+            .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+}
+
+/// D4 — rollback is metered like any deploy (MOD-D1): it debits the SAME
+/// `DEPLOY_FUEL` cost as `POST /v1/modules` / `PUT :verb/code`, and an
+/// over-quota caller is refused before the rebind runs (429, `quota`).
+#[tokio::test]
+async fn rollback_is_quota_metered_like_any_deploy() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    // Exactly 3 deploy-class operations (each debits one `DEPLOY_FUEL`) fit
+    // under this cap; a 4th is refused.
+    exec.set_quotas(Some(150_000_000), None);
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    deploy_demo_as(&st, "verb=rb:quota", &alice, &demo).await; // 1st: usage 50M
+    let demo_sha = crate::store::sha256_hex(&demo);
+    assert_eq!(put_code_as(&st, "/v1/rb:quota/code", &alice, &wc).await, StatusCode::NO_CONTENT); // 2nd: 100M
+
+    // 3rd deploy-class op: rollback to demo — still under the 150M cap.
+    let (s, b) = rollback_as(&st, "/v1/rb:quota/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    // 4th: usage is now 150M == cap -> the NEXT deploy-class op is refused,
+    // even though the echo itself is otherwise valid (wc is back in history).
+    let wc_sha = crate::store::sha256_hex(&wc);
+    let (s, b) = rollback_as(&st, "/v1/rb:quota/rollback", &alice, &wc_sha, None, None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert!(b.contains("\"restact_code\":\"quota\""), "{b}");
+}
+
+// =========================================================================
 // ADR-0079 — a FRESH exact key under a foreign object path
 //
 // ADR-0060 D1 gates verb REPLACEMENT (an existing exact key). A fresh exact key
@@ -4646,6 +5105,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         produces: None,
         runs_as_owner: false,
         invoker_grant: false,
+        deployed_by: None,
     };
     let n = 10_000_000u64;
 

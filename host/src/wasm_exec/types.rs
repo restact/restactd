@@ -244,6 +244,14 @@ pub struct DeployOptions {
     /// Descriptor-visible (`invoker: true`) so a caller can inspect the grant
     /// before invoking. Default false.
     pub invoker_grant: bool,
+    /// The authenticated subject performing THIS `deploy`/`deploy_source` call
+    /// (ADR-0089 D1/D2) — `None` for an anonymous or bootstrap-time deploy.
+    /// Recorded as `DeploymentRecord::deployed_by` only if the effective hash
+    /// triple actually changes; otherwise ignored (the prior record's value is
+    /// carried forward — see `DeploymentRecord::apply_history`), so a caller
+    /// that is merely rewriting policy/props may pass its own identity here
+    /// without it corrupting the CODE's attribution.
+    pub deployed_by: Option<String>,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →

@@ -287,6 +287,9 @@ pub(crate) async fn upload_module(
         }
     };
 
+    // ADR-0089: the deployer of record is the authenticated uploader (absent
+    // for an anonymous deploy, never fabricated).
+    let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
     let opts = DeployOptions {
         kind,
         limits,
@@ -299,6 +302,7 @@ pub(crate) async fn upload_module(
         produces: p.produces.clone(),
         runs_as_owner,
         invoker_grant,
+        deployed_by,
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -552,12 +556,21 @@ pub(crate) fn property_op(
     // Unlike a deploy, an update does NOT auto-create the backing object (deploy via
     // POST /v1/modules is the only materializing path), so a missing object is
     // refused rather than created.
+    // `rollback` (ADR-0089 D4) rebinds a verb's code exactly like `PUT :verb/code`
+    // does — through `deploy`/`deploy_source`, `registry.insert`, and
+    // `notify_registry_change` — so it MUST join this list (D4's own text: "an
+    // unregistered verb-mutating (prop, method) pair silently skips that gate,
+    // which is the known footgun and gets its own test" — see
+    // `object_binding_gate_guards_verb_writes_independent_of_verb_policy`, which
+    // exercises `rollback` alongside the others). `history` (GET) is a read and
+    // deliberately excluded, exactly like `code`/`policy`/`meta` GET above it.
     let is_verb_mutation = matches!(
         (prop, method),
         ("code", &Method::PUT)
             | ("code", &Method::DELETE)
             | ("policy", &Method::PUT)
             | ("props", &Method::PUT)
+            | ("rollback", &Method::POST)
     );
     if is_verb_mutation {
         match object_binding_gate(state.object_binding, state.exec.as_ref(), principal, route) {
@@ -577,6 +590,12 @@ pub(crate) fn property_op(
         }
     }
     let read_verb = format!("{route}/{prop}"); // for restact_verb context
+    // ADR-0089: the deployer of record for a code-mutating call on this plane
+    // (`code` PUT, `policy` PUT, `rollback` POST) is the authenticated caller —
+    // absent for anonymous (never fabricated). Computed once; `deploy`/
+    // `deploy_source` discard it on a call that doesn't change the effective
+    // hash triple (see `DeploymentRecord::apply_history`).
+    let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
 
     match (prop, method) {
         ("code", &Method::GET) => {
@@ -694,9 +713,9 @@ pub(crate) fn property_op(
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
             let put_result = if is_wasm {
-                state.exec.replace_code(route, &body)
+                state.exec.replace_code(route, &body, deployed_by.clone())
             } else {
-                state.exec.replace_source(route, &body, media)
+                state.exec.replace_source(route, &body, media, deployed_by.clone())
             };
             if matches!(put_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -784,7 +803,7 @@ pub(crate) fn property_op(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
-            match state.exec.set_policy(route, np) {
+            match state.exec.set_policy(route, np, deployed_by.clone()) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
                 Some(Err(e)) => problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -842,7 +861,119 @@ pub(crate) fn property_op(
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
-        ("code" | "policy" | "meta" | "props", _) => problem(
+        // Deployment history (ADR-0089 D3): the current hash triple + owner +
+        // attribution stamps + the bounded newest-first ring of superseded
+        // deployments. Never blob bytes. Gated on `write` (401/403 split) —
+        // history exposes principal subjects and code-evolution metadata
+        // (deployment-plane facts): anyone entitled to replace the code may
+        // see its lineage, execute-only principals may not.
+        ("history", &Method::GET) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            match state.exec.verb_history(route) {
+                Some(rec) => json_response(StatusCode::OK, deployment_history_json(&rec)),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
+            }
+        }
+        // Rollback (ADR-0089 D4/D5): rebind code to a prior ring entry named by
+        // an expected-echo of its full hash triple. `write`-gated, with the
+        // SAME runs-as-owner / invoker-grant refusal `PUT :verb/code` enforces
+        // (D5 mirrors ADR-0060 D1+D2 in full) — never changes owner or policy,
+        // accepts no policy-shaping parameters, rebinds code and nothing else.
+        ("rollback", &Method::POST) => {
+            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+                return r;
+            }
+            let resolved_info = state.exec.verb_info(route);
+            let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
+            if resolved_runs_as_owner && !Subject::Owner.matches(principal, &policy.owner) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' runs as its owner; only the owner may roll back its code"),
+                    route,
+                );
+            }
+            let resolved_invoker_grant =
+                resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
+            if resolved_invoker_grant && !Subject::Owner.matches(principal, &policy.owner) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is granted invoker; only the owner may roll back its code"),
+                    route,
+                );
+            }
+            let target = match parse_rollback_body(&body) {
+                Ok(t) => t,
+                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+            };
+            // Meter like any deploy (MOD-D1 / ADR-0089 D4): a rollback re-runs
+            // deploy()/deploy_source(), doing the same validation/compile work.
+            if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+                return invoke_error_to_problem(route, InvokeError::Quota(hit));
+            }
+            let rollback_result = state.exec.rollback(
+                route,
+                &target.sha256,
+                target.source_sha256.as_deref(),
+                target.source_media_type.as_deref(),
+                deployed_by.clone(),
+            );
+            if matches!(rollback_result, Some(Ok(_))) {
+                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            }
+            match rollback_result {
+                Some(Ok(info)) => {
+                    let etag = format!("\"{}\"", info.sha256);
+                    etag_response(StatusCode::NO_CONTENT, &etag, "application/wasm", Vec::new())
+                }
+                Some(Err(DeployError::InvalidComponent(e))) => problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-component",
+                    format!("not a valid WebAssembly component: {e}"),
+                    route,
+                ),
+                Some(Err(DeployError::DisallowedImport(b))) => problem(
+                    StatusCode::FORBIDDEN,
+                    "disallowed-import",
+                    format!("module imports forbidden interface '{b}'"),
+                    route,
+                ),
+                Some(Err(DeployError::Io(e))) => problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store-error",
+                    format!("could not roll back: {e}"),
+                    route,
+                ),
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
+                Some(Err(DeployError::UnsupportedLanguage(l))) => problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported-language",
+                    format!("no runtime for source language '{l}'"),
+                    route,
+                ),
+                Some(Err(DeployError::InvalidSource(m))) => {
+                    problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
+                }
+                Some(Err(DeployError::InvalidAccessor(m))) => {
+                    problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                }
+                Some(Err(DeployError::InvalidCallGraph(m))) => {
+                    problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
+                }
+                None => problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "verb not found".into(),
+                    route,
+                ),
+            }
+        }
+        ("code" | "policy" | "meta" | "props" | "history" | "rollback", _) => problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method-not-allowed",
             format!("method not allowed on property '{prop}'"),
@@ -884,6 +1015,10 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
         // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
         // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
         Some("props") => options_response(&["GET", "PUT", "OPTIONS"]),
+        // ADR-0089: `history` is read-only; `rollback` is POST-only (an action,
+        // not a representation with GET/PUT/DELETE verbs).
+        Some("history") => options_response(&["GET", "OPTIONS"]),
+        Some("rollback") => options_response(&["POST", "OPTIONS"]),
         Some(_) => problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route),
         None => match state.exec.resolve_kind(route) {
             Some(kind) => options_response(&[kind.method(), "OPTIONS"]),
@@ -1014,4 +1149,86 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
         }
     }
     Ok(props)
+}
+
+/// An expected-echo of a `DeploymentHistoryEntry`'s full hash triple (ADR-0089
+/// D4) — the body of `POST :verb/rollback`.
+struct RollbackTarget {
+    sha256: String,
+    source_sha256: Option<String>,
+    source_media_type: Option<String>,
+}
+
+/// Parse the body of `POST :verb/rollback`: `{"sha256": "...", "sourceSha256"?:
+/// "...", "sourceMediaType"?: "..."}`. `sha256` is required; the source fields
+/// are optional but, per D4, must be supplied together for a source-language
+/// rollback target — `rollback` itself does the actual triple match (a caller
+/// that omits one of the pair simply gets a 409 stale-echo refusal, not a
+/// silent partial match).
+fn parse_rollback_body(body: &[u8]) -> Result<RollbackTarget, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid rollback JSON: {e}"))?;
+    let sha256 = v
+        .get("sha256")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "rollback body must include \"sha256\" (the target's full hash triple)".to_string())?
+        .to_string();
+    let source_sha256 = v.get("sourceSha256").and_then(|x| x.as_str()).map(String::from);
+    let source_media_type = v.get("sourceMediaType").and_then(|x| x.as_str()).map(String::from);
+    Ok(RollbackTarget { sha256, source_sha256, source_media_type })
+}
+
+/// The `GET :verb/history` response body (ADR-0089 D3): the current hash
+/// triple + `owner` + `deployedBy` + both timestamp stamps + the entries
+/// array. Every `Option` field is honest-absent — the KEY is omitted, never
+/// present as `null` (the house convention this plane already follows, e.g.
+/// `verb_descriptor_json_inner`'s `if let Some(produces) = … { desc["produces"]
+/// = … }` — `serde_json::json!` on a bare `Option<T>` would instead render
+/// `null`, which is why the optional fields below are inserted conditionally
+/// rather than passed straight into the `json!` literal).
+fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "route": rec.route,
+        "kind": rec.kind,
+        "sha256": rec.sha256,
+        "owner": rec.owner,
+        "history": rec.history.iter().map(history_entry_json).collect::<Vec<_>>(),
+    });
+    if let Some(src) = &rec.source_sha256 {
+        v["sourceSha256"] = serde_json::Value::String(src.clone());
+        v["sourceMediaType"] = serde_json::Value::String(rec.source_media_type.clone());
+    }
+    if let Some(by) = &rec.deployed_by {
+        v["deployedBy"] = serde_json::Value::String(by.clone());
+    }
+    if let Some(t) = rec.first_deployed_at_unix {
+        v["firstDeployedAtUnix"] = serde_json::Value::Number(t.into());
+    }
+    if let Some(t) = rec.code_deployed_at_unix {
+        v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
+    }
+    v
+}
+
+/// One `history[]` entry of the `GET :verb/history` response — see
+/// `deployment_history_json`'s doc comment for the omit-vs-null convention.
+fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "sha256": e.sha256,
+        "kind": e.kind,
+        "supersededAtUnix": e.superseded_at_unix,
+    });
+    if let Some(src) = &e.source_sha256 {
+        v["sourceSha256"] = serde_json::Value::String(src.clone());
+    }
+    if let Some(mt) = &e.source_media_type {
+        v["sourceMediaType"] = serde_json::Value::String(mt.clone());
+    }
+    if let Some(by) = &e.deployed_by {
+        v["deployedBy"] = serde_json::Value::String(by.clone());
+    }
+    if let Some(t) = e.code_deployed_at_unix {
+        v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
+    }
+    v
 }

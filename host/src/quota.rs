@@ -194,6 +194,23 @@ impl Quotas {
         Self { backend: Some(backend), ..Self::from_env() }
     }
 
+    /// Explicit fuel/calls caps, in-process tally, no cross-node backend — the
+    /// test-only counterpart to `from_env` (which reads process-global env, a
+    /// hazard under parallel tests — see `WasmtimeExecutor::set_quotas`, its one
+    /// caller). Storage/window stay unconfigured; add fields here if a test
+    /// needs them.
+    #[cfg(test)]
+    pub(crate) fn for_test(max_fuel: Option<u64>, max_calls: Option<u64>) -> Self {
+        Self {
+            max_fuel,
+            max_calls,
+            max_storage: None,
+            window: None,
+            usage: Mutex::new(HashMap::new()),
+            backend: None,
+        }
+    }
+
     fn enabled(&self) -> bool {
         self.max_fuel.is_some() || self.max_calls.is_some()
     }
