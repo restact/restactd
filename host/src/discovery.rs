@@ -148,6 +148,16 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `identity-invoker` — the capability always ships with a host at this
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
+        // Path-scoped sub-tokens (ADR-0092): `POST /v1/tokens/sub` mints a
+        // strictly-attenuated, read-only, short-lived, single-prefix-confined
+        // credential from an authenticated caller's own authority. Unconditional
+        // like `verb-history`/`identity-invoker` — the mint endpoint + the D4
+        // enforcement gate always ship together with a host at this version, and
+        // minting further requires the caller to already hold the HS256 issuer
+        // (`RESTACT_JWT_SECRET`) — a client MUST still discover this token rather
+        // than assume it (the standing "MUST NOT assume an unadvertised feature"
+        // rule), since an anonymous-only deployment has no issuer to sign with.
+        "path-scoped-tokens",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

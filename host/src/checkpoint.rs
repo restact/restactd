@@ -197,6 +197,10 @@ pub(crate) async fn admin_checkpoint(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0092 D4: admin operations are never permitted for a sub-token.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, ROUTE) {
+        return resp;
+    }
     if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {
         return deny;
     }

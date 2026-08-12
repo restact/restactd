@@ -458,6 +458,7 @@ mod tests {
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             groups: Vec::new(),
             claims: claims.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            sub_scope: None,
         }
     }
     /// A principal carrying `groups`, for the `group:` matcher tests.

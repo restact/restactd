@@ -67,6 +67,9 @@ informative:
   IDEMPOTENCY:
     title: "The Idempotency-Key HTTP Header Field (draft-ietf-httpapi-idempotency-key-header)"
     target: https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header
+  HTMLIFRAME:
+    title: "HTML: the iframe element (WHATWG Living Standard)"
+    target: https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
 
 --- abstract
 
@@ -1108,6 +1111,75 @@ so callers know the verb does not act as them. The confused-deputy burden falls 
 verb: its input is caller-controlled and MUST be treated as untrusted, and a server MUST NOT
 surface the real caller's identity to the verb through a forgeable channel (such as the input
 payload).
+
+## Path-scoped sub-tokens (OPTIONAL, feature `path-scoped-tokens`) {#path-scoped-tokens}
+
+Every bearer credential defined so far carries its principal's COMPLETE authority. A server MAY
+additionally support minting a deliberately **attenuated** sub-credential: confined to one object-path
+prefix, read-only, and short-lived. This is a NARROWING primitive — a sub-token MUST NOT confer any
+right its minting principal does not already hold ({{authz}}) — suited to delegating a minimal,
+temporary, read-only view of a subtree to an untrusted or semi-trusted context: a sandboxed
+{{HTMLIFRAME}}-style opaque-origin frame, a short-lived share link's fetcher, or an embedded widget.
+
+**Minting.** A server supporting this profile MUST expose `POST /v1/tokens/sub`, taking a JSON body
+`{"prefix": "<object-path-prefix>", "ttl_seconds": <optional integer>}` and returning, on success,
+`200` with `{"token": "<bearer>", "expires_at": <unix-seconds>, "prefix": "<prefix>", "read_only":
+true}`. The endpoint MUST refuse an unauthenticated (anonymous) caller with `401`, unconditionally —
+even though the anonymous principal's own read rights would still be an upper bound on what could be
+minted, minting is refused outright, since an anonymous mint surface would collapse any per-principal
+rate limit into one shared bucket and an anonymous sub-token grants nothing an anonymous read could
+not already do directly. The server MUST verify, against its LIVE authorization state (never trusted
+from the request), that the calling principal can itself **read** `prefix` — the identical gate a
+data-plane read of that path would apply ({{object-data}}) — and MUST refuse `403` when it cannot;
+this is the load-bearing attenuation check, since everything downstream depends on the minted token
+never exceeding it. The minted token MUST be read-only (this profile defines no write-capable
+sub-token). `ttl_seconds`, when supplied, MUST be honored up to a server-defined ceiling and MUST be
+CLAMPED (never refused) when the request exceeds it; a server SHOULD default to a short TTL (on the
+order of minutes) when the field is absent and MUST advertise both the default and the ceiling (for
+example, in its documentation or a discovery extension) since they are otherwise unobservable to a
+client. The endpoint MUST be rate-limited per authenticated principal, refusing excess mint attempts
+with `429` — minting is cheap to request but each attempt costs a signature, so an unbounded mint
+surface is a denial-of-wallet vector in its own right, independent of what is ultimately minted.
+
+**Recognizing a sub-token.** The mint response's `token` MUST be structurally distinguishable from an
+ordinary bearer issued by the same server (for example, via a reserved `aud` claim on a JWT-shaped
+token) — every downstream authorization gate consulting it needs to know, without ambiguity, that it
+is confined. A server MUST derive the sub-token's authorization matchers ({{authz}}) using ONLY the
+minting principal's `sub` (for the `owner`/`sub:<id>` matchers and for provenance/logging) — mirroring
+the existing attenuation rule for a synthesized owner or server-initiated-registrant principal
+("the owning subject only — no roles, groups, scopes, or claims", above): a resource readable only via
+a `role:`/`group:`/`scope:`/`claim:` matcher, never `owner`/`sub:`, is therefore UNREADABLE through a
+sub-token even though the minting principal could read it directly. This is narrower than "exactly the
+minting principal's authority", which a server MAY choose to implement instead if its wire format for
+the sub-token carries those claims too — either is compliant, since attenuation only ever needs to
+narrow, never to widen; a server MUST NOT invent a construction that could resolve to something WIDER
+than the minting principal's own authority.
+
+**Enforcement.** For any request authenticated as a sub-token, a server MUST apply the following as
+ADDITIONAL denials layered on top of its ordinary authorization evaluation — this profile can only
+ever turn an `allow` into a `deny`, never the reverse:
+
+1. A read of an object path that is not within the token's `prefix` MUST be refused `403`.
+2. Any write, delete, manage, or verb-deployment action MUST be refused `403`, unconditionally —
+   independent of what the underlying `$policy` or verb policy would otherwise permit. Minting a
+   FURTHER sub-token from a sub-token MUST likewise be refused `403` (a non-read action against
+   `POST /v1/tokens/sub` itself), foreclosing scope-laundering and unbounded delegation depth.
+3. A read within `prefix` is authorized exactly as the minting principal's own read would be
+   (subject to the narrowing in "Recognizing a sub-token" above) — no NEW grant is created.
+
+Expiry is enforced exactly as for any other bearer of the same underlying credential mechanism; a
+sub-token past its `exp` MUST be refused like any other expired bearer.
+
+**Reachability from an opaque origin.** The primary motivating consumer is a sandboxed, opaque-origin
+browsing context ({{HTMLIFRAME}}, `sandbox="allow-scripts"` without `allow-same-origin`) whose fetches to
+the server are cross-origin with `Origin: null`. A server that also implements CORS ({{security}}) MAY
+extend its allowed-origin policy so that a request presenting a sub-token succeeds from `Origin: null`
+for reads within scope, WITHOUT reflecting credentials — this does not create a new server-side
+authorization ({{security}}: CORS governs only whether a browser lets a page read a response, never
+whether the server accepts the request), and remains fully subject to the enforcement rules above.
+
+**Discovery.** A server supporting this profile MUST advertise `path-scoped-tokens` in its feature list
+({{discovery}}); a client MUST NOT assume the mint endpoint exists absent that token.
 
 # Consistency {#consistency-txn}
 

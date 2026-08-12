@@ -38,7 +38,37 @@ pub struct Principal {
     pub groups: Vec<String>,
     /// Other scalar token claims (string/number/bool), for `claim:<k>=<v>`.
     pub claims: BTreeMap<String, String>,
+    /// Present only for a path-scoped sub-token (ADR-0092 D1/D3). When present,
+    /// this credential is CONFINED: authorization is additionally gated on the
+    /// object path being within `prefix`, and only read is ever permitted (D4) —
+    /// enforced by [`crate::sub_tokens`], not by this module. `None` for every
+    /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer) —
+    /// purely additive, so every existing path is unaffected.
+    pub sub_scope: Option<SubScope>,
 }
+
+/// Path-scoped read-only confinement carried by a sub-token principal (ADR-0092
+/// D1). Minted by `POST /v1/tokens/sub` ([`crate::sub_tokens`]) and recognized on
+/// the ordinary HS256 bearer path by [`authenticate`] when the token's `aud`
+/// claim is [`SUBTOKEN_AUD`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubScope {
+    /// The single path prefix this credential may read within (v1: exactly one).
+    /// Matched with a plain byte `starts_with` — the SAME prefix semantics
+    /// `Executor::query_objects`'s prefix-scoped listing (`store.rs`) already
+    /// uses, not segment-boundary-aware; a minter wanting a segment boundary
+    /// includes the trailing `/` in the prefix it requests.
+    pub prefix: String,
+    /// Always `true` in v1 (read-only, unconditional per ADR-0092 D2) — carried
+    /// explicitly so a later write-capable version is additive, not a
+    /// reinterpretation of the token.
+    pub read_only: bool,
+}
+
+/// The `aud` claim value that marks an HS256 bearer JWT as a path-scoped
+/// sub-token (ADR-0092 D2/D3), distinguishing it structurally from an ordinary
+/// bearer at every downstream gate.
+pub const SUBTOKEN_AUD: &str = "restact-subtoken";
 
 impl Principal {
     pub fn anonymous() -> Self {
@@ -122,7 +152,14 @@ pub fn principal_from_trusted_headers(
                 .collect()
         })
         .unwrap_or_default();
-    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new() })
+    Some(Principal {
+        subject: Some(subject),
+        scopes,
+        roles,
+        groups,
+        claims: BTreeMap::new(),
+        sub_scope: None,
+    })
 }
 
 #[derive(Debug)]
@@ -137,6 +174,12 @@ struct Claims {
     scope: Option<String>,
     roles: Option<Vec<String>>,
     groups: Option<Vec<String>>,
+    /// `aud` (ADR-0092 D2/D3): when equal to [`SUBTOKEN_AUD`], this token is a
+    /// path-scoped sub-token minted by `POST /v1/tokens/sub`, not an ordinary
+    /// bearer — routed to [`sub_token_principal`] instead of the ordinary path.
+    aud: Option<String>,
+    /// The confining path prefix (ADR-0092 D2) — present only on a sub-token.
+    prefix: Option<String>,
 }
 
 /// Authenticate a request. `bearer` is the token after "Bearer "; `secret` is
@@ -154,6 +197,14 @@ pub fn authenticate(
     };
     let secret = secret.ok_or_else(|| AuthError::InvalidToken("no issuer configured".into()))?;
     let (claims, extra) = verify_hs256(token, secret, now)?;
+    // ADR-0092 D3: a validated token carrying `aud: SUBTOKEN_AUD` is a
+    // path-scoped sub-token, not an ordinary bearer — build a CONFINED principal
+    // instead of the full-authority one below. Checked after signature + expiry
+    // verification (above), so a forged/expired claim of sub-token-ness can
+    // never reach here.
+    if claims.aud.as_deref() == Some(SUBTOKEN_AUD) {
+        return sub_token_principal(claims);
+    }
     Ok(Principal {
         subject: claims.sub,
         scopes: claims
@@ -163,7 +214,79 @@ pub fn authenticate(
         roles: claims.roles.unwrap_or_default(),
         groups: claims.groups.unwrap_or_default(),
         claims: extra,
+        sub_scope: None,
     })
+}
+
+/// Build a CONFINED [`Principal`] from a validated sub-token's claims (ADR-0092
+/// D3). `prefix` MUST be present — a sub-token minted by this host always sets
+/// it ([`crate::sub_tokens::mint_sub_token`]); a malformed/foreign token
+/// claiming `aud: SUBTOKEN_AUD` without one is rejected (fail closed) rather
+/// than silently falling through to a full-authority principal, which would
+/// hand out the minting subject's UNCONFINED authority — exactly the escalation
+/// this credential type exists to prevent.
+///
+/// Deliberately does NOT carry the minting principal's `scopes`/`roles`/
+/// `groups`/other `claims` — the minted JWT asserts only `sub` (provenance) and
+/// the confinement claims (D2); the sub-token's matchers for policy evaluation
+/// are therefore `owner`/`sub:<id>` only. This mirrors the existing
+/// runs-as-owner / server-initiated-registrant attenuation
+/// (`wasm_exec::registrant_principal`, draft §Execution identity: "the owning
+/// subject only — no roles, groups, scopes, or claims") and is
+/// attenuation-only: a resource readable ONLY via a `role:`/`group:`/`scope:`/
+/// `claim:` matcher (never `owner`/`sub:`) is unreadable through a sub-token
+/// even though the minter could read it directly — narrower than "exactly the
+/// minting principal's matchers", never wider.
+fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
+    let prefix = claims
+        .prefix
+        .ok_or_else(|| AuthError::InvalidToken("sub-token missing 'prefix' claim".into()))?;
+    Ok(Principal {
+        subject: claims.sub,
+        scopes: Vec::new(),
+        roles: Vec::new(),
+        groups: Vec::new(),
+        claims: BTreeMap::new(),
+        // Read-only is unconditional in v1 (D2) — hardcoded here rather than
+        // trusting a wire flag, since no write-capable sub-token exists to trust
+        // it for.
+        sub_scope: Some(SubScope { prefix, read_only: true }),
+    })
+}
+
+/// Mint an HS256 JWT over `claims` with `secret` — the sole production signer
+/// (ADR-0092 D2; `POST /v1/tokens/sub`). The verifier side (`verify_hs256`
+/// below) always checks HS256 regardless of a token's header, so minting always
+/// declares it truthfully.
+pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+    // HMAC-SHA256 accepts a key of ANY length (short keys are zero-padded, long
+    // ones pre-hashed — RFC 2104), so this genuinely cannot fail in practice;
+    // still handled without `expect`/`unwrap` (denied lints in production code
+    // here) — an empty signature segment fails verification harmlessly rather
+    // than panicking the request.
+    let mut mac = match HmacSha256::new_from_slice(secret) {
+        Ok(m) => m,
+        Err(_) => return format!("{h}.{p}."),
+    };
+    mac.update(format!("{h}.{p}").as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{h}.{p}.{sig}")
+}
+
+/// Peek at a bearer JWT's `aud` claim WITHOUT verifying its signature. Used only
+/// by the CORS layer (`sub_tokens::null_origin_allowed`, ADR-0092 D6) to decide
+/// whether to stamp `Access-Control-Allow-Origin: null` on a response — CORS
+/// grants no server-side authority either way (it only governs whether a
+/// BROWSER lets page JS read a response the server already fully gated via
+/// [`authenticate`]/the real sub-token enforcement), so an unverified peek is
+/// safe here in a way it would NOT be for any authorization decision.
+pub(crate) fn peek_aud(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("aud")?.as_str().map(str::to_string)
 }
 
 /// Flatten the JWT payload's scalar members (string/number/bool) into a
@@ -428,6 +551,76 @@ mod tests {
             axum::http::HeaderValue::from_bytes(&[0xff, 0xfe, 0x80]).unwrap(),
         );
         assert!(principal_from_trusted_headers(&h, &cfg).is_none());
+    }
+
+    // ---- path-scoped sub-tokens (ADR-0092 D1/D2/D3) ------------------------
+
+    #[test]
+    fn ordinary_bearer_has_no_sub_scope() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999}"#);
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert!(p.sub_scope.is_none());
+    }
+
+    #[test]
+    fn sub_token_aud_yields_confined_principal_with_only_subject() {
+        let t = hs256(
+            r#"{"sub":"alice","exp":9999999999,"aud":"restact-subtoken","prefix":"ws/1",
+                "scope":"admin","roles":["owner"],"groups":["eng"]}"#,
+        );
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.subject.as_deref(), Some("alice"));
+        let scope = p.sub_scope.expect("sub_scope populated");
+        assert_eq!(scope.prefix, "ws/1");
+        assert!(scope.read_only);
+        // Deliberately NOT carried over from the token, even though present in
+        // the payload above — attenuation-only (see `sub_token_principal`'s doc).
+        assert!(p.scopes.is_empty());
+        assert!(p.roles.is_empty());
+        assert!(p.groups.is_empty());
+        assert!(p.claims.is_empty());
+    }
+
+    #[test]
+    fn sub_token_without_prefix_claim_is_rejected_not_downgraded() {
+        // A token claiming `aud: restact-subtoken` but missing `prefix` must be
+        // REFUSED outright, never silently treated as an ordinary full-authority
+        // bearer (that would hand out unconfined authority under the subject).
+        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":"restact-subtoken"}"#);
+        assert!(authenticate(Some(&t), Some(SECRET), 1000).is_err());
+    }
+
+    #[test]
+    fn sub_token_still_honors_expiry_and_signature() {
+        // The sub-token path reuses `verify_hs256` unchanged, so expiry / alg-
+        // confusion / wrong-secret all apply exactly as for an ordinary bearer.
+        let expired = hs256(r#"{"sub":"a","exp":100,"aud":"restact-subtoken","prefix":"x"}"#);
+        assert!(authenticate(Some(&expired), Some(SECRET), 200).is_err());
+        let t = hs256(r#"{"sub":"a","exp":9999999999,"aud":"restact-subtoken","prefix":"x"}"#);
+        assert!(authenticate(Some(&t), Some(b"wrong-secret"), 1000).is_err());
+    }
+
+    #[test]
+    fn mint_hs256_round_trips_through_authenticate() {
+        let claims = serde_json::json!({
+            "sub": "alice", "aud": SUBTOKEN_AUD, "prefix": "ws/1", "exp": 9999999999u64,
+        });
+        let token = mint_hs256(&claims, SECRET);
+        let p = authenticate(Some(&token), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.subject.as_deref(), Some("alice"));
+        assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
+    }
+
+    #[test]
+    fn peek_aud_reads_without_verifying_signature() {
+        // A structurally well-formed but WRONGLY-signed token still yields its
+        // (untrusted) aud — by design (see `peek_aud`'s doc: CORS grants no
+        // authority, so this is safe only for that one caller).
+        let claims = serde_json::json!({"sub": "x", "aud": SUBTOKEN_AUD});
+        let token = mint_hs256(&claims, b"some-other-key-entirely");
+        assert_eq!(peek_aud(&token).as_deref(), Some(SUBTOKEN_AUD));
+        assert_eq!(peek_aud("not-a-jwt-at-all"), None);
+        assert_eq!(peek_aud(&hs256(r#"{"sub":"alice"}"#)), None); // no aud claim
     }
 
     #[test]
