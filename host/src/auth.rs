@@ -174,12 +174,55 @@ struct Claims {
     scope: Option<String>,
     roles: Option<Vec<String>>,
     groups: Option<Vec<String>>,
-    /// `aud` (ADR-0092 D2/D3): when equal to [`SUBTOKEN_AUD`], this token is a
-    /// path-scoped sub-token minted by `POST /v1/tokens/sub`, not an ordinary
-    /// bearer — routed to [`sub_token_principal`] instead of the ordinary path.
-    aud: Option<String>,
+    /// `aud` (ADR-0092 D2/D3): when a member equals [`SUBTOKEN_AUD`], this
+    /// token is a path-scoped sub-token minted by `POST /v1/tokens/sub`, not
+    /// an ordinary bearer — routed to [`sub_token_principal`] instead of the
+    /// ordinary path. RFC 7519 §4.1.3 permits `aud` to be EITHER a single
+    /// string OR an array of strings; [`AudClaim`]'s deserializer accepts
+    /// both (M7 fix — an `Option<String>` here previously made ANY existing
+    /// array-`aud` bearer fail claims deserialization entirely, 401ing a
+    /// token that was never a sub-token and never claimed to be one).
+    #[serde(default)]
+    aud: Option<AudClaim>,
     /// The confining path prefix (ADR-0092 D2) — present only on a sub-token.
     prefix: Option<String>,
+}
+
+/// A JWT `aud` claim: RFC 7519 §4.1.3 permits either a single string or an
+/// array of strings ("StringOrURI" or an array thereof). Deserializes either
+/// wire shape into a uniform membership-testable value, so an ordinary
+/// bearer minted by ANY spec-compliant issuer — including one that always
+/// writes `aud` as a one-element array — verifies exactly as it would with a
+/// scalar `aud`.
+#[derive(Debug, Default)]
+struct AudClaim(Vec<String>);
+
+impl AudClaim {
+    /// Whether `want` is present among this claim's value(s) — the ONLY
+    /// operation any caller needs; nothing here should ever compare `aud` as
+    /// a raw string again (index 0), which would silently ignore every
+    /// member past the first in the array form.
+    fn contains(&self, want: &str) -> bool {
+        self.0.iter().any(|a| a == want)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AudClaim {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::One(s) => AudClaim(vec![s]),
+            Repr::Many(v) => AudClaim(v),
+        })
+    }
 }
 
 /// Authenticate a request. `bearer` is the token after "Bearer "; `secret` is
@@ -202,7 +245,7 @@ pub fn authenticate(
     // instead of the full-authority one below. Checked after signature + expiry
     // verification (above), so a forged/expired claim of sub-token-ness can
     // never reach here.
-    if claims.aud.as_deref() == Some(SUBTOKEN_AUD) {
+    if claims.aud.as_ref().is_some_and(|a| a.contains(SUBTOKEN_AUD)) {
         return sub_token_principal(claims);
     }
     Ok(Principal {
@@ -273,20 +316,6 @@ pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
     mac.update(format!("{h}.{p}").as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{h}.{p}.{sig}")
-}
-
-/// Peek at a bearer JWT's `aud` claim WITHOUT verifying its signature. Used only
-/// by the CORS layer (`sub_tokens::null_origin_allowed`, ADR-0092 D6) to decide
-/// whether to stamp `Access-Control-Allow-Origin: null` on a response — CORS
-/// grants no server-side authority either way (it only governs whether a
-/// BROWSER lets page JS read a response the server already fully gated via
-/// [`authenticate`]/the real sub-token enforcement), so an unverified peek is
-/// safe here in a way it would NOT be for any authorization decision.
-pub(crate) fn peek_aud(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("aud")?.as_str().map(str::to_string)
 }
 
 /// Flatten the JWT payload's scalar members (string/number/bool) into a
@@ -611,16 +640,38 @@ mod tests {
         assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
     }
 
+    // M7 regression: RFC 7519 §4.1.3 permits `aud` as a single string OR an
+    // array of strings. An `Option<String>`-typed `aud` field previously made
+    // claims deserialization fail OUTRIGHT for any token minted with an
+    // array `aud` (a spec-legal, unremarkable shape for e.g. a multi-audience
+    // access token) — 401ing an ordinary bearer that was never a sub-token
+    // and never claimed to be. `AudClaim` must accept both wire shapes and an
+    // array `aud` must never be mistaken for a sub-token unless one of its
+    // members is exactly `SUBTOKEN_AUD`.
     #[test]
-    fn peek_aud_reads_without_verifying_signature() {
-        // A structurally well-formed but WRONGLY-signed token still yields its
-        // (untrusted) aud — by design (see `peek_aud`'s doc: CORS grants no
-        // authority, so this is safe only for that one caller).
-        let claims = serde_json::json!({"sub": "x", "aud": SUBTOKEN_AUD});
-        let token = mint_hs256(&claims, b"some-other-key-entirely");
-        assert_eq!(peek_aud(&token).as_deref(), Some(SUBTOKEN_AUD));
-        assert_eq!(peek_aud("not-a-jwt-at-all"), None);
-        assert_eq!(peek_aud(&hs256(r#"{"sub":"alice"}"#)), None); // no aud claim
+    fn array_aud_ordinary_bearer_still_authenticates() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.subject.as_deref(), Some("alice"));
+        assert!(p.sub_scope.is_none(), "no member is SUBTOKEN_AUD");
+    }
+
+    #[test]
+    fn array_aud_containing_subtoken_aud_is_recognized() {
+        // The sub-token `aud` MAY legally arrive as a one (or more)-element
+        // array too — membership, not equality, is what must be tested.
+        let t = hs256(
+            r#"{"sub":"alice","exp":9999999999,"aud":["restact-subtoken"],"prefix":"ws/1"}"#,
+        );
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
+    }
+
+    #[test]
+    fn scalar_aud_not_matching_subtoken_is_ordinary() {
+        let t = hs256(r#"{"sub":"alice","exp":9999999999,"aud":"api"}"#);
+        let p = authenticate(Some(&t), Some(SECRET), 1000).unwrap();
+        assert!(p.sub_scope.is_none());
     }
 
     #[test]

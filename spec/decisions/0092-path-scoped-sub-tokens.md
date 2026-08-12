@@ -190,3 +190,73 @@ registry's one-token-one-behavior policy.
 
 [ADR-0041]: 0041-cors-for-browser-clients.md
 [ADR-0091]: 0091-ui-catalog-v014-sandbox-iframe.md
+
+## Amendment (2026-08-12) — v1 enforcement narrowing (security fix pass)
+
+A post-merge adversarial review of the D4/D6 host implementation (PR #76) found that the
+enforcement gate, as shipped, checked only HTTP method (GET vs. everything else) and the object
+path's byte prefix at the top-level HTTP handler — a shape that happened to also admit verb
+invocation and every management-plane property read (`:verb/code`, `:verb/policy`,
+`:verb/props`, `:verb/history`) for a sub-token whenever the underlying object path was in scope
+and the method was GET, because those operations live BELOW the object-path gate and the gate
+never distinguished "read the stored representation" from "invoke a verb bound to this path" or
+"read this verb's management-plane property." Under `runs_as=owner` a sub-token could therefore
+reach a verb executing with the OWNER's full authority, whose guest bindings take arbitrary
+paths — a structural escape from confinement, not a policy question. A companion review also
+found: the `Origin: null` CORS allowance decided on an UNVERIFIED peek at the bearer's `aud`
+claim rather than a real signature check, decoupled from how the request would actually
+authenticate server-side (an ambient trusted-header/OIDC identity wins over the bearer in the
+real identity chain, so CORS could open a null-origin read of a FULL-AUTHORITY response); the
+scope-prefix match was a byte `starts_with` rather than a segment-boundary match (`ws/1` also
+admitted `ws/10`); `GET :verb/history` was gated only by ordinary Write policy, reachable exactly
+like any other GET; SSE subscribe and custom embedder-registered routes (`HostBuilder::
+register_route`) were never in the gate's scope at all; and the JWT `aud` claim's `Option<String>`
+type rejected any ordinary (non-sub-token) bearer minted with a spec-legal array `aud`
+(RFC 7519 §4.1.3).
+
+**Ruling: this is a v1 posture narrowing, not a reinterpretation of D4.** A sub-token's ENTIRE
+v1 authority is now exactly one operation:
+
+> A direct `GET`/`HEAD` read of the stored representation of an object strictly within
+> `sub_scope.prefix`, matched by segment boundary (equal to the prefix, or the prefix followed by
+> `/`).
+
+Everything else is refused — structurally, not by relying on each downstream surface to
+individually remember to check `sub_scope` — regardless of HTTP method and regardless of the
+minting principal's own rights:
+
+- **No verb invocation** (function via GET, action via POST) — closes the critical escape above.
+- **No management-plane read or write** (`:verb/code`, `:verb/policy`, `:verb/props`,
+  `:verb/history`) — a sub-token cannot read a verb's history or source even when the bound
+  object is in scope.
+- **No `?meta=` facet read** (e.g. `?meta=policy`) — a distinct, manage-adjacent channel, not the
+  object's stored representation.
+- **No SSE subscribe** — a standing connection can outlive the token's own TTL bound.
+- **No accessor-verb-mediated dispatch** (ADR-0031) — an in-scope GET always falls through to the
+  raw stored-representation read, never to a deployed `:get`/`:list` accessor.
+- **No custom embedder-registered route** (`HostBuilder::register_route`) — refused centrally,
+  before the embedder's own handler runs, since an embedder's handler cannot be trusted to
+  individually re-derive sub-token confinement.
+- **Segment-boundary prefix matching**, not a byte `starts_with` — `ws/1` no longer admits `ws/10`
+  or `ws/1-private`.
+- **The `Origin: null` CORS allowance (D6) now requires genuine cryptographic verification**
+  (HS256 + `aud` + `exp`, against the real configured secret) of the actual request's bearer, is
+  restricted to a declared/actual `GET`/`HEAD`, and is refused outright when the same request
+  would also resolve an ambient trusted-header identity (which wins over the bearer server-side,
+  so extending the allowance for the bearer in that case would expose a full-authority response).
+- **The `aud` claim accepts either wire shape** RFC 7519 permits (a single string or an array of
+  strings) — an unrelated correctness fix surfaced by the same review, since the prior
+  `Option<String>` type 401ed any ordinary bearer minted with an array `aud`.
+
+This is a **narrowing, and explicitly reversible**: a later version MAY add scope-checked verb
+reads (or other additive capabilities) once the underlying policy-evaluation path can be taught
+to thread an object-path scope through every call site a verb invocation might reach (`query`,
+`get-at`, composed calls) — the "large `policy.rs`-wide refactor" the original implementation
+declined to take on for a brand-new, single-consumer credential. D1–D3, D5, and D7 are
+unaffected; D4 and D6 are narrowed as described above. No accepted decision above this amendment
+is edited — this section is additive, per the standing ADR-amendment convention (see e.g.
+ADR-0089's own dated amendments).
+
+Full fix-pass detail (per-finding fix + the test that proves it) is in the implementing PR's
+description. Downstream consumers track this host as a pinned dependency and record their own
+rev-bump rationale in their own repos (e.g. `cognitivegears/tabularasa`'s `docs/host-changes.md`).

@@ -148,16 +148,6 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `identity-invoker` — the capability always ships with a host at this
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
-        // Path-scoped sub-tokens (ADR-0092): `POST /v1/tokens/sub` mints a
-        // strictly-attenuated, read-only, short-lived, single-prefix-confined
-        // credential from an authenticated caller's own authority. Unconditional
-        // like `verb-history`/`identity-invoker` — the mint endpoint + the D4
-        // enforcement gate always ship together with a host at this version, and
-        // minting further requires the caller to already hold the HS256 issuer
-        // (`RESTACT_JWT_SECRET`) — a client MUST still discover this token rather
-        // than assume it (the standing "MUST NOT assume an unadvertised feature"
-        // rule), since an anonymous-only deployment has no issuer to sign with.
-        "path-scoped-tokens",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
@@ -270,9 +260,22 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.secrets_mount.is_some() {
         features.push("secrets-management");
     }
+    // Path-scoped sub-tokens (ADR-0092, v1-amended). L10 fix: advertised ONLY
+    // when an HS256 issuer is actually configured (`RESTACT_JWT_SECRET`) —
+    // the mint endpoint 503s unconditionally without one
+    // (`sub_tokens::mint_sub_token`), so an anonymous-only deployment
+    // previously advertised a feature its own mint endpoint could never
+    // honor. `state.jwt_secret` is the SAME source `authenticate_request`
+    // and the mint endpoint itself read, so the advert cannot drift from the
+    // behavior (the house pattern every other conditional token above
+    // follows).
+    let sub_tokens_available = state.jwt_secret.is_some();
+    if sub_tokens_available {
+        features.push("path-scoped-tokens");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         // The advertised consistency level (ADR-0013): `conditional` (single-
         // resource immediate consistency + ETag/If-Match) by default, or
         // `atomic-invocation` (ADR-0046: one invocation's whole write set
@@ -298,7 +301,27 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "features": features,
         "acceptedSourceLanguages": accepted,
         "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
-    })
+    });
+    // L9 (ADR-0092 D2 requires it): report the sub-token TTL default/ceiling
+    // in discovery, alongside the `path-scoped-tokens` token that names the
+    // whole mint+enforcement behavior — a client can otherwise only learn the
+    // clamp by minting and inspecting `expires_at`. Added post-construction
+    // (rather than inline in the `json!` literal above) so it appears ONLY
+    // when the feature itself is advertised, matching every other
+    // conditional field in this document. Reads the SAME constants
+    // `mint_sub_token` itself clamps against, so the advert cannot drift.
+    if sub_tokens_available {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "subTokenTtl".to_string(),
+                serde_json::json!({
+                    "defaultSeconds": crate::sub_tokens::DEFAULT_TTL_SECS,
+                    "maxSeconds": crate::sub_tokens::MAX_TTL_SECS,
+                }),
+            );
+        }
+    }
+    doc
 }
 
 /// Render a verb's capability/resource envelope as an x-restact `capabilities`.

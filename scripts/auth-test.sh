@@ -245,6 +245,39 @@ code "sub-token cannot mint a further sub-token -> 403" 403 "${SH[@]}" -X POST -
 code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/v1"
 # The underlying object is untouched by every refused sub-token mutation.
 body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "$B/v1/tok/ws1"
+
+# ---- v1 amendment: security fix pass (post-merge adversarial review) ------
+# The findings below close a structural gap: the ORIGINAL enforcement gate
+# checked only HTTP method + object-path prefix, so verb invocation and the
+# management plane (which live BELOW that gate) were never confined at all.
+code "alice deploys tok/ws1:echo as a FUNCTION" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
+  "$B/v1/modules?verb=tok/ws1:echo&kind=function"
+code "alice invokes tok/ws1:echo -> 200 (sanity)" 200 "${AH[@]}" -X GET "$B/v1/tok/ws1:echo?input=echo%20hi"
+code "C1: sub-token CANNOT invoke a verb, even in-scope, even GET" 403 "${SH[@]}" -X GET \
+  "$B/v1/tok/ws1:echo?input=echo%20hi"
+code "H3: sub-token cannot read :verb/history, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1:echo/history"
+code "L14: sub-token cannot read :verb/code, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1:echo/code"
+code "L13: sub-token cannot read ?meta=policy, even in-scope" 403 "${SH[@]}" -X GET "$B/v1/tok/ws1?meta=policy"
+code "sub-token cannot read :verb/policy either, even in-scope" 403 "${SH[@]}" -X GET \
+  "$B/v1/tok/ws1:echo/policy"
+code "L11: sub-token in-scope HEAD -> 200" 200 "${SH[@]}" -X HEAD "$B/v1/tok/ws1"
+code "L11: sub-token out-of-scope HEAD -> 403" 403 "${SH[@]}" -X HEAD "$B/v1/tok/ws2"
+code "ordinary HEAD -> 200" 200 "${AH[@]}" -X HEAD "$B/v1/tok/ws1"
+
+# M4: a sibling that merely shares a byte prefix (tok/ws1 vs tok/ws10) must
+# NOT be admitted by a scope minted for tok/ws1 — a plain `starts_with` would
+# leak it.
+code "alice creates tok/ws10 (a SIBLING of tok/ws1, not a descendant)" 204 "${AH[@]}" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '{"name":"ten"}' "$B/v1/tok/ws10"
+code "M4: sub-token scoped to tok/ws1 denied on sibling tok/ws10" 403 "${SH[@]}" -X GET "$B/v1/tok/ws10"
+
+# M7: an ORDINARY bearer whose `aud` claim is a spec-legal ARRAY (RFC 7519
+# §4.1.3) must still authenticate — a scalar-only `aud` type previously 401ed
+# it outright, unrelated to sub-tokens entirely.
+ARRAY_AUD_TOK="$(mint_claims '"aud":["api","other-service"]')"
+code "M7: ordinary bearer with ARRAY aud still authenticates -> 204" 204 \
+  -H "Authorization: Bearer $ARRAY_AUD_TOK" -H 'Content-Type: application/json' \
+  -X PUT --data-binary '{"k":"v"}' "$B/v1/arrayaud/1"
 stop_host
 
 say "Rollback's ancestor-ownership exemption under strict object-binding (ADR-0089 amendment 2026-08-12)"
