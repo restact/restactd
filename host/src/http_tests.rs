@@ -22,7 +22,7 @@ use tower::ServiceExt;
 
 use crate::coordinator::InProcessCoordinator;
 use crate::shared_state::InProcessSharedState;
-use crate::store::MemStore;
+use crate::store::{MemStore, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 use crate::AppState;
 
@@ -1582,10 +1582,59 @@ async fn rollback_as(
     post_as(state, uri, token, body.to_string().as_bytes()).await
 }
 
+/// The COMPLETE D3 member set for the `GET :verb/history` response object —
+/// used as an allowlist, not a `!body.contains(magic_bytes)` string sniff
+/// (security review of PR #71 item 1: `contains("\0asm")` can never fire —
+/// JSON string-escapes NUL as the four-character sequence \u0000, so a reviewer's planted `codeBytes`
+/// field carrying the real wasm preamble left the old assertion green). Any
+/// key on the response NOT in this list — a convenience `code`/`source`
+/// member, say — must fail the test loudly.
+const HISTORY_RESPONSE_ALLOWED_KEYS: &[&str] = &[
+    "route",
+    "kind",
+    "sha256",
+    "sourceSha256",
+    "sourceMediaType",
+    "owner",
+    "deployedBy",
+    "firstDeployedAtUnix",
+    "codeDeployedAtUnix",
+    "history",
+];
+
+/// The COMPLETE D1 member set for one `history[]` entry — see
+/// `HISTORY_RESPONSE_ALLOWED_KEYS`.
+const HISTORY_ENTRY_ALLOWED_KEYS: &[&str] = &[
+    "sha256",
+    "sourceSha256",
+    "sourceMediaType",
+    "kind",
+    "deployedBy",
+    "codeDeployedAtUnix",
+    "supersededAtUnix",
+];
+
+/// Assert every member of JSON object `v` is in `allowed` — the shape pin
+/// that replaces a substring sniff for "this response never carries blob
+/// bytes (or anything else undocumented)": bytes can only reach the response
+/// through a NEW key, and a new key is exactly what this catches.
+fn assert_object_keys_allowlisted(v: &serde_json::Value, allowed: &[&str], what: &str) {
+    let obj = v.as_object().unwrap_or_else(|| panic!("{what} is not a JSON object: {v}"));
+    for k in obj.keys() {
+        assert!(
+            allowed.contains(&k.as_str()),
+            "{what} carries member '{k}', not in the D3 allowlist {allowed:?} — is this a new \
+             field the allowlist needs updating for, or a shape leak (e.g. blob bytes)? {v}"
+        );
+    }
+}
+
 /// D1/D3 — after a code change, `GET :verb/history` reports the current
 /// triple + owner + attribution stamps + exactly one ring entry naming the
-/// SUPERSEDED version — and the response never carries blob bytes (the wasm
-/// magic bytes appear nowhere in it).
+/// SUPERSEDED version, and BOTH the response object and its entries carry
+/// ONLY the documented D3/D1 members — never blob bytes, never a convenience
+/// field, pinned by allowlist rather than a substring sniff (PR #71 review
+/// item 1).
 #[tokio::test]
 async fn history_get_returns_triple_owner_stamps_and_ring_never_blob_bytes() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -1599,9 +1648,11 @@ async fn history_get_returns_triple_owner_stamps_and_ring_never_blob_bytes() {
 
     let (s, b) = get_as(&st, "/v1/hist:a/history", &alice).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    // Never blob bytes: the wasm magic number never appears in the response.
-    assert!(!b.contains("\0asm"), "history response must never carry blob bytes: {b}");
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    // Shape pin (allowlist, not a substring sniff — PR #71 review item 1): the
+    // response and every entry carry ONLY documented D3/D1 members, so blob
+    // bytes (or any other convenience field) can never ride along undetected.
+    assert_object_keys_allowlisted(&v, HISTORY_RESPONSE_ALLOWED_KEYS, "history response");
     assert_eq!(v["route"], "hist:a");
     assert_eq!(v["owner"], "alice");
     assert_eq!(v["sha256"], wc_sha, "the CURRENT triple, after the code change");
@@ -1611,11 +1662,22 @@ async fn history_get_returns_triple_owner_stamps_and_ring_never_blob_bytes() {
     assert!(v["codeDeployedAtUnix"].is_u64());
     let hist = v["history"].as_array().expect("history array");
     assert_eq!(hist.len(), 1, "exactly one entry: {hist:?}");
+    assert_object_keys_allowlisted(&hist[0], HISTORY_ENTRY_ALLOWED_KEYS, "history entry");
     assert_eq!(hist[0]["sha256"], demo_sha, "the SUPERSEDED (prior) triple");
     assert_eq!(hist[0]["kind"], "action");
     assert_eq!(hist[0]["deployedBy"], "alice");
     assert!(hist[0].get("sourceSha256").is_none());
     assert!(hist[0]["supersededAtUnix"].is_u64());
+}
+
+/// D6 — the `verb-history` feature token is advertised, unconditionally,
+/// exactly like `identity-invoker` (PR #71 security review item 3: D6 had no
+/// test at all).
+#[tokio::test]
+async fn discovery_advertises_verb_history_feature_token() {
+    let st = fresh_state();
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(disc.contains("verb-history"), "{disc}");
 }
 
 /// D3 ACL — history is gated on `write`, the same 401/403 split every other
@@ -1645,6 +1707,44 @@ async fn history_get_401_anonymous_403_execute_only_principal() {
     assert_eq!(get_as(&st, "/v1/hist:acl/history", &alice).await.0, StatusCode::OK);
 }
 
+/// PR #71 security review item 7: `GET :verb/history` on a CONCRETE INSTANCE
+/// path of a wildcard-defined verb must resolve like `GET :verb/code` does
+/// (up the ancestor walk to the effective definition) — not 404 just because
+/// no EXACT registration sits at that literal path. Before the fix, `code`
+/// 200'd on the instance path while `history` 404'd on the SAME path.
+#[tokio::test]
+async fn history_get_resolves_a_wildcard_verbs_concrete_instance_path() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Defined on the PATTERN, never on a concrete instance.
+    deploy_demo_as(&st, "verb=widgets/{id}:poke", &alice, &demo).await;
+    let demo_sha = crate::store::sha256_hex(&demo);
+    assert_eq!(
+        put_code_as(&st, "/v1/widgets/{id}:poke/code", &alice, &wc).await,
+        StatusCode::NO_CONTENT,
+        "a code change on the PATTERN itself, to give history something to report"
+    );
+
+    // `code` GET on a concrete instance resolves (the existing MIN-10 path).
+    let (s, _) = get_as(&st, "/v1/widgets/7:poke/code", &alice).await;
+    assert_eq!(s, StatusCode::OK, "baseline: code GET already resolves the instance path");
+
+    // `history` GET on the SAME concrete instance must resolve identically —
+    // this is what previously 404'd.
+    let (s, b) = get_as(&st, "/v1/widgets/7:poke/history", &alice).await;
+    assert_eq!(s, StatusCode::OK, "history GET must resolve the instance path like code does: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["route"], "widgets/{id}:poke", "reports the DEFINING (pattern) route");
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+    assert_eq!(v["history"][0]["sha256"], demo_sha);
+
+    // A route with NO definition anywhere in its ancestry still 404s.
+    let (s, _) = get_as(&st, "/v1/gizmos/1:poke/history", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
 /// A policy-only rewrite pushes NOTHING to history (D2): after `PUT
 /// :verb/policy`, the ring is still empty and `codeDeployedAtUnix` is
 /// unchanged — verified at the HTTP layer, end to end.
@@ -1665,6 +1765,13 @@ async fn history_unaffected_by_a_policy_only_rewrite() {
     let (_, after) = get_as(&st, "/v1/hist:pol/history", &alice).await;
     let after: serde_json::Value = serde_json::from_str(&after).unwrap();
     assert!(after["history"].as_array().unwrap().is_empty());
+    // PR #71 security review item 11: a missing serde_json key indexes as
+    // `Value::Null`, so `assert_eq!` alone can pass on BOTH sides silently
+    // absent (a bug — the field never populating at all — hiding behind
+    // null==null). Pin the values are genuinely PRESENT first.
+    assert!(before["codeDeployedAtUnix"].is_u64(), "{before}");
+    assert!(before["firstDeployedAtUnix"].is_u64(), "{before}");
+    assert!(before["deployedBy"].is_string(), "{before}");
     assert_eq!(after["codeDeployedAtUnix"], before["codeDeployedAtUnix"]);
     assert_eq!(after["firstDeployedAtUnix"], before["firstDeployedAtUnix"]);
     assert_eq!(after["deployedBy"], before["deployedBy"]);
@@ -1739,6 +1846,42 @@ async fn rollback_stale_echo_refuses_409() {
     let demo_sha = crate::store::sha256_hex(&demo);
     let (s, b) = rollback_as(&st, "/v1/rb:stale/rollback", &alice, &demo_sha, None, None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
+}
+
+/// D7 / PR #71 review item 5 — a history entry naming a blob the store no
+/// longer has (the EXPECTED state after `/admin/reset` or a partial
+/// checkpoint-restore, not a server malfunction) must refuse `409 conflict`
+/// with a detail saying the version's bytes are gone — never `500
+/// store-error`, which would wrongly read as an operator-fixable fault.
+#[tokio::test]
+async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    deploy_demo_as(&st, "verb=rb:purged", &alice, &demo).await; // v1
+    let demo_sha = crate::store::sha256_hex(&demo);
+    assert_eq!(put_code_as(&st, "/v1/rb:purged/code", &alice, &wc).await, StatusCode::NO_CONTENT); // v2, pushes v1
+
+    // Corrupt the stored history entry so it names a sha256 that has NO blob
+    // in the store at all — simulating the post-reset/partial-restore state
+    // D7 says is expected, without needing an actual reset (which would also
+    // wipe the deployment record itself).
+    let mut rec = store.deployment("rb:purged").unwrap().expect("record exists");
+    assert_eq!(rec.history.len(), 1);
+    assert_eq!(rec.history[0].sha256, demo_sha);
+    let purged_sha = "e".repeat(64);
+    rec.history[0].sha256 = purged_sha.clone();
+    store.put_deployment(&rec).unwrap();
+    assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
+
+    let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 500 store-error: {b}");
+    assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
+    assert!(b.to_lowercase().contains("gone") || b.to_lowercase().contains("missing"), "{b}");
 }
 
 /// D4 wasm shape — rollback rebinds `code` to the prior blob and restores
@@ -1827,12 +1970,13 @@ async fn rollback_source_restores_behavior_via_current_runner() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["sourceSha256"], v1_sha);
     assert_eq!(entries[0]["sourceMediaType"], "text/javascript");
-    let runner_sha_at_v1 = entries[0]["sha256"].as_str().unwrap().to_string();
-    // The CURRENT runner is the SAME shared runner (only one is registered in
-    // this test) — rollback must bind to the current registration, not resurrect
-    // a stashed one, so the two coincide here; the contract is exercised by the
-    // rollback call itself using the runner-independent echo shape.
-    let _ = runner_sha_at_v1;
+    // NOTE: this test cannot distinguish "rollback reads the CURRENT runner
+    // registration" from "rollback reads the entry's own (stashed) runner
+    // sha256" — only one runner is ever registered here, so the two coincide.
+    // The actual never-resurrect proof (PR #71 security review item 4) is
+    // `wasm_exec::data::tests::rollback_source_never_reads_the_entrys_runner_sha256`,
+    // which corrupts the stored entry's sha256 to a value naming no blob at
+    // all and asserts rollback still succeeds.
 
     let (s, body) = rollback_as(
         &st,
