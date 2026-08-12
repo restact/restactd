@@ -106,6 +106,123 @@ pub struct DeploymentRecord {
     // (deny-by-default), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invoker_grant: bool,
+    // ---- ADR-0089 (verb deployment history and rollback) -------------------
+    // The authenticated subject that performed the CURRENT deployment (the
+    // actual redeployer under ADR-0060 D2, which may differ from `owner`
+    // above). `None` when the deploy was anonymous, or when this record
+    // predates this ADR. Carried FORWARD unchanged by a policy/props rewrite
+    // (see `apply_history`) — it names who deployed the CODE currently bound,
+    // not who last touched the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployed_by: Option<String>,
+    // Set once, at fresh-key creation, and carried forward VERBATIM on every
+    // subsequent rewrite (including a code change) — `created_at_unix` above
+    // means "last rewrite"; this means "first ever deploy of this route".
+    // `None` for a record predating this ADR (never backfilled — see the
+    // "zero migration" consequence in ADR-0089).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_deployed_at_unix: Option<u64>,
+    // Refreshed ONLY when the effective hash triple (`sha256`,
+    // `source_sha256`, `source_media_type`) changes; a policy/props/meta
+    // rewrite carries it forward unchanged, paired with `deployed_by` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_deployed_at_unix: Option<u64>,
+    // Newest-first bounded ring of superseded deployments (ADR-0089 D1/D2),
+    // capped at `HISTORY_LIMIT`. Default empty — absent entirely on the wire
+    // for a record with no history yet (`skip_serializing_if`), so an
+    // unrelated deploy on a route that has never had a code change costs
+    // nothing extra in the FsStore manifest rewrite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<DeploymentHistoryEntry>,
+}
+
+/// The bound on [`DeploymentRecord::history`]'s length (ADR-0089): the
+/// FsStore manifest is a whole-file rewrite serializing every route's record
+/// on each deployment, so the ring is bounded rather than unbounded — ≤ 10
+/// metadata entries (~0.3 KB each) adds a bounded constant to every deploy's
+/// rewrite instead of an unbounded inflation. Ten covers realistic
+/// operational rollback depth for a single-host product.
+pub const HISTORY_LIMIT: usize = 10;
+
+/// One retired deployment, captured when a code change supersedes it
+/// (ADR-0089 D1/D2): the superseded version's full hash triple, its kind, who
+/// deployed it, when its code landed (absent for an entry captured from a
+/// record predating this ADR), and when it was superseded. All fields are
+/// serialized; `Option` fields are honest-absent (never null-fabricated) per
+/// the ADR's entry-shape note.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DeploymentHistoryEntry {
+    pub sha256: String,
+    /// `None` for a wasm verb (there is no source representation to name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    /// `None` exactly when `source_sha256` is `None` (a wasm entry never
+    /// carries a source media type — the paired absence is what makes the
+    /// echo triple in a rollback request unambiguous).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_media_type: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_deployed_at_unix: Option<u64>,
+    pub superseded_at_unix: u64,
+}
+
+impl DeploymentRecord {
+    /// Advance the ADR-0089 history/attribution fields on `self` — a record
+    /// already built with today's fields (route/kind/sha256/source_sha256/
+    /// source_media_type/etc.) for THIS deploy call — given the record
+    /// previously stored at the same route (`None` for a fresh key) and the
+    /// identity performing this specific `deploy`/`deploy_source` call
+    /// (`deployed_by_now`).
+    ///
+    /// Push rule (D2): a history entry is pushed, and `deployed_by`/
+    /// `code_deployed_at_unix` refreshed, IFF the effective hash triple
+    /// (`sha256`, `source_sha256`, `source_media_type`) changed from `prior`.
+    /// Otherwise (a policy/props/meta rewrite that re-persists the same code)
+    /// both fields — and the history ring itself — are carried forward from
+    /// `prior` unchanged; nothing is pushed. `first_deployed_at_unix` is set
+    /// once, at fresh-key creation, and is NEVER touched again regardless of
+    /// which branch runs.
+    pub fn apply_history(&mut self, prior: Option<&DeploymentRecord>, deployed_by_now: Option<String>) {
+        let now = now_unix();
+        let prior = match prior {
+            None => {
+                // Fresh key: nothing to supersede, nothing carried forward.
+                self.first_deployed_at_unix = Some(now);
+                self.code_deployed_at_unix = Some(now);
+                self.deployed_by = deployed_by_now;
+                self.history = Vec::new();
+                return;
+            }
+            Some(p) => p,
+        };
+        self.first_deployed_at_unix = prior.first_deployed_at_unix;
+        self.history = prior.history.clone();
+        let triple_changed = (prior.sha256.as_str(), prior.source_sha256.as_deref(), prior.source_media_type.as_str())
+            != (self.sha256.as_str(), self.source_sha256.as_deref(), self.source_media_type.as_str());
+        if !triple_changed {
+            self.code_deployed_at_unix = prior.code_deployed_at_unix;
+            self.deployed_by = prior.deployed_by.clone();
+            return;
+        }
+        self.code_deployed_at_unix = Some(now);
+        self.deployed_by = deployed_by_now;
+        self.history.insert(
+            0,
+            DeploymentHistoryEntry {
+                sha256: prior.sha256.clone(),
+                source_sha256: prior.source_sha256.clone(),
+                source_media_type: prior.source_sha256.as_ref().map(|_| prior.source_media_type.clone()),
+                kind: prior.kind.clone(),
+                deployed_by: prior.deployed_by.clone(),
+                code_deployed_at_unix: prior.code_deployed_at_unix,
+                superseded_at_unix: now,
+            },
+        );
+        self.history.truncate(HISTORY_LIMIT);
+    }
 }
 
 /// Persisted form of a declared data property (policy::PropertyDef). ACL subjects
@@ -2193,6 +2310,10 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            deployed_by: None,
+            first_deployed_at_unix: None,
+            code_deployed_at_unix: None,
+            history: vec![],
         }
     }
 
@@ -2246,6 +2367,205 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].route, "c:d");
         assert_eq!(recs[0].produces.as_deref(), Some("text/html"));
+    }
+
+    // ---- ADR-0089: DeploymentRecord::apply_history --------------------------
+
+    /// A fresh key (no prior record at this route): both timestamps are set to
+    /// the SAME "now", `deployed_by` is the caller performing this deploy, and
+    /// the ring starts empty — there is nothing yet to supersede.
+    #[test]
+    fn apply_history_fresh_key_sets_matching_stamps_and_empty_ring() {
+        let mut r = rec("a:b", "h1");
+        r.apply_history(None, Some("alice".to_string()));
+        assert!(r.history.is_empty());
+        assert!(r.first_deployed_at_unix.is_some());
+        assert_eq!(r.first_deployed_at_unix, r.code_deployed_at_unix);
+        assert_eq!(r.deployed_by.as_deref(), Some("alice"));
+    }
+
+    /// A policy-only rewrite (deploy() re-persists the SAME code) pushes
+    /// NOTHING to history and preserves both stamps from the prior record —
+    /// even though a different `deployed_by_now` is passed in (the policy
+    /// editor is not the code's deployer of record).
+    #[test]
+    fn apply_history_unchanged_triple_pushes_nothing_and_preserves_both_stamps() {
+        let mut prior = rec("a:b", "h1");
+        prior.deployed_by = Some("alice".to_string());
+        prior.first_deployed_at_unix = Some(100);
+        prior.code_deployed_at_unix = Some(100);
+        prior.history = vec![DeploymentHistoryEntry {
+            sha256: "h0".to_string(),
+            source_sha256: None,
+            source_media_type: None,
+            kind: "action".to_string(),
+            deployed_by: Some("alice".to_string()),
+            code_deployed_at_unix: Some(50),
+            superseded_at_unix: 100,
+        }];
+
+        // Same route, same sha256/source_sha256/source_media_type: a policy
+        // rewrite calls deploy() with unchanged code.
+        let mut next = rec("a:b", "h1");
+        next.apply_history(Some(&prior), Some("bob".to_string()));
+
+        assert!(!next.history.is_empty(), "the existing ring must be carried forward, not wiped");
+        assert_eq!(next.history, prior.history);
+        assert_eq!(next.first_deployed_at_unix, Some(100));
+        assert_eq!(next.code_deployed_at_unix, Some(100), "code_deployed_at_unix must NOT refresh on a no-op-triple rewrite");
+        assert_eq!(next.deployed_by.as_deref(), Some("alice"), "deployed_by must stay the CODE's deployer, not the policy editor");
+    }
+
+    /// A code change (different sha256) pushes EXACTLY one entry carrying the
+    /// superseded triple and honest-absent options, refreshes
+    /// `code_deployed_at_unix` and `deployed_by` to the new deploy's identity,
+    /// and carries `first_deployed_at_unix` forward verbatim.
+    #[test]
+    fn apply_history_code_change_pushes_exactly_one_entry() {
+        let mut prior = rec("a:b", "h1");
+        prior.kind = "function".to_string();
+        prior.deployed_by = Some("alice".to_string());
+        prior.first_deployed_at_unix = Some(100);
+        prior.code_deployed_at_unix = Some(100);
+
+        let mut next = rec("a:b", "h2"); // different sha256 = a code change
+        next.apply_history(Some(&prior), Some("bob".to_string()));
+
+        assert_eq!(next.history.len(), 1);
+        let e = &next.history[0];
+        assert_eq!(e.sha256, "h1");
+        assert_eq!(e.source_sha256, None);
+        assert_eq!(e.source_media_type, None, "a wasm entry never carries a source media type");
+        assert_eq!(e.kind, "function");
+        assert_eq!(e.deployed_by.as_deref(), Some("alice"));
+        assert_eq!(e.code_deployed_at_unix, Some(100));
+        assert!(e.superseded_at_unix > 0);
+
+        assert_eq!(next.first_deployed_at_unix, Some(100), "carried forward verbatim");
+        assert_eq!(next.deployed_by.as_deref(), Some("bob"), "the NEW deploy's identity");
+        assert_ne!(next.code_deployed_at_unix, Some(100), "refreshed to now");
+    }
+
+    /// A source-language verb's superseded entry carries `source_sha256` AND
+    /// `source_media_type` (the paired presence a rollback echo needs).
+    #[test]
+    fn apply_history_source_verb_entry_carries_source_fields() {
+        let mut prior = rec("a:b", "runner-sha");
+        prior.source_sha256 = Some("src-1".to_string());
+        prior.source_media_type = "text/javascript".to_string();
+
+        let mut next = rec("a:b", "runner-sha");
+        next.source_sha256 = Some("src-2".to_string()); // different source = a code change
+        next.source_media_type = "text/javascript".to_string();
+        next.apply_history(Some(&prior), None);
+
+        assert_eq!(next.history.len(), 1);
+        let e = &next.history[0];
+        assert_eq!(e.sha256, "runner-sha");
+        assert_eq!(e.source_sha256.as_deref(), Some("src-1"));
+        assert_eq!(e.source_media_type.as_deref(), Some("text/javascript"));
+    }
+
+    /// Anonymous deploys record `deployed_by` absent, never fabricated.
+    #[test]
+    fn apply_history_anonymous_deploy_leaves_deployed_by_absent() {
+        let mut r = rec("a:b", "h1");
+        r.apply_history(None, None);
+        assert_eq!(r.deployed_by, None);
+    }
+
+    /// The ring is bounded at HISTORY_LIMIT: pushing an 11th entry drops the
+    /// OLDEST (last, since the ring is newest-first).
+    #[test]
+    fn apply_history_ring_truncates_at_history_limit() {
+        let mut prior = rec("a:b", "h-old");
+        prior.history = (0..HISTORY_LIMIT)
+            .map(|i| DeploymentHistoryEntry {
+                sha256: format!("h{i}"),
+                source_sha256: None,
+                source_media_type: None,
+                kind: "action".to_string(),
+                deployed_by: None,
+                code_deployed_at_unix: None,
+                superseded_at_unix: i as u64,
+            })
+            .collect();
+        assert_eq!(prior.history.len(), HISTORY_LIMIT);
+        let oldest = prior.history.last().cloned().unwrap();
+
+        let mut next = rec("a:b", "h-new");
+        next.apply_history(Some(&prior), None);
+
+        assert_eq!(next.history.len(), HISTORY_LIMIT, "the ring stays bounded, not unbounded");
+        assert_eq!(next.history[0].sha256, "h-old", "the just-superseded version is newest-first");
+        assert!(
+            !next.history.iter().any(|e| e.sha256 == oldest.sha256),
+            "the oldest entry is dropped to make room"
+        );
+    }
+
+    /// `DeploymentHistoryEntry`/the new `DeploymentRecord` fields round-trip
+    /// through JSON with options honest-absent — no null-fabrication, and a
+    /// record predating this ADR (no history/stamps in the JSON at all) still
+    /// loads, exactly like every other `#[serde(default)]` field on this record.
+    #[test]
+    fn deployment_record_history_fields_are_honest_absent_and_load_pre_adr_records() {
+        let mut r = rec("a:b", "h1");
+        r.apply_history(None, Some("alice".to_string()));
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("history").is_none(), "an empty ring is omitted entirely, not `[]`");
+
+        let mut prior = rec("a:b", "h1");
+        prior.deployed_by = Some("alice".to_string());
+        prior.code_deployed_at_unix = Some(123);
+        let mut next = rec("a:b", "h2");
+        next.apply_history(Some(&prior), Some("bob".to_string()));
+        let v = serde_json::to_value(&next).unwrap();
+        let entry = &v["history"][0];
+        // The wire key is the plain Rust field name (snake_case) — this record's
+        // own established internal-storage convention (unlike the hand-built
+        // camelCase HTTP response the management plane serves separately).
+        assert!(entry.get("source_sha256").is_none(), "absent, not null-fabricated");
+        assert!(entry.get("code_deployed_at_unix").is_some());
+
+        // A pre-ADR record (no deployed_by/first_deployed_at_unix/
+        // code_deployed_at_unix/history keys at all) still loads.
+        let legacy = r#"{"route":"a:b","kind":"action","sha256":"h","fuel":1,
+            "memory_bytes":2,"wall_clock_ms":3,"owner":"anonymous"}"#;
+        let rec: DeploymentRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.deployed_by, None);
+        assert_eq!(rec.first_deployed_at_unix, None);
+        assert_eq!(rec.code_deployed_at_unix, None);
+        assert!(rec.history.is_empty());
+    }
+
+    /// The full round trip through BOTH durable-manifest backends: history and
+    /// attribution stamps survive a store round trip identically (MemStore in
+    /// process, FsStore across a reopen).
+    #[test]
+    fn deployment_history_round_trips_through_memstore_and_fsstore() {
+        let mut prior = rec("a:b", "h1");
+        prior.apply_history(None, Some("alice".to_string()));
+        let mut next = rec("a:b", "h2");
+        next.apply_history(Some(&prior), Some("bob".to_string()));
+
+        let mem = MemStore::new();
+        mem.put_deployment(&next).unwrap();
+        let back = mem.deployment("a:b").unwrap().unwrap();
+        assert_eq!(back.history.len(), 1);
+        assert_eq!(back.deployed_by.as_deref(), Some("bob"));
+        assert_eq!(back.first_deployed_at_unix, next.first_deployed_at_unix);
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let fs = FsStore::open(dir.path()).unwrap();
+            fs.put_deployment(&next).unwrap();
+        }
+        let reopened = FsStore::open(dir.path()).unwrap();
+        let back = reopened.deployment("a:b").unwrap().unwrap();
+        assert_eq!(back.history.len(), 1);
+        assert_eq!(back.history[0].sha256, "h1");
+        assert_eq!(back.deployed_by.as_deref(), Some("bob"));
     }
 
     #[test]

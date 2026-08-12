@@ -141,6 +141,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // client/agent can confirm the ecosystem endorses it. Such verbs are
         // additionally tagged `role: "view"` in their descriptor.
         "presentation-verbs",
+        // Verb deployment history and rollback (ADR-0089): `GET :verb/history`
+        // (the current hash triple + attribution + a bounded newest-first ring
+        // of superseded deployments) and `POST :verb/rollback` (rebind code to
+        // a prior entry, expected-echo-gated). Unconditional, like
+        // `identity-invoker` — the capability always ships with a host at this
+        // version; the per-verb `write`/`manage` policy still gates access.
+        "verb-history",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

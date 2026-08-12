@@ -71,6 +71,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             produces: None,
             runs_as_owner: false,
             invoker_grant: false,
+            deployed_by: None,
         },
     )?;
     ensure_backing_object(state, "demo:other");
@@ -89,6 +90,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             produces: None,
             runs_as_owner: false,
             invoker_grant: false,
+            deployed_by: None,
         },
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
@@ -191,6 +193,10 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 produces: None,
                 runs_as_owner: false,
                 invoker_grant: false,
+                // Bootstrap-time deploys are host-owned, not caller-attributable
+                // (ADR-0089): `deployed_by` stays absent, same as an anonymous
+                // deploy.
+                deployed_by: None,
             },
         ) {
             Ok(_) => done.push(*route),
@@ -236,6 +242,10 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
                 produces: None,
                 runs_as_owner: false,
                 invoker_grant: false,
+                // Bootstrap-time deploys are host-owned, not caller-attributable
+                // (ADR-0089): `deployed_by` stays absent, same as an anonymous
+                // deploy.
+                deployed_by: None,
             },
         ) {
             Ok(_) => done.push(*route),
@@ -288,6 +298,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
                 produces: Some(produces.to_string()),
                 runs_as_owner: false,
                 invoker_grant: false,
+                // Bootstrap-time deploys are host-owned, not caller-attributable
+                // (ADR-0089): `deployed_by` stays absent, same as an anonymous
+                // deploy.
+                deployed_by: None,
             },
         ) {
             Ok(_) => true,

@@ -350,19 +350,30 @@ impl Executor for ProcessExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
-    fn replace_code(&self, route: &str, wasm: &[u8]) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_code(route, wasm)
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        deployed_by: Option<String>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_code(route, wasm, deployed_by)
     }
     fn replace_source(
         &self,
         route: &str,
         source: &[u8],
         media_type: &str,
+        deployed_by: Option<String>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, media_type)
+        self.inner.replace_source(route, source, media_type, deployed_by)
     }
-    fn set_policy(&self, route: &str, policy: Policy) -> Option<Result<(), DeployError>> {
-        self.inner.set_policy(route, policy)
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+    ) -> Option<Result<(), DeployError>> {
+        self.inner.set_policy(route, policy, deployed_by)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
         self.inner.verb_props(route)
@@ -373,6 +384,25 @@ impl Executor for ProcessExecutor {
         props: Vec<crate::store::PropertyDefRecord>,
     ) -> Option<Result<(), DeployError>> {
         self.inner.set_properties(route, props)
+    }
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        self.inner.verb_history(route)
+    }
+    fn rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+        deployed_by: Option<String>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.rollback(
+            route,
+            target_sha256,
+            target_source_sha256,
+            target_source_media_type,
+            deployed_by,
+        )
     }
     fn remove(&self, route: &str) -> bool {
         self.inner.remove(route)
@@ -588,6 +618,15 @@ mod tests {
         std::fs::read(p).ok()
     }
 
+    /// A second, distinct component — for `verb_history`/`rollback` delegation
+    /// coverage (ADR-0089), which need two different code bodies at one route.
+    fn wc_bytes() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/word-count/target/wasm32-wasip1/release/word_count.wasm");
+        std::fs::read(p).ok()
+    }
+
     fn opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
@@ -601,6 +640,7 @@ mod tests {
             produces: Some("text/plain".to_string()),
             runs_as_owner: false,
             invoker_grant: false,
+            deployed_by: None,
         }
     }
 
@@ -664,13 +704,33 @@ mod tests {
         // Property + policy mutation delegations.
         assert!(matches!(pe.set_properties("pe:op", vec![]), Some(Ok(()))));
         assert!(matches!(
-            pe.set_policy("pe:op", Policy::default_for("anonymous")),
+            pe.set_policy("pe:op", Policy::default_for("anonymous"), None),
             Some(Ok(()))
         ));
         // replace_code on the existing verb succeeds; replace on a missing verb is None.
-        assert!(matches!(pe.replace_code("pe:op", &demo), Some(Ok(_))));
-        assert!(pe.replace_code("nope:nope", &demo).is_none());
-        assert!(pe.replace_source("nope:nope", b"x", "text/javascript").is_none());
+        assert!(matches!(pe.replace_code("pe:op", &demo, None), Some(Ok(_))));
+        assert!(pe.replace_code("nope:nope", &demo, None).is_none());
+        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None).is_none());
+
+        // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
+        // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
+        // code change first to get a ring entry to roll back to.
+        let wc = wc_bytes();
+        if let Some(wc) = wc {
+            let demo_sha = crate::store::sha256_hex(&demo);
+            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string())), Some(Ok(_))));
+            let hist = pe.verb_history("pe:op").expect("history delegates");
+            assert_eq!(hist.history.len(), 1);
+            assert_eq!(hist.history[0].sha256, demo_sha);
+            assert!(matches!(
+                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string())),
+                Some(Ok(_))
+            ));
+            assert!(pe.verb_history("nope:nope").is_none());
+            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None).is_none());
+        } else {
+            eprintln!("  (skip) word_count.wasm unavailable for verb_history/rollback delegation coverage");
+        }
 
         // Data plane delegations.
         let mut attrs = BTreeMap::new();

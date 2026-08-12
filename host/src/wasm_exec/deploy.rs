@@ -136,6 +136,7 @@ impl WasmtimeExecutor {
             produces,
             runs_as_owner,
             invoker_grant,
+            deployed_by,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -155,21 +156,20 @@ impl WasmtimeExecutor {
         // (`?event=deny`), symmetric with compose/object.
         let granted_event = declares_event(&imports) && grant_event;
 
-        // Preserve any data-property declarations already set for THIS exact
-        // route, so re-deploys via replace_code / set_policy don't wipe them
-        // (props are managed out-of-band through set_properties).
-        let prior_props: Vec<PropertyDefRecord> = self
-            .store
-            .deployments()
-            .ok()
-            .and_then(|recs| recs.into_iter().find(|r| r.route == route))
-            .map(|r| r.data_properties)
-            .unwrap_or_default();
+        // The record previously stored at THIS exact route, if any (ADR-0089's
+        // extension of the pre-existing `prior_props` hook — the one cross-deploy
+        // state carry that already existed): preserves any data-property
+        // declarations set out-of-band through `set_properties`, AND is the
+        // input `apply_history` below compares this deploy's effective hash
+        // triple against to decide whether to push a history entry.
+        let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
+        let prior_props: Vec<PropertyDefRecord> =
+            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let rec = DeploymentRecord {
+        let mut rec = DeploymentRecord {
             route: route.to_string(),
             kind: kind.as_str().to_string(),
             sha256: sha256.clone(),
@@ -192,7 +192,12 @@ impl WasmtimeExecutor {
             source_sha256: None,
             runs_as_owner,
             invoker_grant,
+            deployed_by: None,
+            first_deployed_at_unix: None,
+            code_deployed_at_unix: None,
+            history: Vec::new(),
         };
+        rec.apply_history(prior_rec.as_ref(), deployed_by);
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
@@ -294,6 +299,7 @@ impl WasmtimeExecutor {
             produces,
             runs_as_owner,
             invoker_grant,
+            deployed_by,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -342,18 +348,17 @@ impl WasmtimeExecutor {
         // the demo); a rebuilt runner that imports `event` enables it.
         let granted_event = declares_event(&runtime.imports) && grant_event;
 
-        // Preserve any data-property declarations already set for this route.
-        let prior_props: Vec<PropertyDefRecord> = self
-            .store
-            .deployments()
-            .ok()
-            .and_then(|recs| recs.into_iter().find(|r| r.route == route))
-            .map(|r| r.data_properties)
-            .unwrap_or_default();
+        // The record previously stored at THIS exact route, if any — see the
+        // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
+        // data-property declarations AND feeds `apply_history`'s effective-hash-
+        // triple comparison below.
+        let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
+        let prior_props: Vec<PropertyDefRecord> =
+            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let rec = DeploymentRecord {
+        let mut rec = DeploymentRecord {
             route: route.to_string(),
             kind: kind.as_str().to_string(),
             sha256: runtime.sha256.clone(),
@@ -376,7 +381,12 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            deployed_by: None,
+            first_deployed_at_unix: None,
+            code_deployed_at_unix: None,
+            history: Vec::new(),
         };
+        rec.apply_history(prior_rec.as_ref(), deployed_by);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         let (object_path, verb) = split_route(route);
