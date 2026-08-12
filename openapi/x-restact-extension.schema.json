@@ -97,7 +97,8 @@
         "targeted-invalidation",
         "governed-creation",
         "secrets-management",
-        "verb-history"
+        "verb-history",
+        "path-scoped-tokens"
       ]
     },
     "world": {
