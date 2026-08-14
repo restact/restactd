@@ -152,18 +152,95 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Resolve a raw REST/ACT route (exactly as discovery spells it, e.g.
-    /// `tasks:addTask` or `task/3:detailView`) to its verb kind on the given host —
-    /// `invoke_verb`'s kind lookup (M8). A linear scan over `by_name`'s values rather
-    /// than a second route-keyed map: the catalog is rebuilt from scratch on every
-    /// `tools/list` and holds at most a few hundred entries, so a parallel index would
-    /// be bookkeeping without a measurable win.
+    /// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
+    /// lookup (M8), and (T-fix, 2026-08-13) template-aware: `route` may be either
+    /// exactly what discovery advertises (including a wildcard template like
+    /// `ws/{id}:rowCreate` itself) OR a CONCRETE instantiation of one of discovery's
+    /// wildcard templates (`ws/m11fixture:rowCreate`) — the shape every real caller
+    /// actually has in hand, since nothing calls a literal `{id}` placeholder. Resolution
+    /// order:
+    ///
+    /// 1. An exact `entry.route == route` match always wins outright, even over a
+    ///    template that would also structurally match — a concrete route that happens
+    ///    to also BE one of discovery's advertised entries is never second-guessed.
+    /// 2. Otherwise, every entry whose route is a wildcard template is tried via
+    ///    [`route_matches_template`] (segment-wise: a `{param}` segment matches any one
+    ///    concrete segment, every other segment and the `:verb` tail must match
+    ///    literally). If every matching template agrees on `kind`, that's the answer —
+    ///    which of several structurally-identical templates "actually" owns the route is
+    ///    irrelevant here, since only `kind` (which decides GET vs POST) is returned; the
+    ///    concrete route itself, not any template's spelling, is what a caller forwards
+    ///    to the host. If matching templates DISAGREE on `kind`, the method to use is
+    ///    genuinely unresolvable — refuse (`None`) rather than guess.
+    ///
+    /// A linear scan over `by_name`'s values rather than a second route-keyed map: the
+    /// catalog is rebuilt from scratch on every `tools/list` and holds at most a few
+    /// hundred entries, so a parallel index would be bookkeeping without a measurable
+    /// win.
     pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
-        self.by_name
+        if let Some(entry) = self
+            .by_name
             .values()
             .find(|entry| entry.host == host && entry.route == route)
-            .map(|entry| entry.kind)
+        {
+            return Some(entry.kind);
+        }
+
+        let mut matches = self
+            .by_name
+            .values()
+            .filter(|entry| entry.host == host && route_matches_template(route, &entry.route))
+            .map(|entry| entry.kind);
+        let first = matches.next()?;
+        if matches.all(|kind| kind == first) {
+            Some(first)
+        } else {
+            None
+        }
     }
+}
+
+/// Split a REST/ACT route into its object segments and verb name (draft §Addressing:
+/// `<object>:<verb>`, where `<object>` may itself contain `/` and is empty for an
+/// unbound verb like `:bulkImport`; the verb name itself never contains `:` or `/`, so
+/// the split is on the LAST `:`). Shared by [`route_matches_template`]'s two route
+/// arguments — both a concrete route and a wildcard template split the same way.
+fn route_segments(route: &str) -> (Vec<&str>, &str) {
+    let (object, verb) = route.rsplit_once(':').unwrap_or((route, ""));
+    let segments = if object.is_empty() {
+        Vec::new()
+    } else {
+        object.split('/').collect()
+    };
+    (segments, verb)
+}
+
+/// Whether `segment` is a wildcard placeholder (`{id}`, `{tableId}`, ...) — the brace
+/// syntax discovery documents and `openapi.rs`'s `SchemaIndex` both already use for a
+/// bound verb's templated object segment (see `openapi.rs`'s module doc). A bare `{}`
+/// (no name) is deliberately NOT treated as a placeholder — it can only ever match a
+/// concrete segment that is *itself* the literal text `{}`.
+fn is_param_segment(segment: &str) -> bool {
+    segment.len() > 2 && segment.starts_with('{') && segment.ends_with('}')
+}
+
+/// Whether `concrete` is a valid instantiation of `candidate` — same segment count,
+/// identical `:verb` tail, and each of `candidate`'s segments either matches `concrete`'s
+/// same-position segment literally or is a `{param}` placeholder (which matches any
+/// single concrete segment, never zero or more than one — REST/ACT routes have no
+/// path-spanning wildcard). `candidate` need not actually contain a placeholder: when it
+/// doesn't, this degrades to plain route equality, so callers may pass any catalog entry
+/// here uniformly without checking for `{` first.
+fn route_matches_template(concrete: &str, candidate: &str) -> bool {
+    let (concrete_segs, concrete_verb) = route_segments(concrete);
+    let (candidate_segs, candidate_verb) = route_segments(candidate);
+    if concrete_verb != candidate_verb || concrete_segs.len() != candidate_segs.len() {
+        return false;
+    }
+    concrete_segs
+        .iter()
+        .zip(candidate_segs.iter())
+        .all(|(c, t)| is_param_segment(t) || c == t)
 }
 
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
@@ -1051,6 +1128,140 @@ mod tests {
             .collect::<Vec<_>>();
         let json = serde_json::json!({"service": {}, "verbs": verbs});
         serde_json::from_value(json).unwrap()
+    }
+
+    // --- kind_for_route: template-aware resolution (fix for T21.47) -------------------
+
+    #[test]
+    fn kind_for_route_exact_match_still_resolves() {
+        let doc = doc_with_routes(&[("demo:shout", VerbKind::Function)]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(
+            catalog.kind_for_route(0, "demo:shout"),
+            Some(VerbKind::Function)
+        );
+    }
+
+    /// The exact bug this fix closes: `ws/{id}:rowCreate` is discovery's only spelling
+    /// of the route, but every real caller has a CONCRETE route in hand
+    /// (`ws/m11fixture:rowCreate`) — that must resolve without the caller ever spelling
+    /// out the literal template.
+    #[test]
+    fn kind_for_route_matches_a_concrete_route_against_a_wildcard_template() {
+        let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(
+            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
+            Some(VerbKind::Action)
+        );
+    }
+
+    #[test]
+    fn kind_for_route_no_match_is_none_on_verb_tail_or_segment_count_mismatch() {
+        let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        // Different verb tail.
+        assert_eq!(catalog.kind_for_route(0, "ws/m11fixture:rowDelete"), None);
+        // Different segment count.
+        assert_eq!(
+            catalog.kind_for_route(0, "ws/m11fixture/extra:rowCreate"),
+            None
+        );
+    }
+
+    /// An unbound route (`:verb`) must never match a bound template — zero segments is
+    /// not a valid instantiation of a one-`{param}`-segment template.
+    #[test]
+    fn kind_for_route_does_not_match_an_unbound_route_against_a_bound_template() {
+        let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(catalog.kind_for_route(0, ":rowCreate"), None);
+    }
+
+    /// A concrete entry discovery ALSO happens to advertise directly wins over any
+    /// wildcard template that would structurally also match it — deliberately given the
+    /// "wrong" kind here so the assertion proves which one actually won, not just that
+    /// something resolved.
+    #[test]
+    fn kind_for_route_prefers_an_exact_entry_over_a_template_match_on_a_tie() {
+        let doc = doc_with_routes(&[
+            ("ws/{id}:rowCreate", VerbKind::Action),
+            ("ws/m11fixture:rowCreate", VerbKind::Function),
+        ]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(
+            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
+            Some(VerbKind::Function)
+        );
+    }
+
+    /// Two different templates can structurally match the same concrete route
+    /// (`{a}/y:go` and `x/{b}:go` both match `x/y:go`). When they agree on `kind` the
+    /// route resolves anyway — only the HTTP method matters here, and the concrete
+    /// route (not either template's spelling) is what actually gets forwarded.
+    #[test]
+    fn kind_for_route_resolves_when_multiple_matching_templates_agree_on_kind() {
+        let doc = doc_with_routes(&[
+            ("{a}/y:go", VerbKind::Action),
+            ("x/{b}:go", VerbKind::Action),
+        ]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(catalog.kind_for_route(0, "x/y:go"), Some(VerbKind::Action));
+    }
+
+    /// The genuine ambiguity case: two different templates both match the same concrete
+    /// route but disagree on kind (function vs. action) — refuse rather than guess
+    /// the HTTP method.
+    #[test]
+    fn kind_for_route_is_none_when_matching_templates_disagree_on_kind() {
+        let doc = doc_with_routes(&[
+            ("{a}/y:go", VerbKind::Function),
+            ("x/{b}:go", VerbKind::Action),
+        ]);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        assert_eq!(catalog.kind_for_route(0, "x/y:go"), None);
+    }
+
+    #[test]
+    fn kind_for_route_is_scoped_to_the_given_host() {
+        let doc_a = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+        let doc_b = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
+        let docs = vec![hd(0, "alpha", &doc_a), hd(1, "beta", &doc_b)];
+        let catalog = build_catalog(&docs, true, true, true);
+        assert_eq!(
+            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
+            Some(VerbKind::Action)
+        );
+        assert_eq!(catalog.kind_for_route(7, "ws/m11fixture:rowCreate"), None);
+    }
+
+    #[test]
+    fn route_matches_template_directly() {
+        assert!(route_matches_template(
+            "ws/m11fixture:rowCreate",
+            "ws/{id}:rowCreate"
+        ));
+        assert!(!route_matches_template(
+            "ws/m11fixture:rowDelete",
+            "ws/{id}:rowCreate"
+        ));
+        assert!(!route_matches_template(
+            "ws/m11fixture/extra:rowCreate",
+            "ws/{id}:rowCreate"
+        ));
+        // Degrades to plain equality when the candidate has no placeholder.
+        assert!(route_matches_template("demo:shout", "demo:shout"));
+        assert!(!route_matches_template("demo:shout", "demo:save"));
+        // A bare `{}` is not a placeholder — must match literally.
+        assert!(!route_matches_template("demo/x:go", "demo/{}:go"));
+        assert!(route_matches_template("demo/{}:go", "demo/{}:go"));
     }
 
     #[test]

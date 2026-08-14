@@ -776,8 +776,13 @@ impl VerbsmithServer {
                             format!(
                                 "unknown route '{}' on host '{}': not present in the host's \
                                  discovery document (/.well-known/restact) even after \
-                                 re-discovery — check the spelling (\"<object>:<verb>\", exactly \
-                                 as discovery advertises it), or deploy it first",
+                                 re-discovery, and it doesn't match any wildcard-templated \
+                                 route discovery advertises there either (a template like \
+                                 \"ws/{{id}}:rowCreate\" matches a concrete route such as \
+                                 \"ws/m11fixture:rowCreate\" — pass the CONCRETE route, never \
+                                 the literal template) — check the spelling \
+                                 (\"<object>:<verb>\", matching discovery's segment shape), or \
+                                 deploy it first",
                                 args.route, self.host_names[host_idx]
                             ),
                             None,
@@ -2475,6 +2480,97 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "POST");
         assert_eq!(captured[1].path, "/v1/demo:save");
+    }
+
+    const DISCOVERY_WS_ROWCREATE_TEMPLATE: &[u8] = br#"{"service": {}, "verbs": [{"route": "ws/{id}:rowCreate", "verb": {"name": "rowCreate", "kind": "action"}}]}"#;
+
+    /// The T21.47 fix, end to end: discovery advertises the route ONLY as a wildcard
+    /// template (`ws/{id}:rowCreate` — exactly what a real ws-engine host does), but the
+    /// caller passes the CONCRETE route it actually wants
+    /// (`ws/m11fixture:rowCreate`, matching `scripts/smoke-workspace.sh`'s working
+    /// shape). `kind_for_route`'s template-aware match resolves the kind (action ->
+    /// POST) without the caller ever spelling the literal template, and the request
+    /// that reaches the host carries the CONCRETE path — never the template, never a
+    /// percent-encoded `{id}` (that was the second half of the original bug: forwarding
+    /// the template verbatim bound the verb to the nonexistent object `ws/{id}`).
+    #[tokio::test]
+    async fn invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path(
+    ) {
+        let (url, handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_WS_ROWCREATE_TEMPLATE,
+            ),
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                br#"{"success": true}"#,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(
+                invoke_args(
+                    "ws/m11fixture:rowCreate",
+                    Some(("input", serde_json::json!({"table": "t1"}))),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"success": true}))
+        );
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured[1].method, "POST");
+        assert_eq!(captured[1].path, "/v1/ws/m11fixture:rowCreate");
+        let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
+        assert_eq!(sent, serde_json::json!({"table": "t1"}));
+    }
+
+    /// The unknown-route error, once the wildcard-template match ALSO fails, must still
+    /// name the route and the discovery source, and now additionally points a caller at
+    /// the wildcard-template possibility instead of steering them toward retyping the
+    /// literal template (the exact trap `task-T21.47-verbinvoke-investigation.md`
+    /// documents: the OLD message's "exactly as discovery advertises it" language led
+    /// straight to sending the literal `{id}` text).
+    #[tokio::test]
+    async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
+        // A cold catalog (nothing has listed tools this session) needs exactly ONE
+        // discovery fetch — `call_invoke_verb_impl`'s single refresh-and-retry — before
+        // giving up, matching `invoke_verb_unknown_route_after_refresh_...`'s own
+        // `mock_once` shape above.
+        let (url, _handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            DISCOVERY_WS_ROWCREATE_TEMPLATE,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        // Wrong verb tail: no exact match and no template match either.
+        let err = server
+            .call_invoke_verb_impl(invoke_args("ws/m11fixture:rowDelete", None), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("ws/m11fixture:rowDelete"),
+            "message was: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("wildcard"),
+            "message was: {}",
+            err.message
+        );
     }
 
     /// A route already in the current catalog snapshot is invoked WITHOUT a fresh
