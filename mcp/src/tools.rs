@@ -138,6 +138,16 @@ const RESERVED_NAMES: [&str; 7] = [
     INVOKE_VERB_TOOL_NAME,
 ];
 
+/// The reserved argument name a wildcard-templated route's own dynamic tool uses to
+/// carry the concrete object path a call binds to (restact#78). A single full-path
+/// string, not one property per `{param}` segment: a template can repeat a param name
+/// across segments (`ws/{id}/tables/{id}`), which per-name properties can't represent
+/// unambiguously, and it mirrors `invoke_verb`'s own `route`/`input` split — the caller
+/// supplies the concrete address and the verb's own JSON body separately. Bridge-only:
+/// stripped from `arguments` in `bridge::VerbsmithServer::call_dynamic_verb_impl`
+/// before the remainder is forwarded to the host, so the verb itself never sees it.
+pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
+
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
     pub host: usize,
@@ -243,6 +253,158 @@ fn route_matches_template(concrete: &str, candidate: &str) -> bool {
         .all(|(c, t)| is_param_segment(t) || c == t)
 }
 
+/// Whether `route` is a wildcard template — i.e. discovery's own spelling, carrying at
+/// least one `{param}` object segment (see [`is_param_segment`]) — as opposed to an
+/// exact, already-concrete route. Used both to decide whether a dynamic tool's schema
+/// needs [`PATH_PARAM_ARG_NAME`] (`build_catalog`, below) and whether its dispatch needs
+/// to substitute one (`bridge::VerbsmithServer::call_dynamic_verb_impl`).
+pub(crate) fn route_is_templated(route: &str) -> bool {
+    let (segments, _) = route_segments(route);
+    segments.iter().any(|s| is_param_segment(s))
+}
+
+/// The dynamic-tool half of restact#78 (the `invoke_verb` half — `Catalog::
+/// kind_for_route` becoming template-aware — landed in the sibling fix, PR #79):
+/// substitute a caller-supplied [`PATH_PARAM_ARG_NAME`] into `template_route`'s
+/// wildcard object segments to produce the concrete route to forward to the host.
+///
+/// `arguments` is consumed and returned with `__path` removed, so every other key
+/// forwards unchanged as the verb's own JSON input body — exactly what a non-templated
+/// route's dynamic tool already sends. Refuses (never guesses) in two cases, each
+/// naming the template so a caller can see what's expected:
+///
+/// - `__path` is absent, or present but not a non-empty string.
+/// - `__path` is present but doesn't segment-match `template_route`'s object part —
+///   same semantics as [`route_matches_template`]: the same number of `/`-separated
+///   segments, with each `{param}` segment matching exactly one concrete segment and
+///   every literal segment matching verbatim.
+///
+/// `template_route`'s own `:verb` tail is appended back on unconditionally (a
+/// templated route always carries one — see `route_is_templated`'s doc comment: a
+/// `{param}` can only ever appear in the object part).
+pub(crate) fn resolve_templated_route(
+    template_route: &str,
+    mut arguments: Option<JsonObject>,
+) -> Result<(String, Option<JsonObject>), McpError> {
+    let path_value = arguments
+        .as_mut()
+        .and_then(|args| args.remove(PATH_PARAM_ARG_NAME));
+
+    let path = match path_value {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        Some(other) => {
+            return Err(McpError::invalid_params(
+                format!(
+                    "'{PATH_PARAM_ARG_NAME}' must be a non-empty string naming the concrete \
+                     object path for template '{template_route}' (e.g. \"ws/acme\" for \
+                     \"ws/{{id}}\"), got: {other}"
+                ),
+                None,
+            ));
+        }
+        None => {
+            return Err(McpError::invalid_params(
+                format!(
+                    "this tool's route is wildcard-templated ('{template_route}') — call it \
+                     with a required '{PATH_PARAM_ARG_NAME}' argument naming the concrete \
+                     object path to bind to, e.g. \"ws/acme\" for \"ws/{{id}}\", or \
+                     \"ws/acme/tables/t2\" for \"ws/{{id}}/tables/{{id}}\""
+                ),
+                None,
+            ));
+        }
+    };
+
+    let (_, verb) = route_segments(template_route);
+    let concrete_route = if verb.is_empty() {
+        path.clone()
+    } else {
+        format!("{path}:{verb}")
+    };
+
+    if !route_matches_template(&concrete_route, template_route) {
+        return Err(McpError::invalid_params(
+            format!(
+                "'{PATH_PARAM_ARG_NAME}' value '{path}' does not match template \
+                 '{template_route}' — expected the same number of '/'-separated segments as \
+                 the template's object part, with each '{{param}}' segment replaced by \
+                 exactly one concrete segment"
+            ),
+            None,
+        ));
+    }
+
+    Ok((concrete_route, arguments))
+}
+
+/// Merge a required [`PATH_PARAM_ARG_NAME`] property into a templated route's dynamic
+/// tool schema (restact#78) — called from `build_catalog` AFTER OpenAPI enrichment (or
+/// the permissive default) has already produced `schema`, so an enriched schema's own
+/// properties survive untouched (and a permissive schema's `additionalProperties: true`
+/// still allows the verb's own fields through); only `properties.__path` and `required`
+/// are added or extended. `schema` is always a `{"type": "object", ...}` document here —
+/// every schema `build_catalog` passes in is either `permissive_schema()` or an OpenAPI
+/// `RouteSchemas::input` (`openapi.rs`'s `extract_input` itself refuses non-object
+/// schemas), both object schemas by construction.
+fn merge_path_param_into_schema(schema: &Arc<JsonObject>, template_route: &str) -> Arc<JsonObject> {
+    let mut merged = (**schema).clone();
+
+    let properties = merged
+        .entry("properties".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(props) = properties {
+        props.insert(
+            PATH_PARAM_ARG_NAME.to_string(),
+            json!({
+                "type": "string",
+                "description": format!(
+                    "The concrete object path this call binds to, replacing every \
+                     '{{param}}' segment in this verb's route template '{template_route}' — \
+                     e.g. \"ws/acme\" for \"ws/{{id}}\", or \"ws/acme/tables/t2\" for \
+                     \"ws/{{id}}/tables/{{id}}\". Not part of the verb's own input: stripped \
+                     before the call is forwarded to the host."
+                )
+            }),
+        );
+    }
+
+    let required = merged
+        .entry("required".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(req) = required {
+        if !req.iter().any(|v| v.as_str() == Some(PATH_PARAM_ARG_NAME)) {
+            req.push(Value::String(PATH_PARAM_ARG_NAME.to_string()));
+        }
+    }
+
+    Arc::new(merged)
+}
+
+/// Warn to stderr when a templated route's OpenAPI-enriched input schema already
+/// declares its own `__path` property — a genuine, if unlikely, naming collision
+/// between the verb's own JSON body and the bridge's reserved routing argument (see
+/// `PATH_PARAM_ARG_NAME`'s doc comment for why a full-path string rather than
+/// per-segment properties was chosen specifically to make this rare). The bridge's own
+/// property always wins in the merged schema (`merge_path_param_into_schema` inserts
+/// unconditionally) and any value the caller sends under that name is consumed as the
+/// routing argument and stripped before the verb ever sees `arguments` — never both.
+/// Matches `dedupe_name`'s existing stderr-warn-on-collision posture elsewhere in this
+/// file rather than failing catalog construction outright.
+fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
+    let collides = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key(PATH_PARAM_ARG_NAME));
+    if collides {
+        eprintln!(
+            "verbsmith: route '{route}''s OpenAPI-derived input schema already declares a \
+             '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
+             name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
+             consumed for routing and stripped, never reaching the verb as input"
+        );
+    }
+}
+
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
 /// index if one is configured — everything `build_catalog` needs per host, replacing
 /// the M0–M4 `(usize, &str, &DiscoveryDoc)` tuple now that there's a third,
@@ -329,9 +491,17 @@ pub fn build_catalog(
 
         let description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
-        let input_schema = route_schemas
+        let mut input_schema = route_schemas
             .and_then(|s| s.input.clone())
             .unwrap_or_else(permissive_schema);
+        // restact#78: a wildcard-templated route's own dynamic tool has no other way to
+        // receive the concrete object path a call binds to — merge in a required
+        // `__path` property (see `resolve_templated_route`'s doc comment for the
+        // dispatch-side substitution this schema addition exists to feed).
+        if route_is_templated(route) {
+            warn_if_path_param_collision(&input_schema, route);
+            input_schema = merge_path_param_into_schema(&input_schema, route);
+        }
         let mut tool = Tool::new(name.clone(), description, input_schema);
         tool.output_schema = route_schemas.and_then(|s| s.output.clone());
         // Pinned annotation map (M5-A brief): functions are read-only + idempotent
@@ -2531,5 +2701,226 @@ mod tests {
         let args = parse_invoke_verb_args(Some(map)).unwrap();
         assert_eq!(args.route, "demo:shout");
         assert!(args.input.is_none());
+    }
+
+    // --- restact#78: dynamic tools for wildcard-templated routes ----------------------
+
+    #[test]
+    fn route_is_templated_detects_a_param_segment() {
+        assert!(route_is_templated("ws/{id}:rowCreate"));
+        assert!(route_is_templated("ws/{id}/tables/{id}:cellSet"));
+        assert!(!route_is_templated("ws/m11fixture:rowCreate"));
+        assert!(!route_is_templated("demo:shout"));
+        assert!(!route_is_templated(":bulkImport"));
+        // A bare `{}` is not a param placeholder (see `is_param_segment`).
+        assert!(!route_is_templated("demo/{}:go"));
+    }
+
+    /// A templated route's own dynamic tool gains a REQUIRED `__path` property on top
+    /// of the permissive default every discovered verb otherwise gets — the schema half
+    /// of restact#78.
+    #[test]
+    fn templated_route_gets_a_required_path_property_on_the_permissive_schema() {
+        let routes: Vec<(&str, VerbKind)> = vec![("ws/{id}:rowCreate", VerbKind::Action)];
+        let doc = doc_with_routes(&routes);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = &catalog.tools[0];
+
+        assert_eq!(
+            tool.input_schema
+                .get("properties")
+                .and_then(|p| p.get(PATH_PARAM_ARG_NAME))
+                .and_then(|p| p.get("type")),
+            Some(&json!("string"))
+        );
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("templated route's schema must have a required array");
+        assert!(required.iter().any(|v| v == PATH_PARAM_ARG_NAME));
+        // The verb's own fields are still unconstrained — only `__path` is pinned.
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    /// A non-templated (exact) route's schema is byte-unchanged: no `__path` property,
+    /// no `required` array added where there wasn't one before.
+    #[test]
+    fn exact_route_schema_is_unaffected_by_the_path_param_merge() {
+        let routes: Vec<(&str, VerbKind)> = vec![("demo:shout", VerbKind::Function)];
+        let doc = doc_with_routes(&routes);
+        let docs = vec![hd(0, "default", &doc)];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = &catalog.tools[0];
+
+        assert!(tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_none_or(|p| !p.contains_key(PATH_PARAM_ARG_NAME)));
+        assert!(tool.input_schema.get("required").is_none());
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    /// A templated route's OpenAPI-ENRICHED schema still gains the required `__path`
+    /// property merged in ON TOP of the enrichment — the "OpenAPI enrichment
+    /// interaction" the issue calls out: enrichment is what makes a model pick these
+    /// tools, so `__path` must survive it, not be dropped by it.
+    #[test]
+    fn templated_route_openapi_enrichment_merges_in_required_path_alongside_the_verbs_own_fields() {
+        let routes: Vec<(&str, VerbKind)> = vec![("ws/{id}:rowCreate", VerbKind::Action)];
+        let doc = doc_with_routes(&routes);
+        let openapi_doc = serde_json::json!({
+            "paths": {
+                "/v1/ws/{id}:rowCreate": {
+                    "post": {
+                        "x-restact-verb": {"kind": "action"},
+                        "requestBody": {"content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {"table": {"type": "string"}},
+                            "required": ["table"]
+                        }}}}
+                    }
+                }
+            }
+        });
+        let index = SchemaIndex::build(&openapi_doc);
+        let docs = vec![HostDiscovery {
+            host: 0,
+            name: "default",
+            doc: &doc,
+            schemas: Some(&index),
+        }];
+        let catalog = build_catalog(&docs, false, true, true);
+        let tool = &catalog.tools[0];
+
+        // The verb's own enriched property survives.
+        assert_eq!(
+            tool.input_schema
+                .get("properties")
+                .and_then(|p| p.get("table"))
+                .and_then(|p| p.get("type")),
+            Some(&json!("string"))
+        );
+        // `__path` is merged in alongside it.
+        assert_eq!(
+            tool.input_schema
+                .get("properties")
+                .and_then(|p| p.get(PATH_PARAM_ARG_NAME))
+                .and_then(|p| p.get("type")),
+            Some(&json!("string"))
+        );
+        // Both the verb's own required field AND `__path` are required.
+        let required: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(required.contains(&"table"));
+        assert!(required.contains(&PATH_PARAM_ARG_NAME));
+    }
+
+    // --- resolve_templated_route: dispatch-side substitution ---------------------------
+
+    #[test]
+    fn resolve_templated_route_substitutes_a_single_param_and_strips_path_from_arguments() {
+        let mut args = serde_json::Map::new();
+        args.insert(PATH_PARAM_ARG_NAME.to_string(), json!("ws/acme"));
+        args.insert("table".to_string(), json!("t1"));
+
+        let (route, remaining) = resolve_templated_route("ws/{id}:rowCreate", Some(args)).unwrap();
+        assert_eq!(route, "ws/acme:rowCreate");
+        let remaining = remaining.unwrap();
+        assert!(!remaining.contains_key(PATH_PARAM_ARG_NAME));
+        assert_eq!(remaining.get("table"), Some(&json!("t1")));
+    }
+
+    /// A template with a REPEATED param name (`ws/{id}/tables/{id}`) is exactly why
+    /// `__path` is a single full-path string rather than one property per `{param}`
+    /// name — this proves the multi-segment substitution works end to end.
+    #[test]
+    fn resolve_templated_route_substitutes_multiple_segments_with_a_repeated_param_name() {
+        let mut args = serde_json::Map::new();
+        args.insert(PATH_PARAM_ARG_NAME.to_string(), json!("ws/acme/tables/t2"));
+
+        let (route, _remaining) =
+            resolve_templated_route("ws/{id}/tables/{id}:cellSet", Some(args)).unwrap();
+        assert_eq!(route, "ws/acme/tables/t2:cellSet");
+    }
+
+    #[test]
+    fn resolve_templated_route_no_arguments_at_all_is_invalid_params_naming_the_template() {
+        let err = resolve_templated_route("ws/{id}:rowCreate", None).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("ws/{id}:rowCreate"));
+        assert!(err.message.contains(PATH_PARAM_ARG_NAME));
+    }
+
+    #[test]
+    fn resolve_templated_route_missing_path_key_is_invalid_params_naming_the_template() {
+        let mut args = serde_json::Map::new();
+        args.insert("table".to_string(), json!("t1"));
+        let err = resolve_templated_route("ws/{id}:rowCreate", Some(args)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    #[test]
+    fn resolve_templated_route_non_string_path_is_invalid_params() {
+        let mut args = serde_json::Map::new();
+        args.insert(PATH_PARAM_ARG_NAME.to_string(), json!(42));
+        let err = resolve_templated_route("ws/{id}:rowCreate", Some(args)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn resolve_templated_route_empty_string_path_is_invalid_params() {
+        let mut args = serde_json::Map::new();
+        args.insert(PATH_PARAM_ARG_NAME.to_string(), json!(""));
+        let err = resolve_templated_route("ws/{id}:rowCreate", Some(args)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    /// A `__path` that doesn't segment-match the template (wrong segment count) refuses
+    /// naming both the bad value and the template — never silently forwarded.
+    #[test]
+    fn resolve_templated_route_mismatched_path_refuses_naming_both() {
+        let mut args = serde_json::Map::new();
+        args.insert(PATH_PARAM_ARG_NAME.to_string(), json!("ws/acme/extra"));
+        let err = resolve_templated_route("ws/{id}:rowCreate", Some(args)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("ws/acme/extra"));
+        assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    #[test]
+    fn merge_path_param_into_schema_is_idempotent_on_an_already_required_array() {
+        let schema = exact_schema(
+            {
+                let mut props = serde_json::Map::new();
+                props.insert("table".to_string(), json!({"type": "string"}));
+                props
+            },
+            &["table"],
+        );
+        let merged = merge_path_param_into_schema(&schema, "ws/{id}:rowCreate");
+        let required: Vec<&str> = merged
+            .get("required")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, vec!["table", PATH_PARAM_ARG_NAME]);
     }
 }

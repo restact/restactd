@@ -18,7 +18,7 @@ use crate::guide;
 use crate::host::{self, HostClient, Invocation};
 use crate::openapi::LoadedDoc;
 use crate::resources;
-use crate::tools::{self, Catalog, HostDiscovery};
+use crate::tools::{self, Catalog, CatalogEntry, HostDiscovery};
 
 /// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
 /// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
@@ -810,6 +810,61 @@ impl VerbsmithServer {
             )),
         }
     }
+
+    /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
+    /// `call_tool` once every reserved built-in name has been ruled out and `entry` has
+    /// been resolved from the catalog (or a refresh-and-retry). Split out from
+    /// `call_tool` itself so it's unit-testable without a full `RequestContext`/`Peer`
+    /// (unlike the reserved-name dispatch above — see `call_builtin_tool_impl`'s and
+    /// `call_invoke_verb_impl`'s doc comments for the same reasoning): invoking a verb
+    /// never changes the route set, so there's nothing here that needs the `Peer` to
+    /// refresh or notify on success, same as those two.
+    ///
+    /// restact#78: when `entry.route` is a wildcard template, `arguments` MUST carry a
+    /// `__path` naming the concrete object path to bind to
+    /// (`tools::resolve_templated_route`) — substituted into the concrete route
+    /// forwarded to the host, with `__path` itself stripped before the remainder is
+    /// sent on as the verb's own JSON input body. An exact (non-templated) route's
+    /// dispatch is byte-unchanged from before this fix.
+    async fn call_dynamic_verb_impl(
+        &self,
+        entry: &CatalogEntry,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        let host = self.hosts.get(entry.host).ok_or_else(|| {
+            McpError::internal_error(
+                format!("catalog entry for route '{}' has no such host", entry.route),
+                None,
+            )
+        })?;
+
+        let (route, arguments) = if tools::route_is_templated(&entry.route) {
+            tools::resolve_templated_route(&entry.route, arguments)?
+        } else {
+            (entry.route.clone(), arguments)
+        };
+
+        let input = arguments.map(serde_json::Value::Object);
+        match host
+            .with_bearer(bearer)
+            .invoke(&route, entry.kind, input.as_ref())
+            .await
+        {
+            // Shared with `invoke_verb` (M8) and the data-plane reads — the one
+            // success shape for a JSON host response (see `tools::json_success_result`).
+            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
+            // A REST/ACT problem is the tool having run and failed — a tool-level
+            // error the caller should see, not a protocol error (see the
+            // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
+            // The bridge itself stays healthy; only this one call is reported failed.
+            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Err(err) => Err(McpError::internal_error(
+                format!("host call failed: {err}"),
+                None,
+            )),
+        }
+    }
 }
 
 impl ServerHandler for VerbsmithServer {
@@ -991,29 +1046,8 @@ impl ServerHandler for VerbsmithServer {
             }
         };
 
-        let host = self.hosts.get(entry.host).ok_or_else(|| {
-            McpError::internal_error(format!("catalog entry for '{name}' has no such host"), None)
-        })?;
-
-        let input = params.arguments.map(serde_json::Value::Object);
-        match host
-            .with_bearer(bearer)
-            .invoke(&entry.route, entry.kind, input.as_ref())
+        self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
             .await
-        {
-            // Shared with `invoke_verb` (M8) and the data-plane reads — the one
-            // success shape for a JSON host response (see `tools::json_success_result`).
-            Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
-            // A REST/ACT problem is the tool having run and failed — a tool-level
-            // error the caller should see, not a protocol error (see the
-            // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
-            // The bridge itself stays healthy; only this one call is reported failed.
-            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => Err(McpError::internal_error(
-                format!("host call failed: {err}"),
-                None,
-            )),
-        }
     }
 
     /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
@@ -2813,5 +2847,235 @@ mod tests {
                 "allow_deploy={allow_deploy}: {instructions}"
             );
         }
+    }
+
+    // --- restact#78: a wildcard-templated route's own dynamic tool ---------------------
+    //
+    // `call_dynamic_verb_impl` is the fallthrough dispatch `call_tool` delegates to once
+    // a discovered verb's `CatalogEntry` has been resolved from the catalog — split out
+    // precisely so this is testable without a full `RequestContext`/`Peer` (see its own
+    // doc comment). These tests call it directly with a hand-built `CatalogEntry`,
+    // exactly as `call_tool` would after a `by_name` lookup.
+
+    fn dynamic_args(pairs: &[(&str, serde_json::Value)]) -> Option<rmcp::model::JsonObject> {
+        let mut map = serde_json::Map::new();
+        for (key, value) in pairs {
+            map.insert((*key).to_string(), value.clone());
+        }
+        Some(map)
+    }
+
+    /// An EXACT (non-templated) route's dispatch is byte-unchanged: no `__path`
+    /// involved, the caller's arguments forward as the verb's input verbatim.
+    #[tokio::test]
+    async fn dynamic_verb_exact_route_forwards_arguments_unchanged() {
+        let (url, handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"saved": true}"#,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "demo:save".to_string(),
+            kind: VerbKind::Action,
+        };
+        let result = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[("note", serde_json::json!("hi"))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.path, "/v1/demo:save");
+        let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, serde_json::json!({"note": "hi"}));
+    }
+
+    /// The core restact#78 fix: a templated route's dynamic tool substitutes the
+    /// caller's `__path` into the template to build the CONCRETE route sent to the
+    /// host, and strips `__path` so only the verb's own fields reach the request body.
+    #[tokio::test]
+    async fn dynamic_verb_templated_route_substitutes_path_and_strips_it_from_the_body() {
+        let (url, handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"success": true}"#,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "ws/{id}:rowCreate".to_string(),
+            kind: VerbKind::Action,
+        };
+        let result = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[
+                    ("__path", serde_json::json!("ws/m11fixture")),
+                    ("table", serde_json::json!("t1")),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
+        let sent: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(sent, serde_json::json!({"table": "t1"}));
+    }
+
+    /// A template with a REPEATED param name substitutes both segments correctly — the
+    /// exact shape a per-`{param}`-name property scheme could never represent.
+    #[tokio::test]
+    async fn dynamic_verb_templated_route_with_repeated_param_name_substitutes_both_segments() {
+        let (url, handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"ok": true}"#,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "ws/{id}/tables/{id}:cellSet".to_string(),
+            kind: VerbKind::Action,
+        };
+        let result = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[("__path", serde_json::json!("ws/acme/tables/t2"))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.path, "/v1/ws/acme/tables/t2:cellSet");
+    }
+
+    /// A templated route's dynamic tool called with NO `__path` at all refuses with a
+    /// clean invalid-params naming the template — and never reaches the host: the mock
+    /// listener here answers zero requests, so a stray call would fail the test by
+    /// timing out/erroring on connection instead of via this assertion.
+    #[tokio::test]
+    async fn dynamic_verb_templated_route_missing_path_refuses_without_calling_the_host() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "ws/{id}:rowCreate".to_string(),
+            kind: VerbKind::Action,
+        };
+        let err = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[("table", serde_json::json!("t1"))]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    /// A `__path` that doesn't segment-match the template also refuses before ever
+    /// reaching the host, naming both the bad value and the template.
+    #[tokio::test]
+    async fn dynamic_verb_templated_route_mismatched_path_refuses_naming_both() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "ws/{id}:rowCreate".to_string(),
+            kind: VerbKind::Action,
+        };
+        let err = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[("__path", serde_json::json!("ws/acme/extra"))]),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("ws/acme/extra"));
+        assert!(err.message.contains("ws/{id}:rowCreate"));
+    }
+
+    /// The two halves of restact#78 agree: the catalog `build_catalog` produces for a
+    /// wildcard-templated route (the schema half, `tools.rs`'s own concern) advertises
+    /// the same required `__path` that `call_dynamic_verb_impl` (the dispatch half,
+    /// this file's concern) actually consumes — proven here against the SAME
+    /// `DiscoveryDoc` fixture `invoke_verb`'s wildcard-template tests above use,
+    /// without needing `list_tools`'s full `RequestContext`/`Peer`.
+    #[tokio::test]
+    async fn templated_route_tool_schema_and_dispatch_agree_end_to_end() {
+        let doc: crate::discovery::DiscoveryDoc =
+            serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
+        let docs = vec![tools::HostDiscovery {
+            host: 0,
+            name: "default",
+            doc: &doc,
+            schemas: None,
+        }];
+        let catalog = tools::build_catalog(&docs, false, true, true);
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name.contains("rowCreate"))
+            .expect("wildcard route's dynamic tool must be in the catalog");
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .expect("templated tool must have a required array");
+        assert!(required.iter().any(|v| v == tools::PATH_PARAM_ARG_NAME));
+
+        let (url, handle) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"success": true}"#,
+        )
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let entry = CatalogEntry {
+            host: 0,
+            route: "ws/{id}:rowCreate".to_string(),
+            kind: VerbKind::Action,
+        };
+        let result = server
+            .call_dynamic_verb_impl(
+                &entry,
+                dynamic_args(&[("__path", serde_json::json!("ws/m11fixture"))]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
     }
 }
