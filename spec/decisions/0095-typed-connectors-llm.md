@@ -91,12 +91,14 @@ not a deferral.
 
 ### D2 — The connector record, extended
 
-[ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`) and its two birth
-rules (own explicit `$policy`; the use-grant is that policy's `read` list) are reused verbatim. The
-`splice` member is **not** read for a typed connector: the typed interface's registry row names the
+[ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`) and its three birth
+rules (own explicit `$policy`; the use-grant is that policy's `read` list; `write`/`delete` are
+owner-only, so a write grant can never move the credential's slots or paths) are reused verbatim. A
+typed connector **MUST NOT carry `splice`**: the typed interface's registry row names the
 credential's slot (D3), so there is no owner-written template and nothing a caller could collide
-with. A connector used through a typed interface additionally carries (string values; JSON-encoded
-where structured):
+with — [ADR-0094] D1 scopes its `splice` requirement to untyped connectors and refuses `splice` on a
+typed one (`egress-connector-invalid`). A connector used through a typed interface additionally
+carries (string values; JSON-encoded where structured):
 
 | Member | Required | Meaning |
 |---|---|---|
@@ -260,7 +262,7 @@ absent ⇒ `budget-unconfigured`). Members (decimal-integer strings unless noted
 |---|---|
 | `ceilingUsdMicros` | The period's hard usd ceiling (vendor-estimate units). |
 | `ceilingCalls` | The period's hard call ceiling (Tier 0; bounds a tier-0 connector). |
-| `periodStart`, `periodSeconds` | RFC 3339 start + length. On a reserve at or past `periodStart + periodSeconds`, the host rolls over under the same CAS: `lastPeriodSpentUsdMicros := spentUsdMicros`, `spentUsdMicros := "0"`, `calls := "0"`, `periodStart := now`. |
+| `periodStart`, `periodSeconds` | RFC 3339 start + length. On a reserve at or past `periodStart + periodSeconds`, the host rolls over under the same CAS: `lastPeriodSpentUsdMicros := spentUsdMicros`, `spentUsdMicros := "0"`, `calls := "0"`, every `bySubject[*].spent` and `bySubject[*].calls` `:= "0"`, `periodStart := now` (`reservedUsdMicros` and every `bySubject[*].reserved` are carried, since an in-flight reservation still reconciles into the new period). |
 | `spentUsdMicros`, `reservedUsdMicros`, `calls` | The **root** running totals. |
 | `subCeilings` | JSON-encoded `{"<subject>": "<usdMicros>", …}` — per-principal sub-ceilings within the root's ceiling; a subject absent from the map is bounded by the root ceiling only. |
 | `bySubject` | JSON-encoded `{"<subject>": {"spent": "<usdMicros>", "reserved": "<usdMicros>", "calls": "<n>"}, …}` — the **per-subject running totals**, maintained in the same CAS'd write as the root totals and reset with them at rollover. This is what makes a sub-ceiling enforceable: the subject's own totals are compared against its sub-ceiling, the root totals against the root ceiling — two independent comparisons, never one. |
@@ -539,7 +541,6 @@ for "classify this string"). The budget plane would still be built on the embedd
 [ADR-0061]: 0061-atomic-conditional-writes-and-cas.md
 [ADR-0062]: 0062-prefix-inherited-object-policy.md
 [ADR-0071]: 0071-verb-object-query.md
-[ADR-0072]: 0072-cross-process-write-coordination.md
 [ADR-0080]: 0080-verb-self-path.md
 [ADR-0085]: 0085-governed-creation-gate.md
 [ADR-0087]: 0087-secrets-backend-and-mediated-mount.md
