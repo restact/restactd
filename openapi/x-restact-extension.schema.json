@@ -99,7 +99,8 @@
         "secrets-management",
         "verb-history",
         "path-scoped-tokens",
-        "mcp-facet"
+        "mcp-facet",
+        "mediated-egress"
       ]
     },
     "world": {

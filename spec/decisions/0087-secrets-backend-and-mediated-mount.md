@@ -8,6 +8,10 @@
 - Feature token: `secrets-management` (new; Specification Required registry addition)
 - Cargo feature: `openbao` (the `postgres` precedent — the default build gains zero
   dependencies)
+- Amended by: [ADR-0094](0094-mediated-outbound-call.md) (2026-08-22, proposed) — the first and
+  only consumer of `resolve()`: a host-side splice-and-send outbound call that returns no value. The
+  "no value-returning path" clause below stands verbatim; the "nothing calls it at this rev"
+  sentence in D1 and the deferred `read`-vs-`use` question in "What is NOT asked" are answered there.
 
 ## Context
 
