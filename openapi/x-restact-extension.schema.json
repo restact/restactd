@@ -100,7 +100,8 @@
         "verb-history",
         "path-scoped-tokens",
         "mcp-facet",
-        "mediated-egress"
+        "mediated-egress",
+        "llm-connector"
       ]
     },
     "world": {

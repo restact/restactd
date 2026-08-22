@@ -98,7 +98,8 @@
         "governed-creation",
         "secrets-management",
         "verb-history",
-        "mediated-egress"
+        "mediated-egress",
+        "llm-connector"
       ]
     },
     "world": {
