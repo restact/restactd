@@ -98,7 +98,8 @@
         "governed-creation",
         "secrets-management",
         "verb-history",
-        "path-scoped-tokens"
+        "path-scoped-tokens",
+        "mcp-facet"
       ]
     },
     "world": {
