@@ -97,7 +97,11 @@
         "targeted-invalidation",
         "governed-creation",
         "secrets-management",
-        "verb-history"
+        "verb-history",
+        "path-scoped-tokens",
+        "mcp-facet",
+        "mediated-egress",
+        "llm-connector"
       ]
     },
     "world": {

@@ -27,14 +27,17 @@ interfaces; on upload a server MUST reject a component importing an interface it
 
 The following interfaces are reserved for later versions and are added here as separate,
 individually-gated interfaces so that a verb's imported set remains an exact, auditable capability
-manifest. They are **not** part of `rest-act:plugin@0.1.0`.
+manifest. A reserved interface is **not yet** part of `rest-act:plugin@0.1.0`; when one ships it is
+added **additively within** the same frozen package (the `object`/`identity`/`event` idiom —
+`world.wit` byte-unchanged, a new `*.wit` file and new worlds), and its row moves to the table above.
 
 | Interface (planned) | Intended authority | Status |
 |---|---|---|
 | `rest-act:plugin/object` — *binary values* | `set-at` (arbitrary-path writes; cross-object write-policy intersection) and `shape`/`shape-at` (enumerate children/properties/verbs) **shipped** (provisional, above; ADR-0033). Remaining reserved: binary (non-UTF-8) property values — new `*-bytes` methods + a binary storage encoding (ADR-0023/ADR-0033). | reserved |
 | `rest-act:plugin/event` | Publish events to a topic (`publish(topic, name, data)`), gated; SSE delivery + lifecycle hooks consume them. **Shipped** (provisional; ADR-0039, feature `event-subscriptions`). Reserved within the interface: a guest-readable subscription/schedule binding API. | provisional |
 | `rest-act:plugin/kv` | Scoped key-value storage. | reserved |
-| `rest-act:plugin/egress` | Allow-listed outbound HTTP. | reserved |
+| `rest-act:plugin/egress` | **Re-dispositioned as a framework name, not an interface** ([ADR-0095](../decisions/0095-typed-connectors-llm.md) D1, proposed 2026-08-22): no interface named `egress` will ship, and verb-callable allow-listed raw HTTP is withdrawn as a planned authority. The name now denotes the *typed-connector framework* — a family of individually gated interfaces (one per kind of outside thing), each executed by the host through a governed connector object with `read` as the use-grant, the ADR-0094 egress rules, a host-known purity class, and a metering tier. A framework name, not a linkable interface — it never leaves this table. First member: `rest-act:plugin/llm` below. | reserved |
+| `rest-act:plugin/llm` | One bounded, synchronous, text-only model completion (`complete`) through a `kind:"llm"` connector object named by path, carrying its own explicit `$policy` (`read` in that list is the use-grant; an inherited tier never is). **Gated** like `compose`/`object`/`event`; **effectful** (actions only; deploy refuses a `function` importing it); host-capped per invocation tree; the wire protocol is a registered, versioned `provider` row (`spec/registries/llm-providers.md`); credential spliced host-side in the server process only (ADR-0094, never guest-visible; refused under process isolation in v1); reserve-then-reconcile against the connector's budget root as the budget's owner through the ordinary policy gate. Proposed by [ADR-0095](../decisions/0095-typed-connectors-llm.md); feature `llm-connector`. | reserved |
 
 > Implementation note: the reference host's upload allow-list (`ALLOWED_IMPORT_PREFIXES` in
 > `host/src/wasm_exec.rs`) permits `rest-act:plugin/` plus the authority-free WASI interfaces Rust's
