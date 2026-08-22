@@ -4,11 +4,14 @@
 - Date: 2026-08-22
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds
   rules, and the host-side credential splice are defined there and reused here unchanged)
-- Env flags: none new. The feature exists iff `mediated-egress` exists (ADR-0094 D8) — the `llm`
-  interface links only on a host that can splice a model credential.
+- Env flags: none new. The `llm` interface needs a mediated credential, so it is in service only
+  on a host where `RESTACT_EGRESS_ALLOW` and the [ADR-0087] mount are both configured — but it is
+  advertised on its own terms (D8), never as a consequence of another token.
 - Feature token: `llm-connector` (new; Specification Required registry addition)
 - Capability-interfaces registry: `rest-act:plugin/egress` row re-dispositioned (D1);
   `rest-act:plugin/llm` added (reserved → provisional with the implementing change)
+- New registry: `spec/registries/llm-providers.md` (Specification Required; D2/D3) — the versioned
+  `provider` values, `anthropic-messages/v1` first
 
 ## Context
 
@@ -49,7 +52,7 @@ expensive, which is why it is specified minimally.
 only egress (no raw HTTP from verbs, now or later under this framework); no model credential in host
 configuration (the credential is a governed [ADR-0087] secret, spliced host-side); one spend plane
 (verb-tier inference ledgers where agent-tier inference ledgers); stdio-MCP connectors deferred (no
-residual sidecar-held plaintext in v1 — every credentialed path is host-side).
+plaintext held by any process outside the host in v1 — every credentialed path is host-side).
 
 ## Decision
 
@@ -66,9 +69,10 @@ ADR), every one of which:
 2. is **gated** like `compose`/`object`/`event`: linked only for a world that imports it, granted at
    deploy (`granted_llm` beside `granted_compose`/`granted_data`/`granted_event`), attenuated down a
    composition tree (a callee never holds a typed interface its caller's frame lacks);
-3. names a **connector object** ([ADR-0094] D1) on every call, and the host evaluates `read` on that
-   connector under the runs-as-caller principal as the use-grant — authority in `$policy` terms,
-   never a grant band, never a provider namespace;
+3. names a **connector object** ([ADR-0094] D1) on every call, and the host evaluates `read` in that
+   connector's **own explicit `$policy`** under the runs-as-caller principal as the use-grant
+   ([ADR-0094] D1's born-explicit rules and D3 — an inherited anchor tier never satisfies it) —
+   authority in `$policy` terms, never a grant band, never a provider namespace;
 4. is executed **by the host**, behind an embedder policy point: the host owns the wire protocol,
    performs the call through the [ADR-0094] machinery (allowlist, DNS verification, pin, TLS,
    no-redirect, bounds, scrub, audit), and returns a typed result. The guest never sees a socket, a
@@ -87,14 +91,17 @@ not a deferral.
 
 ### D2 — The connector record, extended
 
-[ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`) are reused verbatim.
-A connector used through a typed interface additionally carries (string values; JSON-encoded where
-structured):
+[ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`) and its two birth
+rules (own explicit `$policy`; the use-grant is that policy's `read` list) are reused verbatim. The
+`splice` member is **not** read for a typed connector: the typed interface's registry row names the
+credential's slot (D3), so there is no owner-written template and nothing a caller could collide
+with. A connector used through a typed interface additionally carries (string values; JSON-encoded
+where structured):
 
 | Member | Required | Meaning |
 |---|---|---|
 | `kind` | yes | The typed interface this connector serves: `"llm"` in v1. A call through the `llm` interface naming a connector of another kind is refused (`connector-kind-mismatch`). |
-| `protocol` | yes for `llm` | The wire protocol the host speaks to `destination`: `"anthropic-messages"` or `"openai-chat"` in v1 (D3). Unknown ⇒ `egress-connector-invalid`. |
+| `provider` | yes for `llm` | A **registered, versioned** wire-protocol identifier from the LLM Providers registry (`spec/registries/llm-providers.md`, D3): `"anthropic-messages/v1"` in v1. The value is a registry reference, never an ADR-local enum; an unregistered or unversioned value ⇒ `egress-connector-invalid`. |
 | `purity` | no | `"safe"` or `"effectful"`; **absent ⇒ `"effectful"`**. An author declaration the host *narrows*, never widens: an operation the host knows to be effectful (D4) is effectful whatever the member says. |
 | `meterTier` | no | `"0"`, `"1"`, or `"2"` (D5); absent ⇒ `"0"`. |
 | `budget` | yes for `llm` | The object path of a **budget root** (D6) whose governing anchor ([ADR-0062]) is the same as the connector's own. A connector with no `budget` cannot be used for `llm` (`budget-unconfigured`). |
@@ -103,11 +110,12 @@ structured):
 | `estimateUsdMicrosPerCall` | yes when `meterTier` ≥ `"1"` | The conservative per-call reservation (D5/D6). |
 
 The `llm` credential is **`secretRefs[0]`**, and there MUST be exactly one entry for an `llm`
-connector: the host splices it into the protocol's own authentication header (`x-api-key` for
-`anthropic-messages`, `Authorization: Bearer` for `openai-chat`). The verb never names a header and
-never sees a placeholder — the [ADR-0094] D7 invariant holds with nothing on the guest's side to
-scrub. Every [ADR-0094] D3/D4 rule still applies: the runs-as-caller principal must hold `read` on the
-connector **and** on `secretRefs[0]`, and the reference must be mount-resident.
+connector: the host splices it into the authentication slot the provider's registry row names
+(`x-api-key` for `anthropic-messages/v1`). The verb never names a header and never sees a
+placeholder — the [ADR-0094] D7 invariant holds with nothing on the guest's side to scrub. Every
+[ADR-0094] D3/D4 rule still applies: the runs-as-caller principal must hold `read` in the
+connector's own policy **and** on `secretRefs[0]`, the reference must be mount-resident, and the
+binding is **two-sided** — the reference's own `connectors` member must name this connector.
 
 ### D3 — The `llm` interface, minimally
 
@@ -177,11 +185,24 @@ Normative limits, each a host ceiling the connector's `limits` may only lower:
   streaming, or multi-turn continuation handles. `content` is a string; `text` is a string. Each of
   those is a later additive method or a new interface, never an overload of `complete`.
 
-The two v1 protocols are fixed adapters in the host: request serialization from `completion-request`,
-response parsing into `completion`, usage extraction (`input_tokens`/`output_tokens`/
-`cache_read_input_tokens` and their OpenAI-shape equivalents), and the counterparty's own error body
-mapped to `llm-upstream-error` with its status and a **bounded, scrubbed** excerpt. A third protocol is
-an adapter plus a registry note, not an ADR.
+**Providers are a registry, not an enum.** Vendor wire formats change under a fixed marketing name
+(a dated API-version header on one, a chat-vs-responses split on another), and the feature-token
+registry's permanence rule must not bind an unversioned commercial shape into the standard. This
+ADR therefore creates the **LLM Providers registry** (`spec/registries/llm-providers.md`,
+Specification Required — the `source-languages.md` precedent), whose rows are
+`<provider-family>/v<n>` identifiers each pinning: the request and response wire shape (with the
+vendor's own API-version marker fixed in the row), the request path under the connector's
+destination, the authentication slot the credential splices into, the usage-block field mapping for
+Tier 2, and the `stop-reason` normalization. A host implements a row as a fixed adapter: request
+serialization from `completion-request`, response parsing into `completion`, usage extraction, and
+the counterparty's own error body mapped to `llm-upstream-error` with its status and a **bounded,
+scrubbed** excerpt. **Registration rule**: a new row, or a new `/v<n>` of an existing family, is a
+registry pull request carrying the pinned wire-shape citation and the four mappings — never an ADR
+and never an edit to an existing row (a changed wire shape is a new version; the old identifier
+stays registered and a host MAY retire its adapter, refusing connectors that name it with
+`llm-provider-unsupported`). v1 registers exactly **`anthropic-messages/v1`**; the OpenAI
+chat-completions shape is the expected second registration and is deliberately not pre-registered
+here.
 
 **The js-runner binding** (illustrative, the `obj.*`/`caller.*` idiom): `llm.complete({connector,
 system, messages, model, maxOutputTokens, temperature})` → `{text, stopReason, model, usage}`; a
@@ -240,11 +261,14 @@ absent ⇒ `budget-unconfigured`). Members (decimal-integer strings unless noted
 | `ceilingUsdMicros` | The period's hard usd ceiling (vendor-estimate units). |
 | `ceilingCalls` | The period's hard call ceiling (Tier 0; bounds a tier-0 connector). |
 | `periodStart`, `periodSeconds` | RFC 3339 start + length. On a reserve at or past `periodStart + periodSeconds`, the host rolls over under the same CAS: `lastPeriodSpentUsdMicros := spentUsdMicros`, `spentUsdMicros := "0"`, `calls := "0"`, `periodStart := now`. |
-| `spentUsdMicros`, `reservedUsdMicros`, `calls` | The running totals. |
+| `spentUsdMicros`, `reservedUsdMicros`, `calls` | The **root** running totals. |
 | `subCeilings` | JSON-encoded `{"<subject>": "<usdMicros>", …}` — per-principal sub-ceilings within the root's ceiling; a subject absent from the map is bounded by the root ceiling only. |
-| `nextLedgerSeq` | The sequence the next ledger row takes. |
+| `bySubject` | JSON-encoded `{"<subject>": {"spent": "<usdMicros>", "reserved": "<usdMicros>", "calls": "<n>"}, …}` — the **per-subject running totals**, maintained in the same CAS'd write as the root totals and reset with them at rollover. This is what makes a sub-ceiling enforceable: the subject's own totals are compared against its sub-ceiling, the root totals against the root ceiling — two independent comparisons, never one. |
+| `nextLedgerSeq` | The sequence the next ledger row takes: the **pre-increment** value (the row written by this reserve is `<b>/ledger/<nextLedgerSeq as read>`, and the same CAS bumps it). |
 
-`<b>/ledger/<seq>` — **append-only rows**, host-written for verb-tier calls:
+`<b>/ledger/<seq>` — rows, host-written for verb-tier calls; **mutable by the host exactly until
+`reconciledAt` is set, immutable after** (so "append-only" below means no row is ever rewritten
+once reconciled, and no row is ever deleted by the host):
 
 ```
 { kind: "verb-llm", principal: "<subject>", connector: "<path>", verb: "<concrete route>",
@@ -256,80 +280,113 @@ absent ⇒ `budget-unconfigured`). Members (decimal-integer strings unless noted
 ```
 
 Rows are born with `$owner` = `<b>/state`'s `$owner` and an explicit `$policy` of `{read: <state's
-effective read matchers>, write: ["owner"], delete: ["owner"]}` stamped into the creating write (the
-[ADR-0087] R4/D6 birth idiom, so [ADR-0085]'s gate admits them by self-anchoring under any anchor).
-Whoever may read the aggregate may read its rows; nobody but the owner edits history.
+effective read matchers at birth>, write: ["owner"], delete: ["owner"]}` stamped into the creating
+write (the [ADR-0087] R4/D6 birth idiom, so [ADR-0085]'s gate admits them by self-anchoring under
+any anchor). Whoever may read the aggregate may read its rows; nobody but the owner edits history. One
+known property of the birth idiom, stated: a row keeps the read list it was born with, so widening
+or narrowing `state`'s `$policy` later does not retroactively re-govern existing rows — an owner who
+needs that re-governs rows through the ordinary manage act.
+
+**Write authority — the anchor owner's, host-enforced by the object's own `$policy`, with no
+bypass.** `<b>/state` MUST carry its own `$policy` with `write: ["owner"]` and `delete: ["owner"]`;
+the host refuses to use a budget whose state is writable by anyone else (`budget-ungoverned`) —
+otherwise a caller with `write` could raise `ceilingUsdMicros` and the ceiling would not be one. The
+host's own reserve/reconcile writes pass through **the same policy gate as any data-plane write**,
+evaluated **as `state`'s `$owner`** — the [ADR-0044] setuid idiom applied to exactly this write: an
+authority switch the host performs for a named, host-implemented operation, not a host-asserted
+system actor that skips `policy.rs`. Two consequences are normative: (a) the host's budget writes
+are confined **by enumeration** to `spentUsdMicros`, `reservedUsdMicros`, `calls`, `bySubject`,
+`periodStart`, `lastPeriodSpentUsdMicros`, `nextLedgerSeq`, and the creation/reconcile of
+`<b>/ledger/<seq>` rows — the host never writes `ceilingUsdMicros`, `ceilingCalls`, `subCeilings`,
+`periodSeconds`, or any `$`-member, and a host that did would be non-conformant; (b) `ceiling*`,
+`subCeilings`, and `periodSeconds` change only through the ordinary data plane under the owner's
+own `$policy`. The calling principal needs no write authority on the budget at all — its authority
+is `read` on the connector; the budget is the owner's instrument, not the caller's.
 
 **Host-enforced (verb-tier calls through any typed interface):**
 
 1. **Reserve**, under the object write lock on `<b>/state` (the same lock the data plane's
-   `If-Match` check takes, [ADR-0061]): roll the period if due; refuse `budget-exhausted` (429) if
-   `calls + 1 > ceilingCalls`, or — at tier ≥ 1 — if `spent + reserved + estimate > ceilingUsdMicros`
-   or `> subCeilings[principal]`; else `reserved += estimate`, `calls += 1`, `nextLedgerSeq += 1`,
-   and write the ledger row with `reconciledAt` absent. One CAS, one row, before any I/O.
+   `If-Match` check takes, [ADR-0061]): roll the period if due; then two **independent**
+   comparisons, either of which refuses `budget-exhausted` (429) with the binding one named —
+   **root**: `calls + 1 > ceilingCalls`, or at tier ≥ 1 `spent + reserved + estimate >
+   ceilingUsdMicros`; **subject** (only when `subCeilings[principal]` exists): at tier ≥ 1
+   `bySubject[principal].spent + bySubject[principal].reserved + estimate > subCeilings[principal]`.
+   Else `reserved += estimate`, `calls += 1`, the same two fields on `bySubject[principal]` (created
+   at zero if absent), `nextLedgerSeq += 1`, and write the ledger row at the pre-increment sequence
+   with `reconciledAt` absent. One CAS, one row, before any I/O.
 2. **Perform** the call ([ADR-0094] D5/D6/D7 machinery; D3 adapter).
 3. **Reconcile**, under the lock again: `reserved -= estimate`, `spent += actual` (tier 2) or
-   `spent += estimate` (tier 1), update the row (`usdMicros`, `estimate`, tokens, `reconciledAt`). An
-   upstream failure after the send (timeout with no usage block) reconciles at the estimate —
-   conservative, never zero.
+   `spent += estimate` (tier 1), the same on `bySubject[principal]`, and update the row (`usdMicros`,
+   `estimate`, tokens, `reconciledAt` — after which the row is immutable). An upstream failure after
+   the send (timeout with no usage block) reconciles at the estimate — conservative, never zero.
 4. **Expired reservations**: on any reserve, a row whose `reconciledAt` is absent and whose
    `reservedAt` is older than `RESTACT_EGRESS_MAX_WALL_MS` × 2 is folded as spent-at-estimate (a
-   crash between 1 and 3). Conservative by construction; the embedder's UI may show it as such.
+   crash between 1 and 3), on both the root and the subject totals. Conservative by construction;
+   the embedder's UI may show it as such.
 5. The **billed principal is the real caller** — under `runs_as=owner` ([ADR-0044] rule 4) the
    connector `read` is evaluated for the switched frame, but `principal` on the row and the
    sub-ceiling consulted are the real caller's, exactly as quota already works.
 
 **Embedder-enforced (everything else on the same plane):** the embedder's own spend kinds — its agent
 turns (`model`), its credential-free connector calls, its MCP tool calls — ledger into the **same**
-`<b>/state` and `<b>/ledger/<seq>` through the ordinary data plane: a conditional `PUT` with
-`If-Match` (`atomic-conditional`) or a verb-tier `set-at-if` (`object-cas`) on `state`, and a `PUT`
-of a row at `nextLedgerSeq`, under the embedder's own principal and `$policy`. The host's
-reserve/reconcile takes the object write lock, so a concurrent embedder `If-Match` writer sees `412`
-and retries — the two writers are serialized by the founding mechanism, not by a new one. The host
-places no meaning on `kind` values it did not write. **That is the whole of "one spend plane"**: one
+`<b>/state` and `<b>/ledger/<seq>` through the ordinary data plane **as the budget's owner** (the
+only principal `state`'s `$policy` admits — the embedder's own agent-plane writes run under whatever
+principal it holds the owner credential for): a conditional `PUT` with `If-Match`
+(`atomic-conditional`) or a verb-tier `set-at-if` (`object-cas`) on `state` that updates the root
+totals, the subject's `bySubject` entry, and `nextLedgerSeq` in the same write, and a `PUT` of a row
+at the **pre-increment** `nextLedgerSeq`. The host's reserve/reconcile takes the object write lock, so
+a concurrent embedder `If-Match` writer sees `412` and retries — the two writers are serialized by
+the founding mechanism, not by a new one. The host places no meaning on `kind` values it did not
+write. **That is the whole of "one spend plane"**: one
 object shape, one ceiling, one period, one ledger, two writers, no host knowledge of the embedder's
 kinds and no embedder knowledge of the host's internals.
 
 What the host does **not** do: create `state`; prune the ledger (owner-only deletes, embedder's
 job); reconcile embedder rows; convert currencies; know real prices; enforce a ceiling across
-multiple budget roots (a cross-root or cross-workspace ceiling has no governed home in v1 — the
-consumer flagged and declined it; it is recorded here as out of scope, not solved).
+multiple budget roots (a cross-root ceiling has no governed home in v1 — the consumer flagged and
+declined it; it is recorded here as out of scope, not solved).
 
-### D7 — Execution locus and process isolation
+### D7 — Execution locus: the server process, and only the server process
 
-The host performs a typed call **in the process that hosts the verb's frame**. In the default
-in-process executor that is the server process. Under `RESTACT_ISOLATION=process` ([ADR-0019]) it is
-the **worker**, which:
+A credentialed call has **one execution locus** — the server process — and that is [ADR-0094]
+D2.2's rule restated from the verb tier's side: **an isolation worker never resolves a secret
+value.** Under the default in-process executor the verb's frame already runs in the server process,
+and the host performs the typed call there. Under `RESTACT_ISOLATION=process` ([ADR-0019]) the frame
+runs in a worker, and in v1 the host **refuses** `llm.complete` in that worker with a named,
+structured error — `typed-call-unavailable-under-isolation` (503-class; `invocation-error`, never a
+trap) — before any policy read, budget reserve, or I/O. The worker never opens a secrets backend,
+never reads the allowlist, and never holds a spliced value; [ADR-0087] D3's fatal boot interlocks
+stay exactly where they are (in `serve()`, server process only) and are neither duplicated nor
+downgraded in the worker.
 
-- evaluates the connector `read` through the same engine it already evaluates `get-at` with;
-- reads the operator allowlist from the inherited env (the `governed_creation`/mount-pattern
-  precedent, [ADR-0085] D1 / [ADR-0087] D3 — no separate mirroring code);
-- opens its backend handle **lazily on first resolve**, from the same env; [ADR-0087] D3's interlocks
-  apply at that moment as a call refusal (`secret-unresolvable`, 503) rather than a boot failure
-  (a worker never boots a listener);
-- holds the spliced value only inside its own address space, which the guest's linear memory cannot
-  read, and releases it before the response is serialized to stdout — the [ADR-0094] D7 scrub applies
-  to what crosses stdout too.
-
-This is the **weaker** of two designs and is stated as such: the stronger one (the worker asks the
-parent to perform the call over the existing IPC, so plaintext only ever exists in the parent —
-ADR-0051's "worker calls back to the parent broker") is the recorded increment and the prerequisite
-for [ADR-0094] D2.2's `NativeCtx` access. v1 takes the weaker design because the consumer runs
-in-process by default and process isolation is its CI parity leg; a host that considers worker-side
-plaintext unacceptable MAY refuse typed calls under process isolation (`egress-unavailable`) and
-still conform. Budget reserve/reconcile (D6) in the worker goes through the cross-process
-coordinator ([ADR-0072]) like every other object write there.
+Why refuse rather than marshal: the worker↔parent channel at this rev is one-shot — a `WireRequest`
+on stdin (closed before the worker runs), a `WireResponse` on stdout at exit
+(`host/src/process_exec.rs:26-60`, `:199-227`). There is no path by which a running worker can ask
+the parent to perform a call and wait for the answer. The **stronger** design — the parent performs
+the call and returns the bounded, scrubbed response over a bidirectional worker channel (ADR-0051's
+"worker calls back to the parent broker") — is the recorded increment, and it is the **same
+prerequisite** [ADR-0094] D2.2 names for `NativeCtx` access. **Trigger row**: a `DEFERRED.md` entry
+whose trigger is "a consumer needs typed-connector calls or native-verb mediated calls under
+`RESTACT_ISOLATION=process`", whose deliverable is the bidirectional channel with the parent as the
+sole locus, and which lifts this refusal in both ADRs at once. Until then, process isolation
+advertises `llm-connector` like any other host (the interface links; the capability exists) and a
+call under isolation is a refusal the verb can see and the audit records — never a weaker locus.
 
 ### D8 — Discovery, descriptor, and the error taxonomy
 
-**Token `llm-connector`**, advertised iff `mediated-egress` is advertised (D8 of [ADR-0094]) — the
-interface cannot do anything on a host that cannot splice the credential, so the two tokens have one
-condition. A component importing `llm` on a host without the token is refused at upload
+**Token `llm-connector`**, advertised on its **own** condition: the host implements the `llm`
+interface **and** can splice a mediated credential (`RESTACT_EGRESS_ALLOW` configured and the
+[ADR-0087] mount in service — the same two facts [ADR-0094] D8 keys on, stated here independently).
+`mediated-egress` is a *necessary* condition for the credential, never a *sufficient* one for this
+token: a host that offers the embedder surface but links no `llm` interface advertises
+`mediated-egress` alone, and a host that links `llm` but registers no embedder route still
+advertises `llm-connector` — one token names one independently observable behavior, and absence is
+meaningful for each. A component importing `llm` on a host without the token is refused at upload
 (`disallowed-import`, the registry's standing rule).
 
 | Token | What a client may rely on when it is advertised | Status | Reference |
 |---|---|---|---|
-| `llm-connector` | A verb whose world imports the gated `rest-act:plugin/llm` interface may perform one bounded, synchronous, text-only completion per call (`complete`) through a governed **connector object** of `kind:"llm"`, naming it by path: `read` on the connector and on its single secret reference under the runs-as-caller principal is the use-grant; the host speaks the connector's declared wire protocol (`anthropic-messages`/`openai-chat`), splices the credential host-side ([ADR-0094]) so the verb never names or sees it, and enforces every ADR-0094 egress bound. `complete` is **effectful** (`forbidden-side-effect` from a `function`; deploy refuses a `function` importing `llm`); calls per invocation tree, messages, request bytes, and output tokens are host-capped. Every call **reserves against and reconciles to** the connector's budget root (`<b>/state` CAS'd aggregate + append-only `<b>/ledger/<seq>` rows), refusing `budget-exhausted` before dispatch when the period's usd or call ceiling — or the caller's sub-ceiling — would be exceeded; usd figures are vendor estimates, labeled. | reserved | [ADR-0095](../decisions/0095-typed-connectors-llm.md) |
+| `llm-connector` | A verb whose world imports the gated `rest-act:plugin/llm` interface may perform one bounded, synchronous, text-only completion per call (`complete`) through a **connector object** of `kind:"llm"` that carries its own explicit `$policy`, naming it by path: `read` in the connector's own policy and on its single secret reference under the runs-as-caller principal is the use-grant (the secret must list the connector back); the host speaks the connector's registered, versioned `provider` wire protocol (the LLM Providers registry; `anthropic-messages/v1` first), splices the credential host-side (ADR-0094) so the verb never names or sees it, and enforces every ADR-0094 egress bound. `complete` is **effectful** (`forbidden-side-effect` from a `function`; deploy refuses a `function` importing `llm`); calls per invocation tree, messages, request bytes, and output tokens are host-capped; under `RESTACT_ISOLATION=process` the call is refused (`typed-call-unavailable-under-isolation`) rather than performed in a worker. Every call **reserves against and reconciles to** the connector's budget root (`<b>/state` CAS'd aggregate — root totals AND per-subject totals in one write — plus `<b>/ledger/<seq>` rows immutable once reconciled), writing as the budget's owner through the ordinary policy gate and confined by enumeration to the running totals, refusing `budget-exhausted` before dispatch when the period's root usd or call ceiling, or the caller's own per-subject total against its sub-ceiling, would be exceeded; usd figures are vendor estimates, labeled. Advertised iff the host links `llm` and can splice a mediated credential — independently of `mediated-egress`. | provisional | [ADR-0095](../decisions/0095-typed-connectors-llm.md) |
 
 **Descriptor.** A verb granted any typed-connector interface reports `networkAccess: "outbound"` in
 its descriptor, and the schema's enum description for that value is amended from "allow-listed
@@ -337,12 +394,15 @@ outbound HTTP only" to "mediated, typed, allow-listed outbound through connector
 value's name stays (the registry's permanence rule), its meaning narrows to what now exists.
 
 **Codes** (beyond [ADR-0094] D9's, which all apply): `connector-kind-mismatch` (422),
-`budget-unconfigured` (422), `budget-exhausted` (429 — transient, back off; never retried by the
-host), `llm-model-not-allowed` (403), `llm-request-too-large` (413), `llm-calls-exceeded` (429 —
-the per-tree cap), `llm-upstream-error` (502, bounded scrubbed excerpt), `forbidden-side-effect`
-(403, the existing code). Every refusal is a structured `invocation-error`, never a trap.
+`budget-unconfigured` (422), `budget-ungoverned` (403 — `state` writable by a non-owner),
+`budget-exhausted` (429 — transient, back off; never retried by the host; names whether the root or
+the subject ceiling bound), `llm-model-not-allowed` (403), `llm-provider-unsupported` (422),
+`llm-request-too-large` (413), `llm-calls-exceeded` (429 — the per-tree cap),
+`typed-call-unavailable-under-isolation` (503), `llm-upstream-error` (502, bounded scrubbed
+excerpt), `forbidden-side-effect` (403, the existing code). Every refusal is a structured
+`invocation-error`, never a trap.
 
-**Audit.** Each call emits the [ADR-0094] D9 record plus: connector kind, protocol, model, meter
+**Audit.** Each call emits the [ADR-0094] D9 record plus: connector kind, provider, model, meter
 tier, token counts, the reconciled usd figure and its estimate flag. Never the prompt, never the
 completion — the audit plane records that a call happened and what it cost, not what was said; the
 ledger row is the durable accounting record and likewise carries no content.
@@ -360,14 +420,16 @@ ledger row is the durable accounting record and likewise carries no content.
   method or a sibling interface under its own token).
 - **No `http`-typed interface in this ADR.** D1 says what a future one must look like; nothing here
   specifies one.
-- **No MCP connectors at the verb tier, and no stdio-MCP anywhere in v1.** The embedder's agent plane
-  may reach remote MCP servers through its own executor; a credentialed remote-MCP call is a
-  mediated outbound call ([ADR-0094]) on the agent plane's side. **stdio-MCP connectors are
-  deferred** — they would require a credential to exist in the agent plane's process, and v1 has no
-  residual sidecar-held plaintext by design. Their shape (a host-side stdio proxy, or a
+- **No MCP connectors at the verb tier, and no stdio-MCP anywhere in v1.** An embedder's agent
+  plane may reach remote MCP servers through its own executor; a credentialed remote-MCP call is a
+  mediated outbound call ([ADR-0094]) on that plane's side. **stdio-MCP connectors are deferred** —
+  they would require a credential to exist in a process outside the host, and in v1 no process
+  outside the host holds plaintext, by design. Their shape (a host-side stdio proxy, or a
   connector-dedicated audience-bound credential) is a later decision, not a v1 exception.
 - **No cross-root budget ceiling**, no currency conversion, no true billing (D6).
-- **No parent-callback under process isolation** (D7's stronger design is the increment).
+- **No typed calls under process isolation, and no parent callback yet** (D7 — refused by name;
+  the bidirectional channel is the trigger).
+- **No host writes to a budget's ceilings, sub-ceilings, or period length** (D6 — by enumeration).
 
 ## Alternatives considered
 
@@ -392,38 +454,53 @@ ledger row is the durable accounting record and likewise carries no content.
   writer all arrive free because `state` and the rows are objects.
 - **Host-created budget state.** Rejected: the host would have to choose an owner and a `$policy` for
   an object that governs money; the embedder creates it with the authority and the posture it wants.
-- **Worker-side parent callback in v1** (D7). Deferred, not rejected — it is the better design; v1
-  ships the weaker one with the refusal escape hatch stated.
+- **Worker-side execution under process isolation** (the draft's first shape). Rejected after
+  review: it contradicted [ADR-0094] D2.2 by name and would have moved `resolve()` into the
+  re-exec'd worker; v1 refuses under isolation instead, and the parent-callback channel is the
+  recorded increment — deferred, not rejected.
+- **A host-asserted system actor for budget writes.** Rejected (D6): a write path that skips the
+  policy engine is the second kernel both ADRs refuse; the host writes as the budget's owner through
+  the ordinary gate, confined by enumeration.
+- **An ADR-local vendor enum for `provider`.** Rejected (D3): unversioned commercial wire shapes
+  under a permanent token name cannot express a vendor's own API versioning; a registry row family
+  can.
 - **A `use` policy action for connectors.** Rejected per [ADR-0094] D3.
 
 ## Consequences if accepted
 
 - **Implementation surface**: `wit/llm.wit` (the interface + three worlds) and the host-side
-  `llm::Host` impl over the [ADR-0094] egress module; the two protocol adapters; `granted_llm` on the
-  deployed-verb record and descriptor, the deploy-time purity refusal; the per-tree call counter on
-  the shared budget; the D6 reserve/reconcile over the coordinator; the quota and audit additions;
+  `llm::Host` impl over the [ADR-0094] egress module (server process only; the D7 refusal in the
+  worker); the `anthropic-messages/v1` adapter; `granted_llm` on the deployed-verb record and
+  descriptor, the deploy-time purity refusal; the per-tree call counter on the shared budget; the D6
+  reserve/reconcile as the budget's owner through the policy gate; the quota and audit additions;
   the `llm.complete` js-runner binding (a **real `js_runner.wasm` rebuild + downstream vendored resync**,
   the [ADR-0071]/[ADR-0080] precedent; py-runner may lag per precedent); the `plugin-*-llm` worlds in
   the schema's world enum; the capability-interfaces registry rows (D1's re-disposition + the new
-  `llm` row); the `networkAccess` description amendment. Token row (reserved) + `featureToken` enum
-  (main + two vendored copies) + README index row land with this proposal; draft §-text with the
-  implementing change.
-- **Test surface, delivered with the implementation**: an Anthropic-format and an OpenAI-format
-  **stub** counterparty on loopback under the [ADR-0094] D5.5 acknowledgement (deterministic,
+  `llm` row); the `networkAccess` description amendment. Token row + `featureToken` enum (main + two
+  vendored copies) + the LLM Providers registry + README index rows land with this proposal; draft
+  §-text with the implementing change.
+- **Test surface, delivered with the implementation**: an `anthropic-messages/v1`-shaped **stub**
+  counterparty on loopback under the [ADR-0094] D5.5 acknowledgement (deterministic,
   credential-free — the consumer's own stub harness is the model); the D4 purity matrix (function
-  → `forbidden-side-effect`; deploy refusal); the D6 matrix (reserve refusal at each of the three
-  ceilings, rollover, reconcile at tiers 1 and 2, expired-reservation fold, concurrent embedder
-  `If-Match` writer → 412 and retry, a row's birth `$policy`); the per-tree cap across a compose
-  tree; the [ADR-0094] D7 fixture re-run through `complete` (the stub echoes the auth header into
-  its error body; zero occurrences anywhere); both executor backends; byte-identity with the feature
-  absent (zero edits to pre-existing tests).
+  → `forbidden-side-effect`; deploy refusal); the D6 matrix (reserve refusal at the root usd
+  ceiling, the root call ceiling, and — with the root far from exhausted — a subject's own
+  sub-ceiling, plus the converse: a subject under its sub-ceiling admitted while the root is
+  closer to its own; rollover resetting both tiers of totals; reconcile at tiers 1 and 2;
+  expired-reservation fold on both; a concurrent owner `If-Match` writer → 412 and retry; a
+  `state` with non-owner `write` refused `budget-ungoverned`; a host write attempting any
+  enumerated-out member impossible by construction; a row's birth `$policy` and its immutability
+  after `reconciledAt`); the per-tree cap across a compose tree; the [ADR-0094] D7 fixture re-run
+  through `complete` (the stub echoes the auth header into its error body; zero occurrences
+  anywhere); under `RESTACT_ISOLATION=process` the D7 refusal by name with no worker-side backend
+  open (asserted at the process level); byte-identity with the feature absent (zero edits to
+  pre-existing tests).
 - **Consumer end**: its engine verbs gain a `llm.complete` path for bounded in-frame inference; its
   connector objects carry D2's members; its agent plane creates `<b>/state` at the anchor it chose
   (anchor-scoped, per-agent sub-ceilings) and ledgers its own kinds beside the host's rows; its
   budget panel reads one aggregate and one ledger for every spend kind.
 - **Residuals, honest**: (i) usd figures are vendor estimates everywhere — the host can never assert
-  a bill; (ii) the worker-side locus (D7) is weaker than the parent callback and is the next host
-  increment; (iii) a tier-0 connector bounds calls and bytes but records no money — an owner who
+  a bill; (ii) typed calls are unavailable under process isolation until the bidirectional worker
+  channel lands (D7) — a refusal, not a silent gap; (iii) a tier-0 connector bounds calls and bytes but records no money — an owner who
   wants a usd ceiling sets a tier; (iv) `stop-reason` normalization loses counterparty nuance by
   design; (v) the per-tree call cap is a host constant, not a connector knob — deliberately, so "not
   an agent loop" is a host fact.
@@ -438,19 +515,22 @@ for "classify this string"). The budget plane would still be built on the embedd
 
 ## Open questions for the upstream maintainer
 
-1. **Protocol set** — two adapters (`anthropic-messages`, `openai-chat`) is this draft's position; if
-   the project prefers exactly one for v1, the OpenAI-compatible shape covers more gateways, the
-   Anthropic shape matches the consumer's stub harness. Either is fine; both is small.
+1. **Second provider registration** — `anthropic-messages/v1` is the only v1 row; an OpenAI
+   chat-completions row is the expected second registration (it covers more gateways) and can land
+   as a registry PR beside the implementing change if the project wants both adapters at once.
 2. **Per-tree call cap** — a host constant (working figure 4) vs. an env ceiling; this draft prefers
    the constant so the "not a loop" property is not operator-tunable upward.
-3. **Process-isolation posture** (D7) — ship the worker-side locus, or refuse typed calls under
-   process isolation until the parent callback lands? This draft ships it with the refusal permitted.
+3. **The bidirectional worker channel** (D7) — whether it is worth scheduling now, given it lifts
+   the isolation refusal in both ADRs and unlocks `NativeCtx` access in one change.
 4. **`purity` as a member on a connector whose only v1 operation is always effectful** — keep it (the
    framework member, consumed by the embedder's agent plane today and by the next typed interface),
    or omit until a safe-capable interface exists? This draft keeps it: the rule "absent ⇒ effectful"
    is the one worth pinning now.
 5. **Rollover semantics** — roll-on-reserve (this draft) vs. a scheduled roll; the former needs no
    timer and is idempotent, the latter gives a panel a predictable edge.
+6. **Token placement** — filed in the Registered table as `provisional` at proposal time, matching
+   the ADR-0087/0092/0093 precedent rather than the registry's literal "in service" definition; the
+   maintainer may prefer the Reserved table until implementation (the same question as ADR-0094's).
 
 [ADR-0019]: 0019-process-isolation-backend.md
 [ADR-0044]: 0044-runs-as-owner.md
