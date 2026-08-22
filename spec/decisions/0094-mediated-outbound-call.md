@@ -73,7 +73,7 @@ where structured):
 |---|---|---|
 | `destination` | yes | JSON-encoded `{"host": "<dns-name>", "port": "<1–65535>", "tls": "required"}`. `host` is a DNS name — **never an IP literal** in v1 (an IP literal is refused at call time; the operator allowlist is the only place an address may be spelled). `tls` MUST be the literal `"required"` — **everywhere, with no connector-side exception**; any other value refuses the connector. (The harness-only loopback transport downgrade of D5.5 lives in operator configuration, never in this owner-writable object.) |
 | `secretRefs` | no | JSON-encoded array of object paths, each a reference object under the [ADR-0087] mount. The connector's **declared secret set**: only these references may be spliced into a call through this connector (D4). Absent or `[]` = a credential-free connector. |
-| `splice` | required iff `secretRefs` is non-empty | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
+| `splice` | required iff `secretRefs` is non-empty **and the connector is untyped** (`kind` absent or `"http"` — a connector used through this surface); a connector of a typed `kind` ([ADR-0095]) MUST NOT carry `splice`, because the typed interface's registry row owns its splice sites, and one that does is refused (`egress-connector-invalid`) | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
 | `pathPrefixes` | no | JSON-encoded array of URL path prefixes (each beginning with `/`). When present, a request path not under one of them is refused. Absent = any path on the destination. |
 | `limits` | no | JSON-encoded `{"maxRequestBytes", "maxResponseBytes", "timeoutMs"}`, decimal strings. Each is **clamped to the host ceiling**, never raised past it (the ADR-0071 clamp posture). Absent members take the host ceilings. |
 
@@ -106,6 +106,16 @@ accident. Two rules, both host-enforced:
    seeing that the role exists, because every system that has let visibility equal authority has
    documented regrets. A connector born owner-only and widened by an explicit grant is the only
    shape under which "who may reach this destination with this credential" is a list someone wrote.
+3. **The host-read members are owner-only — a `write` grant cannot mutate them.** `destination`,
+   `secretRefs`, `splice`, and `pathPrefixes` together *are* the capability (where, with what, into
+   which slots, on which paths); a non-owner with `write` who could rewrite `splice` or
+   `pathPrefixes` would move the owner's credential into different headers, body slots, and paths
+   at the same destination. A connector's own `$policy` MUST therefore carry `write: ["owner"]` and
+   `delete: ["owner"]`, and the host refuses a call through a connector whose stored policy admits
+   any other writer (`egress-connector-ungoverned`, the rule named) — the same posture [ADR-0095]
+   D6 requires of a budget's `state`. Widening `read` is the only grant a connector takes; the
+   refinement that would let the host refuse the offending *write* itself (rather than the next
+   call) is the connector-prefix declaration of open question 5.
 
 The connector is **not** a new resource kind, route family, or registry: it rides the founding object
 grammar, `$policy` evaluation, governed creation ([ADR-0085]), lifecycle events, and Problem Details,
@@ -235,14 +245,16 @@ Splicing is governed by six rules, each refusing with its name:
    — an ordinary object's members are already readable through the data plane, and the splice path
    must never become a second way to read one.
 3. **Readable (`secret-denied`).** D3's `read` requirement on the reference.
-4. **Connector-declared slots only — never caller data (`placeholder-in-caller-data`).** A
-   placeholder is honored in exactly two places: the value templates of the connector's
-   `splice.headers` map, and the string templates the connector's `splice.body` map inserts at its
-   JSON-pointer slots. The caller's own headers and body are **data, never scanned**: a caller header
-   whose name collides with a `splice.headers` entry is refused, a `splice.body` pointer whose target
-   already exists and is non-null in the caller's body is refused, and a caller body that is not JSON
-   is refused when `splice.body` is non-empty. The literal byte sequence `${secret:` appearing
-   **anywhere in caller-supplied data** is itself refused rather than passed through — an injected
+4. **Connector-declared slots only — never caller data.** A placeholder is honored in exactly two
+   places: the value templates of the connector's `splice.headers` map, and the string templates the
+   connector's `splice.body` map inserts at its JSON-pointer slots. The caller's own headers and body
+   are **data, never scanned**, and three distinct refusals keep the slots the owner's: a caller
+   header whose name collides with a `splice.headers` entry, or a `splice.body` pointer whose target
+   already exists and is non-null in the caller's body, is refused (`splice-slot-conflict` — the
+   caller chose a name the owner reserved); a caller body that is not JSON when `splice.body` is
+   non-empty is refused (`splice-body-not-json` — the caller sent the wrong shape); and the literal
+   byte sequence `${secret:` appearing **anywhere in caller-supplied data** is refused
+   (`placeholder-in-caller-data`) rather than passed through — an injected
    placeholder (a model-authored body carrying one, a copied log line) must surface as a named
    refusal, never as a silent no-op the next reviewer reads as "it was spliced." The request line
    (method, path, query) carries no slots at all: it is audited verbatim (D9), and a URL-borne
@@ -390,8 +402,9 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
 | `restact_code` | HTTP class | Meaning |
 |---|---|---|
 | `egress-denied` | 403 | the principal lacks `read` in the connector's own policy (or is anonymous / a sub-token); rule named |
-| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` |
-| `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own (D1 rule 1) |
+| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` on an untyped connector, `splice` on a typed one |
+| `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own, or its policy admits a non-owner `write`/`delete` (D1 rules 1 and 3) |
+| `splice-slot-conflict` / `splice-body-not-json` | 422 | D4 rule 4's caller-shape refusals (a reserved header name or occupied body slot; a non-JSON body with body slots) |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
 | `secret-not-declared` / `secret-not-bound` / `secret-not-mount` / `secret-denied` / `placeholder-in-caller-data` | 403 | D4 rules 1–4 |
@@ -450,8 +463,8 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
 - **Implementation surface**: a new `host/src/egress.rs` (connector read + D3 policy evaluation
   through the existing engine; D4 placeholder parsing and affinity rules; D5 resolver-pin +
   blocklist + redirect refusal; D6 bounds; D7 scrub + zeroize; D9 audit), the `RouteContext`
-  method, three quota dimensions in `quota.rs`, the boot interlock in `serve()` (both env vars or
-  neither; loopback acknowledgement), the conditional discovery push, and the first call site of
+  method, three quota dimensions in `quota.rs`, the boot interlock in `serve()` (allowlist without
+  the mount is fatal; allowlist unset is feature-absent and byte-identical; loopback acknowledgement), the conditional discovery push, and the first call site of
   `SecretsBackend::resolve()`. Registry row (D8), `featureToken` enum entry in
   `openapi/x-restact-extension.schema.json` **and its two vendored `plugins/` copies** (the ADR-0085
   precedent), and the `spec/decisions/README.md` index row land with this proposal; draft §-text with
@@ -459,8 +472,10 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
 - **Test surface, delivered with the implementation**: the D7 adversarial fixture (the gate — no
   `accepted` without it); the D5 matrix (each blocked range, a partly-private name, a rebinding name
   via a harness resolver, `3xx` refusal, hostname mismatch); the D4 six-rule matrix including both
-  halves of the two-sided binding and the caller-header name collision; the D1/D3 matrix — a
-  connector with no own `$policy` refused, a principal holding only *inherited* anchor `read` refused
+  halves of the two-sided binding, the caller-header name collision and occupied body slot
+  (`splice-slot-conflict`), and the non-JSON body (`splice-body-not-json`); the D1/D3 matrix — a
+  connector with no own `$policy` refused, a connector whose policy grants a non-owner `write`
+  refused, a typed-`kind` connector carrying `splice` refused, a principal holding only *inherited* anchor `read` refused
   while the same principal named in the connector's own list is admitted, the secret-side `read`
   under a sub-token refused; every D8 interlock row **including the asymmetry** (mount without
   allowlist boots unchanged and advertises no token; allowlist without mount is fatal);
