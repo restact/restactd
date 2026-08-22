@@ -47,6 +47,7 @@ mod executors;
 mod http_util;
 mod invoke;
 mod management;
+mod mcp_facet;
 mod object_list;
 mod oidc;
 mod openapi_doc;
@@ -946,6 +947,15 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
              is reachable solely via the proxy that sets/strips that header."
         );
     }
+    // The optional remote MCP facet (ADR-0093 D1): off by default, a single env
+    // gate mounts `/mcp` (`mcp_facet::mount`, called from `build_router` below)
+    // and advertises the `mcp-facet` discovery token (`discovery.rs`) — both
+    // read this SAME captured value so they can't drift from each other.
+    let mcp_enabled = mcp_facet::enabled_from_env();
+    println!(
+        "mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)",
+        if mcp_enabled { "on at /mcp" } else { "off" }
+    );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
     // existing object is a no-op (`implicit`, the backward-compatible default),
     // creates an empty caller-owned object (`auto-create`), or is refused
@@ -1100,6 +1110,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         // `deployments.json`), bounds from env.
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
+        mcp_enabled,
     });
 
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
@@ -1425,6 +1436,11 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
     for spec in custom_routes {
         router = router.route(&spec.path, custom_route_handler(spec.method, spec.handler));
     }
+    // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
+    // is false (the default) — added at the same point as the custom routes
+    // above, for the same reason (before the body-limit layer + before state is
+    // baked in, so it sees the same limits and the shared `AppState`).
+    router = mcp_facet::mount(router, &state);
     router
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and

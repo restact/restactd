@@ -229,6 +229,13 @@ pub(crate) struct AppState {
     /// Per-principal mint rate limit for `POST /v1/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
+    /// Is the optional remote MCP facet enabled (ADR-0093 D1, `RESTACT_MCP`)?
+    /// Captured ONCE at construction from the SAME source `build_router`'s
+    /// mount decision (`mcp_facet::mount`) reads, so the discovery `mcp-facet`
+    /// feature token (D5) can never advertise a facet that isn't actually
+    /// mounted, or vice versa. Off by default — `/mcp` doesn't exist (404) and
+    /// the token is omitted, byte-identical to before this ADR.
+    pub(crate) mcp_enabled: bool,
 }
 
 impl AppState {

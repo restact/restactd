@@ -1,6 +1,6 @@
 # ADR-0093 — Remote MCP facet (feature `mcp-facet`)
 
-- Status: proposed
+- Status: accepted 2026-08-21 — implemented on branch `adr-0093-remote-mcp-facet-impl`, [PR #82](https://github.com/cognitivegears/restact/pull/82): RESTACT_MCP-gated /mcp via rmcp 3.1 StreamableHttpService, stateless, four coarse tools, identity-chain auth, sub-tokens centrally refused.
 - Date: 2026-08-21
 - Feature token: `mcp-facet` (new; Specification Required registry addition)
 

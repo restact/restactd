@@ -107,6 +107,31 @@ sqlx = { version = "0.8", optional = true, default-features = false, features = 
     "json",
 ] }
 
+# Optional remote MCP facet (ADR-0093): a REST/ACT server can itself answer MCP
+# over its existing HTTP listener at `/mcp`, env-gated OFF by default
+# (`RESTACT_MCP=1` to enable — `host/src/mcp_facet.rs`). Unconditional (not a
+# Cargo feature) — mirrors the `RESTACT_DISABLE_EVENTS` precedent in mechanism
+# (always compiled, a runtime env var gates the behavior), inverted in default
+# since this ships new rather than mature (ADR-0093 D1). `default-features =
+# false` + an explicit feature list because we hand-roll `ServerHandler` (no
+# `#[tool]` macros — the tool catalog is a fixed, hand-authored set per D4, not
+# generated) and only need the server + Streamable HTTP server transport, not
+# the client-side transports `mcp/`'s bridge also pulls in. Pinned to the 3.1.x
+# line the ADR cites (3.1.4 resolves at this pin) — a DIFFERENT major version
+# than `mcp/`'s own `rmcp = "=2.1.0"` (that crate is a separate binary target;
+# Cargo resolves both majors independently in the same workspace with no
+# conflict). `http` (carrying `http::request::Parts`, which
+# `StreamableHttpService` threads into every MCP request's extensions — see
+# `mcp_facet::extract_headers`) unifies to ONE version across the workspace
+# (axum 0.8's `^1` requirement and rmcp 3.1's both resolve to the same `http`
+# crate instance), so no separate `http` dependency is declared here — the
+# module reaches the type via `axum::http::request::Parts` (`axum::http` is
+# `pub use http;`).
+rmcp = { version = "3.1", default-features = false, features = [
+    "server",
+    "transport-streamable-http-server",
+] }
+
 # Cross-process object-write locks under `RESTACT_ISOLATION=process` (ADR-0072):
 # `flock(2)` through a SAFE wrapper. `unsafe_code = "forbid"` is a workspace lint so a
 # raw `libc` call is not an option, and `std::fs::File::lock()` stabilized in Rust

@@ -273,6 +273,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
+    // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
+    // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
+    // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
+    // token can never drift from whether `/mcp` actually exists (the house
+    // pattern `path-scoped-tokens` just above already follows).
+    if state.mcp_enabled {
+        features.push("mcp-facet");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     let mut doc = serde_json::json!({
