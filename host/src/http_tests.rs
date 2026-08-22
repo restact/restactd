@@ -80,7 +80,10 @@ pub(crate) fn fresh_state() -> Arc<AppState> {
     mk_state(Arc::new(exec), None, Default::default())
 }
 
-fn mk_state(
+/// `pub(crate)` so `mcp_facet`'s own unit tests (a sibling module) can build a
+/// state with a custom executor (e.g. one holding a registered native verb) —
+/// matching `fresh_state`'s own visibility for the same reason.
+pub(crate) fn mk_state(
     exec: Arc<dyn crate::executors::Executor>,
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
@@ -150,7 +153,20 @@ fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        // ADR-0093: off by default; `mcp_facet`'s own tests override via
+        // `with_mcp_enabled` before building any router.
+        mcp_enabled: false,
     })
+}
+
+/// The same state with the MCP facet enabled (ADR-0093 tests). Call BEFORE any
+/// router/request holds a second `Arc` reference. `pub(crate)` so `mcp_facet`'s
+/// own unit tests (a sibling module) can reach it, matching `fresh_state`'s own
+/// visibility for the same reason.
+pub(crate) fn with_mcp_enabled(state: Arc<AppState>) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.mcp_enabled = true;
+    Arc::new(st)
 }
 
 /// The same state with the admin-reset policy configured (ADR-0047 tests). Call
@@ -424,6 +440,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        mcp_enabled: false,
     })
 }
 
@@ -7531,6 +7548,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        mcp_enabled: false,
     })
 }
 
