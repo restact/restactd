@@ -20,9 +20,9 @@ expert-board review, and pre-approved its filing. File:line cites below are at r
 governed, rotatable, listable, and auditable, but the host deliberately built **no value-returning
 path anywhere** — "v1 has no value consumer and no value-returning path, anywhere: what ships is the
 reference resource, its governance, its lifecycle, and the seam the first real consumer (the future
-egress ADR) will resolve values through host-side at the point of use" (ADR-0087 Context, ll. 52–55).
-`SecretsBackend::resolve()` exists, is conformance-tested, and has **zero callers**
-(`host/src/secrets.rs:54`, `:67`).
+egress ADR) will resolve values through host-side at the point of use" (ADR-0087 Context, the
+"defining scope fact" paragraph). `SecretsBackend::resolve()` exists, is conformance-tested, and has
+**zero callers** (`host/src/secrets.rs:54`, `:67`).
 
 The consumer now has the consumer that seam was reserved for. Its agent plane — a process outside the
 host, driving the host as an ordinary API caller — must let an agent principal call an external HTTP
@@ -64,14 +64,16 @@ and the principal on whose behalf it is performed is the one the host authentica
 
 ### D1 — The connector record: the host's contract with a governed object
 
-A **connector** is an ordinary object at any path, governed like any other object, whose members the
-host reads when asked to perform a call through it. The host reads exactly these members (all string
-values, per the draft §Representations string-value rule; JSON-encoded where structured):
+A **connector** is an ordinary object at any path, addressed and governed under the founding object
+grammar, whose members the host reads when asked to perform a call through it. The host reads exactly
+these members (all string values, per the draft §Representations string-value rule; JSON-encoded
+where structured):
 
 | Member | Required | Meaning |
 |---|---|---|
-| `destination` | yes | JSON-encoded `{"host": "<dns-name>", "port": "<1–65535>", "tls": "required"}`. `host` is a DNS name — **never an IP literal** in v1 (an IP literal is refused at call time; the operator allowlist is the only place an address may be spelled). `tls` MUST be the literal `"required"`; any other value refuses the connector. |
+| `destination` | yes | JSON-encoded `{"host": "<dns-name>", "port": "<1–65535>", "tls": "required"}`. `host` is a DNS name — **never an IP literal** in v1 (an IP literal is refused at call time; the operator allowlist is the only place an address may be spelled). `tls` MUST be the literal `"required"` — **everywhere, with no connector-side exception**; any other value refuses the connector. (The harness-only loopback transport downgrade of D5.5 lives in operator configuration, never in this owner-writable object.) |
 | `secretRefs` | no | JSON-encoded array of object paths, each a reference object under the [ADR-0087] mount. The connector's **declared secret set**: only these references may be spliced into a call through this connector (D4). Absent or `[]` = a credential-free connector. |
+| `splice` | required iff `secretRefs` is non-empty | JSON-encoded `{"headers": {"<header-name>": "<template>", …}, "body": {"<json-pointer>": "<template>", …}}` — the **only places a placeholder is honored** (D4.4). Each template is an owner-written string that MAY contain `${secret:<path>}` placeholders; header names are lowercase; body pointers are RFC 6901 pointers into a JSON request body. |
 | `pathPrefixes` | no | JSON-encoded array of URL path prefixes (each beginning with `/`). When present, a request path not under one of them is refused. Absent = any path on the destination. |
 | `limits` | no | JSON-encoded `{"maxRequestBytes", "maxResponseBytes", "timeoutMs"}`, decimal strings. Each is **clamped to the host ceiling**, never raised past it (the ADR-0071 clamp posture). Absent members take the host ceilings. |
 
@@ -79,6 +81,31 @@ Every other member is the embedder's (the companion [ADR-0095] adds `kind`, `pur
 `budget`; an embedder may add its own). The host ignores members it does not read and never
 validates them. A connector whose required members are absent or malformed is **refused with the
 rule named** (`egress-connector-invalid`) — never partially honored.
+
+**Born governed, born explicit.** A connector is a capability — holding `read` on one means "the
+host will splice its owner's credential on my behalf" — and a capability MUST NOT be inherited by
+accident. Two rules, both host-enforced:
+
+1. A connector MUST carry its **own** `$policy`, established in the creating write (the [ADR-0087]
+   R4 / [ADR-0085] self-anchoring birth idiom this ADR's companion already applies to ledger rows).
+   The host cannot recognize "a connector" at creation time — it is an ordinary object until
+   something calls through it — so the rule bites at **call time**: a call through a connector whose
+   stored record has no `$policy` of its own is refused (`egress-connector-ungoverned`), and the
+   refusal names the rule. An embedder's creation flow therefore writes the policy with the object;
+   under a marked governing anchor that creation is an anchor-owner manage act ([ADR-0062] Q3 /
+   [ADR-0064]), so under a governed tree only the anchor's owner can create a connector — the same
+   "even existence is granted" posture [ADR-0087] D6.2 records for secrets.
+2. **The use-grant is the connector's own explicit `read` list, never an inherited one.** The host
+   evaluates the calling principal against the connector's stored `$policy.read` matchers (through
+   its one engine — `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`, `prop:` all resolve as
+   [ADR-0062] resolution step 1 says an unmarked self-governing record resolves them); an anchor's
+   viewer/editor tiers never satisfy it. This is the downstream owner's board amendment, adopted
+   6/6 (its `docs/plans/north-star-agent-harness.md`, "Board amendments"): *the inherited
+   read-as-use leak under a governed anchor is refused*. The precedent they cited is the one that
+   applies — IAM's `iam:PassRole` treats handing a credential to a service as a distinct action from
+   seeing that the role exists, because every system that has let visibility equal authority has
+   documented regrets. A connector born owner-only and widened by an explicit grant is the only
+   shape under which "who may reach this destination with this credential" is a list someone wrote.
 
 The connector is **not** a new resource kind, route family, or registry: it rides the founding object
 grammar, `$policy` evaluation, governed creation ([ADR-0085]), lifecycle events, and Problem Details,
@@ -95,10 +122,12 @@ route handler already receives. Illustrative shape — the implementation owns t
 pub struct MediatedRequest {
     pub connector: String,                  // object path of the connector (D1)
     pub method: String,                     // GET/POST/PUT/PATCH/DELETE/HEAD only
-    pub path_and_query: String,             // begins with `/`; placeholders REFUSED here (D4)
-    pub headers: Vec<(String, String)>,     // values MAY carry `${secret:<path>}` placeholders
-    pub body: Vec<u8>,                      // MAY carry placeholders (UTF-8 scanned)
+    pub path_and_query: String,             // begins with `/`
+    pub headers: Vec<(String, String)>,     // caller data — NEVER scanned for placeholders (D4)
+    pub body: Vec<u8>,                      // caller data — NEVER scanned for placeholders (D4)
 }
+// Placeholders live only in the connector's owner-written `splice` templates (D1): the
+// caller supplies data, the owner supplies the slots, and the host joins them.
 
 pub struct MediatedResponse {
     pub status: u16,
@@ -123,12 +152,20 @@ Normative obligations on the surface, independent of its exact Rust shape:
    (`egress-denied`, rule `anonymous`) — a credentialed outbound call on behalf of nobody is
    unattributable. A path-scoped sub-token ([ADR-0092]) is refused centrally, the [ADR-0093] D3
    precedent: its v1 authority is one read operation and nothing this surface does is that.
-2. **Server process only.** The surface is reachable from routes, which are mounted only in the
-   parent's router (lib.rs:497). It is deliberately **not** offered on `NativeCtx` in v1: a native verb
-   runs in isolation workers too (ADR-0052), and the value must never be resolved in a process that
-   `process_exec` re-execs per invocation with stdout as its response channel. Offering it to native
-   verbs is a recorded increment whose prerequisite is a parent-side callback over the existing worker
-   IPC (the ADR-0051 "worker calls back to the parent" consequence).
+2. **Server process only — ONE execution locus for every credentialed call.** The surface is
+   reachable from routes, which are mounted only in the parent's router (lib.rs:497). **An isolation
+   worker never resolves a secret value**, under this ADR or any typed interface built on it
+   ([ADR-0095] D7 states the same rule from the verb tier's side): the value must never exist in a
+   process that `process_exec` re-execs per invocation with stdout as its response channel. The
+   surface is therefore **not** offered on `NativeCtx` in v1 (a native verb runs in workers too,
+   ADR-0052). The worker↔parent channel at this rev is one-shot — a `WireRequest` on stdin, stdin
+   closed, a `WireResponse` on stdout (`host/src/process_exec.rs:26-60`, `:199-227`) — so there is no
+   mid-invocation path by which a worker could ask the parent to perform the call on its behalf.
+   Offering the surface to native verbs, and typed calls under process isolation, share one
+   prerequisite and one trigger: a bidirectional worker↔parent channel over which the **parent**
+   performs the call and returns the bounded, scrubbed response (ADR-0051's "worker calls back to the
+   parent broker" consequence). Until it exists, the answer under process isolation is refusal, not
+   a weaker locus.
 3. **Uploaded verbs cannot reach it**, by construction: there is no WIT method, and the
    `ALLOWED_IMPORT_PREFIXES` allowlist (`host/src/wasm_exec.rs`) is unchanged.
 4. **Synchronous, one request, one response.** No streaming, no connection reuse the caller can
@@ -136,13 +173,14 @@ Normative obligations on the surface, independent of its exact Rust shape:
    round-trip, counted against `RESTACT_EGRESS_MAX_INFLIGHT` (the ADR-0051 blocking-I/O consequence,
    bounded the same way).
 
-### D3 — Authorization: the connector's `read` is the use-grant, and so is the secret's
+### D3 — Authorization: the connector's own `read` is the use-grant, and so is the secret's
 
-"Who may call through this connector" is **`read` on the connector object**, evaluated by the host's
-one policy engine under the calling principal — the inheritance, anchor, and manage rules of
-[ADR-0062]/[ADR-0064]/[ADR-0085] all apply unchanged. A principal that cannot read the connector gets
-the same refusal it would get reading it directly (absent-indistinguishable; no existence oracle).
-There is **no new policy action** and no second authorization kernel — the exact structure
+"Who may call through this connector" is **`read` in the connector object's own explicit `$policy`**
+(D1's two birth rules), evaluated by the host's one policy engine under the calling principal. The
+manage rules of [ADR-0062]/[ADR-0064]/[ADR-0085] govern who may *write* that policy (under a marked
+anchor, the anchor's owner); inheritance never *supplies* it. A principal that cannot read the
+connector gets the same refusal it would get reading it directly (absent-indistinguishable; no
+existence oracle). There is **no new policy action** and no second authorization kernel — the exact structure
 [ADR-0051] was rejected for importing, and the structure [ADR-0087] D5 R3 pinned for the mount.
 
 [ADR-0087] deliberately deferred one question to this ADR: "Whether 'may bind this secret into an
@@ -159,9 +197,12 @@ reference object at `<path>` as well as on the connector. Rationale:
   cadence — a `read` grant on a secret reference was never a "view metadata only" intent; it was the
   coarsest grant the host could express. Making it *also* the splice grant is the founding posture
   (expose existing authority, never mint a second kernel; [ADR-0079]).
-- The destination-affinity rule (D4) is what makes `read`-as-use safe: holding `read` on a secret
-  confers the ability to have it spliced **only into calls to the one destination its connector
-  declares**. The grant is not "use this secret anywhere"; it is "use it where its owner bound it."
+- The **two-sided** destination-affinity rule (D4.1) is what makes `read`-as-use safe: holding `read`
+  on a secret confers the ability to have it spliced **only through a connector the secret's own
+  owner has bound it to**, and therefore only to that connector's declared destination. A grantee
+  who creates their own connector and lists the reference in `secretRefs` gets nothing — the secret
+  does not list *their* connector. The grant is not "use this secret anywhere"; it is "use it where
+  its owner bound it."
 
 The refinement is recorded, not built: if a consumer ever needs "may see rotation metadata but may not
 splice," that is a new canonical-policy action and a new ADR — the founding draft reserves finer
@@ -171,30 +212,50 @@ Under `runs_as=owner` ([ADR-0044]) the frame's *effective* principal is the one 
 for every other policy check in that frame; billing and metering (D6) stay the real caller's, rule 4
 of that ADR untouched. (Routes have no authority switch; this sentence exists for the D2.2 increment.)
 
-### D4 — Destination affinity: a secret travels only where its connector points
+### D4 — Destination affinity: a secret travels only where BOTH its owners point
 
-The `${secret:<path>}` placeholder grammar is `\$\{secret:([A-Za-z0-9_./-]+)\}`, where the capture is
-an object path. Splicing is governed by five rules, each refusing with its name:
+The `${secret:<path>}` placeholder grammar is `\$\{secret:([^}]+)\}`, where the capture MUST be a
+syntactically valid object path under the draft's addressing grammar with no `.` or `..` segment,
+and MUST match a `secretRefs` entry **byte-for-byte** — no normalization on either side, so the
+declared-set check and the mount check below can never disagree about which object is named.
+Splicing is governed by six rules, each refusing with its name:
 
-1. **Declared-set only (`secret-not-declared`).** `<path>` MUST be a member of the connector's
-   `secretRefs`. A placeholder naming any other reference — even one the principal can read — is
-   refused. This is [ADR-0051] salvage 4 made structural: the owner who writes `secretRefs` binds each
-   secret to exactly one destination, and a caller cannot re-bind it by naming it.
+1. **Two-sided binding (`secret-not-declared` / `secret-not-bound`).** `<path>` MUST be a member of
+   the connector's `secretRefs` — **and** the connector's path MUST be a member of the secret
+   reference's own `connectors` member: a JSON-encoded array of connector object paths that the
+   secret's owner writes onto the reference through the ordinary non-value data-plane `PUT` that
+   [ADR-0087] R1 already admits for non-reserved members (a manage act on the reference; under a
+   marked anchor, the anchor owner's). Both sides must agree, or nothing splices. This is [ADR-0051]
+   salvage 4 made structural *from the secret's side* — "`stripe/key` can only ever travel to
+   `api.stripe.com`" becomes: the key's owner lists the connectors it may ride, each of which names
+   one destination — and it closes the rebinding gap a connector-side-only rule leaves (a grantee
+   creating their own connector at another allowlisted destination).
 2. **Mount-resident only (`secret-not-mount`).** `<path>` MUST match the configured
    `RESTACT_SECRETS_MOUNT` pattern ([ADR-0087] D3). A placeholder naming an ordinary object is refused
    — an ordinary object's members are already readable through the data plane, and the splice path
    must never become a second way to read one.
 3. **Readable (`secret-denied`).** D3's `read` requirement on the reference.
-4. **Header values and body only (`secret-in-url`).** Placeholders are honored in header values and
-   in the request body. A placeholder in the method, the path, or the query string is refused. Reason:
-   the request line is audited verbatim (D7); a URL-borne credential would either be logged or force
-   a redaction pass over a field the audit must be able to trust. APIs that take a credential as a
-   query parameter are out of v1's reach, stated rather than discovered.
+4. **Connector-declared slots only — never caller data (`placeholder-in-caller-data`).** A
+   placeholder is honored in exactly two places: the value templates of the connector's
+   `splice.headers` map, and the string templates the connector's `splice.body` map inserts at its
+   JSON-pointer slots. The caller's own headers and body are **data, never scanned**: a caller header
+   whose name collides with a `splice.headers` entry is refused, a `splice.body` pointer whose target
+   already exists and is non-null in the caller's body is refused, and a caller body that is not JSON
+   is refused when `splice.body` is non-empty. The literal byte sequence `${secret:` appearing
+   **anywhere in caller-supplied data** is itself refused rather than passed through — an injected
+   placeholder (a model-authored body carrying one, a copied log line) must surface as a named
+   refusal, never as a silent no-op the next reviewer reads as "it was spliced." The request line
+   (method, path, query) carries no slots at all: it is audited verbatim (D9), and a URL-borne
+   credential would either be logged or force a redaction pass over a field the audit must be able to
+   trust. APIs that take a credential as a query parameter are out of v1's reach, stated rather than
+   discovered.
 5. **Whole-value substitution, never interpretation.** The resolved bytes replace the placeholder
-   byte-for-byte. No encoding, templating, or escaping is applied; a caller that needs `Basic` base64
-   stores the already-encoded form as the secret. The host never parses the surrounding value.
+   byte-for-byte within the owner's template. No encoding, templating, or escaping is applied beyond
+   JSON string escaping when a body slot is written; an owner that needs `Basic` base64 stores the
+   already-encoded form as the secret. The host never parses the surrounding value.
+6. **Every declared placeholder resolves, or nothing sends (`secret-unresolvable`).** Below.
 
-A placeholder that survives all five rules is resolved through `SecretsBackend::resolve()` on the
+A placeholder that survives rules 1–5 is resolved through `SecretsBackend::resolve()` on the
 key derived from the reference's concrete path ([ADR-0087] R7) — **the first and only caller of that
 method** — into a zeroize-on-drop buffer that lives exactly as long as the request is being
 serialized onto the connection. An unresolvable reference (backend unreachable, key absent —
@@ -228,9 +289,12 @@ there is **never** a partial send with an empty credential.
    re-open every rule above against a destination the owner never declared.
 5. **The loopback acknowledgement.** Deterministic test harnesses need a destination on the loopback
    interface with plain `http`. An allowlist entry whose host is the literal `127.0.0.1`, `::1`, or
-   `localhost` is honored **only** when `RESTACT_EGRESS_ALLOW_LOOPBACK` is set (presence-checked), in
-   which case that entry alone may use `tls:"optional"` in its connector and the block-list exemption
-   covers exactly that address. Boot prints one `warning:` line naming the override. Without the
+   `localhost` is honored **only** when `RESTACT_EGRESS_ALLOW_LOOPBACK` is set (presence-checked).
+   Under the acknowledgement the **host itself** downgrades the transport for that entry alone
+   (plain `http`, the block-list exemption covering exactly that address); the connector's
+   `destination.tls` stays the literal `"required"` as D1 demands — the exception is a property of
+   operator configuration, never of an owner-writable object, so no connector anywhere can *ask* for
+   it. Boot prints one `warning:` line naming the override. Without the
    acknowledgement, such an entry is a **fatal boot error** (not silently dropped — a harness that
    forgot the variable must fail loudly, and an operator who typed one by accident must see it).
    This is the only path by which a non-public destination is ever reachable, and it is never the
@@ -285,19 +349,29 @@ Mechanisms, each required:
    audit line, every stored object, and every SSE frame emitted during the run — that the planted
    value occurs **zero** times, while the harness server's own log proves it **did** receive it. A
    second fixture runs the same call with the value present in the *request* the harness received
-   and asserts the host's audit record names the reference path and not the value. A test that can
+   and asserts the host's audit record names the reference path and not the value. A **third**
+   fixture plants `${secret:<path>}` — the real, declared, readable reference — inside the
+   *caller's* body and a caller header, and asserts the call is refused
+   (`placeholder-in-caller-data`), that the harness received **nothing**, and that the audit record
+   names the rule: the injected-placeholder path must be proven closed, not assumed. A test that can
    only show the happy path is not this test.
 
 ### D8 — Discovery token `mediated-egress`, and when the feature exists
 
-The feature exists iff `RESTACT_EGRESS_ALLOW` is set **and** the [ADR-0087] mount is in service
-(`secrets-management` advertised). Either alone is a fatal boot error naming the other — half-on is
-never a mode (the ADR-0087 D3 posture). When the feature does not exist, `RouteContext::mediated_call`
-returns `None`, no quota dimension is registered, and the host is byte-identical.
+The feature is **opt-in and absent by default**, and the interlock is deliberately **asymmetric**:
+
+- `RESTACT_EGRESS_ALLOW` unset → the feature does not exist, whatever else is configured. A host
+  with the [ADR-0087] mount in service and no allowlist boots **exactly as today** — no warning, no
+  token, `RouteContext::mediated_call` returns `None`, no quota dimension is registered, and the host
+  is byte-identical. Every shipped `secrets-management` deployment is untouched by this ADR.
+- `RESTACT_EGRESS_ALLOW` set **without** the mount in service → a **fatal boot error** naming the
+  mount: an allowlist with nothing to splice is a misconfiguration, and the [ADR-0087] D3 posture
+  (never half-on *within one feature*) applies to this feature's own two halves.
+- Both → the feature exists and the token is advertised.
 
 | Token | What a client may rely on when it is advertised | Status | Reference |
 |---|---|---|---|
-| `mediated-egress` | The server can perform a bounded outbound HTTP request on behalf of an authenticated principal through a governed **connector object** (`destination` + optional `secretRefs`/`pathPrefixes`/`limits`), with `${secret:<path>}` placeholders in header values and body resolved host-side from the `secrets-management` mount at the moment of sending and never returned: the splice requires `read` on both the connector and each referenced secret under the caller's own principal; a secret may only travel to its connector's declared destination; destinations are operator-allowlisted, DNS-verified against private/link-local/metadata ranges, pinned to one verified address, TLS-required and hostname-verified; redirects are refused, never followed; responses are size- and time-bounded with truncation indicated and scrubbed of any resolved value; every call is metered to the principal and audited by reference path. The surface is embedder-facing (a native route may invoke it as the request's principal); no HTTP route, no verb capability, and no path on the server returns a secret value. | reserved | [ADR-0094](../decisions/0094-mediated-outbound-call.md) |
+| `mediated-egress` | The server can perform a bounded outbound HTTP request on behalf of an authenticated principal through a governed **connector object** (`destination` with `tls:"required"`, optional `secretRefs`/`splice`/`pathPrefixes`/`limits`) that carries its **own explicit `$policy`** — an inherited `read` is never a use-grant — with `${secret:<path>}` placeholders honored **only** in the connector's owner-written `splice` templates (named header values, JSON-pointer body slots; never the caller's data, never the URL) and resolved host-side from the `secrets-management` mount at the moment of sending and never returned: the splice requires `read` on the connector's own policy and on each referenced secret under the caller's own principal, and the binding is **two-sided** — the connector lists the secret and the secret lists the connector — so a secret travels only to a destination both owners chose; destinations are operator-allowlisted, DNS-verified against private/link-local/metadata ranges, pinned to one verified address, TLS-required and hostname-verified; redirects are refused, never followed; responses are size- and time-bounded with truncation indicated and scrubbed of any resolved value; every call is metered to the principal and audited by reference path. The surface is embedder-facing (a native route may invoke it as the request's principal) and executes only in the server process; no HTTP route, no verb capability, and no path on the server returns a secret value. | provisional | [ADR-0094](../decisions/0094-mediated-outbound-call.md) |
 
 The token is a **client-facing** promise even though the surface is embedder-facing: an embedder's
 own route that exposes a mediated call to its clients gates *that* route on this token, and a client
@@ -315,11 +389,12 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
 
 | `restact_code` | HTTP class | Meaning |
 |---|---|---|
-| `egress-denied` | 403 | the principal lacks `read` on the connector (or is anonymous / a sub-token); rule named |
-| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host |
+| `egress-denied` | 403 | the principal lacks `read` in the connector's own policy (or is anonymous / a sub-token); rule named |
+| `egress-connector-invalid` | 422 | required connector members absent/malformed, `tls` not `"required"`, IP-literal host, `secretRefs` without `splice` |
+| `egress-connector-ungoverned` | 403 | the connector carries no `$policy` of its own (D1 rule 1) |
 | `egress-not-allowed` | 403 | destination not in `RESTACT_EGRESS_ALLOW`, or path not under `pathPrefixes` |
 | `egress-blocked-address` | 403 | a resolved address falls in a blocked range |
-| `secret-not-declared` / `secret-not-mount` / `secret-denied` / `secret-in-url` | 403 | D4 rules 1–4 |
+| `secret-not-declared` / `secret-not-bound` / `secret-not-mount` / `secret-denied` / `placeholder-in-caller-data` | 403 | D4 rules 1–4 |
 | `secret-unresolvable` | 503 | backend unreachable or key absent at send time |
 | `egress-redirect-refused` | 502 | upstream answered `3xx` |
 | `egress-bounds-exceeded` | 413 | request exceeds `maxRequestBytes` / header caps |
@@ -340,8 +415,9 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
 - **No redirects, retries, caching, connection pooling observable to callers, streaming, WebSockets,
   HTTP/2 push, or request signing** (AWS SigV4-style signing needs the value in a computation, not a
   splice; a signing *typed* interface is the shape if ever wanted — never a raw-value return).
-- **No URL-borne credentials** (D4.4).
-- **No outbound from isolation workers** (D2.2).
+- **No URL-borne credentials, and no placeholders in caller data** (D4.4).
+- **No resolve, and no outbound, from isolation workers** (D2.2) — the same rule [ADR-0095] D7
+  states for typed calls, which are refused under process isolation in v1.
 - **No operator-wide secret** (every splice names a governed reference; there is no "the host's API
   key" — the consumer's refusal "no model credential in the host" is honored here by construction).
 
@@ -382,10 +458,14 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
   the implementing change (the [ADR-0084]/[ADR-0089] sequencing).
 - **Test surface, delivered with the implementation**: the D7 adversarial fixture (the gate — no
   `accepted` without it); the D5 matrix (each blocked range, a partly-private name, a rebinding name
-  via a harness resolver, `3xx` refusal, hostname mismatch); the D4 five-rule matrix; the D3 two-object
-  `read` matrix under inheritance and under a sub-token; every D8 boot-interlock row; byte-identity
-  with the env unset (zero edits to pre-existing tests); the loopback-acknowledgement warning pinned
-  character-for-character.
+  via a harness resolver, `3xx` refusal, hostname mismatch); the D4 six-rule matrix including both
+  halves of the two-sided binding and the caller-header name collision; the D1/D3 matrix — a
+  connector with no own `$policy` refused, a principal holding only *inherited* anchor `read` refused
+  while the same principal named in the connector's own list is admitted, the secret-side `read`
+  under a sub-token refused; every D8 interlock row **including the asymmetry** (mount without
+  allowlist boots unchanged and advertises no token; allowlist without mount is fatal);
+  byte-identity with the allowlist unset on a mount-in-service host (zero edits to pre-existing
+  tests); the loopback-acknowledgement warning pinned character-for-character.
 - **Consumer end** (its side, recorded so the shape is testable end-to-end): the embedder registers a
   native route its agent plane calls with its agent principal's bearer; its connector objects carry
   D1's members plus its own; its agent-plane executor keeps performing **credential-free** calls
@@ -393,9 +473,11 @@ maps to a distinct caller fallback (the ADR-0051 §5 discipline):
   time at its own boundary.
 - **Residuals, honest**: (i) the scrub is a backstop that cannot catch a value transformed by the
   upstream (base64-re-encoded, split across a JSON escape) — the primary guarantee is structural, the
-  scrub exists for the echo case; (ii) a connector owner can point a secret at any allowlisted
-  destination — affinity binds a secret to *its owner's* choice, not to the secret's original
-  purpose (the operator allowlist is the ceiling on that choice); (iii) Tier-0 metering counts
+  scrub exists for the echo case — and the injected-placeholder path is closed by refusal (D4.4),
+  not by the scrub; (ii) affinity is a statement of two owners' intent, not of the secret's
+  *purpose*: a secret's owner who lists a connector at the wrong allowlisted destination has bound
+  it there (the operator allowlist is the ceiling on that mistake, and the audit record names every
+  destination a reference has been spliced toward); (iii) Tier-0 metering counts
   bytes and calls, not money — cost accounting is [ADR-0095]'s; (iv) the process-isolation increment
   (D2.2) is owed before native verbs can use this.
 
@@ -415,9 +497,17 @@ spliced host-side) and would have to carry both halves.
    may widen it with non-credential-bearing headers, never with `set-cookie` or auth echoes.
 3. **Scrub granularity** — 16-byte substrings is a judgement (short enough to catch a split value,
    long enough not to redact ordinary text); a different constant is fine, zero scrubbing is not.
-4. **`NativeCtx` sequencing** — whether the parent-callback increment (D2.2) belongs in the
-   implementing change or a follow-up; this draft prefers the follow-up so the first landing stays
-   parent-only and small.
+4. **The bidirectional worker channel** (D2.2) — the one prerequisite shared by `NativeCtx` access
+   and typed calls under process isolation; this draft keeps it out of the implementing change so
+   the first landing stays parent-only and small, and asks that it be tracked as its own
+   `DEFERRED.md` row with both consumers named as its trigger.
+5. **Connector recognition at creation** — D1 rule 1 bites at call time because the host cannot
+   tell a connector from any other object when it is written. If the project would rather the
+   embedder declare a connector prefix (an env pattern, the `RESTACT_SECRETS_MOUNT` shape) so the
+   born-explicit rule can refuse at the creating write, that is additive and strictly stronger.
+6. **Token placement** — this draft files the token in the Registered table as `provisional` at
+   proposal time, matching the ADR-0087/0092/0093 precedent rather than the registry's literal
+   "in service" definition; the maintainer may prefer the Reserved table until implementation.
 
 [ADR-0044]: 0044-runs-as-owner.md
 [ADR-0051]: 0051-host-capability-tier-broker.md
