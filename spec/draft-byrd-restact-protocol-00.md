@@ -1426,8 +1426,12 @@ object's representation (content negotiation on the data-plane `GET`). The strea
 the same authorization as reading the object** ({{authz}}): a client that could not `GET` the
 object's representation MUST NOT receive its events. Each of the topic's OWN events carries a
 monotonic id; a client MAY request **replay** of the topic's own retained events it missed by sending
-`Last-Event-ID` (or an equivalent query parameter), and the server resumes after that id. Retention
-is bounded and server-defined; a server MAY drop the oldest events and SHOULD signal a gap to a
+`Last-Event-ID` (or an equivalent query parameter), and the server resumes after that id. A
+subscriber that sends no cursor is making no claim about what it has already seen: a server MAY
+begin the stream with the topic's retained events, and MAY instead begin at the live tail. A client
+that requires only new events MUST therefore be prepared to receive retained ones it has already
+observed, and SHOULD coalesce or discard them rather than treating each as a distinct change.
+Retention is bounded and server-defined; a server MAY drop the oldest events and SHOULD signal a gap to a
 lagging subscriber. A server MAY bound the number and lifetime of concurrent subscriptions.
 
 A server that advertises **`targeted-invalidation`** MAY additionally accept a `?scope=subtree`
