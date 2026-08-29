@@ -171,3 +171,80 @@ envelope **bounds** the escalation rather than widening it:
 
 [ADR-0090]: 0090-ui-catalog-v013-chart-view.md
 [ADR-0092]: 0092-path-scoped-sub-tokens.md
+
+## Amendment (2026-08-28) — security-analysis correction: the egress/exfiltration closure claim is false
+
+A manual, real-browser check by a downstream consumer
+(`cognitivegears/tabularasa`, T4.7, 2026-08-28, real Chromium — see that repo's
+`docs/notes/ws3-video-live-check-2026-08-28.md`, findings 3–5b) disproves one claim in "The
+registry-phishing residual" section above. **This is a correction to analysis text, not to any
+decision.** D1–D5 are unaffected and the sandbox envelope they define is unchanged; nothing below
+narrows or reverses anything this ADR decided.
+
+**The false claim, verbatim:**
+
+> - **No egress / no external load.** No author `src`, no `data:`, no external fetch surface
+>   beyond the same-origin host under the scoped credential. The exfiltration/tracking closure
+>   holds.
+
+**Disproof.** From inside a live `sandboxIframe` frame's own JS context, `fetch('https://
+example.com/', {mode:'no-cors'})` **fulfilled** — the request left the machine and was answered.
+The frame has unrestricted outbound network access. Two facts explain why, verified against the
+reference client's own source rather than inferred from the symptom:
+
+1. **The payload is delivered as a `blob:` URL** (D2's own preference, and what the reference
+   client actually ships) — `URL.createObjectURL`, not a same-origin HTTP response. **A `blob:`
+   URL carries no HTTP response headers.** Any `Content-Security-Policy` the host applies when
+   *serving* the stored payload object governs a response the frame never loads from — it cannot
+   reach the frame by that path. `srcdoc` does not help either: it inherits the creator's
+   document identically, for the same reason given in point 2 of the constructive finding below.
+2. **The D1 sandbox envelope constrains origin, forms, popups, top-navigation, and plugins — not
+   network egress.** `sandbox="allow-scripts"` alone, exactly as D1 requires, does not restrict
+   `fetch`/`XMLHttpRequest`/`WebSocket` to any origin, and **no `allow-*` sandbox token exists
+   that would.** D1 was never a network control and this correction does not ask it to become
+   one.
+
+**The same section's "steals nothing new" bullet is corrected alongside it, in the same
+direction.** That bullet is true of read *scope* and false of data *flow*. A hostile payload
+indeed reads nothing beyond what the sub-token's attenuation already permits (D3's containment on
+*what* the frame may read is unchanged and holds — see below). But with unconfined egress it can
+**transmit** what it read to the payload's author, who may hold strictly less authority than the
+viewing/embedding principal. That is not "nothing new": it converts a legitimate, scoped **read**
+capability into an **exfiltration** capability, and the beneficiary is a party outside the
+principal whose authority the sub-token was attenuated from — a confused-deputy shape, not a
+no-op. The residual-class claim right below it ("displays attacker-chosen content in a contained
+frame, the same phishing class as C3") is a distinct claim from these two bullets and is
+**unaffected** — it was never about network reach.
+
+**What is unchanged and still holds — stated precisely so this correction is not
+over-read.** D1's origin containment and D3's read confinement are genuine and were not the
+subject of the disproof: the frame has an **opaque origin** (no `allow-same-origin`, so it cannot
+reach the embedder's origin, DOM, cookies, or `localStorage`), and its only credential is the
+ephemeral, path-scoped, read-only sub-token of [ADR-0092], confined to one subtree and ⊆ the
+embedding principal's own read rights. What the frame may **read** is exactly as bounded as D3
+says. Only the claim that nothing it reads can **leave** the sandbox is false.
+
+**The constructive half — this is fixable, and the mechanism that makes it fixable is now
+proven, not assumed.** The same downstream check ran a second experiment: with a proxy CSP
+permitting `frame-src blob:` while keeping `connect-src 'self'` and `script-src`/`style-src
+'self'`, the frame's own inline `<script>`/`<style>` were blocked by CSP violations attributed to
+the **frame's own blob document** — i.e., **a `blob:` document inherits and genuinely enforces
+the CSP of the document that created it**, even though the frame itself is opaque-origin and
+sandboxed. This proves an enforcement point for `connect-src` exists at the frame; it does not by
+itself close the hole, because inheriting the *embedder's* policy is the wrong policy — the
+embedder's shell CSP is correctly strict for the shell's own zero-inline-code posture, and
+loosening it to admit a payload's normal inline script/style would weaken the shell to
+accommodate untrusted content, exactly backwards. The indicated direction — not decided by this
+amendment, and not decided by the downstream check either — is a payload-delivery mechanism that
+carries **its own** response headers (permissive toward its own inline code, restrictive on
+`connect-src`) rather than a header-less `blob:`/`srcdoc` document that inherits whatever the
+embedder happens to have. That is a live revisit of D2's blob-over-`srcdoc` preference and of "no
+egress" as a designed property versus an assumed one, tracked by the downstream consumer in its
+own `docs/spec-changes.md` and `DEFERRED.md` (design sketch:
+`docs/notes/sandbox-payload-egress-design-2026-08-28.md`). No accepted decision above this
+amendment is edited — this section is additive, per the standing ADR-amendment convention (see
+e.g. ADR-0089's and ADR-0092's own dated amendments).
+
+Downstream consumers track this host as a pinned dependency and record their own rev-bump
+rationale and mitigation status in their own repos (e.g. `cognitivegears/tabularasa`'s
+`docs/host-changes.md` and `docs/spec-changes.md`).
