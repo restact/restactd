@@ -693,3 +693,28 @@ This is an **embedder convention, not a host rule**. The host neither knows nor 
 position: item 1's owner-equality rule admits a per-workspace root and a per-agent root alike, and
 a different embedder may choose either. It is stated so that "one spend plane" has a concrete
 address in the consumer's tree and so that the migration in item 2 has a destination.
+
+### 8 — D4.1's deploy-time refusal is a wasm-component-only mechanism (T24b.73 fix round 1, 2026-09-02)
+
+D4 decision 1's two halves — "a `function` frame calling it receives `forbidden-side-effect`" (403,
+runtime) and "deploy rejects (`400`) a `function` whose world imports `llm`" (400, deploy-time) —
+read as though both apply uniformly to every verb. They do not, and the gap is structural, not an
+oversight to close later:
+
+- The **400 deploy-time half** applies only to a **wasm-component module**, whose own declared
+  import set is a per-verb fact `validate_function_llm_purity` can check at deploy.
+- A **source-language (script) verb** (T24b.73's js-runner, and any future interpreted runtime)
+  compiles against a **shared runner world** — one binary's import set serves every verb of that
+  language. That set is not a per-verb fact, so there is nothing to check at deploy: applying the
+  same declared-import test there would refuse every function-kind verb of that language outright,
+  whether or not it ever calls `llm.complete`. A source verb **cannot** declare the import
+  individually, by construction — there is no per-verb deploy-time signal for this rule to gate on.
+- The **403 runtime half** is therefore the sole D4.1 producer for a source-language `function`/
+  `view` verb, using the same D8 code (`forbidden-side-effect`) the wasm-component path would also
+  produce if its deploy-time refusal were somehow bypassed. Nothing about the refusal a caller
+  observes differs by verb origin — only whether it can additionally be caught at deploy.
+
+No host rule changes: this records, for the avoidance of doubt at the next language integration,
+that "deploy rejects a function whose world imports llm" was always implicitly scoped to a language
+whose runtime world is decided per-verb, and a shared-runner language settles for the runtime half
+alone.

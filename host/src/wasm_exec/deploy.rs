@@ -93,19 +93,28 @@ fn validate_function_call_edges(
 /// `forbidden-side-effect` refusal alone (`llm::Host::complete`'s own
 /// belt-and-braces check). That runtime check is unreachable in practice FOR A
 /// WASM-COMPONENT VERB, since this function already refuses it at deploy — but
-/// NOT for a source-language (script) verb, where `deploy_source`'s exemption
-/// below (see its own scope note) means the runtime check is the ONLY guard,
-/// starting the moment T24b.73 rebuilds the shared runner to import `llm`.
+/// NOT for a source-language (script) verb: `deploy_source`'s exemption below
+/// (see its own scope note) means there is no deploy-time refusal for that
+/// verb class at all, so `llm_refusal`'s runtime purity arm (`wasm_exec.rs`,
+/// ordered AHEAD of the grant check as of fix round 1/I-1) is the D4.1
+/// PRODUCER for it. ADR-0095 amendment item 8 records this split: the
+/// deploy-time (400) half is a wasm-component-only mechanism by construction
+/// (a source verb cannot declare an import individually), the runtime (403)
+/// half covers both verb classes.
 ///
-/// Scope note (T24b.70): only [`WasmtimeExecutor::deploy`]'s wasm-component
-/// path calls this. `deploy_source`'s `imports` are the SHARED script runner's
-/// declared imports (its world is the superset), not this verb's own — once a
-/// rebuilt runner imports `llm` (T24b.73), applying this same check there
-/// would refuse EVERY function-kind source-language verb, not just ones that
-/// actually call `llm.complete`. Resolving that interaction (a runner variant
-/// without `llm`, or a different granularity) is T24b.73's job; until then
-/// `declares_llm(&runtime.imports)` stays false against the current runner, so
-/// the gap this note names is inert today.
+/// Scope note (T24b.70, resolved T24b.73/fix round 1): only
+/// [`WasmtimeExecutor::deploy`]'s wasm-component path calls this.
+/// `deploy_source`'s `imports` are the SHARED script runner's declared
+/// imports (its world is the superset), not this verb's own — the rebuilt
+/// runner DOES import `llm` as of T24b.73, and applying this same
+/// declared-import check to `deploy_source` would refuse EVERY function-kind
+/// source-language verb outright, not just ones that actually call
+/// `llm.complete`. The resolution is NOT a deploy-time check for that verb
+/// class at all (ADR-0095 amendment item 8): the deploy-time (400) half of
+/// D4.1 is recorded as a wasm-component-only mechanism, and the runtime
+/// (403) half — `llm_refusal`'s purity arm, ordered ahead of the grant check
+/// — is the sole D4.1 producer for a source-language `function`/`view`
+/// instead.
 fn validate_function_llm_purity(
     kind: VerbKind,
     imports: &[String],
@@ -123,13 +132,18 @@ fn validate_function_llm_purity(
 /// D4 (ADR-0095), applied to a SOURCE-LANGUAGE verb as an EFFECTIVE-GRANT gate
 /// rather than a deploy-time refusal (`deploy_source`'s own scope note
 /// explains why: the shared runner's imports are the world SUPERSET, not this
-/// verb's own, so a refusal here would — once T24b.73 rebuilds the runner to
-/// import `llm` — refuse EVERY function-kind script verb outright). A
+/// verb's own, so a refusal here would — the rebuilt runner DOES import `llm`
+/// as of T24b.73 — refuse EVERY function-kind script verb outright). A
 /// `function` is NEVER granted `llm`, full stop, regardless of what the
-/// runner declares or what `grant_llm` says — `llm::Host::complete`'s own
-/// runtime `forbidden-side-effect` check is the belt-and-braces for a
-/// wasm-component verb, but for a source verb THIS conjunct is the only
-/// thing standing between a `function` and the capability once T24b.73 lands.
+/// runner declares or what `grant_llm` says. As of fix round 1 (I-1),
+/// `llm::Host::complete`'s runtime `forbidden-side-effect` check
+/// (`llm_refusal`'s purity arm) is ordered AHEAD of the grant check and so is
+/// the actual D4.1 producer for a source `function`/`view` regardless of
+/// what this function computes — this conjunct is kept anyway (belt-and-
+/// braces, matching the wasm-component side, and matching D4's own "never
+/// granted, full stop" framing) so a `function` is never granted the
+/// capability even in principle, not merely refused at the last moment it
+/// would be spent.
 fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool) -> bool {
     declares_llm(runner_imports) && grant_llm && kind != VerbKind::Function
 }
@@ -377,21 +391,21 @@ impl WasmtimeExecutor {
         validate_call_patterns(kind, &allowed_calls)?;
         // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
         // here — see `validate_function_llm_purity`'s doc comment (T24b.70
-        // scope note): the shared runner's imports are the world SUPERSET, not
-        // this verb's own, so applying the same declared-import CHECK here
-        // would (once a rebuilt runner imports `llm`, T24b.73) refuse every
+        // scope note, resolved T24b.73/fix round 1): the shared runner's
+        // imports are the world SUPERSET, not this verb's own, so applying
+        // the same declared-import CHECK here would refuse every
         // function-kind script verb outright rather than only ones that
-        // actually import it. STRUCTURALLY true today, not just
-        // artifact-dependent: `sdk/rust`'s own guest SDK has no world that
-        // imports `llm` yet either (T24b.73 is a two-sided rebuild — the
-        // runner AND the SDK feature arm), so no registerable runtime can
-        // even declare the import at this rev. What IS enforced here, instead
-        // of a refusal, is the EFFECTIVE grant itself (below): a `function`
-        // never receives `granted_llm = true`, full stop, regardless of what
-        // the runner declares — so `llm::Host::complete`'s own runtime
-        // `forbidden-side-effect` check (belt-and-braces for a wasm-component
-        // verb) is the ONLY guard for a source verb, and stays load-bearing
-        // rather than provably dead, the moment T24b.73 lands.
+        // actually import it. No longer hypothetical: the rebuilt js-runner
+        // (`examples/js-runner`) DOES import `llm` as of T24b.73. What IS
+        // enforced here, instead of a deploy-time refusal, is the EFFECTIVE
+        // grant itself (below): a `function` never receives
+        // `granted_llm = true`, full stop, regardless of what the runner
+        // declares. The genuine D4.1 producer for a source `function`/`view`
+        // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
+        // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
+        // fix round 1/I-1, ADR-0095 amendment item 8) — load-bearing for that
+        // verb class, and belt-and-braces for a wasm-component verb (already
+        // refused at deploy by `validate_function_llm_purity`).
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)

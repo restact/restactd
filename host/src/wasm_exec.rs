@@ -1631,18 +1631,25 @@ impl rest_act::plugin::event::Host for HostState {
     }
 }
 
-/// D7/C2/D4, collapsed into ONE pure precedence check — the T24b.70 review's
-/// I-3 fix. Three independent predicates (worker isolation, capability grant,
-/// function purity) used to be three separate `if` statements in
-/// `llm::Host::complete`'s body; nothing pinned that WORKER came first, and a
-/// review mutation moving it LAST still passed all 750 tests. Collapsed here
-/// so the ORDER is unit-testable with no live frame: a frame that is
-/// SIMULTANEOUSLY in a worker, ungranted, AND a function must still receive
-/// `typed-call-unavailable-under-isolation`, never a later code. D7 states
-/// this order normatively because T24b.71/.72 insert a policy read and a
-/// budget debit between "worker" and everything else — get the order wrong
-/// and a worker frame spends money before it refuses (mirrors [ADR-0094]
-/// D2.2's `mediated_call_inner`, `host/src/egress.rs`).
+/// D7/D4.1/C2, collapsed into ONE pure precedence check — the T24b.70 review's
+/// I-3 fix, order revised by the T24b.73 review's I-1 fix. Three independent
+/// predicates (worker isolation, function purity, capability grant) used to
+/// be three separate `if` statements in `llm::Host::complete`'s body; nothing
+/// pinned that WORKER came first, and a review mutation moving it LAST still
+/// passed all 750 tests. Collapsed here so the ORDER is unit-testable with no
+/// live frame. Pinned order, and why each must precede the next:
+/// 1. **Worker (D7) first** — a worker frame must never spend, whatever else
+///    is true; a frame that is simultaneously in a worker, a function, AND
+///    ungranted must still receive `typed-call-unavailable-under-isolation`,
+///    never a later code. Normative because T24b.71/.72 insert a policy read
+///    and a budget debit between "worker" and everything else — get the
+///    order wrong and a worker frame spends money before it refuses (mirrors
+///    [ADR-0094] D2.2's `mediated_call_inner`, `host/src/egress.rs`).
+/// 2. **Function purity (D4.1) second** — a `function` frame may never call
+///    `llm.complete`, whatever the grant machinery decided; D4.1 is
+///    unconditional, so it is checked before, not after, `granted`.
+/// 3. **Capability grant third** — the residual case: not a worker, not a
+///    function, but never granted the capability at all.
 ///
 /// [ADR-0094]: ../../spec/decisions/0094-mediated-outbound-call.md
 fn llm_refusal(
@@ -1659,31 +1666,38 @@ fn llm_refusal(
                 .to_string(),
         ));
     }
+    if kind == VerbKind::Function {
+        // Function purity (C2/ADR-0095 D4.1): `llm.complete` is effectful by
+        // construction — it spends money, is non-deterministic, and leaves
+        // the prompt with a counterparty. D4.1 is UNCONDITIONAL ("a `function`
+        // frame calling it receives `forbidden-side-effect`" — not scoped to
+        // wasm components), so this arm is checked ahead of the grant
+        // (fix round 1/I-1): a `function` may never call `llm.complete`,
+        // whatever the grant machinery decided.
+        //
+        // For a WASM-COMPONENT verb this arm stays defense-in-depth — deploy's
+        // `validate_function_llm_purity` already refuses (400) a `function`
+        // that DECLARES `llm`, so a live frame here would mean that check was
+        // somehow bypassed. For a SOURCE-LANGUAGE (script) verb it is the SOLE
+        // D4.1 producer: the shared runner's imports are a world superset, not
+        // a per-verb fact, so `deploy_source` has no deploy-time refusal to
+        // give (ADR-0095 amendment item 8) — this arm fires unconditionally
+        // for `Function` kind, before `granted` is even consulted, which is
+        // why it must sit ahead of the `!granted` arm below rather than after
+        // it (an earlier revision of this comment had it the other way
+        // around and called this arm unreachable for source verbs; T24b.73's
+        // real-guest tests (http_tests.rs's ADR-0095 part 4 section) showed
+        // that ordering produces the wrong D8 code — `forbidden`, not
+        // `forbidden-side-effect` — for a source function/view).
+        return Some(ie(
+            "forbidden-side-effect",
+            format!("function '{verb}' may not call llm.complete"),
+        ));
+    }
     if !granted {
         return Some(ie(
             "forbidden",
             format!("verb '{verb}' is not granted the llm typed-connector capability"),
-        ));
-    }
-    if kind == VerbKind::Function {
-        // Function purity (C2/D4): `llm.complete` is effectful by construction
-        // — it spends money, is non-deterministic, and leaves the prompt with
-        // a counterparty. For a WASM-COMPONENT verb this arm is unreachable in
-        // practice (deploy's `validate_function_llm_purity` already refuses a
-        // `function` that DECLARES `llm`). For a SOURCE-LANGUAGE (script) verb
-        // this arm is ALSO unreachable, by a different mechanism: the T24b.71
-        // coordinator ruling recorded at `source_granted_llm` (`deploy.rs`)
-        // means a `function`-kind script verb is NEVER granted `llm` in the
-        // first place, even now that T24b.73 has rebuilt the shared runner to
-        // import it — so such a verb is always refused by the PRECEDING
-        // `!granted` arm above (`forbidden`), never reaches this one. This
-        // arm stays defense-in-depth for both verb classes, not load-bearing
-        // for either — a superseded expectation an earlier revision of this
-        // comment recorded (T24b.73 confirmed the divergence with a real
-        // guest, http_tests.rs's ADR-0095 part 4 section).
-        return Some(ie(
-            "forbidden-side-effect",
-            format!("function '{verb}' may not call llm.complete"),
         ));
     }
     None
@@ -1711,12 +1725,14 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 // governed connector object (ADR-0095). Linked only for a verb whose world
 // imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
 // down the tree like `compose`/`object`/`event`; D1 rule 2), refused for a
-// `function` frame (D4 — for a wasm-COMPONENT verb this is belt-and-braces,
-// since deploy's `validate_function_llm_purity` already refuses a `function`
-// that DECLARES `llm`; for a SOURCE-LANGUAGE verb it is the ONLY guard until
-// T24b.73 rebuilds the shared runner to import `llm` — see `llm_refusal`'s own
-// doc comment), refused under process isolation (D7), refused past the D3
-// per-tree call cap, and otherwise dispatched for real through
+// `function` frame (D4.1 — checked in `llm_refusal` AHEAD of the grant as of
+// fix round 1/I-1: for a wasm-COMPONENT verb this is belt-and-braces, since
+// deploy's `validate_function_llm_purity` already refuses a `function` that
+// DECLARES `llm`; for a SOURCE-LANGUAGE verb, whose shared runner world
+// carries no per-verb deploy-time signal — ADR-0095 amendment item 8 — this
+// arm is the sole D4.1 producer, firing unconditionally for `Function` kind
+// regardless of the grant), refused under process isolation (D7), refused
+// past the D3 per-tree call cap, and otherwise dispatched for real through
 // `crate::llm::complete` (T24b.71) — the SAME `egress::send` machinery a
 // mediated HTTP call uses, never a second HTTP path.
 impl rest_act::plugin::llm::Host for HostState {
@@ -2646,6 +2662,26 @@ mod llm_seam_tests {
         assert_eq!(e.code, "forbidden-side-effect");
     }
 
+    /// Fix round 1 (I-1): purity is checked AHEAD of the grant, so an
+    /// UNGRANTED function frame still gets `forbidden-side-effect` — never
+    /// the generic `forbidden` an ungranted non-function frame gets
+    /// (`ungranted_refuses_forbidden_when_not_in_a_worker` above). This is
+    /// exactly the case a source-language `function`/`view` verb hits in
+    /// practice (`source_granted_llm` never grants `Function` kind, so
+    /// `granted` is always `false` here for that verb class) — pinning it
+    /// with `granted: false` closes the gap the review's own EXP mutation
+    /// (move the purity arm above the grant arm) proved by execution.
+    #[test]
+    fn a_function_frame_refuses_forbidden_side_effect_even_when_ungranted() {
+        let e = llm_refusal(false, false, VerbKind::Function, "v")
+            .expect("an ungranted function frame must still refuse");
+        assert_eq!(
+            e.code, "forbidden-side-effect",
+            "purity must be judged before the grant, not after — an ungranted \
+             function must not fall through to the generic `forbidden` code"
+        );
+    }
+
     #[test]
     fn a_granted_non_function_frame_not_in_a_worker_is_admitted() {
         assert!(llm_refusal(false, true, VerbKind::Action, "v").is_none());
@@ -2913,8 +2949,11 @@ mod llm_call_site_tests {
 
     /// (b) I-2's fix note item (b): a `function` frame — granted, NOT in a
     /// worker, against a LIVE stub — must refuse `forbidden-side-effect`
-    /// with ZERO connections. This is the case a SOURCE-LANGUAGE verb relies
-    /// on (`llm_refusal`'s own doc comment): the ONLY guard until T24b.73.
+    /// with ZERO connections, REGARDLESS of the grant (`effective_llm: true`
+    /// below is deliberate: fix round 1/I-1 orders purity ahead of the
+    /// grant check, so this holds even for a frame the grant machinery would
+    /// otherwise allow). This is the arm a SOURCE-LANGUAGE verb relies on as
+    /// its SOLE D4.1 producer (`llm_refusal`'s own doc comment).
     #[test]
     fn a_function_frame_refuses_before_any_send() {
         let listener = CountingListener::start();

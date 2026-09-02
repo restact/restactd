@@ -190,24 +190,69 @@ impl<'js> IntoJs<'js> for JsCompletion {
 /// Read `llm.complete`'s one JS argument into the WIT `completion-request`
 /// (ADR-0095 D3's illustrative js-runner binding: `{connector, system,
 /// messages, model, maxOutputTokens, temperature}`). `connector` and
-/// `messages` are required; every other field is optional and absent maps to
-/// `None`, exactly like `query_opts` above. A malformed `messages` entry (not
-/// an object, or missing `role`/`content`) is `invalid-input` — caught here,
-/// before the request ever reaches the host, rather than surfacing as a WIT
-/// marshalling panic.
-fn read_completion_request(req: &Object<'_>) -> rquickjs::Result<llm::CompletionRequest> {
-    let connector: String = req.get("connector")?;
-    let system: Option<String> = req.get("system")?;
-    let model: Option<String> = req.get("model")?;
-    let max_output_tokens: Option<u32> = req.get("maxOutputTokens")?;
-    let temperature: Option<f32> = req.get("temperature")?;
-    let raw_messages: Array = req.get("messages")?;
+/// `messages` (a non-empty array) are required; every other field is
+/// optional and absent maps to `None`. Unlike `query_opts` above — whose
+/// sole argument is itself optional, `Opt<Object<'_>>`, because every one of
+/// ITS fields defaults — `complete`'s request argument is REQUIRED:
+/// `connector` is mandatory, so an empty-defaults reading would not make
+/// sense. Calling `llm.complete()` with zero arguments is therefore an
+/// untagged rquickjs arity error, not `invalid-input` (m-2, fix round 1: an
+/// earlier revision of this comment claimed the shape was "exactly like
+/// `query_opts`", which was never true of the top-level argument).
+///
+/// A malformed `messages` entry (not an object, or missing/mistyped
+/// `role`/`content`), a missing/mistyped `connector`, or a mistyped optional
+/// field genuinely IS `invalid-input` as of fix round 1 (I-5) — each field
+/// is validated below, before ever constructing a `CompletionRequest`, and
+/// thrown with the SAME `HOST_ERR_TAG`-tagged shape every other host-capability
+/// refusal in this file uses. Before this fix the doc comment claimed this
+/// but the code did not: a malformed request surfaced as a raw, untagged
+/// rquickjs conversion error (`Error converting from js 'X' into type 'Y'`)
+/// instead.
+fn read_completion_request<'js>(
+    ctx: &Ctx<'js>,
+    req: &Object<'js>,
+) -> rquickjs::Result<llm::CompletionRequest> {
+    let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
+
+    let connector: String = req
+        .get::<_, Option<String>>("connector")
+        .map_err(|_| invalid("`connector` must be a string".to_string()))?
+        .ok_or_else(|| invalid("`connector` is required".to_string()))?;
+    let system: Option<String> = req
+        .get::<_, Option<String>>("system")
+        .map_err(|_| invalid("`system` must be a string when present".to_string()))?;
+    let model: Option<String> = req
+        .get::<_, Option<String>>("model")
+        .map_err(|_| invalid("`model` must be a string when present".to_string()))?;
+    let max_output_tokens: Option<u32> =
+        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|_| {
+            invalid("`maxOutputTokens` must be a non-negative integer when present".to_string())
+        })?;
+    let temperature: Option<f32> = req
+        .get::<_, Option<f32>>("temperature")
+        .map_err(|_| invalid("`temperature` must be a number when present".to_string()))?;
+    let raw_messages: Array = req
+        .get::<_, Option<Array>>("messages")
+        .map_err(|_| invalid("`messages` must be an array".to_string()))?
+        .ok_or_else(|| invalid("`messages` is required".to_string()))?;
     let mut messages = Vec::with_capacity(raw_messages.len());
-    for item in raw_messages.iter::<Object>() {
-        let m = item?;
-        let role: String = m.get("role")?;
-        let content: String = m.get("content")?;
+    for (i, item) in raw_messages.iter::<Object>().enumerate() {
+        let m = item.map_err(|_| invalid(format!("`messages[{i}]` must be an object")))?;
+        let role: String = m
+            .get::<_, Option<String>>("role")
+            .map_err(|_| invalid(format!("`messages[{i}].role` must be a string")))?
+            .ok_or_else(|| invalid(format!("`messages[{i}].role` is required")))?;
+        let content: String = m
+            .get::<_, Option<String>>("content")
+            .map_err(|_| invalid(format!("`messages[{i}].content` must be a string")))?
+            .ok_or_else(|| invalid(format!("`messages[{i}].content` is required")))?;
         messages.push(llm::Message { role, content });
+    }
+    if messages.is_empty() {
+        return Err(invalid(
+            "`messages` must contain at least one entry".to_string(),
+        ));
     }
     Ok(llm::CompletionRequest {
         connector,
@@ -449,7 +494,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(
             ctx.clone(),
             |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
-                let request = read_completion_request(&req)?;
+                let request = read_completion_request(&ctx, &req)?;
                 match llm::complete(&request) {
                     Ok(resp) => Ok(JsCompletion(resp)),
                     Err(e) => Err(throw(&ctx, &e.code, &e.message)),
