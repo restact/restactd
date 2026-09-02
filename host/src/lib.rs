@@ -23,12 +23,15 @@
 //!
 //! The curated public API for embedders: [`run`]/[`run_default`], [`HostBuilder`]
 //! (`.register_native_verb` / `.register_route`), the custom-route types
-//! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`], and the re-exports below
+//! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
+//! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
+//! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
 //! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
 //! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
+pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use store::{Cursor, QueryObject};
@@ -42,6 +45,9 @@ mod checkpoint;
 mod coordinator;
 mod data_plane;
 mod discovery;
+// ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
+// surface, connector-record validation, and the D8 boot interlock/config.
+mod egress;
 mod events;
 mod executors;
 mod http_util;
@@ -399,11 +405,23 @@ impl RouteExecutor {
 /// framework: the method/path/query/headers/body plus a narrowed [`RouteExecutor`]
 /// handle (so the route can read the data plane, query, or invoke verbs — but not reach
 /// the control plane). Auth resolution is the handler's own concern — a federation route
-/// verifies its HTTP signatures. `#[non_exhaustive]` — part of the 0.x embedding surface.
+/// verifies its HTTP signatures. **The one exception is
+/// [`RouteContext::mediated_call`]** (ADR-0094): it resolves the principal ITSELF from
+/// the headers below, through the host's identity chain, and takes no `Principal` — a
+/// handler that could name one could spend any principal's credential.
+/// `#[non_exhaustive]` — part of the 0.x embedding surface.
 #[non_exhaustive]
 pub struct RouteContext {
     /// The narrowed execution backend (read/query/invoke; see [`RouteExecutor`]).
     pub exec: RouteExecutor,
+    /// The host's own shared state — PRIVATE, host-populated, and unreachable
+    /// from an embedder (the struct is `#[non_exhaustive]` and has no
+    /// constructor, so no downstream crate can build a `RouteContext` at all).
+    /// [`RouteContext::mediated_call`] (ADR-0094) needs it to run the host's one
+    /// identity chain over `headers` and to reach the egress configuration; A1
+    /// requires that resolution to happen INSIDE the surface, so the state has to
+    /// travel with the context rather than being named by the handler.
+    pub(crate) state: Arc<AppState>,
     /// The request method (`GET`/`POST`/…).
     pub method: String,
     /// The matched request path (e.g. `/.well-known/webfinger`).
@@ -1053,6 +1071,17 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE so a
+    // misconfiguration is fatal at boot rather than discovered on the first
+    // call: `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
+    // host is byte-identical to one built before the ADR; set WITHOUT the
+    // ADR-0087 secrets mount in service (or without a declared connector
+    // prefix) → refuses to start; set with both → the surface exists and
+    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
+    // the SAME boot-verified source discovery's `secrets-management` token
+    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // fatal check in `serve` (a worker returns through `run_worker` first).
+    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
@@ -1111,6 +1140,10 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         mcp_enabled,
+        // ADR-0094 D8: `None` unless the interlock above admitted the feature.
+        // Discovery's token and `RouteContext::mediated_call` both read THIS
+        // field, so the advert can never drift from the behavior.
+        egress,
     });
 
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
@@ -1509,6 +1542,7 @@ fn custom_route_handler(
                     .collect();
                 let rc = RouteContext {
                     exec: RouteExecutor { inner: state.exec.clone() },
+                    state: state.clone(),
                     method: parts.method.as_str().to_string(),
                     path: parts.uri.path().to_string(),
                     query: parts.uri.query().unwrap_or("").to_string(),

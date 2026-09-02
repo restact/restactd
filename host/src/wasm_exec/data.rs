@@ -192,6 +192,18 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
+    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
+    /// when it has none — see the trait doc on
+    /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
+    /// host-internal and deliberately does NOT resolve an inherited policy.
+    pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+        self.ctx
+            .store
+            .get_attrs(object_path)
+            .ok()
+            .and_then(|attrs| attrs.get("$policy").cloned())
+    }
+
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).

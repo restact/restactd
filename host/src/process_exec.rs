@@ -502,6 +502,12 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, Vec<u8>)> {
         self.inner.object_get_blob(object_path, principal)
     }
+    fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+        // A stored-attribute read over already-committed shared-store state, not
+        // verb execution — safe to answer in-process, exactly like
+        // `object_directly_readable` below.
+        self.inner.object_own_policy_raw(object_path)
+    }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         // A policy check over already-committed shared-store state, not verb
         // execution — safe to answer in-process, exactly like `object_get_blob`.

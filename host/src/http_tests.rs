@@ -156,7 +156,23 @@ fn mk_state_bound(
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
         mcp_enabled: false,
+        // ADR-0094: the mediated-egress feature does not exist by default;
+        // tests that need it override via `with_egress` before building any
+        // router (the `with_mcp_enabled` idiom).
+        egress: None,
     })
+}
+
+/// The same state with mediated egress configured (ADR-0094 tests). Call BEFORE
+/// any router/request holds a second `Arc` reference — the `with_mcp_enabled`
+/// idiom directly above.
+pub(crate) fn with_egress(
+    state: Arc<AppState>,
+    cfg: std::sync::Arc<crate::egress::EgressConfig>,
+) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.egress = Some(cfg);
+    Arc::new(st)
 }
 
 /// The same state with the MCP facet enabled (ADR-0093 tests). Call BEFORE any
@@ -441,6 +457,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
+        egress: None,
     })
 }
 
@@ -7549,6 +7566,7 @@ fn oidc_state() -> Arc<AppState> {
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
+        egress: None,
     })
 }
 
@@ -10809,6 +10827,183 @@ async fn sub_token_cannot_reach_a_custom_embedder_route() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---- ADR-0094: the mediated outbound call, over the real route surface ------
+
+/// An HS256-auth state carrying one governed connector at
+/// `ws/1/connectors/api`, owned by `alice` (ADR-0094 D1). Seeded into the
+/// executor's own store so the connector exists with its own `$policy` without
+/// a data-plane policy write.
+fn egress_state(configured: bool) -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let connector: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        (
+            "$policy",
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#,
+        ),
+        (
+            "destination",
+            r#"{"host":"api.example.com","port":"443","tls":"required"}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
+        .expect("seed connector");
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    if !configured {
+        return st;
+    }
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    with_egress(st, cfg)
+}
+
+/// The embedder's side of ADR-0094: an ordinary custom route that asks for one
+/// mediated call and renders the outcome. Exactly the shape D2's "no HTTP route,
+/// no verb capability — the embedder registers its own route" describes.
+fn egress_probe_app(st: Arc<AppState>) -> axum::Router {
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(|rc: crate::RouteContext| {
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things")
+                .with_body(rc.body.clone());
+            match rc.mediated_call(req) {
+                // D8: the feature does not exist on this host.
+                None => Ok(crate::RouteResponse::status(
+                    404,
+                    crate::EgressError::UNAVAILABLE,
+                )),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    crate::build_router(st, routes)
+}
+
+async fn egress_probe(app: axum::Router, bearer: Option<&str>, body: &[u8]) -> (StatusCode, String) {
+    let mut req = Request::builder().method("POST").uri("/probe/egress");
+    if let Some(b) = bearer {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    let resp = app
+        .oneshot(req.body(Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// D8: with no `RESTACT_EGRESS_ALLOW` the surface does not exist — `None`, which
+/// the embedder's route answers `404 mediated-egress-unavailable`. Nothing about
+/// the connector, the caller, or the request is even looked at.
+#[tokio::test]
+async fn mediated_call_is_none_when_egress_is_unconfigured() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(false));
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, "mediated-egress-unavailable");
+}
+
+/// D2.1 / A1: the principal is the request's own, resolved INSIDE the surface
+/// from these headers. With no credential that is the anonymous principal, and a
+/// credentialed outbound call on behalf of nobody is unattributable.
+#[tokio::test]
+async fn mediated_call_refuses_an_anonymous_caller() {
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, None, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// A1 again, from the other side: an invalid bearer authenticates as nobody, and
+/// must not spend a credential either — never a silent downgrade to a call.
+#[tokio::test]
+async fn mediated_call_refuses_an_unverifiable_bearer() {
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// The whole chain over the real route surface, as the connector's owner: the
+/// identity chain resolves alice from the request's own headers, the connector
+/// reads, its governance passes, its record validates — and the call stops at
+/// the outbound seam, which refuses (T24b.21/.22 own the send). Nothing here
+/// opens a socket.
+#[tokio::test]
+async fn mediated_call_as_the_connector_owner_reaches_the_send_seam() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body, "egress-not-implemented");
+}
+
+/// D3: a principal who cannot read the connector gets the refusal an absent
+/// connector gets — no existence oracle, over HTTP as in the unit matrix.
+#[tokio::test]
+async fn mediated_call_by_a_non_reader_is_denied_over_http() {
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&bob), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// A2 over the real surface: the literal `${secret:` in the caller's body is
+/// refused by name — never passed through, never silently ignored.
+#[tokio::test]
+async fn mediated_call_refuses_a_placeholder_in_the_caller_body_over_http() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&alice), br#"{"k":"${secret:ws/1/secrets/key}"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "placeholder-in-caller-data");
+}
+
+/// D2.1: a path-scoped sub-token never reaches the surface at all — the custom
+/// route wrapper refuses it centrally BEFORE the embedder's handler runs (the
+/// ADR-0092 v1 amendment), and `mediated_call` refuses it again on its own
+/// (`a_sub_token_principal_is_denied`). Both, deliberately.
+#[tokio::test]
+async fn a_sub_token_never_reaches_the_mediated_call() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/2"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+    let app = egress_probe_app(st);
+    let (s, body) = egress_probe(app, Some(&sub), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("sub-token"),
+        "the central wrapper refusal, not the handler's: {body}"
+    );
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or

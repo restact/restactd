@@ -256,7 +256,26 @@ MOD-C2 caveat: a hook fired from a capability write under `RESTACT_ISOLATION=pro
 worker, where its compute is **not** charged to the registrant's real quota — a bounded
 denial-of-wallet under-count, not a DoS). **On by default**,
 set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
-`lifecycle-hooks` feature)).
+`lifecycle-hooks` feature)),
+`RESTACT_EGRESS_ALLOW` (ADR-0094: the **mediated outbound call**'s operator destination allowlist —
+a comma-separated list of `host[:port]` entries, `host` a DNS name, a `*.`-prefixed suffix, or an
+address literal. **Unset → the feature does not exist**: no `mediated-egress` discovery token, and
+`RouteContext::mediated_call` returns `None` (an embedder's route answers `404
+mediated-egress-unavailable`), so a host that never sets it is byte-identical to one built before
+the ADR. The interlock is deliberately ASYMMETRIC: set WITHOUT the ADR-0087 secrets mount in
+service, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, the process **refuses to start** with an
+`error:` line naming the missing variable; the mount without the allowlist boots unchanged) /
+`RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is set: the POSITIONAL prefix connector
+objects live under, e.g. `ws/{ws}/connectors` — `*` and `{seg}` both match one segment. The host
+learns one prefix and nothing about any individual connector; a call through a connector outside it
+is refused `egress-connector-invalid`) / `RESTACT_EGRESS_ALLOW_LOOPBACK` (presence-checked
+acknowledgement, **deterministic test harnesses only**: a `127.0.0.1`/`::1`/`localhost` allowlist
+entry is honored only under it and is a FATAL boot error without it — never silently dropped; boot
+prints one `warning:` line naming the override) / `RESTACT_EGRESS_MAX_INFLIGHT` (process-wide
+concurrent mediated calls, default 8; exhaustion REFUSES `egress-busy` rather than queueing) /
+`RESTACT_EGRESS_MAX_REQUEST_BYTES` (default 1 MiB) / `RESTACT_EGRESS_MAX_RESPONSE_BYTES` (default
+2 MiB) / `RESTACT_EGRESS_MAX_WALL_MS` (default 30000) — the three host ceilings each connector's own
+`limits` is CLAMPED to, never raised past.
 
 The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
 document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
@@ -294,6 +313,12 @@ a worked example).
   loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop
   (`deliver_event`), each firing through `Executor::invoke` under the registrant's
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
+  **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
+  embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
+  born-governed/owner-only checks, and the D8 boot interlock. Its principal is resolved INSIDE the
+  surface from the route context's own request headers through `authenticate_request` — there is no
+  `Principal` parameter and no way to add one (ADR-0094's 2026-09-02 amendment A1: a handler that
+  could name a principal could spend any principal's credential).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a

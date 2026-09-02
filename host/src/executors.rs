@@ -350,6 +350,22 @@ pub trait Executor: Send + Sync {
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
+    /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
+    /// `None` when it has none of its own. **Never** an inherited or default
+    /// policy — the ancestor walk of ADR-0062 is deliberately not run, because
+    /// the question this answers is "did someone write a governing policy ON
+    /// this object", which is exactly what an inherited one does not answer.
+    ///
+    /// Host-internal and NOT principal-gated, unlike [`Self::object_policy`]
+    /// (which is manage-gated and would therefore refuse the read-only grantee a
+    /// mediated call must serve). Its one caller is `egress.rs`'s governance
+    /// check, which never returns the record — only whether it is owner-only —
+    /// so this discloses nothing to any caller. A policy check over
+    /// already-committed state, not verb execution, so a process-isolation
+    /// executor answers it in-process (the `object_directly_readable`
+    /// precedent).
+    fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
+
     /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound
     /// exactly to this object and their shared state — but ONLY if `principal` may

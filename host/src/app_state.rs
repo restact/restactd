@@ -236,6 +236,15 @@ pub(crate) struct AppState {
     /// mounted, or vice versa. Off by default — `/mcp` doesn't exist (404) and
     /// the token is omitted, byte-identical to before this ADR.
     pub(crate) mcp_enabled: bool,
+    /// The mediated-egress configuration (ADR-0094 D8), or `None` when the
+    /// feature does not exist — the default, and the ONLY shape a host that has
+    /// not set `RESTACT_EGRESS_ALLOW` can be in. Its presence IS the feature:
+    /// `RouteContext::mediated_call` returns `None` without it, and discovery's
+    /// `mediated-egress` token reads THIS field, so the advert can never drift
+    /// from what the call path will actually do. Captured ONCE at construction
+    /// (`egress::egress_from_env`, whose interlock is fatal at boot rather than
+    /// discovered on first use), so a parallel test can't flip it mid-flight.
+    pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
 }
 
 impl AppState {
