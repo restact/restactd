@@ -1303,17 +1303,26 @@ mod tests {
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Every refusal test asserts the outbound seam was NOT reached: `send` is
     // the ONLY place an outbound request could ever originate, and it bumps
     // this counter before doing anything else.
-    static SEND_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    //
+    // THREAD-LOCAL, deliberately: `dispatch` calls `send` on its own thread, and
+    // a process-global counter made the assertion flaky-and-meaningless — a
+    // sibling test reaching the seam in parallel could bump it between one
+    // test's before and after readings (observed: two failures under
+    // `cargo test egress::`, green under the full suite, which is the worst
+    // possible failure mode). `reached_the_seam` below is the negative control
+    // that keeps this from passing vacuously.
+    thread_local! {
+        static SEND_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     pub(super) fn note_send_attempt() {
-        SEND_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        SEND_ATTEMPTS.with(|c| c.set(c.get() + 1));
     }
     fn sends() -> usize {
-        SEND_ATTEMPTS.load(Ordering::SeqCst)
+        SEND_ATTEMPTS.with(|c| c.get())
     }
 
     const PREFIX: &str = "ws/{ws}/connectors";
@@ -1602,6 +1611,19 @@ mod tests {
         let st = state_with(&[("ws/1/rogue/api", connector(&[]))]);
         let r = MediatedRequest::new("ws/1/rogue/api", "GET", "/v1/things");
         refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+    }
+
+    #[test]
+    fn the_declared_prefix_itself_is_never_a_connector() {
+        // A positional prefix admits objects UNDER it, never the prefix node
+        // itself and nothing shorter — otherwise `ws/{ws}/connectors` would make
+        // the folder object a callable capability. (Found by mutating
+        // `path_under_prefix_pattern`'s length guard: nothing else caught it.)
+        for path in ["ws/1/connectors", "ws/1", "ws"] {
+            let st = state_with(&[(path, connector(&[]))]);
+            let r = MediatedRequest::new(path, "GET", "/v1/things");
+            refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+        }
     }
 
     #[test]
@@ -1925,6 +1947,21 @@ mod tests {
                 "{code} maps to the wrong status"
             );
         }
+    }
+
+    #[test]
+    fn the_send_counter_is_a_working_negative_control() {
+        // The refusal tests are only worth anything if the counter can move:
+        // a call that PASSES every gate reaches the seam and bumps it, exactly
+        // once. Without this, `assert_eq!(sends(), before)` would hold just as
+        // well for a counter nothing ever increments.
+        let st = good_state();
+        let before = sends();
+        assert!(dispatch(&st, &cfg(), &alice(), &req()).is_err());
+        assert_eq!(sends(), before + 1, "the seam must be reachable at all");
+        // ... and a refusal on the SAME thread leaves it alone.
+        refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
+        assert_eq!(sends(), before + 1);
     }
 
     #[test]
