@@ -537,13 +537,51 @@ impl Scrubber {
     /// exact-needle pass first (catches a value of any admitted length, in
     /// any learned encoding), then the 16-byte-window pass over what remains
     /// (catches a raw fragment >= 16 bytes concatenated with unrelated
-    /// bytes, which the exact pass — a standalone-substring match — cannot).
+    /// bytes, which the exact pass — a standalone-substring match — cannot),
+    /// then the truncation-tail trim (R3, fix round 3 — catches a fragment
+    /// of 1-15 bytes that neither pass can, because it is shorter than a
+    /// window AND shorter than the whole needle).
     pub(crate) fn scrub(&self, haystack: &[u8]) -> Vec<u8> {
         let after_wide = self.scrub_wide(haystack);
-        if self.needles.is_empty() || after_wide.len() < 16 {
-            return after_wide;
+        let mut result = if self.needles.is_empty() || after_wide.len() < 16 {
+            after_wide
+        } else {
+            self.scrub_windows(&after_wide)
+        };
+        self.trim_leaking_tail(&mut result);
+        result
+    }
+
+    /// R3 (fix round 3, C1's residual): a response cut at `maxResponseBytes`
+    /// (or ANY other bounded/cut plane a scrub runs over) can leave a
+    /// TRAILING fragment of a resolved value that is neither the whole
+    /// value (the exact-needle pass needs that) nor 16 contiguous raw bytes
+    /// (the window pass needs that) — a 1-15 byte proper prefix, sitting
+    /// right at the cut, survives both. EXECUTED: a 32-byte value cut so 10
+    /// bytes of it survived the cap came back UNREDACTED before this fix.
+    ///
+    /// Checked against every learned form (the raw value AND its encodings —
+    /// [`Scrubber::wide_needles`]), longest match wins across all of them,
+    /// checked only up to 15 bytes (16+ is already the window pass's job).
+    /// A tail that is not a prefix of anything learned is left untouched —
+    /// the negative control this exists to keep honest.
+    fn trim_leaking_tail(&self, haystack: &mut Vec<u8>) {
+        if self.wide_needles.is_empty() || haystack.is_empty() {
+            return;
         }
-        self.scrub_windows(&after_wide)
+        let mut best = 0usize;
+        for needle in &self.wide_needles {
+            let cap = haystack.len().min(needle.len().saturating_sub(1)).min(15);
+            for len in (1..=cap).rev() {
+                if haystack[haystack.len() - len..] == needle[..len] {
+                    best = best.max(len);
+                    break;
+                }
+            }
+        }
+        if best > 0 {
+            haystack.truncate(haystack.len() - best);
+        }
     }
 
     /// The exact-needle pass. Needles are checked longest-first at each
@@ -1370,10 +1408,40 @@ fn audit(
     destination: Option<&Destination>,
     outcome: &Result<MediatedResponse, EgressError>,
 ) {
+    // R2 (fix round 3): a test seam proving `audit` actually ran, at every
+    // gate — the `sends()`/`note_send_attempt` pattern already in this file.
+    // Round 2's own I6 test asserted only the METER half at only the
+    // EARLIEST gate; this is what lets a test assert the AUDIT half too, and
+    // at all three.
+    #[cfg(test)]
+    tests::note_audit_call();
     eprintln!(
         "{}",
         audit_line(connector, principal, req, secret_refs, destination, outcome)
     );
+}
+
+/// R4 (fix round 3): a caller-controlled string rendered VERBATIM into the
+/// audit line can forge it — a `\n` splits one line into two, one of which
+/// can spell a fake `egress-audit:` record of its own. Every byte a caller
+/// could plausibly control ends up through this before it reaches
+/// [`audit_line`]'s `format!`: newline, carriage return, and every other
+/// C0 control byte become a `\xNN` escape; everything else passes through
+/// unchanged. Applied at the ONE place [`audit_line`] is built, so every
+/// call site (every gate `dispatch` audits from) gets it for free.
+fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_control() || b == b'\t') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_control() && b != b'\t' {
+            out.push_str(&format!("\\x{b:02x}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// [`audit`]'s record, built as a string so its SHAPE — and, more importantly,
@@ -1404,14 +1472,25 @@ fn audit_line(
     let dest = destination
         .map(|d| d.authority())
         .unwrap_or_else(|| "-".to_string());
+    // R4: `connector` and `req.path_and_query` are caller-supplied strings —
+    // at the validate gate, `connector` is `req.connector` VERBATIM, exactly
+    // what `validate` was about to reject and therefore never checked.
+    // `req.method` is escaped too, for the same reason (a `#[non_exhaustive]`
+    // `pub` field any embedder's own route could set from body-sourced text,
+    // not only this host's demo route's query-string extraction) even though
+    // the review scoped its pin to the connector case. `principal.label()`,
+    // `dest` and the codes are all host-derived and need no escaping.
+    let connector = escape_for_audit(connector);
+    let method = escape_for_audit(&req.method);
+    let path_and_query = escape_for_audit(&req.path_and_query);
     format!(
         "egress-audit: connector={} principal={} method={} target={}{} secrets={refs} \
          outcome={result} status={status} bytes_in={} bytes_out={} wall_ms={} ts={}",
         connector,
         principal.label(),
-        req.method,
+        method,
         dest,
-        req.path_and_query,
+        path_and_query,
         metering.bytes_in,
         metering.bytes_out,
         metering.wall_ms,
@@ -3073,6 +3152,19 @@ mod tests {
         SEND_ATTEMPTS.with(|c| c.get())
     }
 
+    // R2 (fix round 3): thread-local like the send counter, for the same
+    // reason — a process-global counter would see a parallel sibling test's
+    // audit calls too.
+    thread_local! {
+        static AUDIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(super) fn note_audit_call() {
+        AUDIT_CALLS.with(|c| c.set(c.get() + 1));
+    }
+    fn audits() -> usize {
+        AUDIT_CALLS.with(|c| c.get())
+    }
+
     // The D5.2 resolver hook, thread-local like the send counter so parallel
     // tests cannot see each other's override or count.
     thread_local! {
@@ -3935,21 +4027,63 @@ mod tests {
     }
 
     #[test]
-    fn a_validate_stage_refusal_is_still_audited_and_metered() {
+    fn every_early_refusal_gate_is_audited_and_metered() {
         // I6 (fix round 2): `validate`'s refusals, the quota refusal, and the
         // in-flight-slot refusal all used to return before `audit`/`meter` ran
         // AT ALL — the cheapest refusal class (an anonymous caller hammering an
         // embedder route) got no audit line and no debit, exactly the
         // "unmetered retry loop" `meter`'s own doc comment warns against.
-        // Proven here for the EARLIEST gate, `validate` itself — no `Prepared`
-        // exists yet at that point, which is what forced `audit`/`meter` off
-        // `Prepared` and onto a bare connector + principal.
-        let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
-        assert_eq!(exec.egress_usage_for_test("anonymous"), (0, 0, 0), "clean ledger");
-        let e = dispatch(&st, &cfg(), &Principal::anonymous(), &req()).expect_err("refused");
-        assert_eq!(e.code, EGRESS_DENIED, "{e}");
-        let (calls, _bytes, _wall) = exec.egress_usage_for_test("anonymous");
-        assert_eq!(calls, 1, "a validate-stage refusal must still be metered");
+        //
+        // R2 (fix round 3): round 2's own test above covered only the
+        // EARLIEST gate, and only its METER half. EXECUTED against that
+        // version: removing `meter()` at the quota gate, removing `meter()`
+        // at the in-flight gate, and removing `audit()` at the validate
+        // gate each left the whole suite green. Parameterized here over all
+        // three gates, each asserting BOTH effects independently: the
+        // `#[cfg(test)]` audit counter moved (`audit()` ran) AND the
+        // principal's egress ledger moved (`meter()` ran) — six
+        // independently-killable mutations, one per (gate, effect) pair.
+
+        // ---- gate 1: `validate` (no `Prepared` exists yet at this point) --
+        {
+            let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
+            assert_eq!(exec.egress_usage_for_test("anonymous"), (0, 0, 0), "clean ledger");
+            let audits_before = audits();
+            let e = dispatch(&st, &cfg(), &Principal::anonymous(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_DENIED, "validate gate: {e}");
+            assert_eq!(audits(), audits_before + 1, "validate gate: audit() must run");
+            let (calls, _bytes, _wall) = exec.egress_usage_for_test("anonymous");
+            assert_eq!(calls, 1, "validate gate: meter() must run");
+        }
+
+        // ---- gate 2: the per-principal egress quota (a `Prepared` DOES
+        //      exist by this point) ------------------------------------
+        {
+            let (st, exec) = state_with_egress_caps_and_exec(&[(CONN, connector(&[]))], Some(0));
+            assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
+            let audits_before = audits();
+            let e = dispatch(&st, &cfg(), &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, QUOTA, "quota gate: {e}");
+            assert_eq!(audits(), audits_before + 1, "quota gate: audit() must run");
+            let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
+            assert_eq!(calls, 1, "quota gate: meter() must run");
+        }
+
+        // ---- gate 3: the process-wide in-flight slot ----------------------
+        {
+            let (st, exec) = state_with_exec(&[(CONN, connector(&[]))]);
+            let mut c = cfg();
+            c.inflight = tokio::sync::Semaphore::new(1);
+            let held = c.try_acquire_slot().expect("the only slot");
+            assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
+            let audits_before = audits();
+            let e = dispatch(&st, &c, &alice(), &req()).expect_err("refused");
+            assert_eq!(e.code, EGRESS_BUSY, "in-flight gate: {e}");
+            assert_eq!(audits(), audits_before + 1, "in-flight gate: audit() must run");
+            let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
+            assert_eq!(calls, 1, "in-flight gate: meter() must run");
+            drop(held);
+        }
     }
 
     #[test]
@@ -5033,13 +5167,23 @@ mod tests {
 
     /// Scan every `.rs` file under `root` for the TLS-verification-override
     /// needles this host must never contain (D5.3: "no option disables
-    /// verification").
+    /// verification"). Every line of every scanned file — NO per-line
+    /// exemption of any kind.
     ///
-    /// The line naming THIS TEST is skipped, not the rest of ITS FILE (I1,
-    /// fix round 2): a `break` here used to stop scanning the whole file at
-    /// the FIRST line naming the test — 13% into `egress.rs`, silently
-    /// exempting the entire tail, including the TLS test block itself, from
-    /// the guard.
+    /// Round 1 had a `break` here that stopped scanning the whole file at
+    /// the FIRST line naming the test — fixed to `continue` in round 2 (I1),
+    /// but round 2 ALSO kept a one-line `continue` exemption keyed on a
+    /// literal marker string, reasoning it was still needed to keep the
+    /// needle-literal array (a few lines below, inside the very test this
+    /// scan defines) from matching itself. It was not: round 2's OWN
+    /// `forbidden_tls_needles()` concatenation already made that array
+    /// self-match-proof, so the exemption had become dead code — and a
+    /// standing one-line escape hatch: appending the SAME marker as a
+    /// trailing comment on any line hid whatever that line actually
+    /// contained from the guard (R1, fix round 3 — EXECUTED: a planted
+    /// needle plus the marker comment on the same line stayed GREEN; the
+    /// same needle without it went RED). Deleted outright; deleting it
+    /// changes nothing else — every test stays green.
     fn scan_source_for_disallowed_tls_overrides(root: &std::path::Path) -> Vec<String> {
         let needles = forbidden_tls_needles();
         let mut offenders = Vec::new();
@@ -5048,11 +5192,6 @@ mod tests {
                 continue;
             };
             for (n, line) in text.lines().enumerate() {
-                // The line that names them in THIS test is the one exception —
-                // skip THAT LINE, not the rest of the file it's in.
-                if line.contains("nothing_in_this_host_touches_rustls") {
-                    continue;
-                }
                 for needle in &needles {
                     if line.contains(needle.as_str()) {
                         offenders.push(format!("{}:{}: {needle}", path.display(), n + 1));
@@ -5099,6 +5238,37 @@ mod tests {
         assert!(
             offenders.iter().any(|o| o.contains(needle.as_str())),
             "a needle planted on a file's LAST line must still be reported: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line() {
+        // R1 (fix round 3): round 2 kept a one-line exemption — any line
+        // containing the literal marker "nothing_in_this_host_touches_rustls"
+        // was skipped entirely, comments included, so a needle sharing a line
+        // with that marker (as a TRAILING comment, say) was invisible to the
+        // guard. EXECUTED against the pre-fix scan: a needle plus that marker
+        // as a trailing comment on the SAME line stayed GREEN, while the
+        // identical needle without the marker went RED right next to it — a
+        // standing escape hatch, and dead code besides (fix round 2's
+        // `forbidden_tls_needles()` concatenation already made the needle
+        // ARRAY self-match-proof, which was the exemption's only real job).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let largest = rs_files_under(&root)
+            .into_iter()
+            .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .expect("at least one .rs file under src/");
+        let mut text = std::fs::read_to_string(&largest).expect("read the largest file");
+        let needle = &forbidden_tls_needles()[1]; // index 1: the call-expression one
+        text.push_str(&format!(
+            "\nlet _ = {needle}; // nothing_in_this_host_touches_rustls\n"
+        ));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("probe.rs"), &text).expect("write probe");
+        let offenders = scan_source_for_disallowed_tls_overrides(tmp.path());
+        assert!(
+            offenders.iter().any(|o| o.contains(needle.as_str())),
+            "a needle sharing its line with the marker comment must still be reported: {offenders:?}"
         );
     }
 
@@ -5265,13 +5435,24 @@ mod tests {
         objects: &[(&str, BTreeMap<String, String>)],
         calls: Option<u64>,
     ) -> Arc<AppState> {
+        state_with_egress_caps_and_exec(objects, calls).0
+    }
+
+    /// Like [`state_with_egress_caps`], but also returns the concrete
+    /// executor (R2, fix round 3) so a test can read the egress ledger.
+    fn state_with_egress_caps_and_exec(
+        objects: &[(&str, BTreeMap<String, String>)],
+        calls: Option<u64>,
+    ) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
         let store = Arc::new(MemStore::new());
         for (path, attrs) in objects {
             store.put_attrs(path, attrs).expect("seed object");
         }
         let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
         exec.set_egress_quota_caps(calls, None, None);
-        crate::http_tests::mk_state(Arc::new(exec), None, Default::default())
+        let exec = Arc::new(exec);
+        let state = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        (state, exec)
     }
 
     #[test]
@@ -5373,6 +5554,57 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    #[test]
+    fn a_newline_in_the_connector_cannot_forge_a_second_audit_line() {
+        // R4 (fix round 3): at the validate gate, the audit line is built
+        // from `req.connector` VERBATIM — the caller's raw string, which is
+        // EXACTLY what `validate` was about to reject and therefore never
+        // checked. A newline in it split one `egress-audit:` line into two,
+        // the second of which is attacker-chosen text on the host's own
+        // stderr — a plane `scripts/egress-test.sh` (and any real operator)
+        // greps for `egress-audit:` lines.
+        let forged = "ws/1/connectors/api\negress-audit: connector=FORGED outcome=ok status=200";
+        let r = MediatedRequest::new(forged, "GET", "/v1/things");
+        let line = audit_line(
+            forged,
+            &alice(),
+            &r,
+            &[],
+            None,
+            &Err(EgressError::new(EGRESS_DENIED, "x")),
+        );
+        // The forged payload's own text legitimately contains the literal
+        // substring "egress-audit:" a SECOND time — that is the point of the
+        // attack attempt, not a flaw in the assertion. What must be exactly
+        // one is LINES: `eprintln!` terminates this string with one real
+        // newline, so a line-oriented reader (a `grep`, `scripts/egress-test.sh`'s
+        // `hostlog` checks, an operator's eyes) sees exactly one RECORD only
+        // if the string itself contains no real newline byte for the second
+        // "egress-audit:" occurrence to start a line at.
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "a caller-controlled newline must not split this into two log lines: {line:?}"
+        );
+        assert!(
+            line.contains("\\x0a"),
+            "the newline is visible, escaped, not silently dropped: {line:?}"
+        );
+        assert!(!line.contains('\n'), "no literal newline survives into the line: {line:?}");
+        // End-to-end through `dispatch`, at the exact gate the review named:
+        // an anonymous principal is refused before `validate` ever reaches
+        // its own connector-path-shape check, so `req.connector` here is
+        // unchecked, arbitrary text all the way to the audit line.
+        let st = good_state();
+        let r = MediatedRequest::new(forged, "GET", "/v1/things");
+        let e = dispatch(&st, &cfg(), &Principal::anonymous(), &r).expect_err("refused");
+        assert_eq!(e.code, EGRESS_DENIED, "{e}");
+        // `audit()` itself only ever `eprintln!`s — this asserts the LINE
+        // it would print is still exactly one record, via the same
+        // `audit_line` `audit()` calls (proven above); a stderr capture
+        // would duplicate that proof, not add to it.
     }
 
     // ---- D7: the adversarial fixture (ADR-0094's acceptance gate) ----------
@@ -5580,6 +5812,87 @@ mod tests {
         assert!(
             seen.contains("[redacted:secret]"),
             "and the redaction is VISIBLE, not silent: {seen}"
+        );
+    }
+
+    #[test]
+    fn d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives() {
+        // R3 (fix round 3): the sibling test above cuts leaving exactly 16
+        // bytes of the marker — the window pass's own floor. A shallower cut
+        // leaves fewer: 10 bytes is too short for a window (needs 16) AND
+        // too short to BE the whole value (33 bytes) for the exact-needle
+        // pass, so round 2's scrub left it whole. EXECUTED against the
+        // pre-fix scrub: `resp.body` contained the literal 10-byte prefix
+        // "PLANTED-D7" unredacted.
+        let mut body = "y".repeat(90);
+        body.push_str(MARKER);
+        body.push_str(&"z".repeat(90));
+        let listener = Listener::start(ok_reply(&body), 1);
+        let (st, _backend, mut cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        // Cut inside the marker: 90 bytes of filler + 10 bytes of it
+        // ("PLANTED-D7").
+        cfg.ceilings.max_response_bytes = 100;
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert!(resp.truncated, "the cut must be flagged");
+        let seen = String::from_utf8_lossy(&resp.body).to_string();
+        assert!(
+            !seen.contains("PLANTED-D7"),
+            "the 10-byte prefix survived the cut, unredacted: {seen}"
+        );
+    }
+
+    #[test]
+    fn d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives() {
+        // R3: the extreme case — a single surviving byte. Still trimmed,
+        // because the trim checks every prefix length from 1 up, not only
+        // "a lot of the value survived".
+        let mut body = "y".repeat(90);
+        body.push_str(MARKER);
+        body.push_str(&"z".repeat(90));
+        let listener = Listener::start(ok_reply(&body), 1);
+        let (st, _backend, mut cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        // Cut inside the marker: 90 bytes of filler + 1 byte of it ("P").
+        cfg.ceilings.max_response_bytes = 91;
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert!(resp.truncated, "the cut must be flagged");
+        assert_eq!(
+            resp.body.last(),
+            Some(&b'y'),
+            "the trim removes the leaking byte, leaving the filler's own last byte: {:?}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let seen = String::from_utf8_lossy(&resp.body).to_string();
+        assert!(!seen.ends_with('P'), "the 1-byte prefix survived: {seen:?}");
+    }
+
+    #[test]
+    fn scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value() {
+        // R3's negative control: the trim must not become "cut whatever the
+        // last few bytes happen to be" — a tail that is NOT a prefix of any
+        // learned value is kept byte-for-byte, however short.
+        let mut s = Scrubber::default();
+        s.learn(b"learned-secret-value"); // 21 bytes
+        for tail in ["z", "xy", "unrelated-tail-9"] {
+            let haystack = format!("some response body ending in {tail}");
+            let scrubbed = String::from_utf8_lossy(&s.scrub(haystack.as_bytes())).to_string();
+            assert!(
+                scrubbed.ends_with(tail),
+                "an unrelated tail must survive verbatim: wanted suffix {tail:?}, got {scrubbed:?}"
+            );
+        }
+        // A tail that genuinely IS a prefix, by contrast, is trimmed — the
+        // positive half of the same control.
+        let haystack = "some response body ending in learn";
+        let scrubbed = String::from_utf8_lossy(&s.scrub(haystack.as_bytes())).to_string();
+        assert!(
+            !scrubbed.ends_with("learn"),
+            "a genuine 5-byte prefix of the learned value must be trimmed: {scrubbed:?}"
         );
     }
 

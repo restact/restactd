@@ -715,15 +715,17 @@ The frozen draft's own reserved `quota` (429) is reused for a caller over one of
 dimensions — a quota refusal is a quota refusal wherever it happens — rather than overloading
 `egress-busy`, which means "every slot is full, retry now".
 
-**Open question 3 is closed: the scrub granularity is 16 bytes, PLUS a resolve-time floor and a
-fixed set of re-encodings (fix round 2 — the review's own execution found the first answer
-incomplete).** The draft asked whether the window constant was right; the implementation adopts 16
-bytes for one half of the mechanism, and the D7 fixture is what settles it — a value planted so that
-a truncation cut falls INSIDE it is still caught, because every 16-byte window of every resolved
-value >= 16 bytes is a needle. But a window-only scrub protects nothing shorter than the window, and
-nothing re-encoded before it comes back — both demonstrated live against the round-1 implementation
-(a 12-byte value echoed whole; a 20-byte value survived a JSON-escaping upstream because the escape
-split its longest matched run to 11 bytes). Two more pieces close it:
+**Open question 3 is closed: the scrub granularity is 16 bytes, PLUS a resolve-time floor, a fixed
+set of re-encodings, and a truncation-tail trim (fix rounds 2 and 3 — the review's own execution
+found each answer before this one incomplete).** The draft asked whether the window constant was
+right; the implementation adopts 16 bytes for one part of the mechanism. But a window-only scrub
+protects nothing shorter than the window, nothing re-encoded before it comes back, and nothing a
+truncation cut leaves as a short trailing fragment — each demonstrated live against an earlier round
+(round 2: a 12-byte value echoed whole; a 20-byte value survived a JSON-escaping upstream because the
+escape split its longest matched run to 11 bytes. Round 3: a 32-byte value cut at the response cap so
+10 bytes of it survived the cut came back unredacted — neither the whole-value needle, which needs
+all 32 bytes, nor a window, which needs 16 contiguous ones, matches a 10-byte fragment). Three more
+pieces close it:
 
 - **A resolve-time floor (`MIN_SECRET_LEN`, 8 bytes, `secret-too-short` above).** A value this short
   cannot be scrubbed at all without also redacting ordinary text of the same length — there is no
@@ -737,10 +739,27 @@ split its longest matched run to 11 bytes). Two more pieces close it:
   list (a cipher, a hash, a third-party transform an upstream applies) is NOT caught, and the
   structural guarantee — this host never formats a resolved value into a string itself — is what
   covers those, not this backstop.
+- **A truncation-tail trim.** After the exact-needle and window passes, if the SCRUBBED output's own
+  trailing bytes equal a proper prefix (any length from 1 byte up to 15) of any learned form, that
+  tail is cut too — checked against every resolved value and every one of its re-encodings, longest
+  match wins, `truncated` stays reported exactly as the read itself set it. A tail that is not a
+  prefix of anything learned is left byte-for-byte; this is a targeted trim, not "cut whatever the
+  end happens to be."
 
 A shorter window would begin redacting ordinary text; a longer one would miss exactly the split case
 the fixture plants — that argument still holds for the >= 16-byte raw-fragment case the window
 mechanism exists for. It was never an argument that 16 bytes was the only granularity a scrub needed.
+
+**What is actually guaranteed, stated exactly (fix round 3, replacing an over-broad round-2 claim):**
+redaction of a resolved value is guaranteed only for (1) the WHOLE value, in any of its listed
+encodings, appearing as a standalone run; (2) any 16-byte-or-longer contiguous window of the RAW
+value; and (3) a truncation tail — a 1-15 byte proper prefix of the value or one of its encodings
+sitting at the very end of a scrubbed plane. Nothing else is claimed: a re-encoding outside the
+listed set, a fragment that is not a prefix (e.g. the value's MIDDLE or its SUFFIX, surviving
+somewhere other than the end of a truncated plane), or a value under the floor (which is refused
+before it can ever appear) are each either impossible by construction or explicitly out of this
+backstop's scope — covered, if at all, only by the structural guarantee that this host never formats
+a resolved value into a string of its own.
 
 **Residual, stated rather than discovered: D6's three quota dimensions are tallied in-process per
 node.** `egress_calls`, `egress_bytes` and `egress_wall_ms` follow the `storage` dimension's posture
