@@ -206,7 +206,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation + mcp black-box suites
+suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -228,7 +228,12 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
+	./scripts/egress-test.sh
 	$(MAKE) mcp-black-box
+
+.PHONY: egress-test
+egress-test: build ## Mediated outbound calls (ADR-0094): interlock, birth rule, a credentialed round trip + the D7 planes, both backends
+	./scripts/egress-test.sh
 
 .PHONY: native-test
 native-test: build ## Native (host-implemented) verbs + register_route custom routes, both backends (ADR-0052)

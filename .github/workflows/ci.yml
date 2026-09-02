@@ -230,6 +230,14 @@ jobs:
       # debited to the parent's quota ledger (the only worker-boundary fuel coverage).
       - name: process-isolation worker fuel debiting
         run: bash scripts/isolation-test.sh
+      # Mediated outbound calls (ADR-0094): the D8 interlock's fatal cells, the
+      # creating-write rule, and a full credentialed round trip through the demo
+      # embedder route — with the D7 planes checked live (the origin stub proves
+      # it RECEIVED the spliced value while the caller's response, the host's
+      # stdout+stderr and every stored object never contain it). The only
+      # black-box coverage of the egress surface.
+      - name: mediated egress (ADR-0094) black-box suite
+        run: bash scripts/egress-test.sh
       # verbsmith (the MCP bridge, vendored at mcp/): eight milestone black-box suites
       # driving the bridge as an MCP client over stdio against a real host. Needs the
       # JS runner (already built above) since every suite deploys JavaScript verbs;

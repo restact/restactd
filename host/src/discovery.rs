@@ -281,6 +281,16 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.mcp_enabled {
         features.push("mcp-facet");
     }
+    // Mediated outbound calls (ADR-0094 D8): advertised ONLY when the feature
+    // actually exists — `state.egress` is the SAME captured configuration
+    // `RouteContext::mediated_call` itself reads, so this token can never
+    // advertise a surface that would answer `None`, or vice versa (the house
+    // pattern `mcp-facet` and `secrets-management` above already follow). The
+    // interlock is asymmetric: the mount WITHOUT an allowlist advertises
+    // nothing and boots unchanged; the allowlist without the mount never boots.
+    if state.egress.is_some() {
+        features.push("mediated-egress");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     let mut doc = serde_json::json!({
@@ -500,6 +510,44 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
 #[cfg(test)]
 mod tests {
     use crate::http_tests::fresh_state;
+
+    fn features(state: &std::sync::Arc<crate::app_state::AppState>) -> Vec<String> {
+        super::service_config_json(state)["features"]
+            .as_array()
+            .expect("features array")
+            .iter()
+            .filter_map(|f| f.as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn mediated_egress_is_advertised_iff_the_feature_exists() {
+        // ADR-0094 D8, both halves of the asymmetry. Unconfigured (the default,
+        // and every host that never sets RESTACT_EGRESS_ALLOW — including one
+        // with the ADR-0087 mount in service): no token at all.
+        let state = fresh_state();
+        assert!(
+            !features(&state).contains(&"mediated-egress".to_string()),
+            "an unconfigured host must advertise nothing"
+        );
+        // Configured: the token appears, read from the SAME field the call path
+        // consults, so the advert cannot drift from the behavior.
+        let cfg = match super::super::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
+            crate::egress::EgressBoot::On { config, .. } => config,
+            other => panic!("expected the feature to configure, got {other:?}"),
+        };
+        let state = crate::http_tests::with_egress(fresh_state(), cfg);
+        assert!(
+            features(&state).contains(&"mediated-egress".to_string()),
+            "a configured host must advertise the token"
+        );
+    }
 
     #[test]
     fn service_config_advertises_openapi_and_token() {

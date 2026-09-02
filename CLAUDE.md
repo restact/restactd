@@ -87,6 +87,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
+./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
@@ -157,7 +158,10 @@ mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls
 default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR` *or* `RESTACT_DATABASE_URL` — the worker
 re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo bootstrap path),
-`RESTACT_DEMO_NATIVE` (set `1` → register the demo native verb `sys:objects`, ADR-0052),
+`RESTACT_DEMO_NATIVE` (set `1` → register THREE demo surfaces, none present on a default host: the
+native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
+(ADR-0052 Phase 2), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
+CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →
@@ -256,7 +260,33 @@ MOD-C2 caveat: a hook fired from a capability write under `RESTACT_ISOLATION=pro
 worker, where its compute is **not** charged to the registrant's real quota — a bounded
 denial-of-wallet under-count, not a DoS). **On by default**,
 set `off`/`0`/`false` to make a deployed hook inert; advertised as `service.lifecycleHooks` + the
-`lifecycle-hooks` feature)).
+`lifecycle-hooks` feature)),
+`RESTACT_EGRESS_ALLOW` (ADR-0094: the **mediated outbound call**'s operator destination allowlist —
+a comma-separated list of `host[:port]` entries, `host` a DNS name, a `*.`-prefixed suffix, or an
+address literal. **Unset → the feature does not exist**: no `mediated-egress` discovery token, and
+`RouteContext::mediated_call` returns `None` (an embedder's route answers `404
+mediated-egress-unavailable`), so a host that never sets it is byte-identical to one built before
+the ADR. The interlock is deliberately ASYMMETRIC: set WITHOUT the ADR-0087 secrets mount in
+service, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, the process **refuses to start** with an
+`error:` line naming the missing variable; the mount without the allowlist boots unchanged) /
+`RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is set: the POSITIONAL prefix connector
+objects live under, e.g. `ws/{ws}/connectors` — `*` and `{seg}` both match one segment. It is a rule
+about where connectors are **born**, not a call-time allowlist: a data-plane write that CREATES an
+object under it must carry its own `$policy` with `write`/`delete` each exactly `["owner"]`, else
+the write is refused `connector-birth-ungoverned` (422). Updates of existing objects are untouched,
+and connectors outside the prefix stay callable — governed by D1 rules 1 and 3 at call time
+(`egress-connector-ungoverned`). The host learns one prefix and nothing about any individual
+connector) / `RESTACT_EGRESS_ALLOW_LOOPBACK` (presence-checked
+acknowledgement, **deterministic test harnesses only**: a `127.0.0.1`/`::1`/`localhost` allowlist
+entry is honored only under it and is a FATAL boot error without it — never silently dropped; boot
+prints one `warning:` line naming the override) / `RESTACT_EGRESS_MAX_INFLIGHT` (process-wide
+concurrent mediated calls, default 8; exhaustion REFUSES `egress-busy` rather than queueing) /
+`RESTACT_EGRESS_MAX_REQUEST_HEADERS` (default 64) / `RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES`
+(default 16384) — host constants a connector's `limits` cannot raise, bounding what this host will
+FRAME; over either → `egress-bounds-exceeded`, before a socket exists /
+`RESTACT_EGRESS_MAX_REQUEST_BYTES` (default 1 MiB) / `RESTACT_EGRESS_MAX_RESPONSE_BYTES` (default
+2 MiB) / `RESTACT_EGRESS_MAX_WALL_MS` (default 30000) — the three host ceilings each connector's own
+`limits` is CLAMPED to, never raised past.
 
 The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1
 document of its LIVE surface (strong `ETag`, `If-None-Match` 304), built from the same descriptor
@@ -294,6 +324,24 @@ a worked example).
   loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop
   (`deliver_event`), each firing through `Executor::invoke` under the registrant's
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
+  **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
+  embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
+  D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
+  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  `Debug` prints `[redacted:secret]`, never a value and never a length —
+  born-governed/owner-only checks (at call time AND on the creating write —
+  `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
+  write-authorization gates, so it costs no extra store read and an unauthorized writer never learns
+  whether the object existed), the D8 boot interlock, and D5's send discipline (operator allowlist on
+  the DECLARED name; resolve once, verify EVERY resolved address against the blocked ranges, pin ONE
+  — so there is no DNS-rebinding window; TLS verification on with SNI and `Host` the declared name;
+  redirects refused, never followed) with D6's bounds, response-header allowlist, truncation flag,
+  Tier-0 metering and the `egress-audit:` line. Its principal is **not** a parameter and is **never** re-derived from
+  `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
+  could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
+  headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094's 2026-09-02
+  amendment A1: a native route that could name a principal could spend any principal's credential).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a

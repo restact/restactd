@@ -192,6 +192,18 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
+    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
+    /// when it has none — see the trait doc on
+    /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
+    /// host-internal and deliberately does NOT resolve an inherited policy.
+    pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+        self.ctx
+            .store
+            .get_attrs(object_path)
+            .ok()
+            .and_then(|attrs| attrs.get("$policy").cloned())
+    }
+
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
@@ -1067,6 +1079,27 @@ impl ExecCtx {
                 policy_write_authorized,
             )?;
             drop(effective);
+            // ADR-0094 amendment item 6: an object CREATED under the declared
+            // connector prefix must be born governed — its creating write
+            // carries its own `$policy` whose `write`/`delete` are each exactly
+            // `["owner"]`. Placed HERE, after the write-authorization gates
+            // above, for two reasons: an unauthorized writer must get the
+            // authorization refusal and never this one (otherwise the 422/403
+            // split is an existence oracle for the prefix), and `was_created` is
+            // decided under this lock, so the create/update classification
+            // cannot race a concurrent first write. Inert — and free — unless
+            // the feature is configured (`egress_connector_prefix` is `None`).
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                object_path,
+                was_created,
+                incoming.get("$policy").map(String::as_str),
+            ) {
+                return Err(InvokeError::Refused {
+                    code: e.code.to_string(),
+                    detail: e.detail,
+                });
+            }
             for (name, value) in &incoming {
                 fresh.insert(name.clone(), value.clone());
             }
@@ -1151,6 +1184,21 @@ impl ExecCtx {
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
                 )));
+            }
+            // ADR-0094 amendment item 6, the binary half: a blob PUT carries no
+            // `$policy` at all, so an object born under the declared connector
+            // prefix this way can never be born governed and is refused. After
+            // the two gates above, for the same reasons as the JSON path.
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                path,
+                created,
+                None,
+            ) {
+                return Err(InvokeError::Refused {
+                    code: e.code.to_string(),
+                    detail: e.detail,
+                });
             }
             let owner = owner_existing.unwrap_or_else(|| caller.clone());
             self.store
@@ -4214,6 +4262,52 @@ mod tests {
         let backend = MockBackend::new();
         exec.set_secrets_backend(backend.clone());
         (exec, backend)
+    }
+
+    /// M1 (T24b.21 fix round 1): the VERB-TIER half of ADR-0094's creating-write
+    /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
+    /// this is the other entry into the same engine gate — and it matters more,
+    /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
+    /// can never create an object under the declared connector prefix. That is
+    /// the intended reading: connectors are born through the embedder's own
+    /// governed creation flow, never conjured by a verb.
+    #[test]
+    fn a_verb_tier_create_under_the_connector_prefix_is_refused() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let err = exec
+            .ctx
+            .object_set_at("ws/1/connectors/new", "k", "v".to_string(), &alice())
+            .expect_err("a verb-tier create under the prefix must refuse");
+        match &err {
+            InvokeError::Refused { code, .. } => {
+                assert_eq!(code, "connector-birth-ungoverned", "{err:?}")
+            }
+            other => panic!("expected the birth refusal, got {other:?}"),
+        }
+        // Outside the prefix the same write is ordinary.
+        exec.ctx
+            .object_set_at("ws/1/plain/new", "k", "v".to_string(), &alice())
+            .expect("an ordinary verb-tier create is untouched");
+        // And an UPDATE under the prefix is untouched too: seed the object with
+        // its own owner-only policy first, then write a property.
+        let governed: BTreeMap<String, String> = [
+            ("$owner".to_string(), "alice".to_string()),
+            (
+                "$policy".to_string(),
+                r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        exec.ctx
+            .store
+            .put_attrs("ws/1/connectors/api", &governed)
+            .expect("seed");
+        exec.ctx
+            .object_set_at("ws/1/connectors/api", "k", "v".to_string(), &alice())
+            .expect("an update under the prefix is not a birth");
     }
 
     const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";

@@ -175,6 +175,7 @@ impl WasmtimeExecutor {
             // interlock runs, after this constructor returns); see
             // `set_secrets_backend`.
             secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
+            egress_connector_prefix: crate::egress::connector_prefix_from_env(),
             secrets_backend: None,
         };
         let exec = Self { ctx, store };

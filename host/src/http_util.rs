@@ -92,7 +92,19 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        // A host rule that names its own reserved code (ADR-0094's
+        // creating-write rule): the status comes from the ONE table below,
+        // exactly as it does for a guest-propagated reserved code.
+        Refused { code, detail } => (restact_status(&code), code, detail),
     }
+}
+
+/// HTTP status for a reserved `restact_code`, reachable from the sibling modules
+/// that mint their own codes rather than an `InvokeError` — today
+/// `egress::EgressError::status` (ADR-0094 D9), so the mediated call's refusals
+/// take their status from the ONE table below instead of a second copy.
+pub(crate) fn restact_status_for(code: &str) -> StatusCode {
+    restact_status(code)
 }
 
 /// HTTP status for a reserved `restact_code` (frozen draft §Errors). Unknown
@@ -117,6 +129,38 @@ fn restact_status(code: &str) -> StatusCode {
         "not-found" => StatusCode::NOT_FOUND,                          // 404
         // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
+        // ADR-0094 D9: the mediated outbound call's taxonomy. Each code maps to
+        // a DISTINCT caller fallback; the names are the ADR's, and the codes
+        // this implementation adds beyond D9's table are marked (+) in
+        // `egress.rs`.
+        "egress-denied"
+        | "egress-connector-ungoverned"
+        | "egress-not-allowed"
+        | "egress-blocked-address"
+        | "secret-not-declared"
+        | "secret-not-bound"
+        | "secret-not-mount"
+        | "secret-denied"
+        // (+) fix round 2, C1: a resolved value under D7.1's scrub floor.
+        | "secret-too-short"
+        | "placeholder-in-caller-data" => StatusCode::FORBIDDEN,       // 403
+        "egress-connector-invalid"
+        | "connector-birth-ungoverned"
+        | "connector-typed-not-http"
+        | "egress-method-refused"
+        | "splice-slot-conflict"
+        | "splice-body-not-json" => StatusCode::UNPROCESSABLE_ENTITY,  // 422
+        "egress-busy" => StatusCode::TOO_MANY_REQUESTS,                // 429
+        "egress-bounds-exceeded" => StatusCode::PAYLOAD_TOO_LARGE,     // 413
+        "egress-redirect-refused" | "egress-upstream-error" => StatusCode::BAD_GATEWAY, // 502
+        // The backend was unreachable / the key absent at send time (503), and
+        // the surface's own two "not here" answers: the feature does not exist
+        // on this host (404, the code an embedder's route answers `None` with),
+        // and the T24b.21/.22 send seam (501).
+        "secret-unresolvable" | "secret-not-utf8" | "egress-unavailable-in-worker" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)

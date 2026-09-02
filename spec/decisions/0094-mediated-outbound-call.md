@@ -1,6 +1,13 @@
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (amends ADR-0087; feature `mediated-egress`)
 
-- Status: proposed
+- Status: accepted 2026-09-02 — implemented in [PR #88](https://github.com/cognitivegears/restact/pull/88)
+  (T24b.20–T24b.23, twelve commits: the surface + D8 interlock + connector validation, D4 affinity +
+  splice, D5 SSRF + D6 bounds + quota, the D7 adversarial fixture + TLS tests + black-box suite, and
+  three adversarial re-review rounds closing a critical D7.1 scrub gap — C1, an unmodified <16-byte or
+  re-encoded value survived the response scrub whole — plus 20 lesser findings, each closed with an
+  EXECUTED mutation proof). Advertised as `mediated-egress` (`host/src/discovery.rs`); the D8
+  interlock keeps a host with the mount configured but the allowlist unset byte-identical to a host
+  built without this ADR.
 - Date: 2026-08-22
 - Amends: [ADR-0087](0087-secrets-backend-and-mediated-mount.md) (the "no value-returning path" clause
   gains its first consumer — one that still returns no value)
@@ -694,3 +701,87 @@ only rule available for any object outside a declared prefix): what the prefix r
 window in which an ungoverned connector object sits inheritable-readable under a governing anchor
 until something first calls through it. Open questions 1, 2, 3, 4 and 6 are untouched by this
 amendment and remain the maintainer's.
+
+## Amendment (2026-09-02) — codes added at implementation, and two residuals closed
+
+Append-only, filed with the implementing change. D9's table is unchanged; these are the codes the
+implementation needed that D9 does not name, each chosen so it maps to a distinct caller fallback
+(D9's own discipline) and each registered in the host's ONE code→status table:
+
+| `restact_code` | HTTP | Why D9 has no row |
+|---|---|---|
+| `egress-method-refused` | 422 | D6 restricts methods to D2's six but names no code |
+| `connector-typed-not-http` | 422 | a typed connector ([ADR-0095]) reaching this untyped surface — refused until 0095 lands |
+| `connector-birth-ungoverned` | 422 | amendment item 6's creating-write rule. A SEPARATE code from `egress-connector-ungoverned` (403), deliberately: that one refuses a CALL through a stored connector, this one refuses the SHAPE of a write, and one code cannot carry two statuses |
+| `secret-not-utf8` | 503 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or a JSON string is refused rather than sent mangled; D9's six `secret-*` rows assume a value that can be spelled |
+| `egress-unavailable-in-worker` | 503 | D2.2 requires the worker-role refusal but names no code |
+| `secret-too-short` | 403 | D7.1's scrub floor (below, fix round 2): a value under it cannot be redacted from a response without also redacting ordinary text of the same length, so the call is refused before it is spliced; D9's `secret-*` rows assume a value the scrub can protect |
+| `mediated-egress-unavailable` | 404 | D8's "the feature does not exist on this host" — [`EgressError::UNAVAILABLE`], the code an embedder's route answers with when the surface returns `None`; D9 does not name a code for this because D8 states the BEHAVIOR (a 404, embedder-composed) without minting a `restact_code` for it |
+
+The frozen draft's own reserved `quota` (429) is reused for a caller over one of D6's three egress
+dimensions — a quota refusal is a quota refusal wherever it happens — rather than overloading
+`egress-busy`, which means "every slot is full, retry now".
+
+**Open question 3 is closed: the scrub granularity is 16 bytes, PLUS a resolve-time floor, a fixed
+set of re-encodings, and a truncation-tail trim (fix rounds 2 and 3 — the review's own execution
+found each answer before this one incomplete).** The draft asked whether the window constant was
+right; the implementation adopts 16 bytes for one part of the mechanism. But a window-only scrub
+protects nothing shorter than the window, nothing re-encoded before it comes back, and nothing a
+truncation cut leaves as a short trailing fragment — each demonstrated live against an earlier round
+(round 2: a 12-byte value echoed whole; a 20-byte value survived a JSON-escaping upstream because the
+escape split its longest matched run to 11 bytes. Round 3: a 32-byte value cut at the response cap so
+10 bytes of it survived the cut came back unredacted — neither the whole-value needle, which needs
+all 32 bytes, nor a window, which needs 16 contiguous ones, matches a 10-byte fragment). Three more
+pieces close it:
+
+- **A resolve-time floor (`MIN_SECRET_LEN`, 8 bytes, `secret-too-short` above).** A value this short
+  cannot be scrubbed at all without also redacting ordinary text of the same length — there is no
+  window size that both catches every occurrence of an 8-byte secret and never catches an unrelated
+  8-byte string. Below the floor, the call is refused before it is ever spliced or sent — the host
+  does not choose between leaking it and over-redacting; it never sends it.
+- **A fixed set of exact-match re-encodings**, learned per resolved value alongside the raw bytes:
+  its JSON-string-escaped form (what an echoed JSON body carries), its percent-encoded form (upper
+  and lower hex), and its base64 (standard + URL-safe, padded + unpadded). These are the
+  re-encodings a caller-facing plane is plausible to carry the value in; a re-encoding outside this
+  list (a cipher, a hash, a third-party transform an upstream applies) is NOT caught, and the
+  structural guarantee — this host never formats a resolved value into a string itself — is what
+  covers those, not this backstop.
+- **A truncation-tail trim.** After the exact-needle and window passes, if the SCRUBBED output's own
+  trailing bytes equal a proper prefix (any length from 1 byte up to 15) of any learned form, that
+  tail is cut too — checked against every resolved value and every one of its re-encodings, longest
+  match wins, `truncated` stays reported exactly as the read itself set it. A tail that is not a
+  prefix of anything learned is left byte-for-byte; this is a targeted trim, not "cut whatever the
+  end happens to be."
+
+A shorter window would begin redacting ordinary text; a longer one would miss exactly the split case
+the fixture plants — that argument still holds for the >= 16-byte raw-fragment case the window
+mechanism exists for. It was never an argument that 16 bytes was the only granularity a scrub needed.
+
+**What is actually guaranteed, stated exactly (fix round 3, replacing an over-broad round-2 claim):**
+redaction of a resolved value is guaranteed only for (1) the WHOLE value, in any of its listed
+encodings, appearing as a standalone run; (2) any 16-byte-or-longer contiguous window of the RAW
+value; and (3) a truncation tail — a 1-15 byte proper prefix of the value or one of its encodings
+sitting at the very end of a scrubbed plane. Nothing else is claimed: a re-encoding outside the
+listed set, a fragment that is not a prefix (e.g. the value's MIDDLE or its SUFFIX, surviving
+somewhere other than the end of a truncated plane), or a value under the floor (which is refused
+before it can ever appear) are each either impossible by construction or explicitly out of this
+backstop's scope — covered, if at all, only by the structural guarantee that this host never formats
+a resolved value into a string of its own.
+
+**Residual, stated rather than discovered: D6's three quota dimensions are tallied in-process per
+node.** `egress_calls`, `egress_bytes` and `egress_wall_ms` follow the `storage` dimension's posture
+(ADR-0053), which is per-node even on the PostgreSQL backend. Cross-node egress accounting needs a
+`quota_usage` schema migration. Corrected at fix round 2: an earlier draft of this residual claimed
+the `QuotaStore` trait is ALREADY widened with default methods for that migration — false; `quota.rs`'s
+trait carries no egress method today, matching the `storage` dimension's own precedent (also untouched,
+also a stated follow-up, never implemented here). The migration will widen `QuotaStore` additively
+when an operator needs cross-node egress accounting; nothing is widened yet. On an N-node cluster the
+effective egress caps are therefore N× the configured value — the same documented over-count the
+storage dimension carries.
+
+**Residual: the positive TLS path has no local test.** D5.3's rejection cases ARE tested (a
+certificate for another name, and a self-signed certificate for the right name, both refused against
+an origin the test owns) — precisely because nothing in this host can add a trust root or disable
+verification, which a source-level guard test also asserts. That same property is why a *successful*
+TLS call to a test-owned origin cannot be written without weakening the guard, so the successful
+transport path is exercised over plain `http` under the D5.5 acknowledgement instead.

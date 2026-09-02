@@ -197,6 +197,19 @@ struct ExecCtx {
     /// `WasmtimeExecutor::set_secrets_backend` AFTER construction, once `serve()`
     /// has boot-verified the backend — the executor already exists by then.
     secrets_backend: Option<Arc<dyn crate::secrets::SecretsBackend>>,
+    /// ADR-0094's creating-write rule (amendment item 6): the declared connector
+    /// prefix, or `None` when the mediated-egress feature does not exist — which
+    /// is every host that has not set `RESTACT_EGRESS_ALLOW`, and which makes
+    /// the rule inert with no extra store read anywhere. Enforced INSIDE the
+    /// object write lock (`write_object_props_pre` / `object_put_blob`), after
+    /// the write-authorization gate, so an unauthorized writer never learns
+    /// whether the object existed, and the create/update classification is the
+    /// one the write itself makes rather than a racy pre-read. Read from the
+    /// SAME env source in the parent and in a `RESTACT_ISOLATION=process` worker
+    /// (which inherits it at spawn), exactly like `secrets_mount_pattern` and
+    /// `governed_creation` above, so a verb-tier create is judged identically
+    /// wherever it executes.
+    egress_connector_prefix: Option<String>,
 }
 
 impl ExecCtx {
@@ -1576,6 +1589,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // plane (`data_plane.rs`), never from a guest's composed sub-invocation
         // — this arm exists only so the match stays exhaustive.
         InvokeError::Unavailable(m) => ie("unavailable", m),
+        // A host rule's own reserved code, honored verbatim (ADR-0094's
+        // creating-write rule) — the same shape a guest's structured error takes.
+        InvokeError::Refused { code, detail } => ie(&code, detail),
     }
 }
 
@@ -2124,6 +2140,28 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_quotas(&mut self, max_fuel: Option<u64>, max_calls: Option<u64>) {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
+    }
+
+    /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_egress_quota_caps(
+        &mut self,
+        calls: Option<u64>,
+        bytes: Option<u64>,
+        wall_ms: Option<u64>,
+    ) {
+        let mut q = crate::quota::Quotas::for_test(None, None);
+        q.set_egress_caps(calls, bytes, wall_ms);
+        self.ctx.quotas = Arc::new(q);
+    }
+
+    /// Test seam: set the ADR-0094 connector prefix without touching the
+    /// process environment (which would race a parallel test), mirroring
+    /// `set_secrets_mount_pattern` directly below. Production derives it from
+    /// `RESTACT_EGRESS_ALLOW` + `RESTACT_EGRESS_CONNECTOR_PREFIX` in `new()`.
+    #[cfg(test)]
+    pub(crate) fn set_egress_connector_prefix(&mut self, prefix: Option<String>) {
+        self.ctx.egress_connector_prefix = prefix;
     }
 
     /// Override the configured secrets mount PATTERN (ADR-0087 D3). Production

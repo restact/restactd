@@ -62,7 +62,8 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
 /// stored bytes, or contact the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, or `"storage"`.
+    /// `"fuel"`, `"calls"`, `"storage"`, or one of ADR-0094 D6's three egress
+    /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
     /// help (lifetime caps, the storage dimension).
@@ -117,6 +118,14 @@ struct Usage {
     /// first debited; restamped when a debit lands after the window elapsed. Only
     /// meaningful when a window is configured.
     window_start: Option<Instant>,
+    /// ADR-0094 D6 Tier-0 metering: mediated outbound calls, their bytes
+    /// (request + response) and their wall time. Tracked in-process per node,
+    /// the `storage` posture directly below and for the same reason — these are
+    /// cost dimensions, and a cross-node ledger for them is a schema change that
+    /// belongs with the operator-facing work, not with the first landing.
+    egress_calls: u64,
+    egress_bytes: u64,
+    egress_wall_ms: u64,
     /// Cumulative stored binary-blob bytes (ADR-0053). Tracked in-process per node — so
     /// on a PostgreSQL cluster the storage cap is per-node (N× the configured value),
     /// like the documented best-effort fuel/calls degradation; cross-node-exact storage
@@ -128,6 +137,13 @@ struct Usage {
 pub struct Quotas {
     max_fuel: Option<u64>,
     max_calls: Option<u64>,
+    /// ADR-0094 D6's three per-principal egress caps
+    /// (`RESTACT_QUOTA_EGRESS_CALLS` / `_BYTES` / `_WALL_MS`). Unset → that
+    /// dimension is metered but never gates, which is D6's own posture:
+    /// "reported, not gated" until an operator sets a ceiling.
+    max_egress_calls: Option<u64>,
+    max_egress_bytes: Option<u64>,
+    max_egress_wall_ms: Option<u64>,
     /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0053.
     max_storage: Option<u64>,
     /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
@@ -150,6 +166,9 @@ impl Quotas {
         Self {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
+            max_egress_calls: parse("RESTACT_QUOTA_EGRESS_CALLS"),
+            max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
+            max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
             max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
@@ -204,6 +223,9 @@ impl Quotas {
         Self {
             max_fuel,
             max_calls,
+            max_egress_calls: None,
+            max_egress_bytes: None,
+            max_egress_wall_ms: None,
             max_storage: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
@@ -277,6 +299,9 @@ impl Quotas {
             // Lazy window rollover (ADR-0057): the tally restarts, storage stays.
             e.fuel = 0;
             e.calls = 0;
+            e.egress_calls = 0;
+            e.egress_bytes = 0;
+            e.egress_wall_ms = 0;
             e.window_start = None;
         }
         if e.window_start.is_none() {
@@ -296,6 +321,81 @@ impl Quotas {
         };
         let cur = self.usage.lock_safe().get(principal).map(|u| u.storage).unwrap_or(0);
         cur.saturating_add(additional) > max
+    }
+
+    /// ADR-0094 D6: is `principal` at or over one of the three egress caps —
+    /// checked BEFORE a mediated call runs, with the call itself counted (`+1`),
+    /// the `is_storage_exceeded` precedent. `None` when no egress cap is set:
+    /// D6 meters unconditionally but gates only what an operator capped.
+    pub fn egress_exceeded(&self, principal: &str) -> Option<QuotaHit> {
+        let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
+        let (calls, bytes, wall) = if self.expired(&u) {
+            (0, 0, 0)
+        } else {
+            (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
+        };
+        let dimension = if self.max_egress_calls.is_some_and(|m| calls.saturating_add(1) > m) {
+            "egress_calls"
+        } else if self.max_egress_bytes.is_some_and(|m| bytes >= m) {
+            "egress_bytes"
+        } else if self.max_egress_wall_ms.is_some_and(|m| wall >= m) {
+            "egress_wall_ms"
+        } else {
+            return None;
+        };
+        let retry_after_secs = self.window.and_then(|w| {
+            self.usage
+                .lock_safe()
+                .get(principal)
+                .and_then(|u| u.window_start)
+                .and_then(|s| w.checked_sub(s.elapsed()))
+                .map(|d| d.as_secs().saturating_add(1))
+        });
+        Some(QuotaHit { dimension, retry_after_secs })
+    }
+
+    /// ADR-0094 D6: record one mediated call's MEASURED facts against
+    /// `principal` — one call, its request+response bytes, its wall time. Always
+    /// tallied (even with no cap configured) so an operator who sets a cap later
+    /// is not starting from a blank ledger mid-window, and so a refusal past the
+    /// policy gate still costs its caller a call.
+    pub fn debit_egress(&self, principal: &str, bytes: u64, wall_ms: u64) {
+        let mut u = self.usage.lock_safe();
+        let e = u.entry(principal.to_string()).or_default();
+        if self.expired(e) {
+            e.fuel = 0;
+            e.calls = 0;
+            e.egress_calls = 0;
+            e.egress_bytes = 0;
+            e.egress_wall_ms = 0;
+            e.window_start = None;
+        }
+        if e.window_start.is_none() {
+            e.window_start = Some(Instant::now());
+        }
+        e.egress_calls = e.egress_calls.saturating_add(1);
+        e.egress_bytes = e.egress_bytes.saturating_add(bytes);
+        e.egress_wall_ms = e.egress_wall_ms.saturating_add(wall_ms);
+    }
+
+    /// Test seam: the three egress tallies for `principal`.
+    #[cfg(test)]
+    pub(crate) fn egress_usage(&self, principal: &str) -> (u64, u64, u64) {
+        let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
+        (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
+    }
+
+    /// Test seam: set the three egress caps without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_egress_caps(
+        &mut self,
+        calls: Option<u64>,
+        bytes: Option<u64>,
+        wall_ms: Option<u64>,
+    ) {
+        self.max_egress_calls = calls;
+        self.max_egress_bytes = bytes;
+        self.max_egress_wall_ms = wall_ms;
     }
 
     /// Record `bytes` of stored blob against `principal` (ADR-0053). No-op when no
@@ -327,6 +427,9 @@ mod tests {
 
     fn quotas(max_fuel: Option<u64>, max_calls: Option<u64>) -> Quotas {
         Quotas {
+            max_egress_calls: None,
+            max_egress_bytes: None,
+            max_egress_wall_ms: None,
             max_fuel,
             max_calls,
             max_storage: None,
@@ -336,10 +439,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn egress_debits_the_measured_facts_and_a_cap_refuses_the_next_call() {
+        // ADR-0094 D6 Tier-0 metering: calls, bytes (request + response) and
+        // wall time, debited from what the call MEASURED — not an estimate, and
+        // not a constant.
+        let mut q = Quotas::for_test(None, None);
+        assert_eq!(q.egress_usage("alice"), (0, 0, 0));
+        // Metered even with no cap configured, so an operator who sets one later
+        // is not starting from a blank ledger mid-window.
+        q.debit_egress("alice", 1200, 42);
+        q.debit_egress("alice", 300, 8);
+        assert_eq!(q.egress_usage("alice"), (2, 1500, 50));
+        assert_eq!(q.egress_usage("bob"), (0, 0, 0), "per principal");
+        // No caps → metered, never gated (D6's "reported, not gated" posture).
+        assert!(q.egress_exceeded("alice").is_none());
+        // Each dimension gates independently, and names itself.
+        q.set_egress_caps(Some(2), None, None);
+        let hit = q.egress_exceeded("alice").expect("calls cap");
+        assert_eq!(hit.dimension, "egress_calls");
+        assert!(hit.detail().contains("egress_calls"), "{}", hit.detail());
+        q.set_egress_caps(Some(99), Some(1500), None);
+        assert_eq!(
+            q.egress_exceeded("alice").map(|h| h.dimension),
+            Some("egress_bytes")
+        );
+        q.set_egress_caps(Some(99), Some(99_999), Some(50));
+        assert_eq!(
+            q.egress_exceeded("alice").map(|h| h.dimension),
+            Some("egress_wall_ms")
+        );
+        q.set_egress_caps(Some(99), Some(99_999), Some(99_999));
+        assert!(q.egress_exceeded("alice").is_none());
+        // The check counts the call about to run (`+1`), the storage precedent:
+        // a principal with 2 calls and a cap of 3 is admitted, one with a cap of
+        // 2 is not.
+        q.set_egress_caps(Some(3), None, None);
+        assert!(q.egress_exceeded("alice").is_none());
+        q.set_egress_caps(Some(2), None, None);
+        assert!(q.egress_exceeded("alice").is_some());
+    }
+
     fn quotas_storage(max_storage: Option<u64>) -> Quotas {
         Quotas {
             max_fuel: None,
             max_calls: None,
+            max_egress_calls: None,
+            max_egress_bytes: None,
+            max_egress_wall_ms: None,
             max_storage,
             window: None,
             usage: Mutex::new(HashMap::new()),

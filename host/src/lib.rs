@@ -23,12 +23,15 @@
 //!
 //! The curated public API for embedders: [`run`]/[`run_default`], [`HostBuilder`]
 //! (`.register_native_verb` / `.register_route`), the custom-route types
-//! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`], and the re-exports below
+//! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
+//! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
+//! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
 //! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`],
 //! [`Executor`], …). Everything else stays crate-private and may churn (0.x).
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
+pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use store::{Cursor, QueryObject};
@@ -42,6 +45,9 @@ mod checkpoint;
 mod coordinator;
 mod data_plane;
 mod discovery;
+// ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
+// surface, connector-record validation, and the D8 boot interlock/config.
+mod egress;
 mod events;
 mod executors;
 mod http_util;
@@ -399,11 +405,32 @@ impl RouteExecutor {
 /// framework: the method/path/query/headers/body plus a narrowed [`RouteExecutor`]
 /// handle (so the route can read the data plane, query, or invoke verbs — but not reach
 /// the control plane). Auth resolution is the handler's own concern — a federation route
-/// verifies its HTTP signatures. `#[non_exhaustive]` — part of the 0.x embedding surface.
+/// verifies its HTTP signatures. **The one exception is
+/// [`RouteContext::mediated_call`]** (ADR-0094): it resolves the principal ITSELF from
+/// the headers below, through the host's identity chain, and takes no `Principal` — a
+/// handler that could name one could spend any principal's credential.
+/// `#[non_exhaustive]` — part of the 0.x embedding surface.
 #[non_exhaustive]
 pub struct RouteContext {
     /// The narrowed execution backend (read/query/invoke; see [`RouteExecutor`]).
     pub exec: RouteExecutor,
+    /// The host's own shared state — PRIVATE, host-populated, and unreachable
+    /// from an embedder (the struct is `#[non_exhaustive]` and has no
+    /// constructor, so no downstream crate can build a `RouteContext` at all).
+    /// [`RouteContext::mediated_call`] (ADR-0094) reaches the egress
+    /// configuration through it.
+    pub(crate) state: Arc<AppState>,
+    /// The principal the host's identity chain resolved for THIS inbound
+    /// request, before the handler ran (ADR-0094 A1). **`pub(crate)`, and it
+    /// must stay that way**: `headers` below is `pub` and this context is handed
+    /// to the handler BY VALUE, so a handler can append a trusted-identity
+    /// header or swap the bearer at will — a `mediated_call` that re-derived its
+    /// principal from `self.headers` would run as whoever the handler named,
+    /// which is exactly the "any native route can spend any principal's
+    /// credential" hole A1 exists to close. Resolved once, in
+    /// `custom_route_handler`, from the REQUEST's own `parts.headers`; anonymous
+    /// when the request carried no credential or one that did not verify.
+    pub(crate) principal: Principal,
     /// The request method (`GET`/`POST`/…).
     pub method: String,
     /// The matched request path (e.g. `/.well-known/webfinger`).
@@ -454,6 +481,19 @@ impl RouteResponse {
             headers: Vec::new(),
         }
     }
+    /// Set the status on an already-built response (builder style) — used by
+    /// the ADR-0094 demo route to answer with the refusal's own status while
+    /// keeping a JSON body.
+    ///
+    /// `pub(crate)`, not `pub` (M4, fix round 2): nothing outside this crate
+    /// needs it today — `configure_host`, its one caller, is in the same
+    /// crate — and a demo-named method is not a shape to freeze into the
+    /// permanent embedder-facing API on the strength of one internal use.
+    pub(crate) fn with_status_for_demo(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
     /// Add a response header (builder style).
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
@@ -569,11 +609,18 @@ impl HostBuilder {
 }
 
 /// The stock host's extension set. By default it registers NOTHING (behavior is
-/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds a
-/// demo native verb `sys:objects` — a function that lists the caller's readable object
-/// paths via the native `query` capability (run-as-caller ACL) — so the native-verb
-/// path can be exercised end-to-end (and under process isolation, since the worker
-/// inherits the env and re-runs this).
+/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds
+/// THREE demo surfaces, none of which exist on a default host (I8, fix round 2 — this
+/// comment used to name only the first):
+/// - the native verb `sys:objects` — a function that lists the caller's readable
+///   object paths via the native `query` capability (run-as-caller ACL) — so the
+///   native-verb path can be exercised end-to-end (and under process isolation, since
+///   the worker inherits the env and re-runs this).
+/// - `GET /.well-known/demo-webfinger`, a custom route (ADR-0052 Phase 2).
+/// - `POST /demo/egress` (ADR-0094), a custom route that performs a CREDENTIALED
+///   outbound call through [`crate::RouteContext::mediated_call`] on the caller's own
+///   principal — this one is new surface with real consequences if exposed
+///   off-box, not an inert read like the other two.
 fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
     let demo = env_bool("RESTACT_DEMO_NATIVE");
@@ -724,6 +771,58 @@ fn configure_host() -> HostBuilder {
             ))
         });
         b = b.register_route("GET", "/.well-known/demo-webfinger", wf);
+
+        // ADR-0094: the embedder's side of the mediated outbound call. The host
+        // mints NO route for egress by design ("an embedder that wants its
+        // clients to reach a mediated call registers its own route and inherits
+        // every bound"), so the black-box suite needs exactly this shim to
+        // exercise the surface over HTTP — and it doubles as the worked example
+        // of what such a route looks like.
+        //
+        // `POST /demo/egress?connector=<object path>&target=</path?query>` with
+        // the request body forwarded as the outbound body. It names no
+        // principal: `mediated_call` resolves that itself (A1).
+        let eg: RouteHandler = Arc::new(|rc: RouteContext| {
+            let param = |k: &str| {
+                rc.query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .map(|v| v.replace("%2F", "/").replace("%3F", "?"))
+            };
+            let connector = param("connector")
+                .ok_or_else(|| RouteError::new(400, "?connector= is required"))?;
+            let target = param("target").unwrap_or_else(|| "/".to_string());
+            let method = param("method").unwrap_or_else(|| "GET".to_string());
+            let mut req = MediatedRequest::new(connector, method, target);
+            if !rc.body.is_empty() {
+                req = req.with_body(rc.body.clone());
+            }
+            match rc.mediated_call(req) {
+                // D8: the feature does not exist on this host.
+                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                Some(Err(e)) => {
+                    let body = serde_json::json!({
+                        "restact_code": e.code,
+                        "detail": e.detail,
+                        "wall_ms": e.metering.wall_ms,
+                    });
+                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default())
+                        .with_status_for_demo(e.status()))
+                }
+                Some(Ok(r)) => {
+                    let body = serde_json::json!({
+                        "status": r.status,
+                        "truncated": r.truncated,
+                        "bytes_in": r.metering.bytes_in,
+                        "bytes_out": r.metering.bytes_out,
+                        "headers": r.headers,
+                        "body": String::from_utf8_lossy(&r.body),
+                    });
+                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default()))
+                }
+            }
+        });
+        b = b.register_route("POST", "/demo/egress", eg);
     }
     b
 }
@@ -1053,6 +1152,17 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE so a
+    // misconfiguration is fatal at boot rather than discovered on the first
+    // call: `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
+    // host is byte-identical to one built before the ADR; set WITHOUT the
+    // ADR-0087 secrets mount in service (or without a declared connector
+    // prefix) → refuses to start; set with both → the surface exists and
+    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
+    // the SAME boot-verified source discovery's `secrets-management` token
+    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // fatal check in `serve` (a worker returns through `run_worker` first).
+    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
@@ -1111,6 +1221,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         mcp_enabled,
+        // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the
+        // engine got above, so the splice resolves through one backend and one
+        // boot check — and only ever in this process.
+        secrets_backend: secrets_backend.clone(),
+        // ADR-0094 D8: `None` unless the interlock above admitted the feature.
+        // Discovery's token and `RouteContext::mediated_call` both read THIS
+        // field, so the advert can never drift from the behavior.
+        egress,
     });
 
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
@@ -1482,10 +1600,18 @@ fn custom_route_handler(
                 // the embedder's own logic would reject differently all reach the
                 // handler exactly as before this fix (zero behavior change for
                 // every principal that isn't a genuine sub-token).
-                if let Ok(principal) = authenticate_request(&state, &parts.headers).await {
-                    if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
-                        return resp;
-                    }
+                // ADR-0094 A1 (fix round 1): this ONE resolution is also the
+                // principal `RouteContext::mediated_call` spends. It reads the
+                // REQUEST's headers, here, before the handler can touch
+                // anything. An authentication ERROR (invalid/expired token,
+                // wrong secret, ...) still reaches the handler exactly as
+                // before — it just carries the anonymous principal, which the
+                // mediated call refuses.
+                let principal = authenticate_request(&state, &parts.headers)
+                    .await
+                    .unwrap_or_else(|_| Principal::anonymous());
+                if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
+                    return resp;
                 }
                 // Bound the body read; an oversized body is a clean 413, not a silently
                 // empty request fed to the handler (B3).
@@ -1509,6 +1635,8 @@ fn custom_route_handler(
                     .collect();
                 let rc = RouteContext {
                     exec: RouteExecutor { inner: state.exec.clone() },
+                    state: state.clone(),
+                    principal,
                     method: parts.method.as_str().to_string(),
                     path: parts.uri.path().to_string(),
                     query: parts.uri.query().unwrap_or("").to_string(),

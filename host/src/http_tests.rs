@@ -156,7 +156,38 @@ fn mk_state_bound(
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
         mcp_enabled: false,
+        // ADR-0094: the mediated-egress feature does not exist by default;
+        // tests that need it override via `with_egress` before building any
+        // router (the `with_mcp_enabled` idiom).
+        egress: None,
+        secrets_backend: None,
     })
+}
+
+/// The same state with a secrets mount + backend in service (ADR-0087 D3), which
+/// ADR-0094's splice resolves through. Call BEFORE any router/request holds a
+/// second `Arc` reference — the `with_mcp_enabled` idiom below.
+pub(crate) fn with_secrets(
+    state: Arc<AppState>,
+    mount: &str,
+    backend: std::sync::Arc<dyn crate::secrets::SecretsBackend>,
+) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.secrets_mount = Some(mount.to_string());
+    st.secrets_backend = Some(backend);
+    Arc::new(st)
+}
+
+/// The same state with mediated egress configured (ADR-0094 tests). Call BEFORE
+/// any router/request holds a second `Arc` reference — the `with_mcp_enabled`
+/// idiom directly above.
+pub(crate) fn with_egress(
+    state: Arc<AppState>,
+    cfg: std::sync::Arc<crate::egress::EgressConfig>,
+) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.egress = Some(cfg);
+    Arc::new(st)
 }
 
 /// The same state with the MCP facet enabled (ADR-0093 tests). Call BEFORE any
@@ -268,6 +299,25 @@ async fn get_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, S
 }
 
 /// PUT a JSON object body with a bearer token (data-plane write as a principal).
+/// As [`put_json_as`], but returning the response BODY too — for the refusals
+/// whose problem document names a `restact_code` and a rule (ADR-0094).
+async fn put_json_body(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
 async fn put_json_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> StatusCode {
     let req = Request::builder()
         .method("PUT")
@@ -441,6 +491,8 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
+        egress: None,
+        secrets_backend: None,
     })
 }
 
@@ -7549,6 +7601,8 @@ fn oidc_state() -> Arc<AppState> {
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
+        egress: None,
+        secrets_backend: None,
     })
 }
 
@@ -10809,6 +10863,555 @@ async fn sub_token_cannot_reach_a_custom_embedder_route() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---- ADR-0094: the mediated outbound call, over the real route surface ------
+
+/// An HS256-auth state carrying one governed connector at
+/// `ws/1/connectors/api`, owned by `alice` (ADR-0094 D1). Seeded into the
+/// executor's own store so the connector exists with its own `$policy` without
+/// a data-plane policy write.
+fn egress_state(configured: bool) -> Arc<AppState> {
+    egress_state_with(configured, Default::default())
+}
+
+/// As [`egress_state`], but with an explicit trusted-forwarded-identity posture
+/// (ADR-0026 Phase 1) — the posture that makes C1's forgery vector real: with a
+/// subject header configured, `authenticate_request` consults it FIRST, so a
+/// header a handler could append would name the principal.
+fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let connector: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        (
+            "$policy",
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#,
+        ),
+        (
+            "destination",
+            // `localhost` resolves from /etc/hosts (no network in any test) and,
+            // without the D5.5 acknowledgement, is refused at D5.2 as loopback —
+            // AFTER every gate under test has run, and before any socket exists.
+            r#"{"host":"localhost","port":"9","tls":"required"}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
+        .expect("seed connector");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    if configured {
+        // The creating-write rule (ADR-0094 amendment item 6) lives in the
+        // ENGINE, inside the object write lock — via the executor's own captured
+        // prefix, set here rather than through process env (which would race a
+        // parallel test).
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    }
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), trusted);
+    if !configured {
+        return st;
+    }
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("localhost:9"),
+        Some("ws/{ws}/connectors"),
+        // The D5.5 acknowledgement: these fixtures point at loopback port 9
+        // (discard), where nothing listens — so a call that survives every gate
+        // gets an instant connection refusal on the loopback interface. No test
+        // in this file ever leaves the machine.
+        true,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    with_egress(st, cfg)
+}
+
+/// The embedder's side of ADR-0094: an ordinary custom route that asks for one
+/// mediated call and renders the outcome. Exactly the shape D2's "no HTTP route,
+/// no verb capability — the embedder registers its own route" describes.
+fn egress_probe_app(st: Arc<AppState>) -> axum::Router {
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(|rc: crate::RouteContext| {
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things")
+                .with_body(rc.body.clone());
+            match rc.mediated_call(req) {
+                // D8: the feature does not exist on this host.
+                None => Ok(crate::RouteResponse::status(
+                    404,
+                    crate::EgressError::UNAVAILABLE,
+                )),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    crate::build_router(st, routes)
+}
+
+async fn egress_probe(app: axum::Router, bearer: Option<&str>, body: &[u8]) -> (StatusCode, String) {
+    let mut req = Request::builder().method("POST").uri("/probe/egress");
+    if let Some(b) = bearer {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    let resp = app
+        .oneshot(req.body(Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// D8: with no `RESTACT_EGRESS_ALLOW` the surface does not exist — `None`, which
+/// the embedder's route answers `404 mediated-egress-unavailable`. Nothing about
+/// the connector, the caller, or the request is even looked at.
+#[tokio::test]
+async fn mediated_call_is_none_when_egress_is_unconfigured() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(false));
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, "mediated-egress-unavailable");
+}
+
+/// D2.1 / A1: the principal is the request's own, resolved INSIDE the surface
+/// from these headers. With no credential that is the anonymous principal, and a
+/// credentialed outbound call on behalf of nobody is unattributable.
+#[tokio::test]
+async fn mediated_call_refuses_an_anonymous_caller() {
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, None, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// A1 again, from the other side: an invalid bearer authenticates as nobody, and
+/// must not spend a credential either — never a silent downgrade to a call.
+#[tokio::test]
+async fn mediated_call_refuses_an_unverifiable_bearer() {
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// The whole chain over the real route surface, as the connector's owner: the
+/// identity chain resolves alice from the request's own headers, the connector
+/// reads, its governance passes, its record validates — and the call stops at
+/// the outbound seam, which refuses (T24b.21/.22 own the send). Nothing here
+/// opens a socket.
+#[tokio::test]
+async fn mediated_call_as_the_connector_owner_reaches_the_send_seam() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    // Reached the send: every gate this test is about ran, and the call died on
+    // an instant loopback connection refusal (nothing listens on port 9).
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body, "egress-upstream-error");
+}
+
+/// D3: a principal who cannot read the connector gets the refusal an absent
+/// connector gets — no existence oracle, over HTTP as in the unit matrix.
+#[tokio::test]
+async fn mediated_call_by_a_non_reader_is_denied_over_http() {
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&bob), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "egress-denied");
+}
+
+/// A2 over the real surface: the literal `${secret:` in the caller's body is
+/// refused by name — never passed through, never silently ignored.
+#[tokio::test]
+async fn mediated_call_refuses_a_placeholder_in_the_caller_body_over_http() {
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(egress_state(true));
+    let (s, body) = egress_probe(app, Some(&alice), br#"{"k":"${secret:ws/1/secrets/key}"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "placeholder-in-caller-data");
+}
+
+/// D2.1: a path-scoped sub-token never reaches the surface at all — the custom
+/// route wrapper refuses it centrally BEFORE the embedder's handler runs (the
+/// ADR-0092 v1 amendment), and `mediated_call` refuses it again on its own
+/// (`a_sub_token_principal_is_denied`). Both, deliberately.
+#[tokio::test]
+async fn a_sub_token_never_reaches_the_mediated_call() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/2", &alice, br#"{"name":"two"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/2"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+    let app = egress_probe_app(st);
+    let (s, body) = egress_probe(app, Some(&sub), b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("sub-token"),
+        "the central wrapper refusal, not the handler's: {body}"
+    );
+}
+
+/// C1 (fix round 1) — **A1 by execution, not by reading.** `RouteContext` is
+/// handed to the handler BY VALUE and `headers` is `pub`, so a handler can append
+/// or replace anything on it. On a trusted-forwarded-identity deployment,
+/// appending one header names any principal — and while `mediated_call` resolved
+/// the principal from `self.headers`, an ANONYMOUS inbound request reached the
+/// send seam as the connector's owner. The principal is now resolved by the
+/// route wrapper from `parts.headers` BEFORE the handler runs and carried in a
+/// `pub(crate)` field the handler cannot reach; the forged header is inert.
+#[tokio::test]
+async fn a_handler_cannot_forge_the_principal_by_appending_a_trusted_header() {
+    let st = egress_state_with(
+        true,
+        crate::auth::TrustedHeaders {
+            subject_header: Some("x-forwarded-user".into()),
+            ..Default::default()
+        },
+    );
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(|rc: crate::RouteContext| {
+            // The handler mutates its own context, exactly as it may.
+            let mut rc = rc;
+            rc.headers
+                .push(("x-forwarded-user".to_string(), "alice".to_string()));
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+            match rc.mediated_call(req) {
+                None => Ok(crate::RouteResponse::status(404, "none")),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    let app = crate::build_router(st, routes);
+    // Inbound: no credential at all.
+    let (s, body) = egress_probe(app, None, b"").await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an anonymous inbound request must stay anonymous: {body}"
+    );
+    assert_eq!(body, "egress-denied");
+}
+
+/// C1's second half: the same forgery by SUBSTITUTING the bearer. Bob calls;
+/// the handler swaps in alice's token. The call must still be judged as bob —
+/// who cannot read the connector — not as alice, who owns it.
+#[tokio::test]
+async fn a_handler_cannot_forge_the_principal_by_substituting_the_bearer() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(move |rc: crate::RouteContext| {
+            let mut rc = rc;
+            rc.headers.retain(|(k, _)| k != "authorization");
+            rc.headers
+                .push(("authorization".to_string(), format!("Bearer {alice}")));
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+            match rc.mediated_call(req) {
+                None => Ok(crate::RouteResponse::status(404, "none")),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    let app = crate::build_router(st, routes);
+    let (s, body) = egress_probe(app, Some(&bob), b"").await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the call must run as the INBOUND principal (bob), not the swapped-in one: {body}"
+    );
+    assert_eq!(body, "egress-denied");
+}
+
+/// I5 (fix round 1) — OQ5's creating-write rule at the real data plane
+/// (ADR-0094 amendment item 6). An object CREATED under the declared connector
+/// prefix must be born governed: its creating write carries its own `$policy`
+/// whose `write`/`delete` are each exactly `["owner"]`. What the prefix removes
+/// is the window in which an ungoverned connector object sits
+/// inheritable-readable under a governing anchor until something first calls
+/// through it.
+#[tokio::test]
+async fn a_create_under_the_connector_prefix_must_be_born_governed() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // No `$policy` at all.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"destination":"{}"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
+    assert!(body.contains("rule born-governed"), "{body}");
+    // A `$policy` that admits a second writer.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"$policy":{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
+    // A binary create can never be born governed — a blob PUT carries no policy.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/ws/1/connectors/blob")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Nothing was created by any of the three refusals.
+    assert_eq!(
+        get_as(&st, "/v1/ws/1/connectors/new", &alice).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Exactly D1 rule 3's lists: created.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"destination":"{}"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// The rule binds CREATION only. An update of an object that already exists
+/// under the prefix is an ordinary write — D1 rule 3 still bites at call time —
+/// and a create OUTSIDE the prefix is not gated at write time at all.
+#[tokio::test]
+async fn the_birth_rule_leaves_updates_and_other_prefixes_alone() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // `ws/1/connectors/api` was seeded (it exists): an update carrying no
+    // `$policy` is untouched by the rule.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/api",
+        &alice,
+        br#"{"note":"an ordinary update"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    // Outside the declared prefix, a policy-less create is ordinary too.
+    let (s, body) = put_json_body(&st, "/v1/ws/1/rogue/api", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// D8 again, from the write side: with the feature unconfigured the rule does
+/// not exist, and a host that never set `RESTACT_EGRESS_ALLOW` writes exactly as
+/// it did before this ADR — including at paths that would be under a prefix if
+/// one had been declared.
+#[tokio::test]
+async fn the_birth_rule_does_not_exist_when_egress_is_unconfigured() {
+    let st = egress_state(false);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// N1 (fix round 2) — the birth rule must be inert AND FREE when the feature is
+/// unconfigured. The first cut passed `!state.exec.object_exists(path)` as an
+/// EAGER argument in `data_plane.rs`, so every data-plane PUT on every host paid
+/// a full attribute read (an fs read + parse on `FsStore`, a round trip on
+/// PostgreSQL) for a rule that was not even enabled — while the comment beside it
+/// claimed the rule was inert. The check now runs inside the engine's own write
+/// lock over the attrs that write already loaded, so it costs NO store read at
+/// all, configured or not.
+#[tokio::test]
+async fn the_birth_rule_costs_no_store_read_of_its_own() {
+    async fn reads_for_one_create(configured: bool) -> usize {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        if configured {
+            exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        }
+        let st = mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        );
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let before = store.read_calls();
+        assert_eq!(
+            put_json_as(
+                &st,
+                "/v1/ws/1/connectors/new",
+                &alice,
+                br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"k":"v"}"#,
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+        store.read_calls() - before
+    }
+    let off = reads_for_one_create(false).await;
+    let on = reads_for_one_create(true).await;
+    assert_eq!(
+        off, on,
+        "the same create read the store {off} times unconfigured and {on} times configured — \
+         the rule must add no read in either posture"
+    );
+}
+
+/// N2 (fix round 2) — the refusal must never be an existence oracle. With the
+/// rule ahead of the write-authorization gates, an unauthorized creating write
+/// under the prefix answered `422 connector-birth-ungoverned` while an
+/// unauthorized write to an EXISTING object answered `403` — so anyone could
+/// probe which connector paths were taken. The rule now runs after those gates.
+#[tokio::test]
+async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
+    let store = Arc::new(MemStore::new());
+    // A marked governing anchor at `ws/1`, owned by alice: a first write beneath
+    // it needs the anchor's `write` policy (ADR-0062 rule 5 / ADR-0085).
+    let anchor: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        (
+            "$policy",
+            r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1", &anchor).expect("seed anchor");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &bob, br#"{"k":"v"}"#).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an unauthorized writer must get the AUTHORIZATION refusal, never the birth rule's: {body}"
+    );
+    assert!(
+        !body.contains("connector-birth-ungoverned"),
+        "the birth refusal leaks whether the object existed: {body}"
+    );
+    // The control: the anchor's owner IS authorized, so she reaches the birth
+    // rule — and is refused by it, because her write carries no `$policy`.
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
+}
+
+/// ADR-0094 D4 end-to-end over the REAL surfaces (T24b.21): a real
+/// `FileSecretsBackend` on a temp mount, a governed connector and a governed
+/// secret reference bound to each other, the call driven through an embedder's
+/// own route as an authenticated principal — and the planted value must reach
+/// the send seam spliced into the owner's header while appearing NOWHERE in the
+/// response the caller sees.
+#[tokio::test]
+async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
+    const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
+    let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("secrets.json");
+    let _ = std::fs::remove_file(&file);
+    let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
+    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
+        .expect("plant the secret");
+
+    let store = Arc::new(MemStore::new());
+    let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    let connector: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        ("$policy", owner_only),
+        (
+            "destination",
+            // `localhost` resolves from /etc/hosts (no network in any test) and,
+            // without the D5.5 acknowledgement, is refused at D5.2 as loopback —
+            // AFTER every gate under test has run, and before any socket exists.
+            r#"{"host":"localhost","port":"9","tls":"required"}"#,
+        ),
+        ("secretRefs", r#"["ws/1/secrets/key"]"#),
+        (
+            "splice",
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let reference: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        ("$policy", owner_only),
+        ("version", "1"),
+        ("connectors", r#"["ws/1/connectors/api"]"#),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("localhost:9"),
+        Some("ws/{ws}/connectors"),
+        // The D5.5 acknowledgement: these fixtures point at loopback port 9
+        // (discard), where nothing listens — so a call that survives every gate
+        // gets an instant connection refusal on the loopback interface. No test
+        // in this file ever leaves the machine.
+        true,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let st = with_egress(st, cfg);
+    let st = with_secrets(st, "ws/{ws}/secrets/{name}", std::sync::Arc::new(backend));
+
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(st);
+    // The seam still refuses (T24b.22 sends), but everything before it ran: the
+    // reference resolved and its value was spliced into the owner's slot.
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    // Everything up to and including the splice ran; the call then reached the
+    // network and found nothing listening on loopback port 9. The point of the
+    // test is what the caller sees: never the planted value.
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("egress-upstream-error"), "{body}");
+    assert!(
+        !body.contains(PLANTED),
+        "D7: the value must not appear in anything the caller sees: {body}"
+    );
+    let _ = std::fs::remove_file(&file);
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or
