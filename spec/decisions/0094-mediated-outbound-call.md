@@ -694,3 +694,42 @@ only rule available for any object outside a declared prefix): what the prefix r
 window in which an ungoverned connector object sits inheritable-readable under a governing anchor
 until something first calls through it. Open questions 1, 2, 3, 4 and 6 are untouched by this
 amendment and remain the maintainer's.
+
+## Amendment (2026-09-02) — codes added at implementation, and two residuals closed
+
+Append-only, filed with the implementing change. D9's table is unchanged; these are the codes the
+implementation needed that D9 does not name, each chosen so it maps to a distinct caller fallback
+(D9's own discipline) and each registered in the host's ONE code→status table:
+
+| `restact_code` | HTTP | Why D9 has no row |
+|---|---|---|
+| `egress-method-refused` | 422 | D6 restricts methods to D2's six but names no code |
+| `connector-typed-not-http` | 422 | a typed connector ([ADR-0095]) reaching this untyped surface — refused until 0095 lands |
+| `connector-birth-ungoverned` | 422 | amendment item 6's creating-write rule. A SEPARATE code from `egress-connector-ungoverned` (403), deliberately: that one refuses a CALL through a stored connector, this one refuses the SHAPE of a write, and one code cannot carry two statuses |
+| `secret-not-utf8` | 503 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or a JSON string is refused rather than sent mangled; D9's six `secret-*` rows assume a value that can be spelled |
+| `egress-unavailable-in-worker` | 503 | D2.2 requires the worker-role refusal but names no code |
+
+The frozen draft's own reserved `quota` (429) is reused for a caller over one of D6's three egress
+dimensions — a quota refusal is a quota refusal wherever it happens — rather than overloading
+`egress-busy`, which means "every slot is full, retry now".
+
+**Open question 3 is closed: the scrub granularity is 16 bytes.** The draft asked whether that
+constant was right; the implementation adopts it, and the D7 fixture is what settles it — a value
+planted so that a truncation cut falls INSIDE it is still caught, because every 16-byte window of
+every resolved value is a needle. A shorter window would begin redacting ordinary text; a longer one
+would miss exactly the split case the fixture plants.
+
+**Residual, stated rather than discovered: D6's three quota dimensions are tallied in-process per
+node.** `egress_calls`, `egress_bytes` and `egress_wall_ms` follow the `storage` dimension's posture
+(ADR-0053), which is per-node even on the PostgreSQL backend. Cross-node egress accounting needs a
+`quota_usage` schema migration; the `QuotaStore` trait is widened with default methods so that
+migration is purely additive when an operator needs it. On an N-node cluster the effective egress
+caps are therefore N× the configured value — the same documented over-count the storage dimension
+carries.
+
+**Residual: the positive TLS path has no local test.** D5.3's rejection cases ARE tested (a
+certificate for another name, and a self-signed certificate for the right name, both refused against
+an origin the test owns) — precisely because nothing in this host can add a trust root or disable
+verification, which a source-level guard test also asserts. That same property is why a *successful*
+TLS call to a test-owned origin cannot be written without weakening the guard, so the successful
+transport path is exercised over plain `http` under the D5.5 acknowledgement instead.

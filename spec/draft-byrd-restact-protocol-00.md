@@ -1181,6 +1181,88 @@ whether the server accepts the request), and remains fully subject to the enforc
 **Discovery.** A server supporting this profile MUST advertise `path-scoped-tokens` in its feature list
 ({{discovery}}); a client MUST NOT assume the mint endpoint exists absent that token.
 
+## The mediated secrets mount (OPTIONAL, feature `secrets-management`) {#secrets-mount}
+
+An application often holds a credential belonging to a workspace owner — an API key, a token — that
+must be governable, rotatable and auditable as a resource without ever being readable as data. A
+server MAY designate an operator-configured **mount** (a route pattern over the object grammar, e.g.
+`ws/{ws}/secrets/{name}`) at which object writes are natively **mediated**: a `PUT` carrying a
+`value` member forwards that value to an external secrets backend and persists metadata only, and no
+path on the server ever returns it.
+
+**The reference object.** An object under the mount is an ordinary governed object in every respect a
+client can observe — it has a `$policy`, an `$owner`, lifecycle events, Problem Details — except that
+two of its members are **reserved to the mediation**: `value` is write-only and never persisted or
+returned, and `version` is mediation-owned and MUST be refused on any client write. A server MUST
+refuse a non-JSON (binary) `PUT` on a mount path, since a content-addressed blob IS a persisted
+value. A `GET` serves metadata only. A reference created this way MUST be born with an explicit
+owner-only `$policy` established in its creating write, so it is never world-readable for an instant.
+
+**Failure.** When the backend cannot be reached, the server MUST refuse with `503` (`restact_code`
+`unavailable`) and MUST NOT fall back to storing the value.
+
+**Discovery.** A server supporting this profile MUST advertise `secrets-management`; absent it, a
+client MUST NOT assume a mount exists, and MUST treat a `value` member as ordinary data.
+
+## The mediated outbound call (OPTIONAL, feature `mediated-egress`) {#mediated-egress}
+
+A credential held under the mount above is only useful if something can SPEND it. A server MAY
+support performing one bounded outbound HTTP request **on the caller's behalf**, splicing the
+owner's credential in server-side at the moment of sending — so the credential is used without ever
+being released. This profile defines no HTTP route: it is a capability of the server's own embedding
+surface, which an embedder exposes through a route of its own. Absent the feature token, a client
+MUST NOT assume any such route behind it performs a credentialed call.
+
+**The connector.** The destination is named by an ordinary governed object — a **connector** — whose
+server-read members are: `destination` (JSON `{"host", "port", "tls": "required"}`, where `host` is a
+DNS name and MUST NOT be an address literal), optional `secretRefs` (JSON array of reference-object
+paths), `splice` (required exactly when `secretRefs` is non-empty: JSON `{"headers": {…}, "body":
+{…}}` whose values are owner-written templates), optional `pathPrefixes`, and optional `limits`. A
+connector is a **capability**: holding `read` on one means the server will splice its owner's
+credential on the reader's behalf. A server MUST therefore refuse a call through a connector that
+does not carry its own `$policy` — an inherited one is never a use-grant — or whose `write` and
+`delete` matcher lists are not each exactly `["owner"]`, since those members ARE the capability. A
+server MAY additionally declare a prefix under which connectors are created and refuse a creating
+write there that is not born so governed.
+
+**Authorization.** The call executes as the principal the server's own identity chain resolved for
+the inbound request; the embedder's handler MUST NOT be able to name a principal. An anonymous
+principal and a path-scoped sub-token ({{path-scoped-tokens}}) MUST both be refused. The use-grant
+is `read` on the connector's own policy — evaluated by the server's one policy engine, with a
+refusal indistinguishable from "no such connector" — and, for each spliced reference, `read` on that
+reference as well.
+
+**Destination affinity.** A `${secret:<path>}` placeholder is honored ONLY inside the connector's own
+`splice` templates. It MUST name a reference the connector declares in `secretRefs`, that reference
+MUST list the connector's own path in its `connectors` member (both sides, byte-for-byte), and the
+reference MUST live under the secrets mount ({{secrets-mount}}). The caller's own headers, body and
+request target are data: no placeholder in them is ever honored, and the literal `${secret:`
+appearing in any of them MUST be refused rather than passed through. A caller header colliding with a
+splice slot, an occupied body slot, and a non-JSON body when body slots are declared MUST each be
+refused. Every declared reference resolves or the call is refused: there is never a partial send with
+an empty credential.
+
+**Reach.** Destinations are bounded by operator configuration, never by the connector alone. A server
+MUST resolve the declared name, verify EVERY resolved address against the ranges no such call may
+reach (loopback, private, link-local, unique-local, multicast, unspecified, and cloud-metadata
+addresses), refuse the call if ANY of them is blocked rather than choosing among them, and connect to
+exactly one verified address without a second lookup. TLS MUST be used and verified against the
+declared name. A `3xx` response MUST be returned to the caller as a refusal and MUST NOT be followed:
+a redirect names a destination the owner never declared.
+
+**Bounds.** Request and response bytes, header count and header bytes, and wall-clock time MUST be
+bounded; a response cut at its bound MUST be reported as truncated rather than served as if complete;
+returned response headers MUST be a fixed allowlist that excludes cookies and authorization echoes.
+
+**The invariant.** A resolved value MUST NOT appear in the response returned to the caller (body,
+headers or error detail), in any Problem Details response, in any log line, audit record, event
+payload or stored object, or in the server's standard output or error streams. Servers SHOULD scrub
+responses for it as a backstop against an upstream that echoes it; the primary guarantee is that the
+value is never formatted into a string at all. Every call, including every refusal, SHOULD be audited
+by reference PATH — never by value, and never by value length.
+
+**Discovery.** A server supporting this profile MUST advertise `mediated-egress`.
+
 # Consistency {#consistency-txn}
 
 REST/ACT does **not** mandate a single consistency or storage model. An implementation may range
