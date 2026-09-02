@@ -256,7 +256,10 @@ conservative reservation, never an unrecorded spend.
 things under it, both ordinary governed objects under the founding grammar:
 
 `<b>/state` — the **CAS'd aggregate**, pre-created by the embedder (the host never creates it;
-absent ⇒ `budget-unconfigured`). Members (decimal-integer strings unless noted):
+absent ⇒ `budget-unconfigured`). Members (decimal-integer strings unless noted) — **read through
+amendment §8: every accrual member below lives inside one JSON-encoded `totals` member, and the
+configuration members stay top-level; §8's table is the normative spelling, this one the
+semantics:**
 
 | Member | Meaning |
 |---|---|
@@ -297,10 +300,11 @@ host's own reserve/reconcile writes pass through **the same policy gate as any d
 evaluated **as `state`'s `$owner`** — the [ADR-0044] setuid idiom applied to exactly this write: an
 authority switch the host performs for a named, host-implemented operation, not a host-asserted
 system actor that skips `policy.rs`. Two consequences are normative: (a) the host's budget writes
-are confined **by enumeration** to `spentUsdMicros`, `reservedUsdMicros`, `calls`, `bySubject`,
-`periodStart`, `lastPeriodSpentUsdMicros`, `nextLedgerSeq`, and the creation/reconcile of
-`<b>/ledger/<seq>` rows — the host never writes `ceilingUsdMicros`, `ceilingCalls`, `subCeilings`,
-`periodSeconds`, or any `$`-member, and a host that did would be non-conformant; (b) `ceiling*`,
+are confined **by enumeration** to **the `totals` member of
+`<b>/state`** (and, inside it, only the accrual sub-members amendment §8 enumerates — every other
+sub-member is carried through verbatim) and the creation/reconcile of `<b>/ledger/<seq>` rows —
+the host never writes `ceilingUsdMicros`, `ceilingCalls`, `subCeilings`, `periodSeconds`, any
+other top-level member, or any `$`-member, and a host that did would be non-conformant; (b) `ceiling*`,
 `subCeilings`, and `periodSeconds` change only through the ordinary data plane under the owner's
 own `$policy`. The calling principal needs no write authority on the budget at all — its authority
 is `read` on the connector; the budget is the owner's instrument, not the caller's.
@@ -556,6 +560,12 @@ that state consumer-side obligations the host does not enforce, and the open-que
 **no D-section is rewritten and no decision changes direction**. This ADR's own `Status` stays
 `proposed` until the implementing change lands (the [ADR-0093] sequencing).
 
+Item 8 was added later the same day under the same authority, after the consumer's first
+black-box leg for this feature (its `smoke-m24b-llm`) found that D6's literal member list and the
+consumer's already-shipped envelope would put two half-planes on one object. Unlike items 1–7,
+item 8 changes the **spelling** of the D6 object (not its semantics or direction) and makes two
+in-place edits to D6's prose, both quoted in item 8 itself.
+
 ### 1 — D2: a budget root is bound to the connector by **owner**, not by governing anchor
 
 D2's `budget` row reads:
@@ -693,3 +703,183 @@ This is an **embedder convention, not a host rule**. The host neither knows nor 
 position: item 1's owner-equality rule admits a per-workspace root and a per-agent root alike, and
 a different embedder may choose either. It is stated so that "one spend plane" has a concrete
 address in the consumer's tree and so that the migration in item 2 has a destination.
+
+### 8 — D6: the accrual members live in one JSON-encoded `totals` member
+
+D6 spells `<b>/state` as a flat object — `ceilingUsdMicros`, `ceilingCalls`, `periodStart`,
+`periodSeconds`, `spentUsdMicros`, `reservedUsdMicros`, `calls`, `subCeilings`, `bySubject`,
+`nextLedgerSeq`, `lastPeriodSpentUsdMicros` — every accrual member a property of its own, all of
+them "written under one CAS". For the host that sentence is true: the data plane's `If-Match`
+under `atomic-conditional` ([ADR-0061]) is a **whole-object** compare-and-swap, so a host-side
+`object_put` of several properties under one validator is one atomic write. For the embedder it
+is false, and item 2 says the embedder writes the same object. The founding grammar gives verb code
+exactly one atomic primitive — the draft's Consistency section ({{consistency-txn}}) states it as
+"a **per-property** compare-and-swap on the object capability (a write conditioned on the property's
+current value)", the `set-at-if` of feature `object-cas` — and its Object Data section fixes that
+each foreign `set-at` "commits at the call rather than as part of the verb's bound-object
+transaction", so on a `conditional` server there is no transaction an embedder's own verb can wrap
+three property writes in. The consumer proved the consequence before this item was written: with
+`spentUsdMicros`, `calls` and `bySubject` as three `set-at-if` writes, a lost CAS on the second or
+third re-entered the retry loop with the first already committed, and one 1,000,000-micro charge
+was banked as 2,000,000. It shipped the fix — every accrual member folded into **one JSON-encoded
+property, `totals`, written by one `set-at-if`** — and that is the shape this item adopts, because
+"one shape, two writers" means the shape must be atomically writable by the *weaker* writer, and
+the host loses nothing by writing one property instead of eight.
+
+**The shape.** `<b>/state` has two kinds of member, and the placement rule is the whole design: a
+member that changes when **money is spent** lives inside `totals`; a member that changes when the
+**owner decides** stays top-level, its own property, under the owner's own `write:["owner"]`.
+
+Top-level members (owner-written through the ordinary data plane; **never** written by the host):
+
+| Member | Meaning |
+|---|---|
+| `ceilingUsdMicros` | The period's hard usd ceiling for the whole root. |
+| `ceilingCalls` | The period's hard call ceiling (Tier 0; bounds a tier-0 connector). |
+| `periodSeconds` | The period length, seconds. |
+| `subCeilings` | JSON-encoded `{"<principal>": {"ceilingUsdMicros": "<n>"}, …}` — a per-principal object rather than D6's bare string, so a per-principal member can be added later without re-shaping the map. A principal absent from the map is bounded by the root ceiling only (unchanged). |
+| `totals` | JSON-encoded, the **accrual envelope** — the one member the host writes; table below. |
+
+A top-level member this list does not name (the consumer carries `principal`, the owner's own
+subject) is neither read nor written by the host. One exception, stated so the two writers refuse
+the same states: a `state` carrying any of `periodStart`, `spentUsdMicros`, `calls` or
+`bySubject` **at the top level** — the pre-envelope spelling, which is what a half-done consumer
+migration leaves behind — is refused `budget-unconfigured` with the member named, never read past.
+A stale top-level `nextLedgerSeq` is **not** in that list: no plane has a property-removal
+primitive, so a root that predates this item keeps a dead one forever, and every writer ignores it.
+
+Inside `totals` (a JSON object; each value a decimal-integer string unless noted):
+
+| Sub-member | Written by | Meaning |
+|---|---|---|
+| `periodStart` | any writer, at rollover only | **Epoch milliseconds**, decimal-integer string — not RFC 3339. Every member on this plane is integer arithmetic in a verb with no date parser; D6's row is read as this unit. |
+| `spentUsdMicros`, `calls` | host (reconcile / fold), embedder (its own kinds) | The root running totals. |
+| `reservedUsdMicros` | host only | The root's open reservations (D6 step 1). The embedder never reserves on this plane; its own kinds charge on settle. |
+| `lastPeriodSpentUsdMicros` | any writer, at rollover only | D6's rollover row, unchanged. |
+| `bySubject` | host and embedder | An object (not a nested JSON string): `{"<principal>": {"spentUsdMicros", "reservedUsdMicros", "calls"}}`. Entries created at zero when first touched; `reservedUsdMicros` host-written only. |
+| `nextLedgerSeq` | any writer that appends a row | The pre-increment sequence, **inside the envelope**, so the row key and the totals bump are one CAS — for both writers. This closes the consumer's recorded residual (a crash between a separate sequence CAS and the totals CAS lost one charge); there is no longer a write between the two. |
+| `openReservations` | host only | `{"<seq>": {"principal", "usdMicros", "reservedAt"}}` — the host's own in-flight reservations, keyed by their row's sequence. The one member this item adds beyond D6's list, and it is what makes D6 step 4 implementable: an expiry fold that had to *find* unreconciled rows would scan the ledger on every reserve (O(rows), at the moment a runaway caller is producing them fastest), and an in-memory set does not survive the crash the fold exists for. Reconcile removes the entry; the fold removes it; rollover carries it. |
+
+**Every writer carries through what it does not own.** A writer that rewrites `totals` reads the
+envelope, changes only the sub-members it is entitled to, and writes back **every other sub-member
+— and every other key inside a `bySubject` entry — verbatim.** A writer that rebuilds the envelope
+from a fixed key list erases the other writer's members (a host reservation erased by an embedder
+charge is an over-admit until the next reserve re-reads; a consumer-private sub-member erased by
+the host is a silent data loss), so this is a MUST for both, and it is what "no host knowledge of
+the embedder's kinds and no embedder knowledge of the host's internals" costs under one property.
+Compact JSON, any key order; the property's stored string is what `set-at-if` compares, so no
+canonicalisation is required of either writer.
+
+**The host's write, restated.** Reserve, reconcile and the expiry fold are each **one conditional
+merge of the single property `totals`** into `<b>/state` — `object_put` with `If-Match` bound to
+the validator of the representation the host just read as `state`'s `$owner`, through the same
+policy gate as any data-plane write (the [ADR-0044] idiom, D6 unchanged) — plus the creation or
+reconcile of one `<b>/ledger/<seq>` row. The metering ladder (D5), the two independent ceiling
+comparisons, the birth idiom for rows, the billed-principal rule (D6.5) and item 1's owner-equality
+check are unchanged; only *where the numbers live* moves:
+
+1. **Reserve** — read `state` as the owner; refuse `budget-unconfigured` if `totals` is absent, is
+   not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted — a
+   defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger);
+   **fold** every `openReservations` entry whose `reservedAt + 2 × RESTACT_EGRESS_MAX_WALL_MS ≤
+   now` (below); **roll** the period if due (below); compare — root `calls + 1 > ceilingCalls`, at
+   tier ≥ 1 root `spent + reserved + estimate > ceilingUsdMicros`, and, only when
+   `subCeilings[principal]` exists, subject `spent + reserved + estimate >
+   subCeilings[principal].ceilingUsdMicros` — refusing `budget-exhausted` with the binding one named;
+   else `reservedUsdMicros += estimate`, `calls += 1`, the same on `bySubject[principal]`, `seq :=
+   nextLedgerSeq`, `nextLedgerSeq += 1`, `openReservations[seq] := {principal, estimate, now}`;
+   write `totals` under `If-Match`; on `412` re-read and repeat from the fold. Then write the row
+   at `<b>/ledger/<seq>` with `reconciledAt` absent. **A row write the policy gate refuses** (the
+   embedder governed the ledger so the owner cannot create rows there) is `budget-ungoverned` —
+   the budget's ledger is part of its governance — and the host **releases the reservation with a
+   compensating conditional write before refusing**, so a misgoverned ledger cannot leak headroom.
+   A reserve that cannot win its CAS within the call's wall budget is `egress-busy` ([ADR-0094]
+   D9's existing "try later" code): under the object write lock the two writers serialize, so this
+   is starvation, not a new failure class.
+2. **Perform** the call — unchanged.
+3. **Reconcile** — read, `reservedUsdMicros −= estimate` (saturating at zero: a carried-through
+   error must never go negative), `spentUsdMicros += actual` (tier 2: usage × `pricing`, rounded
+   **up** to the micro; tier 1 or a tier-2 response with no usage block: the estimate; tier 0:
+   zero), the same on `bySubject[principal]`, remove `openReservations[seq]`, write under
+   `If-Match`, retry on `412`; then update the row (`usdMicros`, `estimate`, tokens,
+   `cacheState`, `reconciledAt`), after which the row is immutable. A retry never rewrites a row
+   that already carries `reconciledAt`.
+4. **Fold** (inside any reserve's read-modify-write, before its own deltas) — for each expired
+   entry: `reservedUsdMicros −= usdMicros`, `spentUsdMicros += usdMicros`, the same on
+   `bySubject[principal]`, remove the entry; if the row exists and is unreconciled, stamp it
+   `reconciledAt := now`, `estimate:"true"`, `folded:"true"` (the consumer's UI may show it as
+   such); if the row does not exist (a crash between the reserve CAS and the row write) the
+   accounting still lands and the ledger keeps a hole, which readers already tolerate.
+
+**Rollover (item 3), restated over the envelope — with one change to D6's formula.** Any writer
+that observes `now ≥ periodStart + periodSeconds × 1000` applies, in the same CAS as its own
+deltas and before them: `lastPeriodSpentUsdMicros := spentUsdMicros`; `spentUsdMicros := "0"`;
+`calls := "0"`; every `bySubject[*].spentUsdMicros` and `.calls` `:= "0"`;
+`periodStart := periodStart + ⌊(now − periodStart) / (periodSeconds × 1000)⌋ × periodSeconds × 1000`
+— the start of the period **containing** `now`, on the grid the owner set, **not** `now` itself
+(D6's row said `now`; the consumer shipped grid alignment and it is the better rule: a window that
+restarts at the first write after expiry lengthens every quiet period by the gap, so a daily ceiling
+stops being daily). `reservedUsdMicros`, every `bySubject[*].reservedUsdMicros`, `nextLedgerSeq`
+and `openReservations` are **carried** (an in-flight reservation still reconciles into the new
+period; a sequence never restarts). `periodSeconds` stays top-level and owner-written for both
+writers — an accrual CAS must never be able to move the window. Rollover stays lazy (open question
+5 untouched).
+
+**Confinement by enumeration, restated:** the host's budget writes are **the `totals` member of
+`<b>/state`, and `<b>/ledger/<seq>` rows — nothing else.** Inside `totals` the host writes only
+`periodStart`, `spentUsdMicros`, `reservedUsdMicros`, `calls`, `lastPeriodSpentUsdMicros`,
+`bySubject[*].{spentUsdMicros, reservedUsdMicros, calls}`, `nextLedgerSeq` and `openReservations`,
+and carries everything else through. `budget-ungoverned` (state's own `$policy` must have `write`
+and `delete` exactly `["owner"]`) and `budget-unconfigured` (no `budget`, item 1's owner
+inequality, no `state`) are unchanged; this item adds to `budget-unconfigured` only the
+unusable-envelope and legacy-top-level cases named above.
+
+**The rows.** One ledger, one grouping key: every row on this plane — host- or embedder-written —
+carries `kind`, `principal` (the billed subject, D6's name — the host's rows and the consumer's must
+agree on the word a reader groups by), `usdMicros`, `calls`, `estimate`, `reservedAt`,
+`reconciledAt` (both **epoch-ms decimal-integer strings**, the envelope's unit, superseding D6's
+RFC 3339), and optionally `connector`; `cacheState` is `warm|cold|unknown` wherever a row carries
+it. Kind-specific members are free on both sides (the host's `verb`, `meterTier`, the token counts,
+`folded`; the consumer's `runRef`), and the host still places no meaning on `kind` values it did not
+write. The row key stays the bare pre-increment sequence, read from `totals.nextLedgerSeq` in the
+same CAS that bumps it; the birth `$policy`, owner-only mutability, and immutability after
+`reconciledAt` are unchanged.
+
+**Migration.** The consumer already stores the envelope, so there is **no second migration of the
+accrual**: nothing moves out of `totals`, and the members the host adds (`reservedUsdMicros`,
+`lastPeriodSpentUsdMicros`, per-subject `reservedUsdMicros`, `openReservations`) appear on first
+host write and are absent-means-zero until then. What the consumer owes on its side is a bounded fix,
+not a migration: relocate `nextLedgerSeq` into `totals` (one idempotent merge per existing root; the
+dead top-level copy stays and is ignored), carry unknown sub-members through in both of its writers,
+bring its rollover to the formula above (it currently resets `bySubject` to `{}`, which would drop a
+host reservation, and omits `lastPeriodSpentUsdMicros`), and spell the two shared row members by
+their names here (`principal`, `cacheState`). The consumer's fail-closed rule for a principal with no
+`subCeilings` entry is a stricter policy on its own writer, not a shape difference; the host keeps
+D6's rule (root-bounded) for verb-tier calls, and the two coexist on one object.
+
+**Alternatives considered.** (i) *Host writes D6's literal members; the consumer keeps its
+envelope* — two half-planes on one object, exactly what the consumer's leg flagged; a reader
+would sum two disjoint sets and neither ceiling would be one. (ii) *A multi-property `set-at-if`
+upstream* — a protocol feature, a spec change, a js-runner rebuild and every embedder gaining it
+before it can adopt the feature; heavier than a spelling, and it does not obsolete the envelope if
+it lands later. (iii) *The host writes the envelope and mirrors literal members* — two copies of
+one number, and the copy nobody CASes drifts. (iv) *`nextLedgerSeq` stays a top-level property* —
+the host is unaffected but the consumer keeps a crash residual (a lost charge per crash between two
+CASes) that D6 never had, recorded in its DEFERRED register; inside the envelope that register row
+closes. (v) *No `openReservations`; fold by ledger scan or in-memory set* — the scan is O(rows) on
+the hot path and needs a listing primitive the verb tier caps; the set does not survive the crash it
+exists for, so a reservation would leak headroom across every later period (rollover carries
+`reserved`).
+
+**Costs, stated.** The envelope is opaque to property-level ACL and to a property-level ETag: a
+reader parses JSON, nobody can grant read on one accrual member without the others, and a
+concurrent owner PUT of a ceiling makes the host's `If-Match` retry once (a verb's `set-at-if` on
+`totals` does not notice it and admits against the ceiling it read — bounded to one call). The
+envelope grows with the number of principals and the number of in-flight host reservations, under
+the host's ordinary per-object size caps; at the cap a reserve's write fails and the call is
+refused, never silently admitted. The carry-through rule is a discipline every future writer must
+keep, and it is enforceable only by tests on each writer (the implementing change carries the
+host's; the consumer carries its own). Grid-aligned rollover means spend merged into a root late in
+a period is forgiven at the next boundary — the consumer already records that in its migration
+script. Timestamps in epoch milliseconds cost a `date -d @` at the operator's shell.
+
