@@ -751,12 +751,16 @@ pieces close it:
   list (a cipher, a hash, a third-party transform an upstream applies) is NOT caught, and the
   structural guarantee — this host never formats a resolved value into a string itself — is what
   covers those, not this backstop.
-- **A truncation-tail trim.** After the exact-needle and window passes, if the SCRUBBED output's own
-  trailing bytes equal a proper prefix (any length from 1 byte up to 15) of any learned form, that
-  tail is cut too — checked against every resolved value and every one of its re-encodings, longest
-  match wins, `truncated` stays reported exactly as the read itself set it. A tail that is not a
-  prefix of anything learned is left byte-for-byte; this is a targeted trim, not "cut whatever the
-  end happens to be."
+- **A truncation-tail trim, applied ONLY to a body plane the read actually cut at the response
+  cap** (corrected below, follow-up fix, below the second Amendment section — the initial
+  implementation ran this over every scrubbed plane including untruncated response headers,
+  which are never cut and so can never legitimately end in a fragment the cut left behind). After
+  the exact-needle and window passes, if the SCRUBBED body's own trailing bytes equal a proper
+  prefix (any length from 1 byte up to 15) of any learned form, that tail is cut too — checked
+  against every resolved value and every one of its re-encodings, longest match wins, `truncated`
+  stays reported exactly as the read itself set it. A tail that is not a prefix of anything
+  learned is left byte-for-byte; this is a targeted trim, not "cut whatever the end happens to
+  be."
 
 A shorter window would begin redacting ordinary text; a longer one would miss exactly the split case
 the fixture plants — that argument still holds for the >= 16-byte raw-fragment case the window
@@ -766,7 +770,8 @@ mechanism exists for. It was never an argument that 16 bytes was the only granul
 redaction of a resolved value is guaranteed only for (1) the WHOLE value, in any of its listed
 encodings, appearing as a standalone run; (2) any 16-byte-or-longer contiguous window of the RAW
 value; and (3) a truncation tail — a 1-15 byte proper prefix of the value or one of its encodings
-sitting at the very end of a scrubbed plane. Nothing else is claimed: a re-encoding outside the
+sitting at the very end of a response BODY the read actually truncated at the cap (never a
+header value, which the read never truncates). Nothing else is claimed: a re-encoding outside the
 listed set, a fragment that is not a prefix (e.g. the value's MIDDLE or its SUFFIX, surviving
 somewhere other than the end of a truncated plane), or a value under the floor (which is refused
 before it can ever appear) are each either impossible by construction or explicitly out of this
@@ -806,3 +811,27 @@ was ever populated — the header the refusal needs was invisible to the caller 
 it. Adding it to the allowlist does not grant the host any session semantics of its own; it only
 lets an embedder's own proxy observe the fact and act on it. D6 and amendment item 4 above are
 both edited in place to the corrected 5-name list.
+
+**2 — D7's truncation-tail trim is scoped to a truncated response body, never a header value.**
+The trim exists to catch a secret fragment a body cut at the response cap can leave dangling at
+its very end. The initial implementation ran the same trim over EVERY scrubbed plane — every
+response header value too, truncated or not — so a header value that happened to end in bytes
+that were also a proper prefix of some unrelated learned needle lost those bytes for no reason
+connected to any actual cut: `Mcp-Session-Id: abc` (see fix 1) made every secret-derived needle
+starting with `a` a candidate, and separately a `content-type: text/event-stream` value was
+observed losing its trailing `m` this way. Header values are never truncated by this host's own
+response read (D6 bounds the BODY read, not headers), so trimming them can only ever be a false
+positive, never a case the trim is meant to catch. The fix passes the read's own `truncated` flag
+through to the scrub call site and applies `trim_leaking_tail` only when scrubbing the body of a
+response the read actually cut; every other plane (every header value, and `EgressError::detail`,
+which is host-composed text, never a truncated read) keeps the exact-needle and window passes
+unchanged but is never tail-trimmed. The bullet and the "what is actually guaranteed" paragraph
+above are edited in place to state this scope.
+
+Neither fix changes the exact-needle pass, the window pass, the re-encoding set, or the
+`MIN_SECRET_LEN` floor — both are strictly narrower/wider in the direction of correctness (fix 1
+widens what a caller may SEE; fix 2 narrows where a destructive trim may run), and both are
+covered by RED-then-GREEN tests: a stub answering with `Mcp-Session-Id` (present in the returned
+headers; an unlisted header like `x-powered-by` still stripped, negative control), an untruncated
+body/header ending in a needle prefix (byte-identical after scrub), and the existing D7 fixture
+suite (truncated-body trim cases) unchanged.

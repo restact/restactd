@@ -541,14 +541,55 @@ impl Scrubber {
     /// then the truncation-tail trim (R3, fix round 3 — catches a fragment
     /// of 1-15 bytes that neither pass can, because it is shorter than a
     /// window AND shorter than the whole needle).
+    ///
+    /// Trims unconditionally — kept for the direct, haystack-level callers
+    /// (this crate's own low-level scrub tests) that exercise the trim
+    /// mechanism in isolation. A caller scrubbing a plane this host can
+    /// actually TRUNCATE (the response body) MUST go through
+    /// [`Self::scrub_body`] instead, which trims only when the read really
+    /// was cut; a caller scrubbing a plane this host never truncates (every
+    /// response header value, `EgressError::detail`) MUST go through
+    /// [`Self::scrub_no_trim`]/[`Self::scrub_str`] — see the ADR-0094 egress
+    /// follow-up fix (2) amendment.
+    ///
+    /// `cfg(test)`-only: no production call site remains after that fix (both
+    /// real planes now go through [`Self::scrub_body`] or
+    /// [`Self::scrub_no_trim`]/[`Self::scrub_str`]), so this stays exactly for
+    /// the low-level tests that exercise the trim directly.
+    #[cfg(test)]
     pub(crate) fn scrub(&self, haystack: &[u8]) -> Vec<u8> {
+        self.scrub_inner(haystack, true)
+    }
+
+    /// Same exact-needle and window passes as [`Self::scrub`], WITHOUT the
+    /// truncation-tail trim. The trim exists only to catch a fragment a body
+    /// cut at the response cap leaves dangling at its very end (R3); a plane
+    /// this host never truncates cannot legitimately end in such a
+    /// fragment, so trimming it can only ever be a false positive — the
+    /// ADR-0094 egress follow-up fix (2) bug (ADR amendment, below).
+    pub(crate) fn scrub_no_trim(&self, haystack: &[u8]) -> Vec<u8> {
+        self.scrub_inner(haystack, false)
+    }
+
+    /// The response BODY plane, and ONLY the body plane: trims iff
+    /// `truncated` — the read's own flag, never inferred from the bytes
+    /// themselves — because only a body the read actually cut at the cap
+    /// can legitimately end in a dangling secret fragment. `dispatch` is the
+    /// only caller, passing `MediatedResponse::truncated` straight through.
+    pub(crate) fn scrub_body(&self, haystack: &[u8], truncated: bool) -> Vec<u8> {
+        self.scrub_inner(haystack, truncated)
+    }
+
+    fn scrub_inner(&self, haystack: &[u8], trim: bool) -> Vec<u8> {
         let after_wide = self.scrub_wide(haystack);
         let mut result = if self.needles.is_empty() || after_wide.len() < 16 {
             after_wide
         } else {
             self.scrub_windows(&after_wide)
         };
-        self.trim_leaking_tail(&mut result);
+        if trim {
+            self.trim_leaking_tail(&mut result);
+        }
         result
     }
 
@@ -643,9 +684,13 @@ impl Scrubber {
         out
     }
 
-    /// The same, for a string plane (headers, an error detail).
+    /// The same exact-needle and window passes, for a string plane (a
+    /// response header value, `EgressError::detail`) — NEVER trimmed
+    /// ([`Self::scrub_no_trim`]): neither plane is ever truncated by this
+    /// host's own bounded read, so a truncation-tail trim over either one
+    /// could only ever be a false positive.
     pub(crate) fn scrub_str(&self, s: &str) -> String {
-        String::from_utf8_lossy(&self.scrub(s.as_bytes())).to_string()
+        String::from_utf8_lossy(&self.scrub_no_trim(s.as_bytes())).to_string()
     }
 }
 
@@ -1360,7 +1405,13 @@ fn dispatch(
     } else {
         match outcome {
             Ok(mut r) => {
-                r.body = scrubber.scrub(&r.body);
+                // Egress follow-up fix (2): the truncation-tail trim runs
+                // ONLY when the read itself actually cut the body at the
+                // cap — `r.truncated` is that flag, straight from the read,
+                // never inferred from the bytes. Header values are never
+                // truncated by this host and go through `scrub_str`, which
+                // never trims.
+                r.body = scrubber.scrub_body(&r.body, r.truncated);
                 for (_, v) in r.headers.iter_mut() {
                     *v = scrubber.scrub_str(v);
                 }
@@ -5930,6 +5981,68 @@ mod tests {
         assert!(
             !scrubbed.ends_with("learn"),
             "a genuine 5-byte prefix of the learned value must be trimmed: {scrubbed:?}"
+        );
+    }
+
+    #[test]
+    fn an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
+        // ADR-0094 egress follow-up fix (2): the truncation-tail trim exists
+        // ONLY to catch a fragment a body cut at the response cap leaves
+        // dangling at the very end — never a body the read completed in
+        // full. A response well under `max_response_bytes` whose ORIGINAL
+        // content genuinely ends in a 1-15 byte prefix of a learned needle
+        // must come back with those bytes untouched, exactly like the
+        // negative control above but at the `dispatch` level (through the
+        // real `truncated: false` path, not the Scrubber in isolation).
+        let mut body = "y".repeat(90);
+        body.push_str(&MARKER[..5]); // a genuine 5-byte prefix of the secret, at the very end
+        let listener = Listener::start(ok_reply(&body), 1);
+        let (st, _backend, cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        // Default ceilings (2 MiB) — nowhere near this body, so the read is
+        // never cut.
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert!(!resp.truncated, "this body was never cut at the cap");
+        let seen = String::from_utf8_lossy(&resp.body).to_string();
+        assert!(
+            seen.ends_with(&MARKER[..5]),
+            "an untruncated body's own tail must survive verbatim: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub() {
+        // ADR-0094 egress follow-up fix (2), the header-plane half: response
+        // headers are never truncated by this host's own bounded read (D6
+        // bounds the BODY, not headers), so the truncation-tail trim must
+        // never run over a header value at all — a header that happens to
+        // end in bytes equal to a learned needle's prefix is not a
+        // truncation artifact and must survive whole. `text/event-stream`
+        // (which ends in "m") is the exact shape the upstream root-cause
+        // report found corrupted when the secret-derived needle also
+        // started with "m".
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+            Content-Length: 2\r\n\r\n{}"
+            .to_vec();
+        let listener = Listener::start(reply, 1);
+        // Learn a needle that starts with 'm', the exact collision shape.
+        let (st, _backend, cfg) = d7_host_with_secret(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            "much-longer-secret-value-mmmmmmmm", // >= MIN_SECRET_LEN, starts with 'm'
+        );
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        let headers: std::collections::HashMap<String, String> = resp
+            .headers
+            .iter()
+            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+            .collect();
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("text/event-stream"),
+            "a header value must never lose bytes to the truncation trim: {headers:?}"
         );
     }
 
