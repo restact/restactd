@@ -2927,11 +2927,17 @@ fn read_bounded<R: std::io::Read>(reader: R, cap: u64) -> std::io::Result<(Vec<u
 
 /// D6's fixed response-header allowlist. Never `set-cookie`, never
 /// `authorization`/`www-authenticate` echoes, never hop-by-hop headers.
-const RESPONSE_HEADER_ALLOWLIST: [&str; 4] = [
+/// `mcp-session-id` (ADR-0094 egress follow-up fix (1)) is here so a
+/// stateless MCP-over-HTTP embedder proxy built on this surface can SEE a
+/// session-bearing answer in order to refuse it — the host holds no
+/// session state itself, and a caller cannot refuse on a header it never
+/// received.
+const RESPONSE_HEADER_ALLOWLIST: [&str; 5] = [
     "content-type",
     "content-length",
     "retry-after",
     "x-request-id",
+    "mcp-session-id",
 ];
 
 /// Headers the HOST sets (D6): a caller may not frame the request.
@@ -4792,6 +4798,37 @@ mod tests {
     }
 
     #[test]
+    fn the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header() {
+        // ADR-0094 egress follow-up fix (1): `mcp-session-id` joins the fixed
+        // D6 allowlist so a stateless MCP-over-HTTP embedder proxy can SEE a
+        // session-bearing answer in order to refuse it — the header must
+        // survive `RESPONSE_HEADER_ALLOWLIST`'s filter and reach
+        // `MediatedResponse.headers`. `x-powered-by` is the negative control:
+        // it is not on the list and must still be stripped, exactly like
+        // `set-cookie`/`server` above.
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+            Mcp-Session-Id: abc\r\nX-Powered-By: fixture\r\nContent-Length: 2\r\n\r\n{}"
+            .to_vec();
+        let listener = Listener::start(reply, 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        let headers: std::collections::HashMap<String, String> = resp
+            .headers
+            .iter()
+            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+            .collect();
+        assert_eq!(
+            headers.get("mcp-session-id").map(String::as_str),
+            Some("abc"),
+            "mcp-session-id must reach the caller unmodified: {headers:?}"
+        );
+        assert!(
+            !headers.contains_key("x-powered-by"),
+            "an unlisted header must still be stripped: {headers:?}"
+        );
+    }
+
+    #[test]
     fn a_redirect_is_refused_and_never_followed() {
         // D5.4: a redirect is a destination the owner never declared.
         for status in [301, 302, 303, 307, 308] {
@@ -5917,11 +5954,13 @@ mod tests {
         let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
         assert_eq!(resp.body.len(), 64, "bounded like any other body");
         assert!(resp.truncated, "and flagged");
-        // `Mcp-Session-Id` is not in D6's allowlist, so a caller cannot even
-        // observe the session an MCP server tried to establish — which is why
-        // the amendment puts session-bearing MCP out of reach.
+        // `mcp-session-id` IS in D6's allowlist (egress follow-up fix (1)), so
+        // an embedder's own MCP-over-HTTP proxy CAN observe the session an
+        // MCP server tried to establish, and refuse the answer by name — the
+        // route-level refusal this enables, not something this low-level
+        // `dispatch` test itself performs.
         let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(!names.contains(&"mcp-session-id"), "{names:?}");
+        assert!(names.contains(&"mcp-session-id"), "{names:?}");
     }
 
     #[test]
@@ -6102,7 +6141,7 @@ mod tests {
     #[test]
     fn d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller() {
         // The header-NAME plane: D6's `RESPONSE_HEADER_ALLOWLIST` is a FIXED
-        // 4-name list applied before any value ever reaches header
+        // 5-name list applied before any value ever reaches header
         // construction, so a value can never appear in a header NAME — proven
         // here by an origin that names a header after the marker itself.
         let reply = format!(

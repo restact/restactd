@@ -326,8 +326,10 @@ there is **never** a partial send with an empty credential.
   `Host`/`Content-Length` from the caller (host-set).
 - **Response**: body read up to `maxResponseBytes` (clamped to `RESTACT_EGRESS_MAX_RESPONSE_BYTES`)
   and then **cut, with `truncated: true`** — never silently complete; headers returned are a fixed
-  allowlist (`content-type`, `content-length`, `retry-after`, `x-request-id`, and the provider-usage
-  headers [ADR-0095] names), never `set-cookie`, never `authorization`/`www-authenticate` echoes.
+  allowlist (`content-type`, `content-length`, `retry-after`, `x-request-id`, `mcp-session-id` —
+  present so a stateless MCP-over-HTTP embedder proxy can SEE a session id in order to refuse it,
+  amendment below — and the provider-usage headers [ADR-0095] names), never `set-cookie`, never
+  `authorization`/`www-authenticate` echoes.
 - **Time**: `timeoutMs` clamped to `RESTACT_EGRESS_MAX_WALL_MS`, covering connect + TLS + full body.
 - **Concurrency**: `RESTACT_EGRESS_MAX_INFLIGHT` across the process; exhaustion refuses
   (`egress-busy`, 429-class) rather than queues.
@@ -653,9 +655,12 @@ D6's response-header allowlist reads:
 body*: its D3 `usage` record, its D5 tier-2 row ("the protocol response's usage block"), and the
 LLM Providers registry row, which pins "the usage-block field mapping for Tier 2". The clause is
 withdrawn and the allowlist is exactly `content-type`, `content-length`, `retry-after`,
-`x-request-id` — with `set-cookie` and auth echoes excluded as stated. Widening the set remains
-open question 2's business, and a typed interface that ever does need a usage *header* widens it
-there, naming the header.
+`x-request-id`, `mcp-session-id` — with `set-cookie` and auth echoes excluded as stated.
+`mcp-session-id` was added by the follow-up fix below: an embedder building a stateless
+MCP-over-HTTP proxy on top of this surface must be able to SEE a session id on the response in
+order to refuse it, and a stripped header cannot be seen. Widening the set remains open question
+2's business, and a typed interface that ever does need a usage *header* widens it there, naming
+the header.
 
 ### 5 — Scope, under "What is NOT asked": no MCP transport semantics
 
@@ -785,3 +790,19 @@ an origin the test owns) — precisely because nothing in this host can add a tr
 verification, which a source-level guard test also asserts. That same property is why a *successful*
 TLS call to a test-owned origin cannot be written without weakening the guard, so the successful
 transport path is exercised over plain `http` under the D5.5 acknowledgement instead.
+
+## Amendment (2026-09-02) — two egress bugs found downstream by tabularasa's T24b.26 at pin `989f5d5`
+
+Filed with the implementing fix, `adr-0094-egress-followups`. Both were caught by an embedder
+(tabularasa) building a real consumer of this surface — a stateless MCP-over-HTTP proxy — against
+the pinned rev, not by a test written against this ADR's own text.
+
+**1 — D6's response-header allowlist gains a fifth name, `mcp-session-id`.** An embedder building
+a stateless MCP-over-HTTP proxy (ADR-0094 was never asked to carry MCP session semantics — see
+amendment item 5, above) needs to detect and refuse a session-bearing answer, because the host
+holds no session state across mediated calls. Detecting that requires SEEING whether the upstream
+tried to open a session, and D6's allowlist stripped `mcp-session-id` before `MediatedResponse`
+was ever populated — the header the refusal needs was invisible to the caller that must refuse on
+it. Adding it to the allowlist does not grant the host any session semantics of its own; it only
+lets an embedder's own proxy observe the fact and act on it. D6 and amendment item 4 above are
+both edited in place to the corrected 5-name list.
