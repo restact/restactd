@@ -1670,11 +1670,17 @@ fn llm_refusal(
         // — it spends money, is non-deterministic, and leaves the prompt with
         // a counterparty. For a WASM-COMPONENT verb this arm is unreachable in
         // practice (deploy's `validate_function_llm_purity` already refuses a
-        // `function` that DECLARES `llm`); for a SOURCE-LANGUAGE (script)
-        // verb it is the ONLY guard until T24b.73 rebuilds the shared runner
-        // to import `llm` (`deploy_source` is deliberately exempt from the
-        // deploy-time check — see its own scope note in `deploy.rs`), so this
-        // arm is load-bearing, not dead code, for that verb class.
+        // `function` that DECLARES `llm`). For a SOURCE-LANGUAGE (script) verb
+        // this arm is ALSO unreachable, by a different mechanism: the T24b.71
+        // coordinator ruling recorded at `source_granted_llm` (`deploy.rs`)
+        // means a `function`-kind script verb is NEVER granted `llm` in the
+        // first place, even now that T24b.73 has rebuilt the shared runner to
+        // import it — so such a verb is always refused by the PRECEDING
+        // `!granted` arm above (`forbidden`), never reaches this one. This
+        // arm stays defense-in-depth for both verb classes, not load-bearing
+        // for either — a superseded expectation an earlier revision of this
+        // comment recorded (T24b.73 confirmed the divergence with a real
+        // guest, http_tests.rs's ADR-0095 part 4 section).
         return Some(ie(
             "forbidden-side-effect",
             format!("function '{verb}' may not call llm.complete"),

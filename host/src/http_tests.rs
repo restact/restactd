@@ -7099,6 +7099,426 @@ async fn js_data_properties_shared_instance_final() {
 }
 
 // =========================================================================
+// ADR-0095 part 4 (T24b.73): js-runner llm.complete, real-guest conformance
+// =========================================================================
+//
+// T24b.71's own module doc (`host/src/llm.rs`) named the gap this section
+// closes: "nothing yet proves granted_llm/effective.llm reaches
+// llm::Host::complete from a real wasm guest invocation." Every test below
+// drives a REAL deployed js-runner verb over the real HTTP surface — never
+// the pure `llm::complete`/`llm_refusal` unit tests `llm.rs`/`wasm_exec.rs`
+// already carry (those stay as they were; this is the missing outer layer).
+//
+// ---- item (b), the deploy-time question, answered honestly ----
+//
+// ADR-0095 D4.1's second clause ("deploy rejects (400) a function whose
+// world imports llm") is implemented for a WASM COMPONENT verb
+// (`deploy_refuses_function_importing_llm_six_cells` above) because "the
+// world imports llm" is a per-component, compile-time fact there. For a
+// SOURCE-LANGUAGE (js/py) verb it is NOT: every script verb of a language
+// shares ONE runner, and from this task on that runner's own world is the
+// superset (`plugin-object-compose-event-llm`) for EVERY verb of that
+// language — function, view, and action alike, regardless of what that
+// verb's own source does. `deploy_source`'s own scope note
+// (`host/src/wasm_exec/deploy.rs`, at `validate_function_llm_purity` and
+// again at the `deploy_source` call site) says explicitly why mirroring the
+// wasm-component check there would be wrong: it "would refuse EVERY
+// function-kind script verb outright rather than only ones that actually
+// import it." The only other per-deploy signal, `grant_llm`, defaults to
+// true (`p.llm.as_deref() != Some("deny")`, `management.rs`) — the SAME
+// opt-out convention `grant_compose`/`grant_data`/`grant_event` already use
+// — so keying a deploy-time refusal off IT would 400 every ordinary
+// function/view js verb deploy in the ecosystem the moment this pin is
+// bumped, unless every existing caller learned to pass `&llm=deny` first.
+// That is a correctness regression (it breaks view verbs, which are
+// ubiquitous), not a D4 compliance gain, so this task does NOT add a
+// deploy-time refusal for source verbs. What D4 actually requires — and
+// what IS implemented and verified below, from a real guest — is
+// unchanged: `source_granted_llm` (deploy.rs) never grants a
+// `function`-kind source verb `llm`, regardless of what is requested or
+// what the runner declares — the T24b.71 coordinator ruling pinned by
+// `deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it`
+// in `deploy.rs`. Concretely that means a source `function`/`view` calling
+// `llm.complete` is refused by `llm_refusal`'s FIRST arm, `!granted` →
+// generic `forbidden` (the same code an ungranted `action` gets), not its
+// `kind == Function` arm (`forbidden-side-effect`) — that arm only fires
+// once `granted` is already true, which a source `function` never is, so
+// it stays unreachable for source verbs exactly as it already was for
+// wasm components (a stale comment on that arm in `wasm_exec.rs`, written
+// before this task landed, had anticipated the opposite; corrected in the
+// same change as this section once a real guest run below showed the
+// refusal actually observed is `forbidden`). The user-visible effect
+// matches the six-cell wasm test's two refusing cells (403, before any
+// dispatch) even though the code path differs. Flagged for the
+// orchestrator: a deploy-time (400) refusal for function/view source verbs,
+// if still wanted, needs a NEW per-deploy signal that is deny-by-default
+// (unlike `grant_llm`) — inventing one is out of this task's scope; and a
+// source-verb-specific `forbidden-side-effect` code (instead of the generic
+// `forbidden` observed here) would need `source_granted_llm` to stop
+// excluding `Function` kind from the grant itself, which is the T24b.71
+// ruling's job to revisit, not this task's.
+
+const LLM_JS_CONN: &str = "ws/1/connectors/anthropic";
+const LLM_JS_SECRET: &str = "ws/1/secrets/key";
+const LLM_JS_MOUNT: &str = "ws/{ws}/secrets/{name}";
+const LLM_JS_CREDENTIAL: &str = "sk-ant-http-test-credential-0123456789";
+
+/// A tiny loopback HTTP stub mirroring `llm.rs`'s own `Listener` test fixture
+/// (duplicated, not shared — sibling private test modules, no common exposed
+/// seam, and it is a handful of lines).
+struct LlmStub {
+    addr: std::net::SocketAddr,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl LlmStub {
+    fn start(reply: Vec<u8>) -> Self {
+        use std::io::{Read, Write};
+        use std::net::ToSocketAddrs as _;
+        let bind_to = "localhost:0".to_socket_addrs().expect("resolve").next().expect("addr");
+        let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_w = seen.clone();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let mut received: Vec<u8> = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let text = String::from_utf8_lossy(&received);
+                let want = text.find("\r\n\r\n").map(|header_end| {
+                    let body_start = header_end + 4;
+                    let len: usize = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length:").or(l.strip_prefix("content-length:")))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    body_start + len
+                });
+                if let Some(want) = want {
+                    if received.len() >= want {
+                        break;
+                    }
+                }
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            if !received.is_empty() {
+                seen_w.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(&received).to_string());
+                let _ = sock.write_all(&reply);
+                let _ = sock.flush();
+            }
+        });
+        Self { addr, seen, handle: Some(handle) }
+    }
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+impl Drop for LlmStub {
+    fn drop(&mut self) {
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn llm_ok_reply(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        .into_bytes()
+}
+
+/// A minimal `SecretsBackend` resolving exactly the ONE key `llm.complete`'s
+/// splice needs — `llm.rs`'s own `FakeSecretsBackend`, duplicated for the
+/// same "no shared test seam across sibling private modules" reason as
+/// `LlmStub` above.
+struct LlmFakeSecretsBackend {
+    key: String,
+    value: Vec<u8>,
+}
+impl crate::secrets::SecretsBackend for LlmFakeSecretsBackend {
+    fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+        unreachable!("the splice never writes")
+    }
+    fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+        Ok(None)
+    }
+    fn delete(&self, _key: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, key: &str) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        if key == self.key {
+            Ok(Some(zeroize::Zeroizing::new(self.value.clone())))
+        } else {
+            Ok(None)
+        }
+    }
+    fn ping(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn label(&self) -> &'static str {
+        "fake(http-llm-test)"
+    }
+}
+
+fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+    );
+    m.insert("kind".to_string(), "llm".to_string());
+    m.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+    m.insert("destination".to_string(), format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#));
+    m.insert("secretRefs".to_string(), format!(r#"["{LLM_JS_SECRET}"]"#));
+    m.insert(
+        "models".to_string(),
+        r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
+    );
+    m
+}
+
+fn llm_secret_attrs() -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("$owner".to_string(), "alice".to_string());
+    m.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+    );
+    m.insert("connectors".to_string(), format!(r#"["{LLM_JS_CONN}"]"#));
+    m
+}
+
+fn llm_egress_config() -> crate::egress::EgressConfig {
+    crate::egress::EgressConfig {
+        allow: vec![crate::egress::AllowEntry { host: "localhost".into(), wildcard: false, port: None, loopback: true }],
+        allow_loopback: true,
+        connector_prefix: "ws/{ws}/connectors".to_string(),
+        ceilings: crate::egress::EgressCeilings::default(),
+        inflight: tokio::sync::Semaphore::new(8),
+        force_tls_for_test: false,
+    }
+}
+
+/// An HS256-auth, JS-tier state with a REAL `llm` connector wired end to
+/// end: the (bumped, `llm`-importing) js-runner registered, the connector +
+/// its secret seeded, the secrets mount/backend and egress config set via
+/// the executor's own test seams (`set_egress_config`/
+/// `set_secrets_mount_pattern`/`set_secrets_backend` — no process-env
+/// mutation, which would race parallel tests), mirroring `js_auth_state`
+/// and `llm.rs`'s own `executor_with` combined.
+fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) js-runner unavailable");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port)).expect("seed connector");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs()).expect("seed secret");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
+    exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
+        key: LLM_JS_SECRET.to_string(),
+        value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
+    }));
+    exec.set_egress_config(Arc::new(llm_egress_config()));
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
+/// (a) THE proof: a deployed `action` js verb calling `llm.complete` reaches
+/// the REAL `anthropic-messages/v1` dispatch — `granted_llm`/`effective.llm`
+/// really do reach `llm::Host::complete` from a real compiled-from-JS wasm
+/// guest, not just the pure unit tests. Also: the SAME verb shape, deployed
+/// with the grant explicitly withheld (`&llm=deny`), refuses `forbidden`
+/// before ever reaching the stub.
+#[tokio::test]
+async fn js_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted() {
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[{"type":"text","text":"hello from js"}],"model":"claude-3-5-sonnet",
+            "stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
+    ));
+    let st = match js_llm_state(stub.port()) {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"function invoke(i) {
+        const r = llm.complete({
+            connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}]
+        });
+        return JSON.stringify(r);
+    }"#;
+    let (s, body) =
+        upload_src_as(&st, "verb=llm/js:granted&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:granted", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("hello from js"), "{b}");
+    assert!(b.contains("\"stopReason\":\"end\""), "{b}");
+    assert!(b.contains("\"model\":\"claude-3-5-sonnet\""), "{b}");
+    assert!(b.contains("\"inputTokens\":5"), "{b}");
+    assert!(b.contains("\"outputTokens\":3"), "{b}");
+    assert!(b.contains("\"meterTier\":0"), "{b}");
+    assert!(b.contains("\"estimatedUsdMicros\":null"), "{b}");
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs[0].starts_with("POST /v1/messages"), "{}", reqs[0]);
+    assert!(
+        reqs[0].to_ascii_lowercase().contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
+        "the spliced credential must reach the stub: {}",
+        reqs[0]
+    );
+
+    // The grant withheld at deploy time (`&llm=deny`) — the SAME script,
+    // ungranted, refuses `forbidden` before ever touching the connector.
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:ungranted&kind=action&lang=text/javascript&llm=deny",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:ungranted", &alice, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden") && !b.contains("forbidden-side-effect"), "{b}");
+    // Exactly one request ever reached the stub (from the granted verb above).
+    assert_eq!(stub.requests().len(), 1);
+}
+
+/// (b) The runtime refusal, from a real guest, for BOTH a plain `function`
+/// and a `view` (a `function` tagged `produces`) — mirroring the
+/// wasm-component six-cell test's two refusing cells in EFFECT (403, before
+/// any dispatch), at the only layer that actually guards a source verb (see
+/// this section's own header comment for why there is no deploy-time 400
+/// here, and why the observed code is the generic `forbidden` — never
+/// granted — rather than `forbidden-side-effect`).
+#[tokio::test]
+async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
+    let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
+    let st = match js_llm_state(stub.port()) {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"function invoke(i) {
+        return JSON.stringify(llm.complete({
+            connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}]
+        }));
+    }"#;
+
+    // A plain `function` — DEPLOY succeeds (201), unlike the wasm-component
+    // case, per this section's header comment. It is never GRANTED llm
+    // (`source_granted_llm` excludes `Function` kind unconditionally), so
+    // the runtime refusal is the generic `forbidden` (not-granted) arm, not
+    // `forbidden-side-effect` — see this section's header comment.
+    let (s, body) =
+        upload_src_as(&st, "verb=llm/js:fn&kind=function&lang=text/javascript", &alice, "text/javascript", src)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "function deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/js:fn", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden") && b.contains("not granted"), "{b}");
+
+    // A `view` — a `function` tagged `produces` (the presentation catalog
+    // media type) — the SAME VerbKind::Function purity rule, refused the
+    // same way; the role tag cannot bypass it.
+    let view_q = "verb=llm/js:view&kind=function&lang=text/javascript&produces=application%2Fvnd.restact.ui%2Bjson";
+    let (s, body) = upload_src_as(&st, view_q, &alice, "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "view deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/js:view", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("forbidden") && b.contains("not granted"), "{b}");
+
+    // Neither call ever reached the stub — refused before any dispatch.
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+}
+
+/// (d) A D3 cap — `messages` over the 64-message ceiling — refused from a
+/// real guest with its D8 code, before any send.
+#[tokio::test]
+async fn js_action_verb_over_the_message_cap_is_refused_before_any_send() {
+    let stub = LlmStub::start(llm_ok_reply(r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#));
+    let st = match js_llm_state(stub.port()) {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // 65 messages — one over MAX_MESSAGES (crate::llm::MAX_MESSAGES = 64).
+    let src = r#"function invoke(i) {
+        const messages = [];
+        for (let n = 0; n < 65; n++) { messages.push({role: "user", content: "hi"}); }
+        return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic", messages}));
+    }"#;
+    let (s, body) =
+        upload_src_as(&st, "verb=llm/js:overcap&kind=action&lang=text/javascript", &alice, "text/javascript", src)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:overcap", &alice, b"").await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
+    assert!(b.contains("llm-request-too-large"), "{b}");
+    assert!(stub.requests().is_empty(), "the cap must refuse BEFORE any send: {:?}", stub.requests());
+}
+
+/// (e) A verb bound to the PRE-bump runner (registered before this task's
+/// world bump) sees no `llm` global at all — presence tracks the RUNNER a
+/// verb is bound to, never a per-script declaration. Uses the exact
+/// pre-T24b.73 `js_runner.wasm` this task snapshotted before rebuilding, so
+/// this is a real artifact difference, not a simulated one.
+#[tokio::test]
+async fn a_verb_on_the_pre_bump_runner_has_no_llm_global() {
+    const PRE_BUMP_JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.pre-t73.wasm";
+    let pre = artifact(PRE_BUMP_JS_RUNNER);
+    if !pre.exists() || !artifact(JS_RUNNER).exists() {
+        eprintln!("  (skip) pre-bump or current js-runner artifact unavailable");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    // Register the OLD runner FIRST and deploy a verb against it.
+    crate::bootstrap::bootstrap_js_runner(&st, pre.to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let probe = r#"function invoke(i) { return typeof llm; }"#;
+    let (s, body) =
+        upload_src_as(&st, "verb=llm/js:old&kind=function&lang=text/javascript", &alice, "text/javascript", probe)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    // NOW register the bumped runner (overwrites the "current" pointer for
+    // FUTURE deploys only — deployed verbs stay bound to their own persisted
+    // sha256, per `deploy.rs`'s content-addressed `script_runners` map) and
+    // deploy a SECOND verb against it.
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let (s, body) =
+        upload_src_as(&st, "verb=llm/js:new&kind=function&lang=text/javascript", &alice, "text/javascript", probe)
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    let (s, b) = get_as(&st, "/v1/llm/js:old", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, "undefined", "a verb bound to the pre-bump runner must see no llm global: {b}");
+
+    let (s, b) = get_as(&st, "/v1/llm/js:new", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b, "object", "a verb bound to the bumped runner must see the llm global: {b}");
+}
+
+// =========================================================================
 // Python scripting tier (ADR-0025)
 // =========================================================================
 

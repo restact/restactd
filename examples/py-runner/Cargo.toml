@@ -34,7 +34,16 @@ path = "../../wit"
 # event.publish (ADR-0030) so an interpreted Python script can reach every
 # capability a hand-written wasm verb can. Per-verb authority is still gated by
 # allowed_calls + grants + ACLs (same as JS).
-world = "plugin-object-compose-event"
+#
+# World bumped to the `llm`-importing superset (ADR-0095, T24b.73) as a
+# MECHANICAL regen only — no `llm.complete` Python binding is added in this
+# change (the brief's "py-runner may lag" precedent: ADR-0071/0080 already
+# shipped ahead of a py-runner increment). The bump alone is harmless: nothing
+# in `src/lib.rs` references `bindings::rest_act::plugin::llm`, so no Python
+# script gains a new global — this only widens the SET of capabilities a
+# future py-runner binding could reach, exactly like the js-runner's world
+# bump on its own (before its `llm.complete` global) would have been.
+world = "plugin-object-compose-event-llm"
 
 [profile.release]
 # Size-first: the monty VM + Ruff parser is heavier than QuickJS (~5.5 MB unopt).

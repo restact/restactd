@@ -32,7 +32,7 @@
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, event, identity, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
@@ -156,6 +156,67 @@ impl<'js> IntoJs<'js> for JsQueryPage {
         }
         Ok(page.into_value())
     }
+}
+
+/// One completion (ADR-0095 D3) crossing into JS as
+/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
+/// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
+/// `undefined`, when the connector's meter tier reports none (T24b.71/.72:
+/// tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// absent property" reasoning as `page.cursor` and `obj.path()` above.
+struct JsCompletion(llm::Completion);
+
+impl<'js> IntoJs<'js> for JsCompletion {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        let usage = Object::new(ctx.clone())?;
+        usage.set("inputTokens", self.0.usage.input_tokens)?;
+        usage.set("outputTokens", self.0.usage.output_tokens)?;
+        usage.set("cacheReadTokens", self.0.usage.cache_read_tokens)?;
+        match self.0.usage.estimated_usd_micros {
+            Some(v) => usage.set("estimatedUsdMicros", v)?,
+            None => usage.set("estimatedUsdMicros", Value::new_null(ctx.clone()))?,
+        }
+        usage.set("meterTier", self.0.usage.meter_tier)?;
+        let o = Object::new(ctx.clone())?;
+        o.set("text", self.0.text)?;
+        o.set("stopReason", self.0.stop_reason)?;
+        o.set("model", self.0.model)?;
+        o.set("usage", usage)?;
+        Ok(o.into_value())
+    }
+}
+
+/// Read `llm.complete`'s one JS argument into the WIT `completion-request`
+/// (ADR-0095 D3's illustrative js-runner binding: `{connector, system,
+/// messages, model, maxOutputTokens, temperature}`). `connector` and
+/// `messages` are required; every other field is optional and absent maps to
+/// `None`, exactly like `query_opts` above. A malformed `messages` entry (not
+/// an object, or missing `role`/`content`) is `invalid-input` — caught here,
+/// before the request ever reaches the host, rather than surfacing as a WIT
+/// marshalling panic.
+fn read_completion_request(req: &Object<'_>) -> rquickjs::Result<llm::CompletionRequest> {
+    let connector: String = req.get("connector")?;
+    let system: Option<String> = req.get("system")?;
+    let model: Option<String> = req.get("model")?;
+    let max_output_tokens: Option<u32> = req.get("maxOutputTokens")?;
+    let temperature: Option<f32> = req.get("temperature")?;
+    let raw_messages: Array = req.get("messages")?;
+    let mut messages = Vec::with_capacity(raw_messages.len());
+    for item in raw_messages.iter::<Object>() {
+        let m = item?;
+        let role: String = m.get("role")?;
+        let content: String = m.get("content")?;
+        messages.push(llm::Message { role, content });
+    }
+    Ok(llm::CompletionRequest {
+        connector,
+        system,
+        messages,
+        model,
+        max_output_tokens,
+        temperature,
+    })
 }
 
 /// The WIT argument tuple `obj.query(opts)` builds from its options object.
@@ -364,6 +425,39 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |path: String| JsShape(object::shape_at(&path)))?,
     )?;
     g.set("obj", obj)?;
+
+    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3,
+    // T24b.73): ONE bounded, synchronous, text-only model completion through a
+    // governed connector object, named by `req.connector`. Present in every
+    // runner build from T24b.73 on (the runner's world is the SUPERSET
+    // `plugin-object-compose-event-llm`), exactly like `publish`/`obj.*` — a
+    // script on an OLDER runner build (bound to a verb deployed before this
+    // change) sees no `llm` global at all, since that runner's own compiled
+    // code never installs one; presence tracks the RUNNER a verb is bound to,
+    // not a per-script declaration. Actual authority is still the host's:
+    // `llm::Host::complete` (host/src/wasm_exec.rs) additionally refuses an
+    // ungranted verb (`forbidden`), a `function` frame (`forbidden-side-
+    // effect`, D4), and a process-isolation worker (`typed-call-unavailable-
+    // under-isolation`, D7) before ever reaching the connector. Every refusal
+    // throws with the SAME `HOST_ERR_TAG`-tagged code+detail shape every other
+    // host-capability error here does (D3's own js-runner-binding note: "a
+    // refusal throws with `.message` carrying the stable code prefix exactly
+    // as `obj.setAtIf`'s `precondition-failed` does").
+    let llm_obj = Object::new(ctx.clone())?;
+    llm_obj.set(
+        "complete",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
+                let request = read_completion_request(&req)?;
+                match llm::complete(&request) {
+                    Ok(resp) => Ok(JsCompletion(resp)),
+                    Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+                }
+            },
+        )?,
+    )?;
+    g.set("llm", llm_obj)?;
 
     // caller.* → the ambient, read-only caller identity (ADR-0027). No grant, no
     // attenuation — it reveals no authority the verb does not already hold (it

@@ -854,6 +854,168 @@ mod tests {
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
     }
 
+    fn js_runner_bytes() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        std::fs::read(p).ok()
+    }
+
+    /// A tiny loopback TCP listener that just counts connections — a canary
+    /// for "the stub sees zero connections" (ADR-0095 D7). Deliberately does
+    /// not even read/reply: if a connection ever lands here at all, the test
+    /// has already failed, so there is nothing to assert about the bytes.
+    struct Canary {
+        addr: std::net::SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicU32>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Canary {
+        fn start() -> Self {
+            use std::net::ToSocketAddrs as _;
+            let bind_to = "localhost:0".to_socket_addrs().expect("resolve").next().expect("addr");
+            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hits_w, stop_w) = (hits.clone(), stop.clone());
+            let handle = std::thread::spawn(move || {
+                while !stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    if listener.accept().is_ok() {
+                        hits_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            Self { addr, hits, handle: Some(handle), stop }
+        }
+        fn port(&self) -> u16 {
+            self.addr.port()
+        }
+        fn hit_count(&self) -> u32 {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn js_llm_opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "text/javascript".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: true,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// ADR-0095 D7, from a REAL guest under process isolation (T24b.73): the
+    /// gap T24b.71's own module doc named — "nothing yet proves
+    /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
+    /// wasm guest invocation" — closed here for the js-runner path AND the D7
+    /// isolation refusal specifically, through the REAL subprocess re-exec
+    /// (`RESTACT_WORKER=1`), not the pure `llm_refusal` predicate test
+    /// (`wasm_exec.rs`'s `llm_seam_tests`). The connector is real and points
+    /// at a live loopback listener — a canary: if the D7 refusal were ever
+    /// bypassed, THIS call would reach it, so "zero connections" is a
+    /// meaningful negative, not a vacuous one (there is nothing at the far
+    /// end to fail to reach otherwise).
+    #[test]
+    fn llm_complete_refuses_under_process_isolation_from_a_real_js_guest() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        let canary = Canary::start();
+        let dir = tempfile::tempdir().unwrap();
+        let concrete = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store: Arc<dyn crate::store::Store> = concrete.clone();
+
+        // A real, otherwise-usable `llm` connector (ADR-0095 D2) + the secret
+        // it names — seeded directly into the shared store, mirroring
+        // `llm.rs`'s own `llm_connector`/`secret_obj` test fixtures.
+        let mut connector = BTreeMap::new();
+        connector.insert("$owner".to_string(), "alice".to_string());
+        connector.insert(
+            "$policy".to_string(),
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        connector.insert("kind".to_string(), "llm".to_string());
+        connector.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+        connector.insert(
+            "destination".to_string(),
+            format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port()),
+        );
+        connector.insert("secretRefs".to_string(), r#"["ws/1/secrets/key"]"#.to_string());
+        connector.insert(
+            "models".to_string(),
+            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
+        );
+        crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
+            .expect("seed connector");
+        let mut secret = BTreeMap::new();
+        secret.insert("$owner".to_string(), "alice".to_string());
+        secret.insert(
+            "$policy".to_string(),
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        secret.insert("connectors".to_string(), r#"["ws/1/connectors/anthropic"]"#.to_string());
+        crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
+
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let src = r#"function invoke(i) {
+            return llm.complete({
+                connector: "ws/1/connectors/anthropic",
+                messages: [{role: "user", content: "hi"}]
+            });
+        }"#;
+        pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
+
+        let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
+        let err = pe
+            .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
+            .expect_err("a worker must refuse llm.complete");
+        assert!(
+            matches!(&err, InvokeError::Remote { code, .. } if code == "typed-call-unavailable-under-isolation"),
+            "got {err:?}"
+        );
+
+        // Give the canary a moment to have observed anything that WOULD have
+        // arrived (loopback + a subprocess round trip is well under this).
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
+    }
+
     /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
     /// must retire the parent's cached parse of the shared object index, because a
     /// worker opens its own `FsStore` over the same data dir and may have written
