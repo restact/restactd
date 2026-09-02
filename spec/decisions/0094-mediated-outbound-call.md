@@ -539,3 +539,136 @@ spliced host-side) and would have to carry both halves.
 [ADR-0092]: 0092-path-scoped-sub-tokens.md
 [ADR-0093]: 0093-remote-mcp-facet.md
 [ADR-0095]: 0095-typed-connectors-llm.md
+
+## Amendment (2026-09-02) — principal resolution, scan semantics, owner-only, cross-reference, MCP scope, connector prefix
+
+The downstream consumer's owner ruled on 2026-09-02 — in the same ruling that accepted [ADR-0087]
+and adopted [ADR-0095]'s companion amendment — that this ADR is adopted **with the six items
+below**. They are clarifications, one withdrawn cross-reference, and one taken open question:
+**no D-section is rewritten and no decision changes direction**. Each item names the text it
+governs so an implementer reading a D-section reaches the binding reading from here. This ADR's
+own `Status` stays `proposed` until the implementing change lands (the [ADR-0093] sequencing:
+`accepted` is set by the PR that ships D7's fixture).
+
+### 1 — D2.1: `mediated_call` resolves the principal itself and takes no `Principal` parameter
+
+D2 obligation 1 decides *whose* authority a mediated call carries:
+
+> **The principal is the route's authenticated principal, host-asserted.** The handler cannot
+> name a principal; the call executes as whoever the identity chain (`host/src/auth.rs`) resolved
+> for the inbound request.
+
+That is the decision; this is the **mechanism**, now normative, because the decision is not
+self-enforcing against the surrounding idiom:
+
+- `mediated_call` MUST resolve the calling principal **itself**, from the `RouteContext`'s own
+  request headers, through the host's identity chain (`authenticate_request`) — the same chain
+  `/v1` dispatch uses, with no second path and no embedder-supplied shortcut.
+- It MUST NOT accept a `Principal` — or any other caller-nominated identity — as a parameter, in
+  any form.
+- A `RouteContext` that was **not** constructed from an authenticated inbound request resolves no
+  principal and therefore yields `egress-denied` with rule `anonymous` (D2.1's existing refusal,
+  reached structurally rather than by a separate check).
+
+Why this must be spelled out: at rev `8a1560d` `RouteContext` (`host/src/lib.rs:404-418`) carries
+method, path, query, headers and body, and hands the handler a `RouteExecutor` whose every method
+takes an explicit `&Principal` — its doc comment states that "auth resolution is the handler's own
+concern" (`:320-326`). An implementer who follows that idiom would give `mediated_call` a
+`&Principal` argument, and **any embedder-registered native route could then spend any principal's
+credential** by naming them. The identity chain is already reachable from the headers the context
+carries (`authenticate_request(&state, &parts.headers)`, `lib.rs:1485`); D2.1 is honored by calling
+it inside the surface, and only by that.
+
+### 2 — D2's illustrative comment and D4 rule 4: "never scanned" means "never *substituted*"
+
+The illustrative `MediatedRequest` in D2 annotates both caller-data fields:
+
+> `pub headers: Vec<(String, String)>,     // caller data — NEVER scanned for placeholders (D4)`
+> `pub body: Vec<u8>,                      // caller data — NEVER scanned for placeholders (D4)`
+
+and D4 rule 4 uses the same words in its own body — "The caller's own headers and body are **data,
+never scanned**" — while the *same rule* requires that "the literal byte sequence `${secret:`
+appearing **anywhere in caller-supplied data** is refused (`placeholder-in-caller-data`)", which
+is only decidable by scanning. Both occurrences are replaced by this reading:
+
+> Caller headers and body are never scanned **for substitution** — no placeholder appearing in
+> caller data is ever honored, expanded, or resolved. They **are** examined, exactly once, for the
+> literal byte sequence `${secret:`, and that examination can produce only one outcome: the
+> refusal `placeholder-in-caller-data`. A scan that can refuse but can never splice is not a
+> substitution site.
+
+Nothing about which slots are honored changes: the connector's owner-written `splice.headers`
+values and `splice.body` pointer templates remain the only two, and the request line still carries
+none.
+
+### 3 — D1 rule 3: "owner-only" is literal-equality on the stored matcher lists
+
+D1 rule 3 states the requirement and its refusal:
+
+> A connector's own `$policy` MUST therefore carry `write: ["owner"]` and `delete: ["owner"]`, and
+> the host refuses a call through a connector whose stored policy admits any other writer
+> (`egress-connector-ungoverned`, the rule named)
+
+"Admits any other writer" is the underspecified half. **The check is literal**: the stored record's
+`write` and `delete` lists MUST each be exactly the single matcher `owner` — the bare string
+`"owner"` and the one-element array `["owner"]` are the same record under the policy engine's
+single-string-or-array acceptance ([ADR-0007]/[ADR-0032]), and **every other list refuses**,
+including one that names the owner by a different matcher (`sub:<the owner's subject>`) or that
+adds anything beside it (`["owner", "role:ops"]`).
+
+The alternative reading — "compute whether the list happens to admit only the owner" — makes a
+capability's governance check depend on a semantic-equivalence judgement over matchers whose
+resolution is principal- and instance-dependent (`prop:`, `group:`, `claim:`), i.e.
+implementation-defined at exactly the point where it must be decidable by inspection. An owner who
+wants a second writer does not get one; that is the decision D1 rule 3 already made.
+
+### 4 — D6: the cross-reference to "the provider-usage headers ADR-0095 names" is withdrawn
+
+D6's response-header allowlist reads:
+
+> headers returned are a fixed allowlist (`content-type`, `content-length`, `retry-after`,
+> `x-request-id`, and the provider-usage headers [ADR-0095] names), never `set-cookie`, never
+> `authorization`/`www-authenticate` echoes.
+
+**[ADR-0095] names no provider-usage headers.** Provider usage there is read from the *response
+body*: its D3 `usage` record, its D5 tier-2 row ("the protocol response's usage block"), and the
+LLM Providers registry row, which pins "the usage-block field mapping for Tier 2". The clause is
+withdrawn and the allowlist is exactly `content-type`, `content-length`, `retry-after`,
+`x-request-id` — with `set-cookie` and auth echoes excluded as stated. Widening the set remains
+open question 2's business, and a typed interface that ever does need a usage *header* widens it
+there, naming the header.
+
+### 5 — Scope, under "What is NOT asked": no MCP transport semantics
+
+This ADR never mentions MCP outside its Context and Alternatives, and [ADR-0095]'s own "What is
+NOT asked" says a credentialed remote-MCP call "is a mediated outbound call ([ADR-0094]) on that
+plane's side" — a sentence that is true only for part of the MCP transport. Stated as scope:
+
+> **No MCP transport semantics.** A **stateless, JSON-answering** MCP request — one POST, one JSON
+> response, no session — is an ordinary HTTP request/response pair and fits D2.4 exactly; an
+> embedder that wants a credentialed one registers its own route and gets it with nothing further
+> from this ADR. An MCP server that answers a POST with an **SSE stream**, or that establishes a
+> **session** (`Mcp-Session-Id`) whose continuity the caller must observe across requests, does
+> **not** fit: D2.4 forbids streaming and caller-observable connection reuse. Such servers are out
+> of reach of a credentialed mediated call and stay credential-free until a later ADR widens the
+> surface deliberately. ([ADR-0093]'s facet is the *ingress* side and is unaffected by this
+> paragraph.)
+
+### 6 — Open question 5 is taken: connectors are declared by prefix
+
+Open question 5 asked whether the embedder should declare a connector prefix (the
+`RESTACT_SECRETS_MOUNT` shape) so D1 rule 1's born-explicit rule can refuse at the **creating
+write** instead of at the first call. **Taken**, as the question itself notes it is additive and
+strictly stronger: connectors live under an operator/embedder-declared prefix, and a write that
+creates a connector-shaped object under it without its own `$policy` — or with a `write`/`delete`
+list that is not D1 rule 3's — is refused at that write. The implementing change owns the spelling
+of the declaration and the exact creation-time predicate.
+
+The call-time refusals of D1 rules 1 and 3 are **retained unchanged** (defense in depth, and the
+only rule available for any object outside a declared prefix): what the prefix removes is the
+window in which an ungoverned connector object sits inheritable-readable under a governing anchor
+until something first calls through it. Open questions 1, 2, 3, 4 and 6 are untouched by this
+amendment and remain the maintainer's.
+
+[ADR-0007]: 0007-authorization-policy-with-moo-profile.md
+[ADR-0032]: 0032-canonical-verb-policy-matchers.md
