@@ -166,11 +166,20 @@ fn restact_status(code: &str) -> StatusCode {
         // `egress-unavailable-in-worker` (an isolation worker never resolves a
         // secret value; T24b.70's linker-level seam).
         "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
-        // (+) T24b.70's seam marker for the not-yet-built adapter/budget
-        // machinery (D8 has no row for this — the parallel of `egress.rs`'s own
-        // `egress-not-implemented`, beyond its ADR's table). T24b.71 replaces
-        // the `llm.complete` stub that returns it.
-        "llm-not-implemented" => StatusCode::NOT_IMPLEMENTED,          // 501
+        // D8: the connector's `provider` is not a registered/implemented row.
+        "llm-provider-unsupported" => StatusCode::UNPROCESSABLE_ENTITY, // 422
+        // D8: a call through `llm` named a connector of another kind.
+        "connector-kind-mismatch" => StatusCode::UNPROCESSABLE_ENTITY, // 422
+        // D8: the requested model is not in `models.allowed`, or none could be
+        // resolved at all (no request model and no connector default).
+        "llm-model-not-allowed" => StatusCode::FORBIDDEN,              // 403
+        // D8: a D3 cap (message count or total request bytes) was exceeded.
+        "llm-request-too-large" => StatusCode::PAYLOAD_TOO_LARGE,      // 413
+        // D8: the per-invocation-tree call cap (D3) was exceeded.
+        "llm-calls-exceeded" => StatusCode::TOO_MANY_REQUESTS,         // 429
+        // D8: the provider responded with an error status (a bounded, scrubbed
+        // excerpt — never the raw body).
+        "llm-upstream-error" => StatusCode::BAD_GATEWAY,               // 502
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -299,8 +308,31 @@ mod tests {
             restact_status("typed-call-unavailable-under-isolation"),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        // T24b.70's not-yet-built seam marker (beyond D8's table).
-        assert_eq!(restact_status("llm-not-implemented"), StatusCode::NOT_IMPLEMENTED);
+        // D8's own `llm` typed-connector codes (T24b.71).
+        assert_eq!(
+            restact_status("llm-provider-unsupported"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            restact_status("connector-kind-mismatch"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            restact_status("llm-model-not-allowed"),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            restact_status("llm-request-too-large"),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            restact_status("llm-calls-exceeded"),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            restact_status("llm-upstream-error"),
+            StatusCode::BAD_GATEWAY
+        );
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);

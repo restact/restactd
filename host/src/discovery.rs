@@ -561,16 +561,63 @@ mod tests {
         );
     }
 
-    /// T24b.70 scope pin: the `llm-connector` discovery token (ADR-0095 D8) is
-    /// T24b.74's, deliberately not advertised by this task. Pinned at zero so
-    /// .74 turning it on is a meaningful RED-then-GREEN there, not a change
-    /// this task's own tests silently already covered.
+    /// T24b.70/.71 scope pin: the `llm-connector` discovery token (ADR-0095
+    /// D8) is T24b.74's, deliberately not advertised by this task. Checked on
+    /// TWO states, per the T24b.70 review's I-1 finding: `fresh_state()`
+    /// alone only catches an UNCONDITIONAL push (mutation M4b) — a push
+    /// gated on some OTHER condition (e.g. `if state.mcp_enabled`, mutation
+    /// M4) survives it, because that condition is false on `fresh_state()`
+    /// too. The second state is egress-configured AND has a real verb
+    /// granted `llm` deployed on it — the plausible shape of whatever
+    /// condition T24b.74 actually gates on — so THIS pin stays meaningful
+    /// regardless of which condition .74 picks.
     #[test]
     fn llm_connector_token_not_yet_advertised() {
         let state = fresh_state();
         assert!(
             !features(&state).contains(&"llm-connector".to_string()),
-            "the llm-connector discovery token is T24b.74's to add, not T24b.70's"
+            "the llm-connector discovery token is T24b.74's to add, not T24b.70's/.71's"
+        );
+
+        let cfg = match super::super::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
+            crate::egress::EgressBoot::On { config, .. } => config,
+            other => panic!("expected the feature to configure, got {other:?}"),
+        };
+        let configured = crate::http_tests::with_egress(fresh_state(), cfg);
+        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
+            .expect("valid minimal component");
+        configured
+            .exec
+            .deploy(
+                "llmtoken:probe",
+                &wasm,
+                crate::wasm_exec::DeployOptions {
+                    kind: crate::wasm_exec::VerbKind::Action,
+                    limits: crate::wasm_exec::Limits::default(),
+                    allowed_calls: Default::default(),
+                    source_media_type: "application/wasm".to_string(),
+                    policy: crate::policy::Policy::default_for("anonymous"),
+                    grant_compose: false,
+                    grant_data: false,
+                    grant_event: false,
+                    grant_llm: true,
+                    produces: None,
+                    runs_as_owner: false,
+                    invoker_grant: false,
+                    deployed_by: None,
+                },
+            )
+            .expect("action + llm deploys");
+        assert!(
+            !features(&configured).contains(&"llm-connector".to_string()),
+            "egress-configured AND a real granted-llm verb deployed must still advertise \
+             nothing — the token is T24b.74's alone to add"
         );
     }
 

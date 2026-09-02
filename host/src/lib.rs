@@ -52,6 +52,11 @@ mod events;
 mod executors;
 mod http_util;
 mod invoke;
+// ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
+// resolves + validates the D2 connector record, builds the
+// `anthropic-messages/v1` wire request, and sends it through `egress`'s own
+// D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
+mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
@@ -367,7 +372,8 @@ impl RouteExecutor {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes)
+        self.inner
+            .object_put_blob(path, principal, content_type, bytes)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -381,8 +387,9 @@ impl RouteExecutor {
         cursor: Option<crate::store::Cursor>,
         principal: &Principal,
     ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
-        self.inner
-            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+        self.inner.query_objects(
+            prefix, order_by, descending, predicate, limit, cursor, principal,
+        )
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     pub fn invoke(
@@ -447,7 +454,10 @@ impl RouteContext {
     /// A request header by (case-insensitive) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
-        self.headers.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == n)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -466,7 +476,12 @@ pub struct RouteResponse {
 impl RouteResponse {
     /// A `200 OK` with an explicit content type.
     pub fn ok(content_type: impl Into<String>, body: Vec<u8>) -> Self {
-        Self { status: 200, content_type: content_type.into(), body, headers: Vec::new() }
+        Self {
+            status: 200,
+            content_type: content_type.into(),
+            body,
+            headers: Vec::new(),
+        }
     }
     /// A `200 OK` JSON response.
     pub fn json(body: Vec<u8>) -> Self {
@@ -512,7 +527,10 @@ pub struct RouteError {
 
 impl RouteError {
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
-        Self { status, detail: detail.into() }
+        Self {
+            status,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -590,7 +608,11 @@ impl HostBuilder {
             );
             return self;
         }
-        self.routes.push(RouteSpec { method: parsed, path: path.into(), handler });
+        self.routes.push(RouteSpec {
+            method: parsed,
+            path: path.into(),
+            handler,
+        });
         self
     }
 
@@ -629,7 +651,11 @@ fn configure_host() -> HostBuilder {
             let (rows, _next) = ctx.query("", None, false, None, 1000, None);
             let objects: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
             // Phase 4: negotiate the response representation on the request `Accept`.
-            if ctx.accept().unwrap_or("").contains("application/activity+json") {
+            if ctx
+                .accept()
+                .unwrap_or("")
+                .contains("application/activity+json")
+            {
                 ctx.set_content_type("application/activity+json");
             } else {
                 ctx.set_content_type("application/json");
@@ -688,11 +714,20 @@ fn configure_host() -> HostBuilder {
                 _ => None,
             };
             let cursor = match (s.cursor_order.clone(), s.cursor_path.clone()) {
-                (Some(o), Some(p)) => Some(crate::store::Cursor { order_value: o, path: p }),
+                (Some(o), Some(p)) => Some(crate::store::Cursor {
+                    order_value: o,
+                    path: p,
+                }),
                 _ => None,
             };
-            let (rows, next) =
-                ctx.query(&s.prefix, s.order_by.as_deref(), s.descending, predicate, s.limit, cursor);
+            let (rows, next) = ctx.query(
+                &s.prefix,
+                s.order_by.as_deref(),
+                s.descending,
+                predicate,
+                s.limit,
+                cursor,
+            );
             let out: Vec<_> = rows
                 .iter()
                 .map(|r| serde_json::json!({ "path": r.path, "order": r.order_value }))
@@ -755,10 +790,14 @@ fn configure_host() -> HostBuilder {
             // A missing `resource=` is a client error — modeled as a RouteError so the
             // demo also shows the `?`/Err path mapping to RFC 9457 (it's an exemplar).
             if resource.is_empty() {
-                return Err(RouteError::new(400, "webfinger requires a ?resource= parameter"));
+                return Err(RouteError::new(
+                    400,
+                    "webfinger requires a ?resource= parameter",
+                ));
             }
             let (rows, _next) =
-                rc.exec.query_objects("", None, false, None, 1000, None, &Principal::anonymous());
+                rc.exec
+                    .query_objects("", None, false, None, 1000, None, &Principal::anonymous());
             let body = serde_json::json!({
                 "subject": resource,
                 "objectCount": rows.len(),
@@ -806,8 +845,10 @@ fn configure_host() -> HostBuilder {
                         "detail": e.detail,
                         "wall_ms": e.metering.wall_ms,
                     });
-                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default())
-                        .with_status_for_demo(e.status()))
+                    Ok(
+                        RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default())
+                            .with_status_for_demo(e.status()),
+                    )
                 }
                 Some(Ok(r)) => {
                     let body = serde_json::json!({
@@ -818,7 +859,9 @@ fn configure_host() -> HostBuilder {
                         "headers": r.headers,
                         "body": String::from_utf8_lossy(&r.body),
                     });
-                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default()))
+                    Ok(RouteResponse::json(
+                        serde_json::to_vec(&body).unwrap_or_default(),
+                    ))
                 }
             }
         });
@@ -951,6 +994,28 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);
     }
+    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
+    // from its original later position (T24b.71) so the boot-verified config can
+    // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
+    // just above) BEFORE the executor is moved into the `Executor` arc below —
+    // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
+    // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
+    // host is byte-identical to one built before the ADR; set WITHOUT the
+    // ADR-0087 secrets mount in service (or without a declared connector
+    // prefix) → refuses to start; set with both → the surface exists and
+    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
+    // the SAME boot-verified source discovery's `secrets-management` token
+    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // fatal check in `serve` (a worker returns through `run_worker` first).
+    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // ADR-0095 (T24b.71): wire the SAME `EgressConfig` into the engine so
+    // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
+    // verb invocation — a worker's own executor never gets this (mirrors
+    // `set_secrets_backend`'s own comment: unreachable there, since `llm.complete`
+    // refuses under a worker before this would ever be read, ADR-0095 D7).
+    if let Some(cfg) = egress.clone() {
+        wexec.set_egress_config(cfg);
+    }
     // Register host extensions (native verbs; ADR-0052) before the executor is moved
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
@@ -979,7 +1044,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let exec: Arc<dyn Executor> = if isolate && (data_dir.is_some() || pg_active) {
         println!(
             "isolation: per-request worker process (ADR-0019){}",
-            if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
+            if pg_active {
+                ", postgresql-backed (ADR-0050)"
+            } else {
+                ""
+            }
         );
         Arc::new(process_exec::ProcessExecutor::new(wexec, data_dir.clone())?)
     } else {
@@ -1152,17 +1221,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         }
         None => None,
     };
-    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE so a
-    // misconfiguration is fatal at boot rather than discovered on the first
-    // call: `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
-    // host is byte-identical to one built before the ADR; set WITHOUT the
-    // ADR-0087 secrets mount in service (or without a declared connector
-    // prefix) → refuses to start; set with both → the surface exists and
-    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
-    // the SAME boot-verified source discovery's `secrets-management` token
-    // reads, so the two halves cannot disagree. Parent-only, like every other
-    // fatal check in `serve` (a worker returns through `run_worker` first).
-    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // `egress` was computed earlier (T24b.71 moved it up, see the comment there)
+    // so it could be wired into `wexec` before the executor moved into the
+    // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
@@ -1242,7 +1303,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // (absent) in-process. Started AFTER bootstrap so this node's own bootstrap writes
     // don't round-trip through it (each loop reconciles from the shared store on connect).
     if let Some(spawn_listeners) = listeners {
-        spawn_listeners(state.event_bus.clone(), state.exec.clone(), state.regs.clone());
+        spawn_listeners(
+            state.event_bus.clone(),
+            state.exec.clone(),
+            state.regs.clone(),
+        );
     }
 
     // Schedules + subscriptions firing loops (ADR-0045). The schedule timer
@@ -1630,11 +1695,15 @@ fn custom_route_handler(
                     .headers
                     .iter()
                     .filter_map(|(k, v)| {
-                        v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+                        v.to_str()
+                            .ok()
+                            .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
                     })
                     .collect();
                 let rc = RouteContext {
-                    exec: RouteExecutor { inner: state.exec.clone() },
+                    exec: RouteExecutor {
+                        inner: state.exec.clone(),
+                    },
                     state: state.clone(),
                     principal,
                     method: parts.method.as_str().to_string(),
@@ -1961,9 +2030,8 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
         let quotas = Arc::new(Quotas::from_env());
         return WasmtimeExecutor::with_backends(store, coordinator, quotas);
     }
-    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
-        anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
-    })?;
+    let dir = std::env::var("RESTACT_DATA_DIR")
+        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
     let quotas = Arc::new(Quotas::from_env());
@@ -2316,7 +2384,9 @@ fn event_to_sse_no_id(
     } else {
         ev.data
     };
-    Ok(axum::response::sse::Event::default().event(ev.name).data(data))
+    Ok(axum::response::sse::Event::default()
+        .event(ev.name)
+        .data(data))
 }
 
 #[cfg(test)]
@@ -2478,9 +2548,11 @@ fn sse_subscribe(
                                 // against the PRE-DELETE snapshot, never a live
                                 // (now-absent, fail-closed-for-everyone) lookup.
                                 match ev.delete_pre_attrs.as_deref() {
-                                    Some(attrs) => {
-                                        exec.object_readable_from_snapshot(&ev.topic, attrs, &subscriber)
-                                    }
+                                    Some(attrs) => exec.object_readable_from_snapshot(
+                                        &ev.topic,
+                                        attrs,
+                                        &subscriber,
+                                    ),
                                     None => false,
                                 }
                             } else {
@@ -2496,11 +2568,11 @@ fn sse_subscribe(
                                 None
                             }
                         }
-                        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-                            Some(Ok(axum::response::sse::Event::default()
-                                .event("gap")
-                                .data(n.to_string())))
-                        }
+                        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(
+                            n,
+                        )) => Some(Ok(axum::response::sse::Event::default()
+                            .event("gap")
+                            .data(n.to_string()))),
                     },
                 ),
             )
@@ -2710,15 +2782,31 @@ async fn handle_v1_inner(
                                     body
                                 };
                                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers))
-                                    .await
+                                invoke_op(
+                                    &state,
+                                    &route,
+                                    VerbKind::Function,
+                                    principal,
+                                    input,
+                                    inm,
+                                    collect_request_headers(&headers),
+                                )
+                                .await
                             }
                             VerbKind::Action => {
                                 let idem = headers
                                     .get("idempotency-key")
                                     .and_then(|v| v.to_str().ok())
                                     .map(String::from);
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await
+                                invoke_action(
+                                    &state,
+                                    &route,
+                                    principal,
+                                    idem,
+                                    body,
+                                    collect_request_headers(&headers),
+                                )
+                                .await
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
@@ -2745,7 +2833,16 @@ async fn handle_v1_inner(
             let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
-                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type)
+                data_plane_op(
+                    &st,
+                    &p2,
+                    &m2,
+                    &principal,
+                    body,
+                    if_match,
+                    if_none_match,
+                    content_type,
+                )
             })
             .await
             .unwrap_or_else(|j| {
@@ -2841,7 +2938,16 @@ async fn handle_v1_inner(
                     body
                 };
                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers)).await
+                invoke_op(
+                    &state,
+                    &route,
+                    VerbKind::Function,
+                    principal,
+                    input,
+                    inm,
+                    collect_request_headers(&headers),
+                )
+                .await
             }
             Method::POST => {
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
@@ -2858,7 +2964,15 @@ async fn handle_v1_inner(
                     .get("idempotency-key")
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
-                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await
+                invoke_action(
+                    &state,
+                    &route,
+                    principal,
+                    idem,
+                    body,
+                    collect_request_headers(&headers),
+                )
+                .await
             }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -2881,7 +2995,9 @@ fn collect_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
         .filter_map(|(k, v)| {
-            v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
         })
         .collect()
 }
@@ -2931,7 +3047,10 @@ mod cors_tests {
 
         // 1. Unset → no layer.
         std::env::remove_var(VAR);
-        assert!(cors_layer(None, no_trusted()).is_none(), "unset env var → CORS off");
+        assert!(
+            cors_layer(None, no_trusted()).is_none(),
+            "unset env var → CORS off"
+        );
 
         // 2. Empty → still no layer.
         std::env::set_var(VAR, "  ");
@@ -3018,7 +3137,8 @@ mod cors_tests {
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        let layer =
+            cors_layer(Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -3048,7 +3168,9 @@ mod cors_tests {
             "preflight declaring Authorization + GET from Origin: null is allowed"
         );
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none(),
             "never reflects credentials"
         );
 
@@ -3070,7 +3192,9 @@ mod cors_tests {
                 .unwrap()
         });
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
             "a preflight declaring PUT from Origin: null must NOT be allowed"
         );
 
@@ -3101,7 +3225,10 @@ mod cors_tests {
             Some("null"),
             "an actual, genuinely-signed sub-token request from Origin: null is allowed"
         );
-        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
 
         // 5b-neg. H2 core fix: a token SHAPED like a sub-token (right `aud`/
         // `prefix`/`exp`) but signed with the WRONG key gets NO allowance —
@@ -3126,7 +3253,9 @@ mod cors_tests {
                 .unwrap()
         });
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
             "a sub-token-SHAPED bearer signed with the WRONG key must NOT be allowed"
         );
 
@@ -3152,7 +3281,9 @@ mod cors_tests {
                 .unwrap()
         });
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
             "an ordinary bearer from Origin: null is NOT allowed"
         );
 
@@ -3173,7 +3304,9 @@ mod cors_tests {
                 .unwrap()
         });
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
             "a PUT with a sub-token bearer from Origin: null is NOT allowed"
         );
 
@@ -3191,7 +3324,10 @@ mod cors_tests {
                 .await
                 .unwrap()
         });
-        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
 
         // 5e. H2 residual fix: a layer built with a configured TRUSTED
         // forwarded-identity header refuses the allowance for a genuine
@@ -3223,7 +3359,9 @@ mod cors_tests {
                 .unwrap()
         });
         assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
             "ambient trusted-header identity on this request must refuse the sub-token allowance"
         );
         // Sanity: the SAME layer, on a request WITHOUT the trusted header,

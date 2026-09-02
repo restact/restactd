@@ -204,14 +204,17 @@ also auto-publishes data-plane changes. See [Configuration → Eventing](configu
 ### Deploy a verb
 
 ```
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&object=deny][&compose=deny]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&object=deny][&compose=deny][&event=deny][&llm=deny]
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
 ```
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
-response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` withhold a
-gated capability the component declares (a grant can only withhold, never add).
+response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
+`event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
+grant can only withhold, never add) — `event` is the event-publish capability (ADR-0039); `llm` is
+the ADR-0095 typed-connector capability, and deploy separately refuses a `function`-kind verb that
+declares `llm` at all (D4), so `llm=deny` is moot for one.
 
 > ⚠️ **`produces: text/html` is attacker-controlled output.** A verb that renders object data to
 > HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens such

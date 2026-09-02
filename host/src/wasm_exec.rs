@@ -19,7 +19,7 @@
 //! faithful to the frozen §Errors table (Milestone 0).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -122,7 +122,7 @@ struct ScriptRuntime {
 /// to clone (all fields are `Arc`/`Copy`); threaded into every `HostState` so
 /// composed sub-invocations reuse the same cache.
 #[derive(Clone)]
-struct ExecCtx {
+pub(crate) struct ExecCtx {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
@@ -215,6 +215,18 @@ struct ExecCtx {
     /// `governed_creation` above, so a verb-tier create is judged identically
     /// wherever it executes.
     egress_connector_prefix: Option<String>,
+    /// ADR-0095 (T24b.71): the boot-verified mediated-egress config, so
+    /// `host::llm::complete` (reached from `llm::Host::complete`, a wasm host
+    /// binding) can send THROUGH the same `egress::send` machinery
+    /// `RouteContext::mediated_call` uses — one execution path, never a second
+    /// HTTP stack. `Some` ONLY on the executor that serves the HTTP data plane
+    /// (the PARENT — mirrors `secrets_backend` immediately above verbatim: a
+    /// worker's own `ExecCtx` leaves this `None`, which is moot anyway since
+    /// D7 refuses `llm.complete` under a worker before this field is ever
+    /// read). Wired in by `WasmtimeExecutor::set_egress_config` AFTER
+    /// construction, once `serve()` has boot-verified it — the executor
+    /// already exists by then.
+    egress: Option<Arc<crate::egress::EgressConfig>>,
 }
 
 impl ExecCtx {
@@ -223,6 +235,61 @@ impl ExecCtx {
     /// the same per-process lock map every call site has always seen.
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.coordinator.lock_for(key)
+    }
+
+    // ---- ADR-0095 (T24b.71): narrow accessors for `host::llm::complete` ----
+    // -------------------------------------------------------------------
+    // `llm::Host::complete` (below, in this same file) runs INSIDE a wasm
+    // invocation — it holds an `ExecCtx`, never an `AppState` (that type lives
+    // one layer up, in `app_state.rs`, and would be circular to reference from
+    // here). Rather than plumb a second `AppState`-shaped parameter through
+    // the whole execution core, `host::llm::complete` reaches the SAME
+    // substrate `RouteContext::mediated_call`'s `AppState.exec`/
+    // `AppState.secrets_*` fields ultimately delegate to, directly, through
+    // these thin accessors — mirroring the `object_get`/`object_own_policy_raw`
+    // delegation pattern already established by `WasmtimeExecutor` (data.rs).
+
+    /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`.
+    /// Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_own_policy_raw`]
+    /// exactly (that method now delegates here) — the same single
+    /// implementation `egress::connector_policy`'s caller already fetches this
+    /// way for the untyped connector path.
+    pub(crate) fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
+        self.store
+            .get_attrs(object_path)
+            .ok()
+            .and_then(|attrs| attrs.get("$policy").cloned())
+    }
+
+    /// The per-tenant quota ledger (ADR-0057), shared with
+    /// [`crate::app_state::AppState`]'s own `Executor::quota_debit_egress`/
+    /// `quota_egress_exceeded` trait methods — this IS the same `Arc<Quotas>`
+    /// those delegate to, so `host::llm::complete`'s Tier-0 metering (ADR-0095
+    /// D5) lands in the identical ledger a mediated HTTP call's does.
+    pub(crate) fn quotas(&self) -> &Arc<crate::quota::Quotas> {
+        &self.quotas
+    }
+
+    /// The configured secrets mount's route pattern (ADR-0087 D3) — the same
+    /// source `secrets_mount_pattern_from_env` populated at construction.
+    pub(crate) fn secrets_mount_pattern(&self) -> Option<&str> {
+        self.secrets_mount_pattern.as_deref()
+    }
+
+    /// The mediated mount's backend handle (ADR-0087 D4) — `Some` only once
+    /// `serve()` has boot-verified it (`set_secrets_backend`); `None` in a
+    /// `RESTACT_ISOLATION=process` worker's own `ExecCtx`, which is moot for
+    /// `llm.complete` since D7 refuses it under a worker before this is read.
+    pub(crate) fn secrets_backend(&self) -> Option<&Arc<dyn crate::secrets::SecretsBackend>> {
+        self.secrets_backend.as_ref()
+    }
+
+    /// The boot-verified mediated-egress config (ADR-0094 D8) — `Some` only
+    /// once `serve()` has wired it in (`set_egress_config`, T24b.71); `None`
+    /// when the feature does not exist on this host, exactly like
+    /// `AppState.egress`.
+    pub(crate) fn egress_config(&self) -> Option<&Arc<crate::egress::EgressConfig>> {
+        self.egress.as_ref()
     }
 
     /// Fetch a verb's wasm bytes from the content-addressed store by hash.
@@ -276,7 +343,8 @@ impl ExecCtx {
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let pre = Arc::new(
-            PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
+            PluginObjectComposeEventLlmPre::new(ip)
+                .map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
@@ -470,6 +538,12 @@ struct HostState {
     /// trampoline lends/reclaims across each boundary, so the tree is bounded to one
     /// budget regardless of burn/compose ordering (C3).
     pool: Arc<AtomicU64>,
+    /// D3 (ADR-0095): the shared count of `llm.complete` calls THIS
+    /// invocation tree has made so far — cloned at every `HostState`
+    /// construction site exactly like `pool` above, so the cap
+    /// (`crate::llm::MAX_CALLS_PER_TREE`) is tree-wide, not per-frame. Minted
+    /// once per tree, in `run_tree`, at zero.
+    llm_calls: Arc<AtomicU32>,
     /// Verb ids currently on the call stack (for cycle/depth checks).
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
@@ -1009,6 +1083,7 @@ impl HostState {
             &verb,
             input,
             &self.pool,
+            &self.llm_calls,
             &self.call_stack,
             &self.principal,
             &self.invoker,
@@ -1108,7 +1183,12 @@ impl HostState {
         {
             let effective = ctx.effective_object_policy(&path, &buf.attrs);
             let checked = ctx
-                .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
+                .check_creation_gate(
+                    &path,
+                    &buf.attrs,
+                    &self.principal,
+                    incoming.contains_key("$policy"),
+                )
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
@@ -1551,80 +1631,143 @@ impl rest_act::plugin::event::Host for HostState {
     }
 }
 
-/// D7 (ADR-0095): whether a completion call must be refused because THIS frame
-/// runs in an isolation worker (`RESTACT_ISOLATION=process`) rather than the
-/// server process — a credentialed call has ONE execution locus (mirroring
-/// [ADR-0094] D2.2's `mediated_call_inner`, `host/src/egress.rs`). Split out as
-/// a pure predicate over `in_worker` so the refusal is unit-testable without
-/// mutating the process environment. Checked FIRST in `llm::Host::complete`,
-/// before capability grant or purity, per D7's "before any policy read, budget
-/// reserve, or I/O" — T24b.71 finishes the isolation refusal (the actual
-/// adapter/budget machinery this seam stands in for); the predicate itself
-/// lands now.
+/// D7/C2/D4, collapsed into ONE pure precedence check — the T24b.70 review's
+/// I-3 fix. Three independent predicates (worker isolation, capability grant,
+/// function purity) used to be three separate `if` statements in
+/// `llm::Host::complete`'s body; nothing pinned that WORKER came first, and a
+/// review mutation moving it LAST still passed all 750 tests. Collapsed here
+/// so the ORDER is unit-testable with no live frame: a frame that is
+/// SIMULTANEOUSLY in a worker, ungranted, AND a function must still receive
+/// `typed-call-unavailable-under-isolation`, never a later code. D7 states
+/// this order normatively because T24b.71/.72 insert a policy read and a
+/// budget debit between "worker" and everything else — get the order wrong
+/// and a worker frame spends money before it refuses (mirrors [ADR-0094]
+/// D2.2's `mediated_call_inner`, `host/src/egress.rs`).
 ///
 /// [ADR-0094]: ../../spec/decisions/0094-mediated-outbound-call.md
-fn llm_worker_refusal(in_worker: bool) -> Option<InvocationError> {
-    if !in_worker {
-        return None;
+fn llm_refusal(
+    in_worker: bool,
+    granted: bool,
+    kind: VerbKind,
+    verb: &str,
+) -> Option<InvocationError> {
+    if in_worker {
+        return Some(ie(
+            "typed-call-unavailable-under-isolation",
+            "a typed-connector call (llm.complete) runs only in the server process \
+             (ADR-0095 D7); an isolation worker never resolves a secret value"
+                .to_string(),
+        ));
     }
-    Some(ie(
-        "typed-call-unavailable-under-isolation",
-        "a typed-connector call (llm.complete) runs only in the server process \
-         (ADR-0095 D7); an isolation worker never resolves a secret value"
-            .to_string(),
-    ))
+    if !granted {
+        return Some(ie(
+            "forbidden",
+            format!("verb '{verb}' is not granted the llm typed-connector capability"),
+        ));
+    }
+    if kind == VerbKind::Function {
+        // Function purity (C2/D4): `llm.complete` is effectful by construction
+        // — it spends money, is non-deterministic, and leaves the prompt with
+        // a counterparty. For a WASM-COMPONENT verb this arm is unreachable in
+        // practice (deploy's `validate_function_llm_purity` already refuses a
+        // `function` that DECLARES `llm`); for a SOURCE-LANGUAGE (script)
+        // verb it is the ONLY guard until T24b.73 rebuilds the shared runner
+        // to import `llm` (`deploy_source` is deliberately exempt from the
+        // deploy-time check — see its own scope note in `deploy.rs`), so this
+        // arm is load-bearing, not dead code, for that verb class.
+        return Some(ie(
+            "forbidden-side-effect",
+            format!("function '{verb}' may not call llm.complete"),
+        ));
+    }
+    None
 }
 
-// llm.complete — one bounded, synchronous, text-only model completion through a
+/// D3: refuse BEFORE any dispatch once a frame's own tree has already made
+/// [`crate::llm::MAX_CALLS_PER_TREE`] calls — a pure predicate over the
+/// POST-increment count, so it is unit-testable without a shared counter.
+fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
+    if count_after_increment > crate::llm::MAX_CALLS_PER_TREE {
+        return Some(ie(
+            crate::llm::LLM_CALLS_EXCEEDED,
+            format!(
+                "this invocation tree has already made {} llm.complete call(s); the cap is {} \
+                 (ADR-0095 D3) — a tree is not an agent loop",
+                count_after_increment - 1,
+                crate::llm::MAX_CALLS_PER_TREE
+            ),
+        ));
+    }
+    None
+}
+
+/// llm.complete — one bounded, synchronous, text-only model completion through a
 // governed connector object (ADR-0095). Linked only for a verb whose world
 // imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
 // down the tree like `compose`/`object`/`event`; D1 rule 2), refused for a
-// `function` frame (D4 — belt-and-braces: deploy's `validate_function_llm_purity`
-// already refuses a `function` that DECLARES `llm`, so reaching this arm as a
-// function is unreachable in practice), and refused under process isolation
-// (D7). What remains — the real provider adapter, the budget reserve/reconcile,
-// and every other D8 refusal code — is T24b.71's; this stub returns
-// `llm-not-implemented` (beyond D8's table, like `egress-not-implemented` in
-// `host/src/egress.rs` — a seam marker, never a fake completion).
+// `function` frame (D4 — for a wasm-COMPONENT verb this is belt-and-braces,
+// since deploy's `validate_function_llm_purity` already refuses a `function`
+// that DECLARES `llm`; for a SOURCE-LANGUAGE verb it is the ONLY guard until
+// T24b.73 rebuilds the shared runner to import `llm` — see `llm_refusal`'s own
+// doc comment), refused under process isolation (D7), refused past the D3
+// per-tree call cap, and otherwise dispatched for real through
+// `crate::llm::complete` (T24b.71) — the SAME `egress::send` machinery a
+// mediated HTTP call uses, never a second HTTP path.
 impl rest_act::plugin::llm::Host for HostState {
     fn complete(
         &mut self,
         req: rest_act::plugin::llm::CompletionRequest,
     ) -> std::result::Result<rest_act::plugin::llm::Completion, InvocationError> {
-        // D7: before ANYTHING else — capability grant, purity, or the (T24b.71)
-        // budget/adapter machinery — refuse under isolation. Unreachable in
-        // practice today (a worker never links a custom route or holds a typed
-        // connector's secret), stated structurally rather than assumed, exactly
-        // like ADR-0094's own worker refusal.
-        if let Some(e) = llm_worker_refusal(std::env::var("RESTACT_WORKER").is_ok()) {
+        // D7/C2/D4, in that PINNED order (I-3) — before the per-tree cap or
+        // the adapter/send machinery.
+        if let Some(e) = llm_refusal(
+            std::env::var("RESTACT_WORKER").is_ok(),
+            self.effective.llm,
+            self.kind,
+            &self.verb,
+        ) {
             return Err(e);
         }
-        if !self.effective.llm {
-            return Err(ie(
-                "forbidden",
-                format!(
-                    "verb '{}' is not granted the llm typed-connector capability",
-                    self.verb
-                ),
-            ));
+        // D3: the per-invocation-tree call cap. `llm_calls` is shared down the
+        // WHOLE composition tree exactly like the fuel `pool` (cloned at every
+        // `HostState` construction site — see `invoke_core`/
+        // `compose_invoke_trampoline`), so this is a tree-wide count, not a
+        // per-frame one. Incremented even on a refusal below (an attempted
+        // call still counts — the cap bounds ATTEMPTS, not just successes).
+        let count = self.llm_calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(e) = llm_calls_exceeded(count) {
+            return Err(e);
         }
-        // Function purity (C2/D4): `llm.complete` is effectful by construction —
-        // it spends money, is non-deterministic, and leaves the prompt with a
-        // counterparty. A `function` frame receives `forbidden-side-effect`.
-        if self.kind == VerbKind::Function {
-            return Err(ie(
-                "forbidden-side-effect",
-                format!("function '{}' may not call llm.complete", self.verb),
-            ));
+        let converted = crate::llm::CompletionRequest {
+            connector: req.connector,
+            system: req.system,
+            messages: req
+                .messages
+                .into_iter()
+                .map(|m| crate::llm::Message {
+                    role: m.role,
+                    content: m.content,
+                })
+                .collect(),
+            model: req.model,
+            max_output_tokens: req.max_output_tokens,
+            temperature: req.temperature,
+        };
+        match crate::llm::complete(&self.ctx, &self.principal, converted) {
+            Ok(resp) => Ok(rest_act::plugin::llm::Completion {
+                text: resp.text,
+                stop_reason: resp.stop_reason,
+                model: resp.model,
+                usage: rest_act::plugin::llm::Usage {
+                    input_tokens: resp.usage.input_tokens,
+                    output_tokens: resp.usage.output_tokens,
+                    cache_read_tokens: resp.usage.cache_read_tokens,
+                    estimated_usd_micros: resp.usage.estimated_usd_micros,
+                    meter_tier: resp.usage.meter_tier,
+                },
+            }),
+            Err(e) => Err(ie(e.code, e.detail)),
         }
-        let _ = req;
-        Err(ie(
-            "llm-not-implemented",
-            format!(
-                "verb '{}': the llm typed-connector adapter is not yet implemented (T24b.71)",
-                self.verb
-            ),
-        ))
     }
 }
 
@@ -1820,6 +1963,9 @@ fn invoke_core(
     route: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
+    // D3 (ADR-0095): the tree-shared `llm.complete` call counter, threaded
+    // exactly like `pool` (see `HostState::llm_calls`'s doc comment).
+    llm_calls: &Arc<AtomicU32>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
@@ -1906,8 +2052,8 @@ fn invoke_core(
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
         return invoke_native(
-            ctx, route, &dv, &def_path, input, pool, call_stack, principal, invoker, effective,
-            native_fn, request,
+            ctx, route, &dv, &def_path, input, pool, llm_calls, call_stack, principal, invoker,
+            effective, native_fn, request,
         );
     }
 
@@ -1987,6 +2133,7 @@ fn invoke_core(
                 oom: false,
                 ctx: ctx.clone(),
                 pool: pool.clone(),
+                llm_calls: llm_calls.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
@@ -2037,7 +2184,10 @@ fn load_object_snapshot(
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
     // property — otherwise the second read + parse is pure waste (review M-perf2).
-    let needs_shared = dv.data_properties.iter().any(|p| p.scope == PropScope::Shared);
+    let needs_shared = dv
+        .data_properties
+        .iter()
+        .any(|p| p.scope == PropScope::Shared);
     let shared_key = format!("@shared/{def_path}");
     let mut keys = vec![instance_key.clone()];
     if needs_shared && shared_key != instance_key {
@@ -2088,6 +2238,7 @@ fn invoke_native(
     def_path: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
+    llm_calls: &Arc<AtomicU32>,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
     invoker: &Principal,
@@ -2128,6 +2279,7 @@ fn invoke_native(
         oom: false,
         ctx: ctx.clone(),
         pool: pool.clone(),
+        llm_calls: llm_calls.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
@@ -2153,7 +2305,10 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
-    result.map_err(|g| InvokeError::Guest { code: g.code, message: g.message })
+    result.map_err(|g| InvokeError::Guest {
+        code: g.code,
+        message: g.message,
+    })
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -2168,6 +2323,18 @@ impl WasmtimeExecutor {
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
+    }
+
+    /// Test-only seam (mirrors `set_secrets_mount_pattern`/
+    /// `set_egress_quota_caps` just below): the `ExecCtx` this executor holds,
+    /// so `crate::llm`'s own tests can call `crate::llm::complete` against a
+    /// REAL executor (deployed connector objects, a real secrets backend,
+    /// a real egress config) without going through a full wasm component —
+    /// the D7/D4-purity/per-tree-cap gates this seam bypasses are
+    /// `wasm_exec.rs`'s OWN, already covered by `llm_seam_tests` above.
+    #[cfg(test)]
+    pub(crate) fn ctx(&self) -> &ExecCtx {
+        &self.ctx
     }
 
     /// The backing store — the SAME `Arc` `ExecCtx` holds. `ProcessExecutor` needs
@@ -2269,6 +2436,16 @@ impl WasmtimeExecutor {
     /// PARENT's `Arc<dyn Executor>`).
     pub fn set_secrets_backend(&mut self, backend: Arc<dyn crate::secrets::SecretsBackend>) {
         self.ctx.secrets_backend = Some(backend);
+    }
+
+    /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
+    /// T24b.71), AFTER the executor already exists — mirrors
+    /// [`set_secrets_backend`](Self::set_secrets_backend) exactly, including
+    /// its worker caveat: never called for a worker's own executor, and moot
+    /// there anyway since `llm.complete` refuses under a worker (D7) before
+    /// this field would ever be read.
+    pub fn set_egress_config(&mut self, cfg: Arc<crate::egress::EgressConfig>) {
+        self.ctx.egress = Some(cfg);
     }
 
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
@@ -2374,6 +2551,8 @@ fn run_tree(
     principal: &Principal,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
+    // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
+    let llm_calls = Arc::new(AtomicU32::new(0));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -2390,6 +2569,7 @@ fn run_tree(
         route,
         input,
         &pool,
+        &llm_calls,
         &call_stack,
         principal,
         principal,
@@ -2408,14 +2588,45 @@ fn run_tree(
 mod llm_seam_tests {
     use super::*;
 
-    /// D7 (ADR-0095): the worker-isolation refusal is a pure predicate over
-    /// `in_worker`, so it is unit-testable WITHOUT mutating the process
-    /// environment — mirroring ADR-0094's own `mediated_call_inner` test shape.
+    /// D7 (ADR-0095): the worker-isolation refusal fires whenever `in_worker`
+    /// is true, regardless of grant/kind — unit-testable WITHOUT mutating the
+    /// process environment or a live frame, mirroring ADR-0094's own
+    /// `mediated_call_inner` test shape.
     #[test]
-    fn llm_worker_refusal_fires_only_under_worker() {
-        assert!(llm_worker_refusal(false).is_none());
-        let e = llm_worker_refusal(true).expect("must refuse under a worker");
+    fn llm_refusal_fires_only_under_worker_when_otherwise_admitted() {
+        assert!(llm_refusal(false, true, VerbKind::Action, "v").is_none());
+        let e = llm_refusal(true, true, VerbKind::Action, "v").expect("must refuse under a worker");
         assert_eq!(e.code, "typed-call-unavailable-under-isolation");
+    }
+
+    /// The T24b.70 review's I-3 fix, pinned directly: a frame that is
+    /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
+    /// receive `typed-call-unavailable-under-isolation` — never
+    /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
+    /// check to LAST (as the review's own M2 did) would make this assert a
+    /// different code and fail.
+    #[test]
+    fn worker_refusal_wins_precedence_over_grant_and_purity_simultaneously() {
+        let e = llm_refusal(true, false, VerbKind::Function, "v")
+            .expect("a worker frame must refuse regardless of grant or kind");
+        assert_eq!(e.code, "typed-call-unavailable-under-isolation");
+    }
+
+    #[test]
+    fn ungranted_refuses_forbidden_when_not_in_a_worker() {
+        let e = llm_refusal(false, false, VerbKind::Action, "v").expect("ungranted must refuse");
+        assert_eq!(e.code, "forbidden");
+    }
+
+    #[test]
+    fn a_function_frame_refuses_forbidden_side_effect_when_granted_and_not_in_a_worker() {
+        let e = llm_refusal(false, true, VerbKind::Function, "v").expect("function must refuse");
+        assert_eq!(e.code, "forbidden-side-effect");
+    }
+
+    #[test]
+    fn a_granted_non_function_frame_not_in_a_worker_is_admitted() {
+        assert!(llm_refusal(false, true, VerbKind::Action, "v").is_none());
     }
 
     #[test]

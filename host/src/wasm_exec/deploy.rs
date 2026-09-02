@@ -91,7 +91,11 @@ fn validate_function_call_edges(
 /// [`validate_function_call_edges`] above, and for the same reason: catching
 /// the contradiction at deploy rather than leaving it to the runtime
 /// `forbidden-side-effect` refusal alone (`llm::Host::complete`'s own
-/// belt-and-braces check, unreachable in practice once this guards deploy).
+/// belt-and-braces check). That runtime check is unreachable in practice FOR A
+/// WASM-COMPONENT VERB, since this function already refuses it at deploy — but
+/// NOT for a source-language (script) verb, where `deploy_source`'s exemption
+/// below (see its own scope note) means the runtime check is the ONLY guard,
+/// starting the moment T24b.73 rebuilds the shared runner to import `llm`.
 ///
 /// Scope note (T24b.70): only [`WasmtimeExecutor::deploy`]'s wasm-component
 /// path calls this. `deploy_source`'s `imports` are the SHARED script runner's
@@ -114,6 +118,20 @@ fn validate_function_llm_purity(
         ));
     }
     Ok(())
+}
+
+/// D4 (ADR-0095), applied to a SOURCE-LANGUAGE verb as an EFFECTIVE-GRANT gate
+/// rather than a deploy-time refusal (`deploy_source`'s own scope note
+/// explains why: the shared runner's imports are the world SUPERSET, not this
+/// verb's own, so a refusal here would — once T24b.73 rebuilds the runner to
+/// import `llm` — refuse EVERY function-kind script verb outright). A
+/// `function` is NEVER granted `llm`, full stop, regardless of what the
+/// runner declares or what `grant_llm` says — `llm::Host::complete`'s own
+/// runtime `forbidden-side-effect` check is the belt-and-braces for a
+/// wasm-component verb, but for a source verb THIS conjunct is the only
+/// thing standing between a `function` and the capability once T24b.73 lands.
+fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool) -> bool {
+    declares_llm(runner_imports) && grant_llm && kind != VerbKind::Function
 }
 
 /// Validate any `*:<verbName>` compose patterns in the declared call list
@@ -312,6 +330,9 @@ impl WasmtimeExecutor {
             oom: false,
             ctx: self.ctx.clone(),
             pool: Arc::new(AtomicU64::new(limits.fuel)),
+            // Throwaway (single validate-only call, never shared) — ADR-0095's
+            // per-tree call counter, minted fresh like `pool` just above.
+            llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
@@ -354,14 +375,23 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
-        // D4 (ADR-0095) is DELIBERATELY not enforced here — see
-        // `validate_function_llm_purity`'s doc comment (T24b.70 scope note): the
-        // shared runner's imports are the world SUPERSET, not this verb's own,
-        // so applying the same declared-import check here would (once a rebuilt
-        // runner imports `llm`, T24b.73) refuse every function-kind script verb
-        // rather than only ones that actually import it. `granted_llm` below
-        // still gates the EFFECTIVE grant, and `llm::Host::complete`'s own
-        // function-kind runtime refusal stays the backstop for a source verb.
+        // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
+        // here — see `validate_function_llm_purity`'s doc comment (T24b.70
+        // scope note): the shared runner's imports are the world SUPERSET, not
+        // this verb's own, so applying the same declared-import CHECK here
+        // would (once a rebuilt runner imports `llm`, T24b.73) refuse every
+        // function-kind script verb outright rather than only ones that
+        // actually import it. STRUCTURALLY true today, not just
+        // artifact-dependent: `sdk/rust`'s own guest SDK has no world that
+        // imports `llm` yet either (T24b.73 is a two-sided rebuild — the
+        // runner AND the SDK feature arm), so no registerable runtime can
+        // even declare the import at this rev. What IS enforced here, instead
+        // of a refusal, is the EFFECTIVE grant itself (below): a `function`
+        // never receives `granted_llm = true`, full stop, regardless of what
+        // the runner declares — so `llm::Host::complete`'s own runtime
+        // `forbidden-side-effect` check (belt-and-braces for a wasm-component
+        // verb) is the ONLY guard for a source verb, and stays load-bearing
+        // rather than provably dead, the moment T24b.73 lands.
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)
@@ -404,11 +434,12 @@ impl WasmtimeExecutor {
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
         let granted_event = declares_event(&runtime.imports) && grant_event;
-        // `llm` typed connector (ADR-0095): granted iff the shared runner
-        // declares the `llm` import. The current prebuilt runner predates it
-        // (T24b.73 rebuilds it), so source verbs are not yet granted `llm`
-        // regardless of `grant_llm`.
-        let granted_llm = declares_llm(&runtime.imports) && grant_llm;
+        // `llm` typed connector (ADR-0095): D4's purity rule, enforced here as
+        // an EFFECTIVE-GRANT gate rather than a deploy-time refusal (see the
+        // scope note above) — extracted to `source_granted_llm` (pure) so the
+        // "a function is NEVER granted llm" conjunct is unit-tested directly,
+        // without needing a runner component that actually instantiates.
+        let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -619,5 +650,91 @@ mod tests {
         let after = exec2.verb_info("restart:probe").expect("reloaded from store");
         assert!(after.granted_llm, "the grant must survive a registry reload");
         assert_eq!(after.imports, before.imports);
+    }
+
+    // ---- T24b.71 review fix round ------------------------------------------
+
+    /// I-2's fix, exercised directly: a `DeploymentRecord` with `granted_llm`
+    /// ABSENT (the pre-ADR-0095 shape — no legacy record ever had this field)
+    /// must reload as NOT granted. `#[serde(default)]` (false), not
+    /// `grant_true` — a spend-bearing capability is never granted by default,
+    /// unlike `granted_event`/`granted_compose`/`granted_data`, which are
+    /// neither credentialed nor spend-bearing.
+    #[test]
+    fn legacy_record_with_no_granted_llm_field_reloads_as_not_granted() {
+        let json = serde_json::json!({
+            "route": "legacy:probe",
+            "kind": "action",
+            "sha256": "deadbeef",
+            "fuel": 1,
+            "memory_bytes": 1,
+            "wall_clock_ms": 1,
+            "imports": ["rest-act:plugin/llm@0.1.0"],
+            // `granted_llm` deliberately ABSENT — the exact shape a record
+            // persisted before ADR-0095 existed has.
+        });
+        let rec: DeploymentRecord =
+            serde_json::from_value(json).expect("a pre-ADR-0095 record must still deserialize");
+        assert!(
+            !rec.granted_llm,
+            "an absent granted_llm must default to false, never true — a spend-bearing \
+             capability is never granted by default"
+        );
+    }
+
+    /// The T24b.70 review's M-5 probe, pasted in verbatim as a permanent test:
+    /// deploy action+llm, redeploy the SAME route as function+no-llm (so the
+    /// route's CURRENT kind is function), then roll back to the llm-importing
+    /// history entry — the rollback must still be refused, because
+    /// `rollback` preserves the CURRENTLY REGISTERED kind (function) and
+    /// re-runs the target bytes through `deploy`, which re-checks D4 against
+    /// that kind.
+    #[test]
+    fn rollback_into_a_function_with_llm_history_is_refused() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
+        let plain = wat::parse_str("(component)").expect("empty component");
+        let sha_llm = exec
+            .deploy("rb:probe", &llm_wasm, opts(VerbKind::Action, true))
+            .map(|i| i.sha256)
+            .expect("action+llm deploys");
+        exec.deploy("rb:probe", &plain, opts(VerbKind::Function, true))
+            .map(|_| ())
+            .expect("function + no-llm redeploy admitted");
+        match exec.rollback("rb:probe", &sha_llm, None, None, None) {
+            Some(Err(DeployError::FunctionEffectfulImport(_))) => {}
+            Some(Err(other)) => panic!("expected FunctionEffectfulImport, got {other:?}"),
+            Some(Ok(_)) => panic!("rollback flipped a function into importing llm"),
+            None => panic!("verb missing"),
+        }
+    }
+
+    /// The T24b.71 coordinator ruling's gate item: a `function`-kind script
+    /// verb is NEVER granted `llm`, even once a rebuilt runner declares the
+    /// import — exercised directly against the pure `source_granted_llm` gate
+    /// (no wasm instantiation needed, so this holds regardless of whether
+    /// T24b.73 has landed).
+    #[test]
+    fn deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it() {
+        let imports_with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
+        assert!(
+            source_granted_llm(VerbKind::Action, &imports_with_llm, true),
+            "an action-kind script verb, granted, with a runner that declares llm, must be \
+             granted"
+        );
+        assert!(
+            !source_granted_llm(VerbKind::Function, &imports_with_llm, true),
+            "a function-kind script verb must NEVER be granted llm, even with grant_llm=true \
+             and a runner that declares it"
+        );
+        assert!(
+            !source_granted_llm(VerbKind::Action, &imports_with_llm, false),
+            "grant_llm=false must still withhold regardless of kind"
+        );
+        assert!(
+            !source_granted_llm(VerbKind::Function, &[], true),
+            "no llm import at all must never grant, regardless of kind"
+        );
     }
 }

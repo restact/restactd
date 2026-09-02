@@ -177,6 +177,10 @@ impl WasmtimeExecutor {
             secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
             egress_connector_prefix: crate::egress::connector_prefix_from_env(),
             secrets_backend: None,
+            // ADR-0095 (T24b.71): not set here — mirrors `secrets_backend`
+            // immediately above; wired in by `set_egress_config` once
+            // `serve()`'s boot interlock has produced it.
+            egress: None,
         };
         let exec = Self { ctx, store };
         exec.load_from_store();

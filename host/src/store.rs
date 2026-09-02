@@ -83,13 +83,18 @@ pub struct DeploymentRecord {
     #[serde(default = "grant_true")]
     pub granted_event: bool,
     // Capability grant: whether the host grants the `llm` typed-connector
-    // capability (⊆ declared; ADR-0095). Default true; AND-ed with
-    // declares_llm at index time, so a verb that never imports `llm` — every
-    // pre-ADR-0095 manifest — is unaffected. A `function`-kind verb can never
-    // have this true in practice: deploy refuses a `function` that declares
-    // `llm` (D4), so no pre-existing manifest can be a function with this flag
-    // meaningfully set.
-    #[serde(default = "grant_true")]
+    // capability (⊆ declared; ADR-0095). Default FALSE — NOT `grant_true`
+    // like `granted_compose`/`granted_data`/`granted_event` above. `llm` is
+    // credentialed and spend-bearing (D6); a capability that can spend money
+    // is never granted by default, and the AND with `declares_llm` at reload
+    // time is not by itself enough protection — the T24b.70 review's I-2
+    // finding: with `grant_true`, the moment a rebuilt runner (T24b.73)
+    // declares `llm`, every PRE-EXISTING source-language manifest on disk —
+    // including a `function`-kind one — reloads granted, because
+    // `declares_llm` reads the RUNNER's imports, not the verb's own. See
+    // `legacy_record_with_no_granted_llm_field_reloads_as_not_granted`
+    // (`wasm_exec/deploy.rs`).
+    #[serde(default)]
     pub granted_llm: bool,
     // Output media type the invocation response carries (e.g. `text/html`);
     // absent → default `application/octet-stream` (ADR-0023).
