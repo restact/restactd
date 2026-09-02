@@ -68,6 +68,11 @@ pub use native::NativeCtx;
 #[allow(unused_imports)]
 pub use native::NativeVerbSpec;
 pub use types::*;
+// ADR-0095 amendment §8's budget plane (`budget.rs`, T24b.72) drives its two-writer
+// CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
+// an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
+// so it needs this precondition type; `data` is otherwise a private submodule.
+pub(crate) use data::WritePrecondition;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -259,6 +264,19 @@ impl ExecCtx {
             .get_attrs(object_path)
             .ok()
             .and_then(|attrs| attrs.get("$policy").cloned())
+    }
+
+    /// The object's owner (`$owner`), or `None` if unset / the object has no
+    /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
+    /// exactly (that method now delegates here) — added for ADR-0095
+    /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
+    /// reads a budget root's own `$owner` for D2 amendment item 1's owner-
+    /// equality check (B1), and only ever holds an `ExecCtx` (the same
+    /// `host::llm::complete` seam this accessor block exists for).
+    ///
+    /// [`resolve_budget`]: crate::budget::resolve_budget
+    pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
+        self.store.get_attrs(object_path).ok()?.get("$owner").cloned()
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -1753,7 +1771,13 @@ impl rest_act::plugin::llm::Host for HostState {
             max_output_tokens: req.max_output_tokens,
             temperature: req.temperature,
         };
-        match crate::llm::complete(&self.ctx, &self.principal, converted) {
+        match crate::llm::complete(
+            &self.ctx,
+            &self.principal,
+            &self.invoker,
+            &self.verb,
+            converted,
+        ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
                 stop_reason: resp.stop_reason,

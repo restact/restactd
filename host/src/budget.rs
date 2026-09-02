@@ -2,9 +2,9 @@
 //! `totals` envelope.
 //!
 //! Two writers share one property, `totals`, on `<b>/state`: this module (the
-//! host, via [`WasmtimeExecutor::object_put`]'s `If-Match`) and an embedder's own
-//! CAS'd writer (a data-plane `If-Match` `PUT`, or a verb-tier `set-at-if`,
-//! [`WasmtimeExecutor::object_set_at_if`]) — both funnel through
+//! host, via [`ExecCtx::write_object_props_pre`]'s `If-Match`) and an embedder's
+//! own CAS'd writer (a data-plane `If-Match` `PUT`, or a verb-tier `set-at-if`,
+//! [`ExecCtx::object_set_at_if`]) — both funnel through
 //! `write_object_props_pre` and so serialize on the SAME per-object write lock
 //! (ADR-0061). Every function here reads the object fresh, mutates only the
 //! sub-members amendment §8 enumerates, carries every other sub-member (and every
@@ -29,7 +29,7 @@ use crate::auth::Principal;
 use crate::data_plane::object_etag;
 use crate::egress::EGRESS_BUSY;
 use crate::store::ObjectPolicyRecord;
-use crate::wasm_exec::{registrant_principal, InvokeError, WasmtimeExecutor};
+use crate::wasm_exec::{registrant_principal, ExecCtx, InvokeError, WritePrecondition};
 
 /// D8's error taxonomy for this plane (amendment §8).
 pub(crate) const BUDGET_UNCONFIGURED: &str = "budget-unconfigured";
@@ -59,8 +59,11 @@ fn is_owner_only(list: &[String]) -> bool {
 
 /// A decimal-integer string → `u128`. Rejects empty, non-digit, and anything
 /// `u128::from_str` would (overflow, a leading `+`/`-`) — "usable" per §8's
-/// resolve-time check, never defaulted.
-fn parse_dec(s: &str) -> Option<u128> {
+/// resolve-time check, never defaulted. `pub(crate)` so `llm.rs`'s connector
+/// validator (T24b.72) parses `estimateUsdMicrosPerCall`/`pricing.*` with the
+/// SAME "usable decimal-integer string" rule this module's own resolve-time
+/// checks use — one parser, not two.
+pub(crate) fn parse_dec(s: &str) -> Option<u128> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -154,7 +157,7 @@ pub(crate) struct BudgetRef {
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
 /// against" codes; `budget-exhausted`/`egress-busy` are never returned here.
 pub(crate) fn resolve_budget(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget_path: Option<&str>,
     connector_owner: &str,
 ) -> Result<BudgetRef, InvokeError> {
@@ -197,7 +200,7 @@ pub(crate) fn resolve_budget(
     // Read `state` AS its own owner (the setuid idiom) to see `totals` and the
     // rest of the top-level configuration.
     let owner_principal = registrant_principal(&owner);
-    let attrs = exec.object_get(&state_path, &owner_principal).ok_or_else(|| {
+    let attrs = exec.read_object(&state_path, &owner_principal).ok_or_else(|| {
         unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner"))
     })?;
 
@@ -250,9 +253,6 @@ pub(crate) struct Reservation {
     pub(crate) seq: u128,
     pub(crate) estimate_usd_micros: u128,
     pub(crate) principal: String,
-    pub(crate) connector: String,
-    pub(crate) verb: String,
-    pub(crate) meter_tier: u8,
 }
 
 /// What actually happened, for [`reconcile`] to bill and stamp the row.
@@ -301,7 +301,7 @@ fn deadline(wall_budget: Duration) -> Instant {
 /// row; a row-write refusal releases the reservation (a second, compensating
 /// CAS) and refuses `budget-ungoverned`.
 pub(crate) fn reserve(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     req: ReserveRequest,
     wall_budget: Duration,
@@ -318,7 +318,7 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let attrs = exec.object_get(&budget.state_path, &owner_principal).ok_or_else(|| {
+        let attrs = exec.read_object(&budget.state_path, &owner_principal).ok_or_else(|| {
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
         let etag = object_etag(&attrs);
@@ -399,7 +399,12 @@ pub(crate) fn reserve(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serialize_totals(&env)?);
-        match exec.object_put(&budget.state_path, &owner_principal, incoming, Some(&etag)) {
+        match exec.write_object_props_pre(
+            &budget.state_path,
+            &owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        ) {
             Ok(_) => {
                 // CAS won. Best-effort-stamp any folded rows (outside the lock;
                 // §8 step 4 tolerates a missing row).
@@ -411,9 +416,6 @@ pub(crate) fn reserve(
                             seq,
                             estimate_usd_micros: req.estimate_usd_micros,
                             principal: req.principal,
-                            connector: req.connector,
-                            verb: req.verb,
-                            meter_tier: req.meter_tier,
                         });
                     }
                     Err(_row_refused) => {
@@ -451,7 +453,7 @@ pub(crate) fn reserve(
 /// `wall_budget`; then update the row (idempotent — a reconciled row is never
 /// rewritten).
 pub(crate) fn reconcile(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     reservation: Reservation,
     outcome: ReconcileOutcome,
@@ -473,7 +475,7 @@ pub(crate) fn reconcile(
             return Err(busy("reconcile could not win its compare-and-swap within the call's wall budget"));
         }
         let attrs = exec
-            .object_get(&budget.state_path, &owner_principal)
+            .read_object(&budget.state_path, &owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
@@ -500,7 +502,12 @@ pub(crate) fn reconcile(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serialize_totals(&env)?);
-        match exec.object_put(&budget.state_path, &owner_principal, incoming, Some(&etag)) {
+        match exec.write_object_props_pre(
+            &budget.state_path,
+            &owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        ) {
             Ok(_) => break,
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -599,7 +606,7 @@ fn apply_rollover_if_due(env: &mut Map<String, Value>, now_ms: u128, period_seco
 /// `$owner`), `$policy = {read: state's read matchers at resolve time,
 /// write: ["owner"], delete: ["owner"]}` self-anchoring the row.
 fn birth_row(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     owner_principal: &Principal,
     seq: u128,
@@ -627,7 +634,7 @@ fn birth_row(
     incoming.insert("estimate".to_string(), "true".to_string());
     incoming.insert("cacheState".to_string(), "unknown".to_string());
     incoming.insert("reservedAt".to_string(), now_ms.to_string());
-    exec.object_put(&row_path, owner_principal, incoming, None).map(|_| ())
+    exec.write_object_props_pre(&row_path, owner_principal, incoming, None).map(|_| ())
 }
 
 /// The compensating write when a reserve's row birth is refused: undo exactly
@@ -635,7 +642,7 @@ fn birth_row(
 /// remove the `openReservations` entry. `nextLedgerSeq` is NOT rolled back — the
 /// sequence is consumed, never reused.
 fn release_reservation(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     owner_principal: &Principal,
     seq: u128,
@@ -651,7 +658,7 @@ fn release_reservation(
             ));
         }
         let attrs = exec
-            .object_get(&budget.state_path, owner_principal)
+            .read_object(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
@@ -678,7 +685,12 @@ fn release_reservation(
 
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serialize_totals(&env)?);
-        match exec.object_put(&budget.state_path, owner_principal, incoming, Some(&etag)) {
+        match exec.write_object_props_pre(
+            &budget.state_path,
+            owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        ) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -691,7 +703,7 @@ fn release_reservation(
 /// a genuine concurrent reconcile (`412`), is tolerated — the totals side has
 /// already landed either way (§8 step 4).
 fn stamp_folded_rows(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     owner_principal: &Principal,
     folded: &[(u128, String, u128)],
@@ -699,7 +711,7 @@ fn stamp_folded_rows(
 ) {
     for (seq, _principal, usd) in folded {
         let row_path = format!("{}/{}", budget.ledger_prefix, seq);
-        let Some(attrs) = exec.object_get(&row_path, owner_principal) else { continue };
+        let Some(attrs) = exec.read_object(&row_path, owner_principal) else { continue };
         if attrs.contains_key("reconciledAt") {
             continue;
         }
@@ -709,7 +721,12 @@ fn stamp_folded_rows(
         incoming.insert("estimate".to_string(), "true".to_string());
         incoming.insert("folded".to_string(), "true".to_string());
         incoming.insert("reconciledAt".to_string(), now_ms.to_string());
-        let _ = exec.object_put(&row_path, owner_principal, incoming, Some(&etag));
+        let _ = exec.write_object_props_pre(
+            &row_path,
+            owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        );
     }
 }
 
@@ -719,7 +736,7 @@ fn stamp_folded_rows(
 /// — the totals side has already landed.
 #[allow(clippy::too_many_arguments)]
 fn update_row(
-    exec: &WasmtimeExecutor,
+    exec: &ExecCtx,
     budget: &BudgetRef,
     owner_principal: &Principal,
     reservation: &Reservation,
@@ -734,7 +751,7 @@ fn update_row(
         if Instant::now() >= dl {
             return Err(busy("the ledger row update could not win its compare-and-swap within the call's wall budget"));
         }
-        let Some(attrs) = exec.object_get(&row_path, owner_principal) else {
+        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
             return Ok(());
         };
         if attrs.contains_key("reconciledAt") {
@@ -755,7 +772,12 @@ fn update_row(
         incoming.insert("estimate".to_string(), estimate_flag.to_string());
         incoming.insert("cacheState".to_string(), cache_state.to_string());
         incoming.insert("reconciledAt".to_string(), now_ms.to_string());
-        match exec.object_put(&row_path, owner_principal, incoming, Some(&etag)) {
+        match exec.write_object_props_pre(
+            &row_path,
+            owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        ) {
             Ok(_) => return Ok(()),
             Err(InvokeError::PreconditionFailed(_)) => continue,
             Err(e) => return Err(e),
@@ -776,6 +798,7 @@ pub(crate) fn system_now_ms() -> u128 {
 mod tests {
     use super::*;
     use crate::store::MemStore;
+    use crate::wasm_exec::WasmtimeExecutor;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -826,14 +849,14 @@ mod tests {
     #[test]
     fn resolve_budget_refuses_no_budget_configured() {
         let e = exec();
-        let err = resolve_budget(&e, None, "alice").expect_err("no budget path");
+        let err = resolve_budget(e.ctx(), None, "alice").expect_err("no budget path");
         assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
     }
 
     #[test]
     fn resolve_budget_refuses_absent_state() {
         let e = exec();
-        let err = resolve_budget(&e, Some("ws/b"), "alice").expect_err("absent state");
+        let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("absent state");
         assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
     }
 
@@ -846,7 +869,7 @@ mod tests {
             "alice",
             BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
         );
-        let err = resolve_budget(&e, Some("ws/b"), "bob").expect_err("owner mismatch");
+        let err = resolve_budget(e.ctx(), Some("ws/b"), "bob").expect_err("owner mismatch");
         assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
     }
 
@@ -860,7 +883,7 @@ mod tests {
         attrs.insert("$policy".to_string(), anchor_policy.to_string());
         attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
         e.object_put("ws1/budget/state", &p, attrs, None).expect("seed marked-anchor state");
-        assert!(resolve_budget(&e, Some("ws1/budget"), "alice").is_ok());
+        assert!(resolve_budget(e.ctx(), Some("ws1/budget"), "alice").is_ok());
 
         // Layout 2: an unmarked state under an (unrelated) workspace anchor, same
         // owner. Ownership equality is position-independent.
@@ -870,7 +893,7 @@ mod tests {
             "alice",
             BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
         );
-        assert!(resolve_budget(&e, Some("ws2/nested/budget"), "alice").is_ok());
+        assert!(resolve_budget(e.ctx(), Some("ws2/nested/budget"), "alice").is_ok());
     }
 
     #[test]
@@ -882,7 +905,7 @@ mod tests {
         attrs.insert("$policy".to_string(), bad.to_string());
         attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
         e.object_put("ws/b/state", &p, attrs, None).expect("seed");
-        let err = resolve_budget(&e, Some("ws/b"), "alice").expect_err("write list not literal owner");
+        let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("write list not literal owner");
         assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
     }
 
@@ -895,7 +918,7 @@ mod tests {
         attrs.insert("$policy".to_string(), bad.to_string());
         attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
         e.object_put("ws/b/state", &p, attrs, None).expect("seed");
-        let err = resolve_budget(&e, Some("ws/b"), "alice").expect_err("delete list not owner-only");
+        let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("delete list not owner-only");
         assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
     }
 
@@ -912,7 +935,7 @@ mod tests {
                     (legacy.to_string(), "0".to_string()),
                 ]),
             );
-            let err = resolve_budget(&e, Some("ws/b"), "alice").expect_err(legacy);
+            let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err(legacy);
             assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED, "legacy member {legacy}");
         }
     }
@@ -922,17 +945,17 @@ mod tests {
         // Absent `totals`.
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::new());
-        assert_eq!(refused_code(&resolve_budget(&e, Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
+        assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Not JSON.
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), "{not json".to_string())]));
-        assert_eq!(refused_code(&resolve_budget(&e, Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
+        assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Not an object.
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), "[1,2,3]".to_string())]));
-        assert_eq!(refused_code(&resolve_budget(&e, Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
+        assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Missing `periodStart`.
         let e = exec();
@@ -942,7 +965,7 @@ mod tests {
             "alice",
             BTreeMap::from([("totals".to_string(), json!({"nextLedgerSeq": "1"}).to_string())]),
         );
-        assert_eq!(refused_code(&resolve_budget(&e, Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
+        assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
 
         // Missing `nextLedgerSeq`.
         let e = exec();
@@ -952,7 +975,7 @@ mod tests {
             "alice",
             BTreeMap::from([("totals".to_string(), json!({"periodStart": "0"}).to_string())]),
         );
-        assert_eq!(refused_code(&resolve_budget(&e, Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
+        assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
     }
 
     // ---- reserve / reconcile: the tier ladder -----------------------------
@@ -974,14 +997,14 @@ mod tests {
     fn reserve_then_reconcile_tier0_never_tracks_usd() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("admitted");
         assert_eq!(r.seq, 1);
         let mid = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 0);
         assert_eq!(json_dec0(&mid, "calls"), 1);
 
-        reconcile(&e, &b, r, ReconcileOutcome::Tier0, WALL, 1_500).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier0, WALL, 1_500).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 0);
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
@@ -999,9 +1022,9 @@ mod tests {
     fn reserve_then_reconcile_tier1_bills_the_estimate() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(&e, &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("reconciles");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 500);
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
@@ -1023,11 +1046,11 @@ mod tests {
     fn reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 2, 1_000), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 2, 1_000), WALL, 1_000, FOLD_AFTER).expect("admitted");
         let usd = tier2_usd_micros(100, 40, 10, 3_000_000, 15_000_000, 1_000_000);
         reconcile(
-            &e,
+            e.ctx(),
             &b,
             r,
             ReconcileOutcome::Tier2 { input_tokens: 100, output_tokens: 40, cache_read_tokens: 10, usd_micros: usd },
@@ -1048,9 +1071,9 @@ mod tests {
     fn reserve_then_reconcile_tier2_no_usage_block_bills_the_estimate() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 2, 777), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(&e, &b, r, ReconcileOutcome::Tier2NoUsage, WALL, 1_500).expect("reconciles");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 2, 777), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier2NoUsage, WALL, 1_500).expect("reconciles");
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
         assert_eq!(row.get("usdMicros").map(String::as_str), Some("777"));
         assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
@@ -1061,9 +1084,9 @@ mod tests {
     fn reserve_then_reconcile_failed_bills_the_estimate_conservatively() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 1, 333), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(&e, &b, r, ReconcileOutcome::Failed, WALL, 1_500).expect("reconciles");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 333), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Failed, WALL, 1_500).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 333);
     }
@@ -1072,15 +1095,15 @@ mod tests {
     fn reconcile_is_idempotent_a_reconciled_row_is_never_rewritten() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
         let r2 = Reservation { seq: r.seq, ..r.clone() };
-        reconcile(&e, &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("first reconcile");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("first reconcile");
         let row1 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
 
         // A second reconcile attempt for the same reservation (a retry from the
         // caller) leaves the row byte-identical and does not double-bill.
-        reconcile(&e, &b, r2, ReconcileOutcome::Tier1, WALL, 9_999).expect("second reconcile is a no-op on the row");
+        reconcile(e.ctx(), &b, r2, ReconcileOutcome::Tier1, WALL, 9_999).expect("second reconcile is a no-op on the row");
         let row2 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
         assert_eq!(row1, row2);
         let end = read_totals(&e, "ws/b", "alice");
@@ -1096,9 +1119,9 @@ mod tests {
         attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
         attrs.insert("ceilingCalls".to_string(), "1".to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        reserve(&e, &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("first call admitted");
-        let err = reserve(&e, &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect_err("second call refused");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect("first call admitted");
+        let err = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 1_000, FOLD_AFTER).expect_err("second call refused");
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
@@ -1109,8 +1132,8 @@ mod tests {
         attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
         attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let err = reserve(&e, &b, req("bob", 1, 1_001), WALL, 1_000, FOLD_AFTER).expect_err("over root ceiling");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let err = reserve(e.ctx(), &b, req("bob", 1, 1_001), WALL, 1_000, FOLD_AFTER).expect_err("over root ceiling");
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
@@ -1122,8 +1145,8 @@ mod tests {
         attrs.insert("ceilingUsdMicros".to_string(), "1_000_000".replace('_', ""));
         attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "100"}}).to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let err = reserve(&e, &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over subject sub-ceiling");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let err = reserve(e.ctx(), &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over subject sub-ceiling");
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
@@ -1135,9 +1158,9 @@ mod tests {
         attrs.insert("ceilingUsdMicros".to_string(), "1000000".to_string());
         attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "100"}}).to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         // carol has no subCeilings entry -> bounded by root only.
-        assert!(reserve(&e, &b, req("carol", 1, 5_000), WALL, 1_000, FOLD_AFTER).is_ok());
+        assert!(reserve(e.ctx(), &b, req("carol", 1, 5_000), WALL, 1_000, FOLD_AFTER).is_ok());
     }
 
     #[test]
@@ -1148,8 +1171,8 @@ mod tests {
         attrs.insert("ceilingUsdMicros".to_string(), "100".to_string());
         attrs.insert("subCeilings".to_string(), json!({"bob": {"ceilingUsdMicros": "1000000"}}).to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let err = reserve(&e, &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over root, under subject");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let err = reserve(e.ctx(), &b, req("bob", 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over root, under subject");
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
 
@@ -1168,10 +1191,10 @@ mod tests {
         attrs.insert("totals".to_string(), totals.to_string());
         attrs.insert("periodSeconds".to_string(), "100".to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
 
         // now = 250_500 ms => periods elapsed = 250500/100000 = 2 => new start = 200000.
-        let r = reserve(&e, &b, req("bob", 0, 0), WALL, 250_500, FOLD_AFTER).expect("admitted, triggers rollover");
+        let r = reserve(e.ctx(), &b, req("bob", 0, 0), WALL, 250_500, FOLD_AFTER).expect("admitted, triggers rollover");
         let _ = r;
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "periodStart"), 200_000);
@@ -1193,12 +1216,12 @@ mod tests {
     fn fold_moves_spend_and_stamps_a_present_row() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         // Reserve at t=0, never reconciled.
-        let r = reserve(&e, &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
         let _ = r;
         // A later reserve, at t >= FOLD_AFTER, folds the expired entry.
-        let r2 = reserve(&e, &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
+        let r2 = reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
         assert_eq!(r2.seq, 2);
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 250, "folded entry's usd moved reserved -> spent");
@@ -1216,13 +1239,13 @@ mod tests {
     fn fold_moves_spend_even_when_the_row_is_absent() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(&e, &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
         // Delete the row to simulate a crash between the reserve CAS and the row
         // write — the accounting still lands, the ledger keeps a hole.
         e.object_delete("ws/b/ledger/1", &owner_p("alice"), false, None).expect("delete the row");
         let _ = r;
-        reserve(&e, &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
+        reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 250, "accounting lands even with the row absent");
     }
@@ -1231,10 +1254,10 @@ mod tests {
     fn fold_leaves_a_young_reservation_untouched() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        reserve(&e, &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 250), WALL, 0, FOLD_AFTER).expect("admitted");
         // A reserve just under the fold horizon must not fold it.
-        reserve(&e, &b, req("carol", 0, 0), WALL, FOLD_AFTER - 1, FOLD_AFTER).expect("admitted, no fold");
+        reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER - 1, FOLD_AFTER).expect("admitted, no fold");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 250, "young reservation still open");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 0);
@@ -1249,8 +1272,8 @@ mod tests {
     fn reserve_refuses_egress_busy_once_the_wall_budget_is_exhausted() {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
-        let err = reserve(&e, &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let err = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::ZERO, 1_000, FOLD_AFTER)
             .expect_err("a zero wall budget can never win a compare-and-swap");
         assert_eq!(refused_code(&err), EGRESS_BUSY);
     }
@@ -1266,7 +1289,7 @@ mod tests {
     fn reserve_retries_through_real_contention_and_still_lands() {
         let e = Arc::new(exec());
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conflicts = Arc::new(AtomicU64::new(0));
         let mut spammers = Vec::new();
@@ -1296,7 +1319,7 @@ mod tests {
             }));
         }
         std::thread::sleep(Duration::from_millis(20));
-        let r = reserve(&e, &b, req("bob", 0, 0), Duration::from_secs(5), 1_000, FOLD_AFTER)
+        let r = reserve(e.ctx(), &b, req("bob", 0, 0), Duration::from_secs(5), 1_000, FOLD_AFTER)
             .expect("an unbounded wall budget always eventually wins against a fair lock");
         stop.store(true, Ordering::Relaxed);
         for s in spammers {
@@ -1324,11 +1347,11 @@ mod tests {
         e.set_policy_inheritance(true);
         e.set_governed_creation(true);
 
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let before = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&before, "nextLedgerSeq"), 1);
 
-        let err = reserve(&e, &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect_err("ledger refuses the row");
+        let err = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect_err("ledger refuses the row");
         assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
 
         let after = read_totals(&e, "ws/b", "alice");
@@ -1354,17 +1377,17 @@ mod tests {
         attrs.insert("periodSeconds".to_string(), "10".to_string());
         attrs.insert("principal".to_string(), "an-owner-convention-field".to_string());
         seed_state(&e, "ws/b", "alice", attrs);
-        let b = resolve_budget(&e, Some("ws/b"), "alice").expect("resolves");
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
 
-        let r = reserve(&e, &b, req("alice_sub", 1, 10), WALL, 5_000, FOLD_AFTER).expect("admitted");
+        let r = reserve(e.ctx(), &b, req("alice_sub", 1, 10), WALL, 5_000, FOLD_AFTER).expect("admitted");
         // Force a rollover on this same call too (periodSeconds=10 -> 10_000ms;
         // now=5000 doesn't roll yet, so reconcile at a later "now" to exercise a
         // second reserve past the boundary instead).
-        reconcile(&e, &b, r, ReconcileOutcome::Tier1, WALL, 6_000).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 6_000).expect("reconciles");
 
         // A later reserve well past the period boundary triggers rollover too.
-        let r2 = reserve(&e, &b, req("alice_sub", 0, 0), WALL, 50_000, FOLD_AFTER).expect("admitted, rolls over");
-        reconcile(&e, &b, r2, ReconcileOutcome::Tier0, WALL, 50_100).expect("reconciles");
+        let r2 = reserve(e.ctx(), &b, req("alice_sub", 0, 0), WALL, 50_000, FOLD_AFTER).expect("admitted, rolls over");
+        reconcile(e.ctx(), &b, r2, ReconcileOutcome::Tier0, WALL, 50_100).expect("reconciles");
 
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(end.get("x"), Some(&Value::String("1".to_string())), "foreign top-level totals member kept");
@@ -1394,7 +1417,7 @@ mod tests {
     fn run_concurrency_pair(embedder_write: fn(&WasmtimeExecutor, &Principal, u128) -> Result<(), InvokeError>) {
         let e = Arc::new(exec());
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
-        let b = Arc::new(resolve_budget(&e, Some("ws/b"), "alice").expect("resolves"));
+        let b = Arc::new(resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves"));
         let conflicts = Arc::new(AtomicU64::new(0));
         const ROUNDS: u64 = 12;
 
@@ -1403,7 +1426,7 @@ mod tests {
             let e2 = e.clone();
             let b2 = b.clone();
             reserve_handles.push(std::thread::spawn(move || {
-                reserve(&e2, &b2, req("bob", 0, 0), Duration::from_secs(5), 1_000 + u128::from(i), FOLD_AFTER)
+                reserve(e2.ctx(), &b2, req("bob", 0, 0), Duration::from_secs(5), 1_000 + u128::from(i), FOLD_AFTER)
                     .expect("host reserve always eventually wins its CAS")
             }));
         }
