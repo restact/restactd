@@ -277,6 +277,9 @@ acknowledgement, **deterministic test harnesses only**: a `127.0.0.1`/`::1`/`loc
 entry is honored only under it and is a FATAL boot error without it — never silently dropped; boot
 prints one `warning:` line naming the override) / `RESTACT_EGRESS_MAX_INFLIGHT` (process-wide
 concurrent mediated calls, default 8; exhaustion REFUSES `egress-busy` rather than queueing) /
+`RESTACT_EGRESS_MAX_REQUEST_HEADERS` (default 64) / `RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES`
+(default 16384) — host constants a connector's `limits` cannot raise, bounding what this host will
+FRAME; over either → `egress-bounds-exceeded`, before a socket exists /
 `RESTACT_EGRESS_MAX_REQUEST_BYTES` (default 1 MiB) / `RESTACT_EGRESS_MAX_RESPONSE_BYTES` (default
 2 MiB) / `RESTACT_EGRESS_MAX_WALL_MS` (default 30000) — the three host ceilings each connector's own
 `limits` is CLAMPED to, never raised past.

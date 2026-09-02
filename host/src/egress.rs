@@ -256,6 +256,12 @@ pub struct MediatedResponse {
 pub struct EgressError {
     pub code: &'static str,
     pub detail: String,
+    /// What the refused call actually COST (D6). A refusal that reached the
+    /// network spent time and bytes, and reporting zeros for it made the two
+    /// facts metering exists to expose — a slow origin, a big request — the two
+    /// facts the audit could not see. Zero for a refusal decided before the
+    /// network (nothing was spent).
+    pub metering: EgressMetering,
 }
 
 impl EgressError {
@@ -271,7 +277,15 @@ impl EgressError {
         Self {
             code,
             detail: detail.into(),
+            metering: EgressMetering::default(),
         }
+    }
+
+    /// Attach what this refusal cost. Used by every return past the point where
+    /// the call has spent anything.
+    pub(crate) fn with_metering(mut self, metering: EgressMetering) -> Self {
+        self.metering = metering;
+        self
     }
     /// The HTTP status this refusal maps to, from the host's ONE code→status
     /// table (`http_util`) — so an embedder's route answers with the ADR's
@@ -423,6 +437,11 @@ pub(crate) struct EgressCeilings {
     pub(crate) max_response_bytes: u64,
     pub(crate) max_wall_ms: u64,
     pub(crate) max_inflight: usize,
+    /// D6: "header count and total header bytes capped by host constants".
+    /// Host-only — a connector's `limits` cannot raise or lower them, because
+    /// they bound what this host will FRAME, not what the owner may ask for.
+    pub(crate) max_request_headers: usize,
+    pub(crate) max_request_header_bytes: u64,
 }
 
 impl Default for EgressCeilings {
@@ -432,6 +451,8 @@ impl Default for EgressCeilings {
             max_response_bytes: 2 * 1024 * 1024,
             max_wall_ms: 30_000,
             max_inflight: 8,
+            max_request_headers: 64,
+            max_request_header_bytes: 16 * 1024,
         }
     }
 }
@@ -487,6 +508,13 @@ impl AllowEntry {
 }
 
 impl EgressConfig {
+    /// Test seam: resize the in-flight bound after construction, so a
+    /// contention test can run two real calls against one slot.
+    #[cfg(test)]
+    pub(crate) fn set_inflight_for_test(&mut self, permits: usize) {
+        self.inflight = tokio::sync::Semaphore::new(permits);
+    }
+
     /// Take one of the `max_inflight` slots, or `None` when all are held.
     pub(crate) fn try_acquire_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.inflight.try_acquire().ok()
@@ -794,6 +822,14 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             "RESTACT_EGRESS_MAX_INFLIGHT",
             EgressCeilings::default().max_inflight as u64,
         ) as usize,
+        max_request_headers: crate::env_u64(
+            "RESTACT_EGRESS_MAX_REQUEST_HEADERS",
+            EgressCeilings::default().max_request_headers as u64,
+        ) as usize,
+        max_request_header_bytes: crate::env_u64(
+            "RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES",
+            EgressCeilings::default().max_request_header_bytes,
+        ),
     };
     match decide_egress_boot(
         allow.as_deref(),
@@ -1011,8 +1047,9 @@ fn audit_line(
         Ok(r) => ("ok".to_string(), r.status.to_string(), r.metering.clone()),
         // The CODE, never the detail: a detail is prose built from rule names and
         // paths, and keeping it out of the audit line means no future edit to a
-        // message can widen what is logged.
-        Err(e) => (e.code.to_string(), "-".to_string(), EgressMetering::default()),
+        // message can widen what is logged. The METERING is the refusal's own —
+        // what the call actually spent before it was refused.
+        Err(e) => (e.code.to_string(), "-".to_string(), e.metering.clone()),
     };
     let refs = if prepared.secret_refs.is_empty() {
         "-".to_string()
@@ -1043,7 +1080,9 @@ fn audit_line(
 fn meter(state: &AppState, prepared: &Prepared, outcome: &Result<MediatedResponse, EgressError>) {
     let m = match outcome {
         Ok(r) => r.metering.clone(),
-        Err(_) => EgressMetering::default(),
+        // A refusal that reached the network spent time and bytes; debiting
+        // zeros for it would make a slow origin a free retry loop.
+        Err(e) => e.metering.clone(),
     };
     state.exec.quota_debit_egress(
         prepared.principal.label(),
@@ -2136,6 +2175,11 @@ fn send(
 ) -> Result<MediatedResponse, EgressError> {
     #[cfg(test)]
     tests::note_send_attempt(spliced);
+    // A test seam for the RAII proof below: the in-flight permit must be
+    // released even when the send unwinds, which is only observable if a send
+    // can be made to unwind.
+    #[cfg(test)]
+    tests::panic_if_armed();
     let dest = &prepared.destination;
     let bytes_out = spliced.body.len() as u64;
     // D6: the request bound, checked BEFORE a socket exists so an oversized body
@@ -2147,6 +2191,41 @@ fn send(
                 "the request body is {bytes_out} bytes; this connector's limit is {} \
                  (RESTACT_EGRESS_MAX_REQUEST_BYTES clamps it); rule max-request-bytes",
                 prepared.limits.max_request_bytes
+            ),
+        ));
+    }
+    // D6: the header caps, host constants that a connector cannot raise. Also
+    // before a socket exists: a caller that piles on headers pays a refusal,
+    // not a connection. Counted over what will actually be FRAMED (the
+    // host-owned framing headers are dropped below, so they are not counted).
+    let framed: Vec<&(String, zeroize::Zeroizing<String>)> = spliced
+        .headers
+        .iter()
+        .filter(|(n, _)| !is_host_owned_header(n))
+        .collect();
+    if framed.len() > cfg.ceilings.max_request_headers {
+        return Err(EgressError::new(
+            EGRESS_BOUNDS_EXCEEDED,
+            format!(
+                "the request carries {} headers; this host's limit is {} \
+                 (RESTACT_EGRESS_MAX_REQUEST_HEADERS); rule max-request-headers",
+                framed.len(),
+                cfg.ceilings.max_request_headers
+            ),
+        ));
+    }
+    // `name: value\r\n` — the bytes this host will put on the wire.
+    let header_bytes: u64 = framed
+        .iter()
+        .map(|(n, v)| (n.len() + v.len() + 4) as u64)
+        .sum();
+    if header_bytes > cfg.ceilings.max_request_header_bytes {
+        return Err(EgressError::new(
+            EGRESS_BOUNDS_EXCEEDED,
+            format!(
+                "the request's headers are {header_bytes} bytes; this host's limit is {} \
+                 (RESTACT_EGRESS_MAX_REQUEST_HEADER_BYTES); rule max-request-header-bytes",
+                cfg.ceilings.max_request_header_bytes
             ),
         ));
     }
@@ -2206,7 +2285,7 @@ fn send(
         // D5.4: never follow a redirect. A `3xx` breaks out as the response and
         // is turned into a refusal below.
         .redirects(0)
-        .timeout_connect(timeout)
+        .timeout_connect(connect_timeout(timeout))
         .timeout_read(timeout)
         .timeout_write(timeout)
         // The overall deadline: connect + TLS + full body (D6), so a slow-drip
@@ -2232,12 +2311,19 @@ fn send(
         request = request.set(name, value);
     }
     let started = std::time::Instant::now();
+    // From here on the call has spent something, so every return carries what it
+    // spent (D6): a refusal that reported zeros made a slow origin and an
+    // oversized request invisible to both the audit and the quota.
+    let spent = |started: std::time::Instant| EgressMetering {
+        bytes_out,
+        bytes_in: 0,
+        wall_ms: started.elapsed().as_millis() as u64,
+    };
     let outcome = if spliced.body.is_empty() {
         request.call()
     } else {
         request.send_bytes(&spliced.body)
     };
-    let wall_ms = started.elapsed().as_millis() as u64;
     // An upstream 4xx/5xx is a RESPONSE, not an error (D9) — ureq reports it as
     // `Error::Status`, so it is unwrapped back into one here. A 3xx is the one
     // status that is a refusal.
@@ -2257,7 +2343,8 @@ fn send(
                     dest.authority(),
                     upstream_reason(&e)
                 ),
-            ));
+            )
+            .with_metering(spent(started)));
         }
     };
     let status = response.status();
@@ -2279,7 +2366,8 @@ fn send(
                  is a destination the owner never declared, so it is refused and never followed; \
                  rule redirect-refused"
             ),
-        ));
+        )
+        .with_metering(spent(started)));
     }
     // D6: the response header allowlist — a fixed set, never `set-cookie`, never
     // auth echoes. (ADR-0094's amendment item 4 withdrew the "provider-usage
@@ -2305,7 +2393,12 @@ fn send(
                 dest.authority()
             ),
         )
+        .with_metering(spent(started))
     })?;
+    // D6: the wall clock covers connect + TLS + the FULL body — captured here,
+    // after the read, not when the headers arrived (a slow-drip body was
+    // otherwise metered as taking no time at all).
+    let wall_ms = started.elapsed().as_millis() as u64;
     let bytes_in = body.len() as u64;
     Ok(MediatedResponse {
         status,
@@ -2318,6 +2411,15 @@ fn send(
             wall_ms,
         },
     })
+}
+
+/// A fraction of the call budget, so connect + read + write cannot each spend
+/// the whole of it and stack up to a multiple. A quarter, capped at 5s (the
+/// `oidc.rs` connect posture) and never zero.
+fn connect_timeout(budget: std::time::Duration) -> std::time::Duration {
+    (budget / 4)
+        .min(std::time::Duration::from_secs(5))
+        .max(std::time::Duration::from_millis(1))
 }
 
 /// D6's bounded response read: at most `cap` bytes are KEPT, and at most
@@ -2380,6 +2482,13 @@ fn url_host(location: &str) -> Option<String> {
 
 /// D5.2's resolve step: every A/AAAA record for the declared name, once.
 fn resolve_addresses(dest: &Destination) -> Result<Vec<std::net::SocketAddr>, String> {
+    // Counted (and, in tests only, overridable) so the "resolve ONCE" half of
+    // D5.2 is observable: a resolver hook that re-resolved at connect time would
+    // show up here as a second call.
+    #[cfg(test)]
+    if let Some(over) = tests::resolver_override() {
+        return Ok(over);
+    }
     use std::net::ToSocketAddrs;
     (dest.host.as_str(), dest.port)
         .to_socket_addrs()
@@ -2435,12 +2544,32 @@ fn blocked_range(ip: &std::net::IpAddr, loopback_ok: bool) -> Option<&'static st
             if v4.is_broadcast() {
                 return Some("broadcast");
             }
-            // 100.64.0.0/10 (CGNAT) and 192.0.0.0/24 are neither public nor
-            // covered above.
             let o = v4.octets();
+            // 100.64.0.0/10 — CGNAT shared address space (RFC 6598).
             if o[0] == 100 && (64..128).contains(&o[1]) {
                 return Some("shared-address-space");
             }
+            // 192.0.0.0/24 — IETF protocol assignments (RFC 6890), which the
+            // comment above used to claim was handled and was not.
+            if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+                return Some("protocol-assignments");
+            }
+            // 198.18.0.0/15 — benchmarking (RFC 2544): routed inside some
+            // networks, never a public destination.
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                return Some("benchmarking");
+            }
+            // 240.0.0.0/4 — reserved (RFC 1112), including 255.255.255.255,
+            // which `is_broadcast` above already caught.
+            if o[0] >= 240 {
+                return Some("reserved");
+            }
+            // Deliberately NOT special-cased: 6to4 (2002::/16) and NAT64
+            // (64:ff9b::/96) embed a v4 address a resolver could point anywhere.
+            // Blocking them by prefix would be a guess about what the embedded
+            // address is; the operator allowlist is the ceiling that governs
+            // them, and a later change can unwrap them the way IPv4-mapped is
+            // unwrapped below.
             None
         }
         IpAddr::V6(v6) => {
@@ -2538,6 +2667,41 @@ mod tests {
     }
     fn sends() -> usize {
         SEND_ATTEMPTS.with(|c| c.get())
+    }
+
+    // The D5.2 resolver hook, thread-local like the send counter so parallel
+    // tests cannot see each other's override or count.
+    thread_local! {
+        static RESOLVER_OVERRIDE: std::cell::RefCell<Option<Vec<std::net::SocketAddr>>> =
+            const { std::cell::RefCell::new(None) };
+        static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// Every resolve goes through here, so "exactly one lookup per call" is a
+    /// number a test can read.
+    pub(super) fn resolver_override() -> Option<Vec<std::net::SocketAddr>> {
+        RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
+        RESOLVER_OVERRIDE.with(|c| c.borrow().clone())
+    }
+    fn set_resolver_override(addrs: Vec<std::net::SocketAddr>) {
+        RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = Some(addrs));
+    }
+    fn clear_resolver_override() {
+        RESOLVER_OVERRIDE.with(|c| *c.borrow_mut() = None);
+    }
+    fn resolve_calls() -> usize {
+        RESOLVE_CALLS.with(|c| c.get())
+    }
+
+    thread_local! {
+        static PANIC_IN_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    pub(super) fn panic_if_armed() {
+        if PANIC_IN_SEND.with(|c| c.replace(false)) {
+            panic!("armed send panic (test seam)");
+        }
+    }
+    fn arm_send_panic() {
+        PANIC_IN_SEND.with(|c| c.set(true));
     }
     /// The headers + body the seam last received on THIS thread.
     fn last_sent() -> SentRequest {
@@ -3799,18 +3963,46 @@ mod tests {
         /// bounds how many connections are accepted, so "the redirect was never
         /// followed" is observable as a request count.
         fn start(reply: Vec<u8>, serves: usize) -> Self {
-            Self::start_with_delay(reply, serves, std::time::Duration::ZERO)
+            Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
+        }
+
+        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
+        /// for the DNS-pinning proof.
+        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
+            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
+        }
+
+        /// A listener on a specific address AND port — so two loopback
+        /// addresses can serve the SAME port, which is what makes "the host
+        /// connected to the pinned address, not the other one" observable
+        /// (a connector declares one port).
+        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
+            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
+        }
+
+        /// A listener that writes its body in slow drips, so a metering test can
+        /// tell "the headers arrived" from "the call finished".
+        fn start_dripping(len: usize, over: std::time::Duration) -> Self {
+            Self::build("localhost:0".to_string(), Reply::Drip { len, over }, 1)
         }
 
         fn start_with_delay(reply: Vec<u8>, serves: usize, delay: std::time::Duration) -> Self {
+            Self::build(
+                "localhost:0".to_string(),
+                Reply::Delayed { reply, delay },
+                serves,
+            )
+        }
+
+        fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
             use std::io::{Read, Write};
             use std::net::ToSocketAddrs as _;
             // Bind on the same address family the host's own resolver will pin.
-            let bind_to = ("localhost", 0u16)
+            let bind_to = bind_spec
                 .to_socket_addrs()
-                .expect("resolve localhost")
+                .expect("resolve the bind address")
                 .next()
-                .expect("at least one loopback address");
+                .expect("at least one address");
             let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
             let addr = listener.local_addr().expect("addr");
             let port = addr.port();
@@ -3833,10 +4025,33 @@ mod tests {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(String::from_utf8_lossy(&buf[..n]).to_string());
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
+                    match &reply {
+                        Reply::Whole(bytes) => {
+                            let _ = sock.write_all(bytes);
+                        }
+                        Reply::Delayed { reply, delay } => {
+                            if !delay.is_zero() {
+                                std::thread::sleep(*delay);
+                            }
+                            let _ = sock.write_all(reply);
+                        }
+                        Reply::Drip { len, over } => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                                 Content-Length: {len}\r\n\r\n"
+                            );
+                            let _ = sock.write_all(head.as_bytes());
+                            let _ = sock.flush();
+                            let chunks = 10usize;
+                            let per = len / chunks;
+                            for _ in 0..chunks {
+                                let _ = sock.write_all(&vec![b'x'; per]);
+                                let _ = sock.flush();
+                                std::thread::sleep(*over / chunks as u32);
+                            }
+                            let _ = sock.write_all(&vec![b'x'; len - per * chunks]);
+                        }
                     }
-                    let _ = sock.write_all(&reply);
                     let _ = sock.flush();
                 }
             });
@@ -3866,6 +4081,18 @@ mod tests {
                 let _ = h.join();
             }
         }
+    }
+
+    enum Reply {
+        Whole(Vec<u8>),
+        Delayed {
+            reply: Vec<u8>,
+            delay: std::time::Duration,
+        },
+        Drip {
+            len: usize,
+            over: std::time::Duration,
+        },
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
@@ -3996,6 +4223,290 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(1400),
             "the deadline must cut the call, not the upstream: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn request_header_count_and_bytes_are_capped_before_the_socket() {
+        // I1 (fix round 1): D6 caps "header count and total header bytes by host
+        // constants". They did not exist: 2000 headers of 200 bytes each went
+        // out under an 8-byte BODY cap, because only the body was bounded.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, mut cfg) = loopback_call(listener.port);
+        cfg.ceilings.max_request_headers = 4;
+        cfg.ceilings.max_request_header_bytes = 4096;
+        let mut r = req();
+        for i in 0..5 {
+            r.headers.push((format!("x-h{i}"), "v".to_string()));
+        }
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
+        assert!(e.detail.contains("header"), "{e}");
+        assert!(listener.requests().is_empty(), "no connection was made");
+        // At the cap it goes through.
+        let mut r = req();
+        for i in 0..4 {
+            r.headers.push((format!("x-h{i}"), "v".to_string()));
+        }
+        dispatch(&st, &cfg, &alice(), &r).expect("at the cap, admitted");
+
+        // The byte cap is independent of the count.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, mut cfg) = loopback_call(listener.port);
+        cfg.ceilings.max_request_headers = 64;
+        cfg.ceilings.max_request_header_bytes = 200;
+        let r = req().with_header("x-big", "v".repeat(300));
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert_eq!(e.code, EGRESS_BOUNDS_EXCEEDED, "{e}");
+        assert!(listener.requests().is_empty(), "no connection was made");
+    }
+
+    #[test]
+    fn a_refusal_past_the_network_carries_the_facts_it_measured() {
+        // I2/I3 (fix round 1): every refusal audited and debited ZERO wall and
+        // ZERO bytes, because both read `EgressMetering::default()` on the error
+        // path. A 1200 ms origin under a 120 ms cap logged `wall_ms=0` — the
+        // exact case metering exists to make visible.
+        let listener = Listener::start_with_delay(
+            ok_reply("{}"),
+            1,
+            std::time::Duration::from_millis(1200),
+        );
+        let (st, mut cfg) = loopback_call(listener.port);
+        cfg.ceilings.max_wall_ms = 120;
+        let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(vec![b'x'; 37]);
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("timed out");
+        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+        assert!(
+            e.metering.wall_ms >= 100,
+            "a refusal must carry the time it actually took: {:?}",
+            e.metering
+        );
+        assert_eq!(e.metering.bytes_out, 37, "and the bytes it actually sent");
+        // ... and the audit line reports them rather than zeros.
+        let prepared = Prepared {
+            connector: CONN.to_string(),
+            destination: Destination {
+                host: "localhost".into(),
+                port: listener.port,
+            },
+            limits: EffectiveLimits {
+                max_request_bytes: 1,
+                max_response_bytes: 1,
+                timeout_ms: 120,
+            },
+            secret_refs: Vec::new(),
+            splice: Splice::default(),
+            principal: alice(),
+        };
+        let line = audit_line(&prepared, &r, &Err(e));
+        assert!(!line.contains("wall_ms=0 "), "the audit reported a zero wall: {line}");
+        assert!(line.contains("bytes_out=37"), "{line}");
+    }
+
+    #[test]
+    fn wall_time_covers_the_body_read_not_only_the_headers() {
+        // I3: `wall_ms` was captured when the headers arrived, so a slow-drip
+        // BODY was measured as taking no time at all.
+        let listener = Listener::start_dripping(200, std::time::Duration::from_millis(250));
+        let (st, cfg) = loopback_call(listener.port);
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert_eq!(resp.body.len(), 200);
+        assert!(
+            resp.metering.wall_ms >= 200,
+            "the drip took a quarter second; metering said {}",
+            resp.metering.wall_ms
+        );
+    }
+
+    #[test]
+    fn the_pinned_address_is_the_only_one_connected_and_dns_runs_once() {
+        // I4: the DNS-rebinding pin was unpinned — a resolver that re-resolved
+        // at connect time left every test green. Two listeners on two loopback
+        // addresses; the resolver offers BOTH with the decoy first; only the
+        // pinned one may ever see a connection.
+        // Both on the SAME port, two different loopback addresses: the
+        // connector declares one port, and only the PINNED address may be
+        // connected. `127.0.0.2` is offered first, so it is what gets pinned;
+        // `127.0.0.1` is the address a rebinding attacker would swap in at
+        // connect time.
+        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target =
+            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (st, cfg) = loopback_call(pinned.port);
+        set_resolver_override(vec![
+            format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
+            format!("127.0.0.1:{}", pinned.port).parse().expect("addr"),
+        ]);
+        let before = resolve_calls();
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert_eq!(
+            resolve_calls() - before,
+            1,
+            "the name is resolved exactly once per call — no second lookup at connect"
+        );
+        clear_resolver_override();
+        assert_eq!(resp.body, br#"{"who":"pinned"}"#, "the pinned address answered");
+        assert!(
+            rebind_target.requests().is_empty(),
+            "an address that was not pinned must never be connected"
+        );
+    }
+
+    #[test]
+    fn a_caller_cannot_smuggle_framing_or_rewrite_the_host_header() {
+        // I5: the host-owned-header filter was unpinned (`if false && ...`
+        // survived every test). A caller that could set `Host` would defeat the
+        // whole SNI/Host/certificate agreement, and one that could set
+        // `Transfer-Encoding`/`Content-Length` could smuggle a second request.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"abc".to_vec());
+        for (n, v) in [
+            ("transfer-encoding", "chunked"),
+            ("connection", "close"),
+            ("host", "evil.example.net"),
+            ("content-length", "9"),
+            ("upgrade", "websocket"),
+        ] {
+            r.headers.push((n.to_string(), v.to_string()));
+        }
+        dispatch(&st, &cfg, &alice(), &r).expect("performed");
+        let head = listener.requests()[0].to_ascii_lowercase();
+        assert!(
+            head.contains(&format!("host: localhost:{}", listener.port)),
+            "the host header is the DECLARED name: {head}"
+        );
+        assert!(!head.contains("evil.example.net"), "the caller rewrote Host: {head}");
+        assert_eq!(
+            head.matches("content-length:").count(),
+            1,
+            "exactly one content-length, the host's: {head}"
+        );
+        assert!(head.contains("content-length: 3"), "the real body length: {head}");
+        assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
+    }
+
+    #[test]
+    fn in_flight_exhaustion_is_real_under_concurrency() {
+        // M5: the earlier test held the only permit by hand. This one runs two
+        // real calls at once against an origin that holds each request open, so
+        // the bound is proven by contention rather than by construction.
+        let listener = Listener::start_with_delay(
+            ok_reply("{}"),
+            2,
+            std::time::Duration::from_millis(1500),
+        );
+        let (st, mut cfg) = loopback_call(listener.port);
+        cfg.ceilings.max_inflight = 1;
+        cfg.set_inflight_for_test(1);
+        let st = Arc::new(st);
+        let cfg = Arc::new(cfg);
+        let outcomes: Vec<Result<u16, &'static str>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let st = st.clone();
+                    let cfg = cfg.clone();
+                    scope.spawn(move || match dispatch(&st, &cfg, &alice(), &req()) {
+                        Ok(r) => Ok(r.status),
+                        Err(e) => Err(e.code),
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("joined")).collect()
+        });
+        let busy = outcomes.iter().filter(|o| **o == Err(EGRESS_BUSY)).count();
+        let ok = outcomes.iter().filter(|o| o.is_ok()).count();
+        assert_eq!(busy, 1, "exactly one caller is refused: {outcomes:?}");
+        assert_eq!(ok, 1, "and exactly one is served: {outcomes:?}");
+    }
+
+    #[test]
+    fn an_unwinding_send_releases_its_in_flight_permit() {
+        // M5's other half: the permit is an RAII guard, so a panic inside the
+        // send must not leak a slot — otherwise one bug permanently shrinks the
+        // host's egress capacity until restart.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, mut cfg) = loopback_call(listener.port);
+        cfg.ceilings.max_inflight = 1;
+        cfg.set_inflight_for_test(1);
+        arm_send_panic();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = dispatch(&st, &cfg, &alice(), &req());
+        }));
+        assert!(panicked.is_err(), "the seam must actually unwind");
+        // The slot is back: the next call is served, not refused `egress-busy`.
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn the_connect_deadline_is_a_fraction_of_the_call_budget() {
+        // M3: with connect, read, write and overall each set to the full budget,
+        // a call that stalls at connect and then drips can take multiples of it.
+        assert_eq!(
+            connect_timeout(std::time::Duration::from_millis(4000)),
+            std::time::Duration::from_millis(1000),
+            "a quarter of the budget"
+        );
+        assert_eq!(
+            connect_timeout(std::time::Duration::from_secs(60)),
+            std::time::Duration::from_secs(5),
+            "capped at 5s for a long budget"
+        );
+        assert_eq!(
+            connect_timeout(std::time::Duration::from_millis(4)),
+            std::time::Duration::from_millis(1),
+            "never zero"
+        );
+    }
+
+    #[test]
+    fn nothing_in_this_host_touches_rustls_certificate_verification() {
+        // D5.3: "No option disables verification." The argument is that we never
+        // reach for one — so this asserts it over the SOURCE, which is the only
+        // place that claim can be checked without a TLS listener (T24b.23's
+        // fixture adds the live proof).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (n, line) in text.lines().enumerate() {
+                    // The line that names them in THIS test is the one exception.
+                    if line.contains("nothing_in_this_host_touches_rustls") {
+                        break;
+                    }
+                    for needle in [
+                        "tls_config",
+                        "dangerous()",
+                        "ServerCertVerifier",
+                        "danger_accept_invalid",
+                    ] {
+                        if line.contains(needle) {
+                            offenders.push(format!("{}:{}: {needle}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "certificate verification must never be configurable from this host: {offenders:?}"
         );
     }
 
@@ -4231,15 +4742,6 @@ mod tests {
                 },
             }),
         );
-        for present in [
-            "egress-audit:",
-            "connector=\"ws/1/connectors/api\"",
-            "principal=alice",
-            "method=POST",
-            "target=localhost",
-        ] {
-            let _ = present;
-        }
         assert!(line.starts_with("egress-audit: "), "{line}");
         assert!(line.contains(&format!("connector={CONN}")), "{line}");
         assert!(line.contains("principal=alice"), "{line}");
