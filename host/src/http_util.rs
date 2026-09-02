@@ -154,7 +154,9 @@ fn restact_status(code: &str) -> StatusCode {
         // the surface's own two "not here" answers: the feature does not exist
         // on this host (404, the code an embedder's route answers `None` with),
         // and the T24b.21/.22 send seam (501).
-        "secret-unresolvable" | "egress-unavailable-in-worker" => StatusCode::SERVICE_UNAVAILABLE,
+        "secret-unresolvable" | "secret-not-utf8" | "egress-unavailable-in-worker" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
         // T24b.22 DELETES this row when the send lands — not only the producer
         // in `egress.rs`. A code left here outlives its behaviour and becomes a

@@ -78,6 +78,14 @@ pub(crate) const SECRET_NOT_MOUNT: &str = "secret-not-mount";
 /// D4.3: the calling principal cannot read the secret reference — the
 /// use-grant's second half (D9, 403).
 pub(crate) const SECRET_DENIED: &str = "secret-denied";
+/// (+) D4.5: a resolved value is not valid UTF-8, so it cannot be spliced into
+/// a header value or a JSON string verbatim — and "whole-value substitution,
+/// never interpretation" forbids mangling it into one. Refused by name rather
+/// than sent as a lossy copy (503, the `secret-unresolvable` class: the material
+/// exists but this host cannot carry it). Beyond D9's table, whose six
+/// `secret-*` rows assume a value that can be spelled; the detail names the
+/// reference PATH only.
+pub(crate) const SECRET_NOT_UTF8: &str = "secret-not-utf8";
 /// D4.6: a declared reference did not resolve (backend unreachable, key absent).
 /// The WHOLE call refuses; there is never a partial send with an empty
 /// credential (D9, 503).
@@ -290,8 +298,14 @@ impl std::fmt::Display for EgressError {
 pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
 
 impl SecretValue {
-    fn expose(&self) -> &[u8] {
-        &self.0
+    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
+    /// `None` when the material is not valid UTF-8, which the splicer refuses by
+    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
+    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
+    /// credential byte, and `from_utf8_lossy` would additionally allocate a
+    /// non-zeroized copy of the material to do it.
+    fn expose_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
     }
 }
 
@@ -906,10 +920,22 @@ fn splice_request(
     let mut spliced = SplicedRequest {
         method: req.method.clone(),
         path_and_query: req.path_and_query.clone(),
+        // C1: the caller's header NAMES are normalized here, at the one place
+        // every request passes through — not only in the `with_header` builder.
+        // `MediatedRequest.headers` is `pub` on a struct the handler owns, so a
+        // handler can push `("Authorization", …)` directly; without this the
+        // slot-conflict check below missed it by case and the request reached
+        // the seam carrying BOTH the caller's header and the owner's spliced
+        // one, which is the owner's slot taken in every way an upstream can see.
         headers: req
             .headers
             .iter()
-            .map(|(n, v)| (n.clone(), zeroize::Zeroizing::new(v.clone())))
+            .map(|(n, v)| {
+                (
+                    n.to_ascii_lowercase(),
+                    zeroize::Zeroizing::new(v.clone()),
+                )
+            })
             .collect(),
         body: zeroize::Zeroizing::new(req.body.clone()),
     };
@@ -922,7 +948,15 @@ fn splice_request(
     // own request, so a caller that chose a reserved name never causes a backend
     // round trip, and `resolve()` is never reached on a refusal path.
     for (name, _) in &prepared.splice.headers {
-        if req.headers.iter().any(|(n, _)| n == name) {
+        // Case-INSENSITIVE, per RFC 9110 §5.1: field names are case-insensitive,
+        // so `Authorization` and `authorization` are one header to every
+        // upstream. (`splice.headers` names are already lowercase — `parse_splice`
+        // refuses any other spelling.)
+        if req
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
             return Err(EgressError::new(
                 SPLICE_SLOT_CONFLICT,
                 format!(
@@ -1040,7 +1074,23 @@ fn splice_request(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                values.insert(reference.as_str(), SecretValue(bytes));
+                let value = SecretValue(bytes);
+                // D4.5's precondition, checked for EVERY reference before any
+                // substitution runs, so this refusal is all-or-nothing like the
+                // resolve itself. The detail names the reference PATH and
+                // nothing else — never the bytes, never their length.
+                if value.expose_str().is_none() {
+                    return Err(EgressError::new(
+                        SECRET_NOT_UTF8,
+                        format!(
+                            "the secret reference {reference:?} resolved to bytes that are not \
+                             valid UTF-8, so they cannot be spliced verbatim into a header value \
+                             or a JSON string; the call is refused rather than sent with a \
+                             mangled credential; rule secret-not-utf8"
+                        ),
+                    ));
+                }
+                values.insert(reference.as_str(), value);
             }
             // Absent key or backend failure: the WHOLE call refuses. There is
             // never a partial send with an empty credential. The detail names
@@ -1060,14 +1110,19 @@ fn splice_request(
     // D4.5: whole-value substitution inside the OWNER's templates, byte for byte.
     // No encoding, no templating, no escaping — except the JSON string escaping
     // `serde_json` applies when a body slot is serialized.
+    let spliced_err = |why: String| {
+        EgressError::new(
+            SECRET_UNRESOLVABLE,
+            format!("connector {:?}: {why}; rule secret-unresolvable", prepared.connector),
+        )
+    };
     for (name, template) in &prepared.splice.headers {
-        spliced
-            .headers
-            .push((name.clone(), substitute(template, &values)));
+        let value = substitute(template, &values).map_err(spliced_err)?;
+        spliced.headers.push((name.clone(), value));
     }
     if let Some(mut doc) = body_doc {
         for (pointer, template) in &prepared.splice.body {
-            let value = substitute(template, &values);
+            let value = substitute(template, &values).map_err(spliced_err)?;
             set_at_pointer(&mut doc, pointer, &value).map_err(|why| {
                 EgressError::new(
                     SPLICE_SLOT_CONFLICT,
@@ -1104,34 +1159,37 @@ fn splice_request(
 fn substitute(
     template: &str,
     values: &std::collections::BTreeMap<&str, SecretValue>,
-) -> zeroize::Zeroizing<String> {
-    let mut out = String::with_capacity(template.len());
+) -> Result<zeroize::Zeroizing<String>, String> {
+    // The buffer is zeroizing from the first byte: it will hold material.
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(template.len()));
     let mut rest = template;
     while let Some(at) = rest.find("${secret:") {
         out.push_str(&rest[..at]);
         let after = &rest[at + "${secret:".len()..];
-        match after.find('}') {
-            Some(close) => {
-                let path = &after[..close];
-                if let Some(v) = values.get(path) {
-                    // Whole-value substitution: the resolved bytes, not a
-                    // reinterpretation of them. Non-UTF-8 material is spliced
-                    // lossily rather than refused — a header value must be a
-                    // string, and an owner storing binary material for a header
-                    // slot has already chosen its encoding (D4.5).
-                    out.push_str(&String::from_utf8_lossy(v.expose()));
-                }
-                rest = &after[close + 1..];
-            }
-            // Unreachable: `placeholders` refused an unterminated marker at
-            // validation time. Emit nothing rather than the marker itself.
-            None => {
-                rest = "";
-            }
-        }
+        // Both arms below are unreachable by construction — `placeholders`
+        // refused an unterminated marker at validation time, and every declared
+        // reference was resolved before this runs — but they are ERRORS rather
+        // than silent fallbacks: a splice that quietly emitted nothing would
+        // send a request the owner believes carries a credential (M2).
+        let close = after
+            .find('}')
+            .ok_or_else(|| "an unterminated `${secret:` survived validation".to_string())?;
+        let path = &after[..close];
+        let v = values
+            .get(path)
+            .ok_or_else(|| format!("`${{secret:{path}}}` was never resolved"))?;
+        // D4.5, whole-value substitution: the resolved bytes verbatim. `expose_str`
+        // BORROWS them — no copy, and nothing outside the zeroizing buffer above
+        // ever holds material. Non-UTF-8 was refused before this point
+        // (`secret-not-utf8`), so this cannot be reached with unspellable bytes.
+        let text = v
+            .expose_str()
+            .ok_or_else(|| format!("`${{secret:{path}}}` is not UTF-8"))?;
+        out.push_str(text);
+        rest = &after[close + 1..];
     }
     out.push_str(rest);
-    zeroize::Zeroizing::new(out)
+    Ok(out)
 }
 
 /// Write `value` at RFC 6901 `pointer` in `doc`, creating missing intermediate
@@ -1665,6 +1723,15 @@ fn placeholders(template: &str) -> Result<Vec<&str>, String> {
 /// (for the refusal detail), never what surrounded it.
 fn caller_data_placeholder(req: &MediatedRequest) -> Option<&'static str> {
     let has = |b: &[u8]| b.windows(PLACEHOLDER_MARKER.len()).any(|w| w == PLACEHOLDER_MARKER);
+    // The request target is caller-supplied data too. A2 names "headers and
+    // body" because those are the fields D2's struct annotates, but the rule is
+    // about caller data, and the request line is the field D9 audits VERBATIM —
+    // a marker surviving there would be written into the audit record and read
+    // by the next reviewer as something the host had spliced. It carries no
+    // splice slots at all (D4.4), so the scan can only ever refuse here.
+    if has(req.path_and_query.as_bytes()) {
+        return Some("the request target");
+    }
     if req
         .headers
         .iter()
@@ -2795,6 +2862,10 @@ mod tests {
         fn set_fail(&self, fail: bool) {
             self.fail.store(fail, Ordering::SeqCst);
         }
+        /// Plant RAW bytes (not necessarily UTF-8) under `key`.
+        fn set_raw(&self, key: &str, bytes: Vec<u8>) {
+            self.values.lock().unwrap().insert(key.to_string(), bytes);
+        }
     }
     impl crate::secrets::SecretsBackend for CountingBackend {
         fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
@@ -3087,6 +3158,82 @@ mod tests {
         let body = String::from_utf8(last_sent().1).expect("utf8");
         assert!(body.contains(&format!("tok-{SENTINEL2}")), "{body}");
         assert_eq!(backend.resolves(), 2, "exactly one resolve per reference");
+    }
+
+    #[test]
+    fn a_caller_header_colliding_by_case_with_a_splice_slot_is_refused() {
+        // C1 (fix round 1): `MediatedRequest.headers` is `pub`, and only the
+        // `with_header` builder lowercases. A handler that pushes the tuple
+        // directly — as this test does — bypassed a case-SENSITIVE comparison
+        // and reached the seam with BOTH `Authorization` and the spliced
+        // `authorization`, which is the owner's slot taken by the caller in
+        // every way that matters to an upstream.
+        for spelling in ["Authorization", "AUTHORIZATION", "AuThOrIzAtIoN"] {
+            let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+            let mut r = req();
+            r.headers
+                .push((spelling.to_string(), "Bearer caller-chosen".to_string()));
+            let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
+            assert_rule(&e, "splice-slot-conflict");
+            assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+        }
+    }
+
+    #[test]
+    fn caller_header_names_reach_the_seam_normalized() {
+        // The other half of C1: the host normalizes what it forwards, so the
+        // field's doc ("names lowercased by the host") is true of every path
+        // into the struct, not just of the builder.
+        let (st, _) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        let mut r = req();
+        r.headers
+            .push(("X-Trace-Id".to_string(), "abc".to_string()));
+        match dispatch(&st, &cfg(), &alice(), &r) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
+        let sent = last_sent().0;
+        assert!(
+            sent.iter().any(|(n, v)| n == "x-trace-id" && v == "abc"),
+            "the caller's header must be forwarded lowercased: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|(n, _)| n == "X-Trace-Id"),
+            "and never in its original casing: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_utf8_secret_value_refuses_rather_than_being_mangled() {
+        // I1 (fix round 1): `from_utf8_lossy` replaced every invalid byte with
+        // U+FFFD — silently sending a MANGLED credential — and allocated a
+        // non-zeroized `Cow::Owned` copy of the value to do it. A value that
+        // cannot go into a header verbatim is refused by name instead.
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f]);
+        let e = refused(&st, &alice(), &req(), SECRET_NOT_UTF8);
+        assert_rule(&e, "secret-not-utf8");
+        assert!(
+            e.detail.contains(SECRET),
+            "the refusal names the reference PATH: {e}"
+        );
+        assert_eq!(backend.resolves(), 1, "it resolved, then refused to splice");
+    }
+
+    #[test]
+    fn a_placeholder_in_the_request_target_is_refused() {
+        // I2 (fix round 1): the request line carries no splice slots at all
+        // (D4.4) and D9 audits it verbatim, so A2's scan of "caller-supplied
+        // data" covers it too — it was unscanned.
+        let st = good_state();
+        for target in [
+            "/v1/things?key=${secret:ws/1/secrets/key}",
+            "/v1/${secret:ws/1/secrets/key}/things",
+        ] {
+            let r = MediatedRequest::new(CONN, "GET", target);
+            let e = refused(&st, &alice(), &r, PLACEHOLDER_IN_CALLER_DATA);
+            assert_rule(&e, "placeholder-in-caller-data");
+        }
     }
 
     #[test]

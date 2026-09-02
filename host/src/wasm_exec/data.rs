@@ -4264,6 +4264,52 @@ mod tests {
         (exec, backend)
     }
 
+    /// M1 (T24b.21 fix round 1): the VERB-TIER half of ADR-0094's creating-write
+    /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
+    /// this is the other entry into the same engine gate — and it matters more,
+    /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
+    /// can never create an object under the declared connector prefix. That is
+    /// the intended reading: connectors are born through the embedder's own
+    /// governed creation flow, never conjured by a verb.
+    #[test]
+    fn a_verb_tier_create_under_the_connector_prefix_is_refused() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let err = exec
+            .ctx
+            .object_set_at("ws/1/connectors/new", "k", "v".to_string(), &alice())
+            .expect_err("a verb-tier create under the prefix must refuse");
+        match &err {
+            InvokeError::Refused { code, .. } => {
+                assert_eq!(code, "connector-birth-ungoverned", "{err:?}")
+            }
+            other => panic!("expected the birth refusal, got {other:?}"),
+        }
+        // Outside the prefix the same write is ordinary.
+        exec.ctx
+            .object_set_at("ws/1/plain/new", "k", "v".to_string(), &alice())
+            .expect("an ordinary verb-tier create is untouched");
+        // And an UPDATE under the prefix is untouched too: seed the object with
+        // its own owner-only policy first, then write a property.
+        let governed: BTreeMap<String, String> = [
+            ("$owner".to_string(), "alice".to_string()),
+            (
+                "$policy".to_string(),
+                r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        exec.ctx
+            .store
+            .put_attrs("ws/1/connectors/api", &governed)
+            .expect("seed");
+        exec.ctx
+            .object_set_at("ws/1/connectors/api", "k", "v".to_string(), &alice())
+            .expect("an update under the prefix is not a birth");
+    }
+
     const MOUNT_PATH: &str = "ws/w1/secrets/stripe-key";
     const SENTINEL: &[u8] = b"sk_live_PLANTED_SENTINEL_never_persisted";
 
