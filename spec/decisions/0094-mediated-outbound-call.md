@@ -1,6 +1,13 @@
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (amends ADR-0087; feature `mediated-egress`)
 
-- Status: proposed
+- Status: accepted 2026-09-02 — implemented in [PR #88](https://github.com/cognitivegears/restact/pull/88)
+  (T24b.20–T24b.23, twelve commits: the surface + D8 interlock + connector validation, D4 affinity +
+  splice, D5 SSRF + D6 bounds + quota, the D7 adversarial fixture + TLS tests + black-box suite, and
+  three adversarial re-review rounds closing a critical D7.1 scrub gap — C1, an unmodified <16-byte or
+  re-encoded value survived the response scrub whole — plus 20 lesser findings, each closed with an
+  EXECUTED mutation proof). Advertised as `mediated-egress` (`host/src/discovery.rs`); the D8
+  interlock keeps a host with the mount configured but the allowlist unset byte-identical to a host
+  built without this ADR.
 - Date: 2026-08-22
 - Amends: [ADR-0087](0087-secrets-backend-and-mediated-mount.md) (the "no value-returning path" clause
   gains its first consumer — one that still returns no value)
