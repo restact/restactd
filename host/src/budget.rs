@@ -111,6 +111,17 @@ fn attr_dec(attrs: &BTreeMap<String, String>, key: &str) -> Option<u128> {
     attrs.get(key).and_then(|s| parse_dec(s))
 }
 
+/// T24b.72 fix round 2 (I-1/I-4/m-1/m-3): a row past which no further host
+/// write on this plane may ever land — either it went through the one real
+/// [`reconcile`] (`reconciledAt`) or it was [`release`]d before ever sending
+/// (`releasedAt`). A `folded`/`foldedAt` row is deliberately NOT terminal by
+/// this test: `fold_expired` only ever banks a reservation's ESTIMATE as a
+/// placeholder, and exactly one later `reconcile` still applies to it,
+/// overwriting the placeholder with the real usage (amendment §8 items 3/4).
+fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
+    attrs.contains_key("reconciledAt") || attrs.contains_key("releasedAt")
+}
+
 /// `map[key]` as a JSON object, or an empty one when absent/the wrong shape —
 /// an OWNED copy, never a mutable borrow into `map`. This host forbids
 /// `unwrap`/`expect`/`panic!` on any request path (workspace lint, BP-H1); a
@@ -344,7 +355,7 @@ pub(crate) fn reserve(
 
         // §8 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
-        let folded = fold_expired(&mut env, now_ms, fold_after_ms);
+        let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
 
         // Amendment item 3 / §8's rollover, grid-aligned.
         let period_seconds = attr_dec(&attrs, "periodSeconds");
@@ -468,8 +479,20 @@ pub(crate) fn reserve(
 /// carried-through error must never go negative), `spentUsdMicros += actual`
 /// (per [`ReconcileOutcome`]), the same on `bySubject[principal]`, remove the
 /// `openReservations` entry, one `totals` CAS retried on `412` until
-/// `wall_budget`; then update the row (idempotent — a reconciled row is never
-/// rewritten).
+/// `wall_budget`; then update the row with the REAL usage — the one and only
+/// reconcile, whether or not a fold already banked this reservation's
+/// estimate as a placeholder (item 4).
+///
+/// I-2 (T24b.72 fix round 2): idempotency is keyed on the ROW's own terminal
+/// state, never on `openReservations` presence — that flag is consumed by
+/// THIS call's own first successful run (removed from the map below), so a
+/// retry of the SAME reservation (the caller never saw this call's own
+/// success) would otherwise re-enter the "already folded" correction branch
+/// and apply its delta a second time. A row that already carries
+/// `reconciledAt` (or `releasedAt` — [`release`] beat this call to it) has
+/// already had its one and only terminal write; this call is then a true
+/// no-op on both `totals` and the row, returning the already-recorded usage
+/// untouched. A row with `reconciledAt` is never rewritten.
 pub(crate) fn reconcile(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -486,6 +509,16 @@ pub(crate) fn reconcile(
         ReconcileOutcome::Tier2NoUsage => reservation.estimate_usd_micros,
         ReconcileOutcome::Failed => reservation.estimate_usd_micros,
     };
+
+    // I-2: the upfront row check. Read BEFORE touching totals at all — a
+    // terminal row means this reconcile has nothing left to do, on either
+    // object.
+    let row_path = format!("{}/{}", budget.ledger_prefix, reservation.seq);
+    if let Some(row_attrs) = exec.read_object(&row_path, &owner_principal) {
+        if row_is_terminal(&row_attrs) {
+            return Ok(());
+        }
+    }
 
     let dl = deadline(wall_budget);
     loop {
@@ -568,18 +601,54 @@ pub(crate) fn reconcile(
 /// now_ms`: move its `usdMicros` from reserved to spent on root and subject,
 /// remove the entry. Returns the folded `(seq, principal, usdMicros)` triples so
 /// the caller can best-effort-stamp their rows once the totals CAS has landed.
-fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128) -> Vec<(u128, String, u128)> {
+///
+/// m-3 (T24b.72 fix round 2): normally an expiring entry's own conservative
+/// ESTIMATE is the figure to bank — but if its row is ALREADY terminal
+/// ([`row_is_terminal`]), the row already carries the true, settled figure
+/// (typically `0` for a [`release`] whose totals-compensation write then
+/// failed/exhausted its wall budget before it could remove this very entry,
+/// leaving it to age into this fold), and that must win over the estimate:
+/// banking the estimate on top of an already-known figure would double-count
+/// a call this ledger already closed. `reservedUsdMicros` always shrinks by
+/// the entry's ORIGINAL held estimate (what `reserve` incremented it by,
+/// unconditionally) — never by the settled figure, which can now be a
+/// different, smaller number (e.g. a released row settles at `0` while `500`
+/// was held); only `spentUsdMicros`/the row stamp use the settled figure.
+fn fold_expired(
+    exec: &ExecCtx,
+    budget: &BudgetRef,
+    owner_principal: &Principal,
+    env: &mut Map<String, Value>,
+    now_ms: u128,
+    fold_after_ms: u128,
+) -> Vec<(u128, String, u128)> {
     let Some(open) = env.get("openReservations").and_then(Value::as_object).cloned() else {
         return Vec::new();
     };
-    let mut expired: Vec<(String, String, u128)> = Vec::new();
+    // Each expired entry carries the ORIGINAL held amount (`held`, always the
+    // reservation's own estimate — what `reservedUsdMicros` was incremented by
+    // at `reserve` time, so it is always what un-reserves it) separately from
+    // the SETTLED amount (`usd` — the row's real terminal figure when the row
+    // already carries one, else the same estimate as a conservative
+    // placeholder). Before m-3 these were always equal, so one number served
+    // both purposes; the row-consultation fix (m-3) can make them diverge
+    // (e.g. a released row settles at 0 while the hold was 500), and
+    // `reservedUsdMicros` must always shrink by what was actually reserved,
+    // never by the settled figure.
+    let mut expired: Vec<(String, String, u128, u128)> = Vec::new();
     for (seq_str, entry) in open.iter() {
         let Some(obj) = entry.as_object() else { continue };
         let reserved_at = json_dec0(obj, "reservedAt");
         if reserved_at.saturating_add(fold_after_ms) <= now_ms {
             let principal = obj.get("principal").and_then(Value::as_str).unwrap_or_default().to_string();
-            let usd = json_dec0(obj, "usdMicros");
-            expired.push((seq_str.clone(), principal, usd));
+            let held = json_dec0(obj, "usdMicros");
+            let row_path = format!("{}/{}", budget.ledger_prefix, seq_str);
+            let usd = exec
+                .read_object(&row_path, owner_principal)
+                .filter(row_is_terminal)
+                .and_then(|row| row.get("usdMicros").and_then(|s| parse_dec(s)))
+                .unwrap_or(held);
+            expired.push((seq_str.clone(), principal, held, usd));
         }
     }
     if expired.is_empty() {
@@ -589,11 +658,11 @@ fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128)
     let mut root_reserved = json_dec0(env, "reservedUsdMicros");
     let mut root_spent = json_dec0(env, "spentUsdMicros");
     let mut by_subject = get_obj(env, "bySubject");
-    for (_seq, principal, usd) in &expired {
-        root_reserved = root_reserved.saturating_sub(*usd);
+    for (_seq, principal, held, usd) in &expired {
+        root_reserved = root_reserved.saturating_sub(*held);
         root_spent = root_spent.saturating_add(*usd);
         let mut entry = get_obj(&by_subject, principal);
-        let sr = json_dec0(&entry, "reservedUsdMicros").saturating_sub(*usd);
+        let sr = json_dec0(&entry, "reservedUsdMicros").saturating_sub(*held);
         let ss = json_dec0(&entry, "spentUsdMicros").saturating_add(*usd);
         set_dec(&mut entry, "reservedUsdMicros", sr);
         set_dec(&mut entry, "spentUsdMicros", ss);
@@ -604,7 +673,7 @@ fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128)
     set_dec(env, "spentUsdMicros", root_spent);
     {
         let mut open_mut = get_obj(env, "openReservations");
-        for (seq_str, _, _) in &expired {
+        for (seq_str, _, _, _) in &expired {
             open_mut.remove(seq_str);
         }
         put_obj(env, "openReservations", open_mut);
@@ -612,7 +681,7 @@ fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128)
 
     expired
         .into_iter()
-        .filter_map(|(seq_str, principal, usd)| seq_str.parse::<u128>().ok().map(|seq| (seq, principal, usd)))
+        .filter_map(|(seq_str, principal, _held, usd)| seq_str.parse::<u128>().ok().map(|seq| (seq, principal, usd)))
         .collect()
 }
 
@@ -775,12 +844,24 @@ fn release_reservation(
 /// [`reserve`] opens a reservation (and births its row) but strictly before
 /// the first byte of the request leaves the socket. Such a call never
 /// happened as far as the counterparty is concerned, so it is released, not
-/// billed: [`release_reservation`]'s guarded compensating totals write (a
-/// no-op if a concurrent fold already claimed this reservation), then the
-/// row is written terminal — `usdMicros: "0"`, `released: "true"`,
-/// `reconciledAt` set (immutable from then on, exactly like a real
-/// reconcile). `llm::dispatch` calls this; `llm::complete`'s own post-parse
-/// reconcile never runs for a call that never reaches [`BudgetPlane`] at all.
+/// billed: the row is written terminal FIRST — `usdMicros: "0"`,
+/// `calls: "0"`, `released: "true"`, `releasedAt` set (immutable from then
+/// on, distinct from a real [`reconcile`]'s `reconciledAt` — [`row_is_terminal`]
+/// treats either as terminal) — then [`release_reservation`]'s guarded
+/// compensating totals write (a no-op if a concurrent fold already claimed
+/// this reservation). `llm::dispatch` calls this; `llm::complete`'s own
+/// post-parse reconcile never runs for a call that never reaches
+/// [`BudgetPlane`] at all.
+///
+/// m-3 (T24b.72 fix round 2): the row lands FIRST, deliberately — the other
+/// order (totals first, row second) leaves a row with NO revisit path at all
+/// if the row write then fails: `release_reservation` already removed the
+/// `openReservations` entry, so `fold_expired` never looks at this seq
+/// again, and the row is stuck non-terminal forever. Row-first means the
+/// worst case if `release_reservation` then fails is the entry aging into a
+/// LATER fold — which `fold_expired`'s own row check (m-3) now recognizes as
+/// already-terminal and banks the row's real (here, zero) figure instead of
+/// re-billing the estimate, so this order never double-counts.
 pub(crate) fn release(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -789,6 +870,7 @@ pub(crate) fn release(
     now_ms: u128,
 ) -> Result<(), InvokeError> {
     let owner_principal = registrant_principal(&budget.owner);
+    release_row(exec, budget, &owner_principal, reservation.seq, now_ms, wall_budget)?;
     release_reservation(
         exec,
         budget,
@@ -797,14 +879,17 @@ pub(crate) fn release(
         &reservation.principal,
         reservation.estimate_usd_micros,
         wall_budget,
-    )?;
-    release_row(exec, budget, &owner_principal, reservation.seq, now_ms, wall_budget)
+    )
 }
 
 /// The row half of [`release`]: mark `<b>/ledger/<seq>` terminal without
 /// billing it. Idempotent and tolerant exactly like [`update_row`] — a
-/// missing row (the birth itself never landed) or an already-reconciled one
-/// (a concurrent fold beat this release to it) is a no-op, never an error.
+/// missing row (the birth itself never landed) or an already-terminal one
+/// (a concurrent fold or reconcile beat this release to it) is a no-op,
+/// never an error. m-2 (T24b.72 fix round 2): `calls: "0"` alongside
+/// `usdMicros: "0"` — [`release_reservation`] decrements `totals.calls` for
+/// this reservation (no call ever happened), so the row must agree, not
+/// still claim the `calls: "1"` its birth wrote.
 fn release_row(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -824,16 +909,17 @@ fn release_row(
         let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
             return Ok(());
         };
-        if attrs.contains_key("reconciledAt") {
+        if row_is_terminal(&attrs) {
             return Ok(());
         }
         let etag = object_etag(&attrs);
         let mut incoming = BTreeMap::new();
         incoming.insert("usdMicros".to_string(), "0".to_string());
+        incoming.insert("calls".to_string(), "0".to_string());
         incoming.insert("estimate".to_string(), "true".to_string());
         incoming.insert("cacheState".to_string(), "unknown".to_string());
         incoming.insert("released".to_string(), "true".to_string());
-        incoming.insert("reconciledAt".to_string(), now_ms.to_string());
+        incoming.insert("releasedAt".to_string(), now_ms.to_string());
         match exec.write_object_props_pre(
             &row_path,
             owner_principal,
@@ -847,10 +933,18 @@ fn release_row(
     }
 }
 
-/// Best-effort: stamp each folded entry's row `reconciledAt`/`estimate`/`folded`
-/// if the row exists and is unreconciled; a missing row, or a lost race against
-/// a genuine concurrent reconcile (`412`), is tolerated — the totals side has
-/// already landed either way (§8 step 4).
+/// Best-effort: stamp each folded entry's row `folded`/`foldedAt`/`estimate`
+/// if the row exists and is not yet terminal; a missing row, or a lost race
+/// against a genuine concurrent reconcile or release (`412`), is tolerated —
+/// the totals side has already landed either way (§8 step 4).
+///
+/// I-1 (T24b.72 fix round 2): this NEVER sets `reconciledAt` — a folded row
+/// is a placeholder, not final. Exactly one later [`reconcile`] still applies
+/// to it (item 3), overwriting `usdMicros`/`estimate`/token counts with the
+/// real usage and setting `reconciledAt` for the first time. Before this fix
+/// the fold itself set `reconciledAt`, which made [`update_row`]'s own
+/// idempotency guard treat the row as already-settled and silently refuse to
+/// ever write the real figures.
 fn stamp_folded_rows(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -861,7 +955,7 @@ fn stamp_folded_rows(
     for (seq, _principal, usd) in folded {
         let row_path = format!("{}/{}", budget.ledger_prefix, seq);
         let Some(attrs) = exec.read_object(&row_path, owner_principal) else { continue };
-        if attrs.contains_key("reconciledAt") {
+        if row_is_terminal(&attrs) {
             continue;
         }
         let etag = object_etag(&attrs);
@@ -869,7 +963,7 @@ fn stamp_folded_rows(
         incoming.insert("usdMicros".to_string(), usd.to_string());
         incoming.insert("estimate".to_string(), "true".to_string());
         incoming.insert("folded".to_string(), "true".to_string());
-        incoming.insert("reconciledAt".to_string(), now_ms.to_string());
+        incoming.insert("foldedAt".to_string(), now_ms.to_string());
         let _ = exec.write_object_props_pre(
             &row_path,
             owner_principal,
@@ -879,10 +973,14 @@ fn stamp_folded_rows(
     }
 }
 
-/// Update the row after reconcile — idempotent: a row that already carries
-/// `reconciledAt` is left byte-identical (a retry never rewrites it). A missing
-/// row (a crash between the reserve's totals CAS and its row write) is tolerated
-/// — the totals side has already landed.
+/// Update the row after reconcile — idempotent: a row that is already
+/// terminal ([`row_is_terminal`] — `reconciledAt` from an earlier reconcile,
+/// or `releasedAt` from a racing [`release`]) is left byte-identical (a retry
+/// never rewrites it). A missing row (a crash between the reserve's totals
+/// CAS and its row write) is tolerated — the totals side has already landed.
+/// A row the fold already stamped `folded`/`foldedAt` (but NOT `reconciledAt`
+/// — I-1) is NOT terminal by this test, so this is exactly the write that
+/// turns a folded placeholder into the row's one real reconcile.
 #[allow(clippy::too_many_arguments)]
 fn update_row(
     exec: &ExecCtx,
@@ -903,7 +1001,7 @@ fn update_row(
         let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
             return Ok(());
         };
-        if attrs.contains_key("reconciledAt") {
+        if row_is_terminal(&attrs) {
             return Ok(());
         }
         let etag = object_etag(&attrs);
@@ -1245,26 +1343,91 @@ mod tests {
         let e = exec();
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
-        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+        let r = reserve(e.ctx(), &b, req("bob", 2, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
         let r2 = Reservation { seq: r.seq, ..r.clone() };
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("first reconcile");
+        reconcile(
+            e.ctx(),
+            &b,
+            r,
+            ReconcileOutcome::Tier2 { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, usd_micros: 200 },
+            WALL,
+            1_500,
+        )
+        .expect("first reconcile");
         let row1 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
+        let end1 = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&end1, "spentUsdMicros"), 200, "first reconcile bills the real usage");
 
-        // A second reconcile attempt for the same reservation (a retry from the
-        // caller) leaves the row byte-identical and does not double-bill.
-        reconcile(e.ctx(), &b, r2, ReconcileOutcome::Tier1, WALL, 9_999).expect("second reconcile is a no-op on the row");
+        // I-2 (T24b.72 fix round 2, the reviewer's PE probe): a second
+        // reconcile attempt for the SAME reservation (a retry — the caller
+        // never saw the first call's own success) must be a true no-op on
+        // BOTH the row and totals, for ANY `actual` — not only when it
+        // happens to coincide with the first call's figure. Arriving with a
+        // DIFFERENT actual (999, not 200) is exactly what the OLD code got
+        // wrong: `openReservations["1"]` was already removed by the first
+        // reconcile, so a retry re-entered the "already folded" correction
+        // branch and applied `999 - 500 = +499` on top of 200, landing on
+        // 699 — silently wrong, in either direction, whenever the retry's
+        // `actual` differs from the very first call's.
+        reconcile(
+            e.ctx(),
+            &b,
+            r2,
+            ReconcileOutcome::Tier2 { input_tokens: 9, output_tokens: 9, cache_read_tokens: 0, usd_micros: 999 },
+            WALL,
+            9_999,
+        )
+        .expect("second reconcile is a no-op");
         let row2 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert_eq!(row1, row2);
-        let end = read_totals(&e, "ws/b", "alice");
-        // C1 fix (T24b.72 fix round 1): the first reconcile already removed
-        // `openReservations["1"]`, so the second reconcile takes the
-        // already-folded branch and applies a zero correction (actual ==
-        // estimate == 500 both times) — totals stay 500, not 1,000.
+        assert_eq!(row1, row2, "the row is left byte-identical");
+        let end2 = read_totals(&e, "ws/b", "alice");
         assert_eq!(
-            json_dec0(&end, "spentUsdMicros"),
-            500,
-            "a second reconcile must be a true no-op on totals too, not just on the row"
+            json_dec0(&end2, "spentUsdMicros"),
+            200,
+            "a reconciled row's second reconcile must be a true no-op on totals for ANY actual, \
+             not just a coincidentally-equal one"
         );
+    }
+
+    /// I-1 (T24b.72 fix round 2, the reviewer's PD probe): a reservation that
+    /// was already folded (its estimate banked as a PLACEHOLDER, its row
+    /// stamped `folded`/`foldedAt`, no `reconciledAt`) must still receive its
+    /// one real reconcile — the row ends up with the REAL usage, not stuck at
+    /// the folded estimate.
+    #[test]
+    fn reconcile_after_fold_writes_the_row_with_the_real_usage_not_the_folded_estimate() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 2, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        // A later reserve, at/after the fold horizon, folds seq 1: 500 (the
+        // estimate) moves reserved -> spent, banked as a placeholder.
+        reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("folds seq 1");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 500, "the fold banked the estimate as a placeholder");
+        let folded_row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
+        assert!(!folded_row.contains_key("reconciledAt"), "a folded row is not yet terminal");
+
+        // The original call finally reconciles, arriving late, with the REAL
+        // usage (200) — lower than the 500 estimate the fold banked.
+        reconcile(
+            e.ctx(),
+            &b,
+            r,
+            ReconcileOutcome::Tier2 { input_tokens: 5, output_tokens: 5, cache_read_tokens: 0, usd_micros: 200 },
+            WALL,
+            FOLD_AFTER + 10,
+        )
+        .expect("reconciles");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&end, "spentUsdMicros"), 200, "corrected down to the real usage");
+
+        let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
+        assert_eq!(row.get("usdMicros").map(String::as_str), Some("200"), "the REAL usage, not the folded estimate");
+        assert_eq!(row.get("estimate").map(String::as_str), Some("false"));
+        assert_eq!(row.get("inputTokens").map(String::as_str), Some("5"));
+        assert!(row.contains_key("reconciledAt"), "the one real reconcile has now landed");
+        assert_eq!(row.get("folded").map(String::as_str), Some("true"), "the fold's own stamp is carried, not erased");
     }
 
     /// C1 (T24b.72 fix round 1, reviewer's reproduction): a reservation that
@@ -1369,6 +1532,33 @@ mod tests {
         assert_eq!(r.estimate_usd_micros, 1_000);
     }
 
+    /// I-3 delta 4 (T24b.72 fix round 2): the HOST's own admission formula
+    /// already reads `spent + reserved + estimate` against the ceiling — this
+    /// pins it with a LIVE reservation already open, not just spent history.
+    /// (The consumer's own writer omitting `reservedUsdMicros` from its own
+    /// admission check is a SEPARATE defect, dispatched to T24b.72e — this
+    /// test only verifies and pins the host's own half.)
+    #[test]
+    fn reserve_admission_counts_a_live_reservation_not_just_spent() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        let mut totals = base_totals(0);
+        totals["reservedUsdMicros"] = Value::String("900".to_string());
+        attrs.insert("totals".to_string(), totals.to_string());
+        attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
+        seed_state(&e, "ws/b", "alice", attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        // 0 spent + 900 already reserved + 200 this call's own estimate =
+        // 1,100 > 1,000: must refuse even though NOTHING has been spent yet.
+        let err = reserve(e.ctx(), &b, req("bob", 1, 200), WALL, 1_000, FOLD_AFTER)
+            .expect_err("a live reservation must count against the ceiling, not just spend history");
+        assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
+        // 0 + 900 + 100 = 1,000: exactly at the boundary, admitted.
+        let ok = reserve(e.ctx(), &b, req("bob", 1, 100), WALL, 1_000, FOLD_AFTER)
+            .expect("exactly at the boundary is admitted, not refused");
+        assert_eq!(ok.estimate_usd_micros, 100);
+    }
+
     #[test]
     fn reserve_refuses_subject_sub_ceiling_while_root_has_headroom() {
         let e = exec();
@@ -1461,10 +1651,16 @@ mod tests {
         let open = end.get("openReservations").and_then(Value::as_object);
         assert!(open.map(|o| !o.contains_key("1")).unwrap_or(true), "folded entry removed from openReservations");
 
+        // I-1 (T24b.72 fix round 2): a folded row is NOT final — it carries
+        // `folded`/`foldedAt` and the banked estimate, but NEVER
+        // `reconciledAt`. That field is reserved for the one real reconcile
+        // still to come.
         let row1 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
-        assert!(row1.contains_key("reconciledAt"));
+        assert!(!row1.contains_key("reconciledAt"), "a folded row is not yet terminal");
+        assert!(row1.contains_key("foldedAt"));
         assert_eq!(row1.get("folded").map(String::as_str), Some("true"));
         assert_eq!(row1.get("estimate").map(String::as_str), Some("true"));
+        assert_eq!(row1.get("usdMicros").map(String::as_str), Some("250"), "banked the estimate as a placeholder");
     }
 
     #[test]
@@ -1480,6 +1676,45 @@ mod tests {
         reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("admitted, folds seq 1");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 250, "accounting lands even with the row absent");
+    }
+
+    /// m-3 (T24b.72 fix round 2): a "crash between `release`'s two writes" —
+    /// the row lands (`release_row`) but the totals compensation write
+    /// (`release_reservation`) never runs (simulated here by calling the two
+    /// halves directly and skipping the second, rather than through
+    /// `release()`). The reservation stays open in `openReservations`, so it
+    /// eventually ages into a LATER fold. Before this fix that fold would
+    /// bank the reservation's stale ESTIMATE as spent — billing a call the
+    /// row itself already recorded as free. m-3's self-heal: `fold_expired`
+    /// consults the row and, finding it already terminal, banks the row's
+    /// own real figure (0) instead.
+    #[test]
+    fn a_crash_between_releases_two_writes_self_heals_at_the_next_fold_without_double_billing() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        let owner = owner_p("alice");
+
+        // Simulate the crash: the row write lands, the totals compensation
+        // write never runs.
+        release_row(e.ctx(), &b, &owner, r.seq, 0, WALL).expect("row released");
+        let row_after_release = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
+        assert_eq!(row_after_release.get("released").map(String::as_str), Some("true"));
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 500, "the totals write never ran — still shows open");
+
+        // A later reserve, at/after the fold horizon, folds seq 1.
+        reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("folds seq 1");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&end, "spentUsdMicros"), 0, "a released call must never be billed, even via a self-heal");
+        assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
+
+        // The row itself is untouched by the fold — still exactly the
+        // released row, never re-stamped `folded`.
+        let row_final = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
+        assert_eq!(row_final, row_after_release, "the fold must never rewrite an already-terminal row");
+        assert!(!row_final.contains_key("folded"), "a released row is never also stamped folded");
     }
 
     #[test]

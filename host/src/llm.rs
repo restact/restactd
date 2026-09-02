@@ -106,20 +106,12 @@ pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
 
 /// The fold horizon (amendment §8 step 4), as a multiplier of the call's own
-/// wall budget — the ONE place this number lives (spec/decisions/0095's §8
-/// text points here rather than restating it).
-///
-/// T24b.72 fix round 1 (2026-09-02), C1: `2 × wall` put the fold horizon
-/// exactly adjacent to the worst-case gap between `reserve` admitting a call
-/// and `reconcile` landing it — a call can spend up to one wall budget in
-/// `reserve`'s own CAS retry loop plus the send, and `reconcile` is given
-/// ANOTHER full wall budget for its own CAS retry loop, so `2 × wall` left
-/// zero margin: a concurrent reserve could fold a reservation the instant
-/// before its own reconcile landed, and reconcile would then double-bill (the
-/// C1 fix makes that specific double-bill impossible even so, but the fold
-/// horizon should not be racing it in the first place). `3 × wall` (the send
-/// wall, plus reconcile's own CAS wall, plus one full wall of margin)
-/// restores the margin that was missing.
+/// wall budget — the ONE place this NUMBER lives; the ONE place its
+/// rationale is written out is `spec/decisions/0095-typed-connectors-llm.md`
+/// §8 item 1 (T24b.72 fix round 1, 2026-09-02, C1) — read there, not
+/// restated here (m-4, T24b.72 fix round 2: it used to be, verbatim, in both
+/// places, so changing the multiplier meant editing two prose sites that
+/// could drift against each other).
 const FOLD_HORIZON_WALL_MULTIPLIER: u128 = 3;
 
 /// `spec/registries/llm-providers.md` — the one row this host implements.
@@ -2067,9 +2059,59 @@ mod tests {
             "0",
             "the reservation must be released back to zero, not left open for the fold"
         );
+        // m-2 (T24b.72 fix round 2): the release decremented `totals.calls`
+        // (no call ever happened) — the row must agree, not still claim the
+        // `calls: "1"` its birth wrote.
+        assert_eq!(
+            totals.get("calls").and_then(Value::as_str).unwrap_or("0"),
+            "0",
+            "the release decremented calls too — no call ever happened"
+        );
         let row = budget_row(&exec, 1);
         assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"), "the row is released, not billed at the estimate");
         assert_eq!(row.get("released").map(String::as_str), Some("true"));
-        assert!(row.contains_key("reconciledAt"), "the row is written terminal, not left open for the fold");
+        assert_eq!(row.get("calls").map(String::as_str), Some("0"), "m-2: the row must agree with totals.calls");
+        // I-4 (T24b.72 fix round 2): a released row's terminal timestamp is
+        // `releasedAt`, distinct from a real reconcile's `reconciledAt`.
+        assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
+        assert!(!row.contains_key("reconciledAt"), "a release is not a reconcile");
+    }
+
+    /// m-1 (T24b.72 fix round 2, the reviewer's MP mutation): `dispatch` must
+    /// leave `plane_out` at `None` for a failure strictly BEFORE the first
+    /// byte of the request leaves the socket (D4 secret resolution here) —
+    /// `complete` only invokes its post-parse `budget::reconcile` when
+    /// `plane_out` is `Some`, and I5 (fix round 1) already handles a pre-send
+    /// failure via `budget::release` itself; `plane_out` staying `None` is
+    /// what keeps `complete` from ALSO invoking `reconcile` for the same
+    /// reservation. Pins the reviewer's MP mutation directly, at the source
+    /// — where `plane_out` gets set — rather than only through row/totals
+    /// state that a correct idempotency guard (I-2) makes unobservable
+    /// either way once the row is already terminal.
+    #[test]
+    fn m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure() {
+        let missing_secret = format!("{SECRET}-missing");
+        // A syntactically valid, non-zero port — `parse_destination` refuses
+        // port `"0"` outright (`destination-port`), which would fail this
+        // call BEFORE `reserve` ever runs and make this test vacuous for
+        // its actual target (the D4 secret-resolution failure AFTER
+        // `reserve`). Nothing here ever connects — D4 must refuse first.
+        let exec = executor_with(
+            1,
+            &[
+                ("meterTier", "1"),
+                ("estimateUsdMicrosPerCall", "500"),
+                ("secretRefs", format!(r#"["{missing_secret}"]"#).as_str()),
+            ],
+        );
+        let cfg = exec.ctx().egress_config().expect("egress configured").clone();
+        let mut plane: Option<BudgetPlane> = None;
+        let result = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane);
+        assert!(result.is_err(), "the secret reference is never seeded, so D4's read gate refuses");
+        assert!(
+            plane.is_none(),
+            "m-1: plane_out must stay None on a pre-send failure — otherwise complete's post-parse \
+             reconcile ALSO runs for a reservation `dispatch` already released"
+        );
     }
 }

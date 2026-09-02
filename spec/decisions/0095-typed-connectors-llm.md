@@ -756,7 +756,7 @@ Inside `totals` (a JSON object; each value a decimal-integer string unless noted
 |---|---|---|
 | `periodStart` | any writer, at rollover only | **Epoch milliseconds**, decimal-integer string — not RFC 3339. Every member on this plane is integer arithmetic in a verb with no date parser; D6's row is read as this unit. |
 | `spentUsdMicros`, `calls` | host (reconcile / fold), embedder (its own kinds) | The root running totals. |
-| `reservedUsdMicros` | host only | The root's open reservations (D6 step 1). The embedder never reserves on this plane; its own kinds charge on settle. |
+| `reservedUsdMicros` | host only | The root's open reservations (D6 step 1). The embedder never reserves on this plane; its own kinds charge on settle. **I-3 delta 4 (T24b.72 fix round 2):** every writer's own admission formula must compare against `spentUsdMicros + reservedUsdMicros` (+ this call's own estimate) — never `spentUsdMicros` alone — since a live host reservation is real, uncommitted headroom a concurrent writer must respect too. The host already does this (items 1/3/4 below); bringing the consumer's own admission formula in line is a consumer-side fix, dispatched separately (T24b.72e), not a host change. |
 | `lastPeriodSpentUsdMicros` | any writer, at rollover only | D6's rollover row, unchanged. |
 | `bySubject` | host and embedder | An object (not a nested JSON string): `{"<principal>": {"spentUsdMicros", "reservedUsdMicros", "calls"}}`. Entries created at zero when first touched; `reservedUsdMicros` host-written only. |
 | `nextLedgerSeq` | any writer that appends a row | The pre-increment sequence, **inside the envelope**, so the row key and the totals bump are one CAS — for both writers. This closes the consumer's recorded residual (a crash between a separate sequence CAS and the totals CAS lost one charge); there is no longer a write between the two. |
@@ -804,19 +804,49 @@ check are unchanged; only *where the numbers live* moves:
    D9's existing "try later" code): under the object write lock the two writers serialize, so this
    is starvation, not a new failure class.
 2. **Perform** the call — unchanged.
-3. **Reconcile** — read, `reservedUsdMicros −= estimate` (saturating at zero: a carried-through
-   error must never go negative), `spentUsdMicros += actual` (tier 2: usage × `pricing`, rounded
-   **up** to the micro; tier 1 or a tier-2 response with no usage block: the estimate; tier 0:
-   zero), the same on `bySubject[principal]`, remove `openReservations[seq]`, write under
-   `If-Match`, retry on `412`; then update the row (`usdMicros`, `estimate`, tokens,
-   `cacheState`, `reconciledAt`), after which the row is immutable. A retry never rewrites a row
-   that already carries `reconciledAt`.
+3. **Reconcile** — I-2 (T24b.72 fix round 2): idempotent by the **row's own state**, not by
+   re-deriving it from `totals` — read the row first; if it already carries `reconciledAt` **or**
+   `releasedAt`, this reconcile is a no-op on both `totals` and the row (return the existing usage
+   figures unchanged, never re-apply a correction). Otherwise: read `totals`, `reservedUsdMicros
+   −= estimate` (saturating at zero: a carried-through error must never go negative),
+   `spentUsdMicros += actual` (tier 2: usage × `pricing`, rounded **up** to the micro; tier 1 or a
+   tier-2 response with no usage block: the estimate; tier 0: zero), the same on
+   `bySubject[principal]`, remove `openReservations[seq]`, write under `If-Match`, retry on
+   `412`; then write the row (`usdMicros`, `estimate:"false"`, tokens, `cacheState`,
+   `reconciledAt := now`) — the ONE terminal reconcile write. **A folded row (item 4, below) is
+   not final** — it carries `folded`/`foldedAt` and a banked estimate but no `reconciledAt`, so
+   exactly one later reconcile still applies to it: it overwrites the banked estimate with the
+   real usage and applies the actual − estimate correction to `totals` (the `folded` stamp itself
+   is carried through, unchanged, as a UI hint). **The immutability rule, restated precisely: a
+   row is terminal — and never rewritten again, by reconcile, fold, or release — once it carries
+   `reconciledAt` or `releasedAt`; `folded`/`foldedAt` alone do NOT make a row terminal.**
 4. **Fold** (inside any reserve's read-modify-write, before its own deltas) — for each expired
-   entry: `reservedUsdMicros −= usdMicros`, `spentUsdMicros += usdMicros`, the same on
-   `bySubject[principal]`, remove the entry; if the row exists and is unreconciled, stamp it
-   `reconciledAt := now`, `estimate:"true"`, `folded:"true"` (the consumer's UI may show it as
-   such); if the row does not exist (a crash between the reserve CAS and the row write) the
+   entry, consult its row first. If the row is already **terminal** (`reconciledAt` or
+   `releasedAt` present — m-3, T24b.72 fix round 2: this is how a crash between item 5's two
+   writes self-heals, below), bank the row's own real figure as spent, never the held estimate —
+   this is what stops a self-healed released row (settled at `0`) from being double-billed
+   against the estimate it once held. Otherwise bank the held estimate, conservatively, as
+   before. Either way: `reservedUsdMicros −= <the entry's own originally held estimate>` (always
+   the estimate — what `reserve` actually set aside — regardless of which figure gets banked as
+   spent), `spentUsdMicros += <the banked figure>`, the same on `bySubject[principal]`, remove the
+   entry. If the row exists and is **not yet terminal**, stamp it `folded:"true"`, `foldedAt :=
+   now`, `estimate:"true"` — I-1 (T24b.72 fix round 2): the fold **never** sets `reconciledAt` — a
+   folded row is a placeholder, not final; item 3, above, is the one and only reconcile that
+   settles it for good. If the row exists and is already terminal, the fold does not rewrite it.
+   If the row does not exist at all (a crash between the reserve CAS and the row write) the
    accounting still lands and the ledger keeps a hole, which readers already tolerate.
+5. **Release** (I-4, T24b.72 fix round 2) — the compensating path for a failure strictly *after*
+   reserve opens a reservation (and births its row) but strictly *before* the first byte of the
+   request leaves the socket (e.g. secret resolution failing). Such a call never happened as far
+   as the counterparty is concerned, so it is released, not billed: the row is written terminal
+   FIRST — `usdMicros:"0"`, `calls:"0"`, `estimate:"true"`, `released:"true"`, `releasedAt :=
+   now` (row-first is deliberate — the alternative order can strand a row non-terminal forever if
+   the row write then fails, since the totals write already removed the `openReservations` entry
+   the fold would otherwise revisit) — then the compensating totals write: `reservedUsdMicros −=
+   estimate`, `calls -= 1` (no call happened, so the row and the totals agree at `calls:"0"`), the
+   same on `bySubject[principal]`, remove `openReservations[seq]`, under `If-Match`, retry on
+   `412` — a no-op if a concurrent fold already claimed this reservation (item 4's self-heal).
+   `spentUsdMicros` is **never** touched by a release.
 
 **Rollover (item 3), restated over the envelope — with one change to D6's formula.** Any writer
 that observes `now ≥ periodStart + periodSeconds × 1000` applies, in the same CAS as its own
@@ -843,14 +873,19 @@ unusable-envelope and legacy-top-level cases named above.
 
 **The rows.** One ledger, one grouping key: every row on this plane — host- or embedder-written —
 carries `kind`, `principal` (the billed subject, D6's name — the host's rows and the consumer's must
-agree on the word a reader groups by), `usdMicros`, `calls`, `estimate`, `reservedAt`,
-`reconciledAt` (both **epoch-ms decimal-integer strings**, the envelope's unit, superseding D6's
-RFC 3339), and optionally `connector`; `cacheState` is `warm|cold|unknown` wherever a row carries
-it. Kind-specific members are free on both sides (the host's `verb`, `meterTier`, the token counts,
-`folded`; the consumer's `runRef`), and the host still places no meaning on `kind` values it did not
+agree on the word a reader groups by), `usdMicros`, `calls`, `estimate`, `reservedAt` (**epoch-ms
+decimal-integer strings**, the envelope's unit, superseding D6's RFC 3339), and optionally
+`connector`; `cacheState` is `warm|cold|unknown` wherever a row carries it. A row reaches exactly
+one of three placeholder-or-terminal states (host-specific member names; T24b.72 fix round 2):
+`folded`/`foldedAt` — a placeholder (item 4, above) banking a conservative estimate, NOT terminal,
+may still be reconciled exactly once; `reconciledAt` — terminal, the one real reconcile (item 3);
+`released`/`releasedAt` — terminal, the pre-send compensating write (item 5), never billed.
+Kind-specific members are otherwise free on both sides (the host's `verb`, `meterTier`, the token
+counts; the consumer's `runRef`), and the host still places no meaning on `kind` values it did not
 write. The row key stays the bare pre-increment sequence, read from `totals.nextLedgerSeq` in the
-same CAS that bumps it; the birth `$policy`, owner-only mutability, and immutability after
-`reconciledAt` are unchanged.
+same CAS that bumps it; the birth `$policy` and owner-only mutability are unchanged. **Immutability,
+restated precisely: a row is never rewritten once it carries `reconciledAt` OR `releasedAt`** —
+`folded`/`foldedAt` alone do not confer immutability.
 
 **Migration.** The consumer already stores the envelope, so there is **no second migration of the
 accrual**: nothing moves out of `totals`, and the members the host adds (`reservedUsdMicros`,
