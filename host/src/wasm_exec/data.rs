@@ -192,6 +192,17 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
+    /// Does `object_path` hold stored data of its own — the host's own
+    /// existence test (see the trait doc on
+    /// [`crate::executors::Executor::object_exists`])?
+    pub fn object_exists(&self, object_path: &str) -> bool {
+        self.ctx
+            .store
+            .get_attrs(object_path)
+            .map(|attrs| !attrs.is_empty())
+            .unwrap_or(false)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is

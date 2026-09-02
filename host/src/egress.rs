@@ -13,15 +13,22 @@
 //!
 //! - The surface + its types, the D9 `restact_code` taxonomy, and the D8 boot
 //!   interlock/config ([`decide_egress_boot`]).
-//! - A1 (the 2026-09-02 amendment): `mediated_call` **resolves the principal
-//!   itself** from the [`crate::RouteContext`]'s own request headers through the
-//!   host's one identity chain (`authenticate_request`). It takes no `Principal`
-//!   parameter and there is no way to supply one — otherwise any
-//!   embedder-registered native route could spend any principal's credential.
+//! - A1 (the 2026-09-02 amendment): the call runs as the principal the host's
+//!   identity chain resolved for the inbound request, resolved in
+//!   `custom_route_handler` BEFORE the handler ran and carried on the context in
+//!   a `pub(crate)` field. There is no `Principal` parameter, no way to supply
+//!   one — and, equally load-bearing, no re-derivation from
+//!   [`crate::RouteContext::headers`], which is `pub` on a context the handler
+//!   owns: an earlier draft resolved from that field and an anonymous request
+//!   reached the send seam as the connector's owner by appending one header.
 //! - D1 connector-record validation, A3's literal owner-only governance check,
 //!   D3's use-grant (the connector's own `read`, evaluated by the host's one
-//!   policy engine through its ordinary object read path), OQ5's declared
-//!   connector prefix, and A2's `${secret:` scan of caller data.
+//!   policy engine through its ordinary object read path), and A2's `${secret:`
+//!   scan of caller data.
+//! - OQ5 as amended: the declared connector prefix is a rule about where
+//!   connectors are BORN ([`connector_birth_refusal`], enforced on the
+//!   data-plane creating write), never a call-time allowlist — connectors
+//!   outside it stay callable under D1 rules 1 and 3.
 //!
 //! ## What is deliberately NOT here yet — every seam is a REFUSAL
 //!
@@ -82,12 +89,32 @@ pub(crate) const EGRESS_METHOD_REFUSED: &str = "egress-method-refused";
 /// (+) The connector declares a typed `kind` (ADR-0095). Typed connectors are
 /// reached through their own typed interface, never this untyped surface (422).
 pub(crate) const CONNECTOR_TYPED_NOT_HTTP: &str = "connector-typed-not-http";
+/// (+) OQ5's creating-write refusal (the 2026-09-02 amendment, item 6): a write
+/// that CREATES an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` carrying no
+/// `$policy` of its own, or one whose `write`/`delete` is not D1 rule 3's, is
+/// refused at that write (422).
+///
+/// A SEPARATE code from `egress-connector-ungoverned`, deliberately: that one is
+/// a 403 on a CALL through an already-stored connector, this one is a 422 on the
+/// SHAPE of a write, and D9's discipline is one code per distinct caller
+/// fallback. Reusing the name would also have forced one code to carry two
+/// statuses, which `http_util`'s single code→status table cannot express.
+pub(crate) const CONNECTOR_BIRTH_UNGOVERNED: &str = "connector-birth-ungoverned";
 /// (+) The outbound seam is not implemented yet (T24b.21/.22). Every call that
 /// survives validation ends here today — never a fabricated success (501).
+///
+/// **T24b.22 must delete this code's ROW from `http_util`'s code→status table,
+/// not merely its producer here.** A code left in the table outlives the
+/// behaviour that justified it and becomes a status a guest verb can claim by
+/// returning the string — the taxonomy is a registry, so retiring a code is a
+/// deletion in two places.
 pub(crate) const EGRESS_NOT_IMPLEMENTED: &str = "egress-not-implemented";
 /// (+) D2.2: a credentialed outbound call has exactly ONE execution locus, the
 /// server process. An isolation worker never resolves a secret value, so the
-/// surface refuses there rather than offering a weaker locus (503).
+/// surface refuses there rather than offering a weaker locus (503). Outside
+/// D9's table, like the three above: it stays as long as D2.2's rule does, and
+/// is retired the same way (producer AND table row) if the bidirectional
+/// worker↔parent channel ever admits workers.
 pub(crate) const EGRESS_UNAVAILABLE_IN_WORKER: &str = "egress-unavailable-in-worker";
 /// The six methods D2 admits. A mediated call is one request and one response:
 /// no streaming, no upgrade, no pipelining.
@@ -272,10 +299,14 @@ impl Default for EgressCeilings {
 pub(crate) struct EgressConfig {
     pub(crate) allow: Vec<AllowEntry>,
     pub(crate) allow_loopback: bool,
-    /// OQ5 (taken): connectors live under this operator-declared prefix. A
-    /// POSITIONAL declaration only — the host learns one prefix and nothing
-    /// about any individual connector, and there is no creation-time
-    /// "connector-shaped object" predicate anywhere.
+    /// OQ5 (taken, as amended 2026-09-02): the operator-declared prefix under
+    /// which connectors are **born governed** — a creating write here must carry
+    /// its own owner-only `$policy` ([`connector_birth_refusal`]). It is NOT a
+    /// call-time allowlist: connectors outside it remain admissible and are
+    /// governed by D1 rules 1 and 3 at call time only. The declaration is
+    /// POSITIONAL, never structural — the host learns one PLACE and nothing
+    /// about any individual connector, so there is no "connector-shaped object"
+    /// predicate anywhere.
     pub(crate) connector_prefix: String,
     pub(crate) ceilings: EgressCeilings,
     /// D6's process-wide in-flight bound. Acquired before the send seam;
@@ -497,6 +528,29 @@ fn parse_allow_entry(entry: &str) -> Result<AllowEntry, String> {
     })
 }
 
+/// Is `h` an ADDRESS rather than a name — in ANY spelling an ordinary resolver
+/// would accept, not just dotted-quad (fix round 1, I3)?
+///
+/// `is_dns_name` alone was a spelling rule, not an address rule: `2130706433`,
+/// `0x7f000001` and `127.1` are all `127.0.0.1` to `getaddrinfo`/`inet_aton`,
+/// and all three are syntactically valid label sequences. The two structural
+/// tells are taken from the naming rules themselves: a top-level label is never
+/// all-digits (RFC 1123 §2.1 / RFC 3696 §2), and a hex literal begins `0x`.
+fn is_address_spelling(h: &str) -> bool {
+    if h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') || h.contains(':') {
+        return true; // dotted-quad, bare or bracketed IPv6, IPv4-mapped IPv6
+    }
+    if h.starts_with("0x") {
+        return true; // 0x7f000001 and friends
+    }
+    // `2130706433`, `017700000001`, `127.1`, `example.com.1` — the final label
+    // decides, because that is the one a name may never spell numerically.
+    match h.rsplit('.').find(|l| !l.is_empty()) {
+        Some(last) => last.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
 /// Is `h` a syntactically valid DNS name — one or more labels of
 /// `[a-z0-9-]`, each non-empty, neither starting nor ending with `-`, and no
 /// empty label (so no `..`, no leading/trailing dot)?
@@ -597,14 +651,44 @@ impl crate::RouteContext {
     /// `restact_code` (D9) and names the rule that refused.
     ///
     /// **The principal is not a parameter, and cannot be made one** (A1): it is
-    /// resolved inside, from this context's own request headers, through the
-    /// host's one identity chain. The surrounding [`crate::RouteExecutor`] idiom
-    /// — every method taking an explicit `&Principal` because "auth resolution
-    /// is the handler's own concern" — is exactly what must NOT happen here: a
-    /// handler that could name a principal could spend any principal's
-    /// credential. An anonymous caller (or one whose credential does not
-    /// authenticate) is refused `egress-denied`, rule `anonymous`; a path-scoped
-    /// sub-token (ADR-0092) is refused, rule `sub-token`.
+    /// the one the host's identity chain resolved for this inbound request,
+    /// **before this handler ran**, carried on the context in a `pub(crate)`
+    /// field no embedder can read or write. The surrounding
+    /// [`crate::RouteExecutor`] idiom — every method taking an explicit
+    /// `&Principal` because "auth resolution is the handler's own concern" — is
+    /// exactly what must NOT happen here: a handler that could name a principal
+    /// could spend any principal's credential. Neither may this method consult
+    /// [`crate::RouteContext::headers`]: that field is `pub` and the context is
+    /// owned by the handler, so a handler could append a trusted-identity header
+    /// or swap the bearer and be judged as whoever it named (found by execution
+    /// in fix round 1 — an anonymous request reached the send seam as the
+    /// connector's owner). An anonymous caller — including one whose credential
+    /// did not verify — is refused `egress-denied`, rule `anonymous`; a
+    /// path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
+    ///
+    /// ```compile_fail
+    /// // A1, pinned at COMPILE time: no downstream crate can build a
+    /// // `RouteContext`, so none can supply its own principal.
+    /// # use restact_host::{RouteContext, RouteExecutor};
+    /// fn forge(exec: RouteExecutor) -> RouteContext {
+    ///     RouteContext {
+    ///         exec,
+    ///         method: "POST".into(),
+    ///         path: "/x".into(),
+    ///         query: String::new(),
+    ///         headers: Vec::new(),
+    ///         body: Vec::new(),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // ... and none can read or write the resolved principal.
+    /// # use restact_host::RouteContext;
+    /// fn peek(rc: &RouteContext) -> &restact_host::Principal {
+    ///     &rc.principal
+    /// }
+    /// ```
     ///
     /// Blocking: the call holds the calling thread for the round-trip, which is
     /// why the surface is offered on the route context (handlers run on the
@@ -616,7 +700,8 @@ impl crate::RouteContext {
     ) -> Option<Result<MediatedResponse, EgressError>> {
         mediated_call_inner(
             &self.state,
-            &self.headers,
+            // A1: the host-resolved principal, NEVER `self.headers`.
+            &self.principal,
             // D2.2: the server process is the ONE execution locus. Routes are
             // mounted only in the parent's router, so this is defense in depth.
             std::env::var("RESTACT_WORKER").is_ok(),
@@ -630,7 +715,7 @@ impl crate::RouteContext {
 /// process environment.
 fn mediated_call_inner(
     state: &Arc<AppState>,
-    headers: &[(String, String)],
+    principal: &Principal,
     in_worker: bool,
     req: MediatedRequest,
 ) -> Option<Result<MediatedResponse, EgressError>> {
@@ -650,54 +735,10 @@ fn mediated_call_inner(
     // D8: no allowlist, no feature — the embedder's route answers 404
     // `mediated-egress-unavailable` (`EgressError::UNAVAILABLE`).
     let cfg = state.egress.clone()?;
-    // A1: the principal is resolved HERE, from this request's own headers,
-    // through the host's one identity chain — never named by the handler.
-    let principal = resolve_principal(state, headers);
-    Some(dispatch(state, &cfg, &principal, &req))
-}
-
-/// A1's mechanism: run the host's identity chain (`authenticate_request`, the
-/// same one `/v1` dispatch uses) over the route context's own request headers.
-///
-/// A failure to authenticate — an invalid, expired, or wrong-secret credential —
-/// yields the ANONYMOUS principal, which this surface refuses: a bad credential
-/// must never spend anyone's secret. There is no second path and no
-/// embedder-supplied shortcut.
-///
-/// The chain is `async` (its OIDC step may fetch a JWKS); this surface is
-/// synchronous and blocking by design (D2.4), so the future is driven to
-/// completion on a dedicated thread with its own current-thread runtime. That
-/// works from every context a route handler can be in — the blocking pool, an
-/// isolation-free plain thread, a test — and, unlike `Handle::block_on`, can
-/// never panic by being called from inside an async task.
-fn resolve_principal(state: &AppState, headers: &[(String, String)]) -> Principal {
-    use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
-    let mut hm = HeaderMap::new();
-    for (name, value) in headers {
-        if let (Ok(n), Ok(v)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            hm.append(n, v);
-        }
-    }
-    let resolved = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                rt.block_on(crate::authenticate_request(state, &hm)).ok()
-            })
-            .join()
-    });
-    match resolved {
-        Ok(Some(p)) => p,
-        // A join failure (the auth thread panicked) or an authentication error
-        // both fail CLOSED to anonymous, which the very next check refuses.
-        _ => Principal::anonymous(),
-    }
+    // A1: `principal` was resolved by the route wrapper from the REQUEST's own
+    // headers, through the host's one identity chain, before the handler ran.
+    // Nothing on the caller's side of this call can influence it.
+    Some(dispatch(state, &cfg, principal, &req))
 }
 
 /// Validate + authorize one mediated call and hand it to the outbound seam.
@@ -771,25 +812,18 @@ fn validate(
             ),
         ));
     }
-    // OQ5 (taken): connectors live under the operator-declared prefix. This is a
-    // POSITIONAL declaration — the host learns one prefix and nothing about any
-    // individual connector.
+    // OQ5 (taken, amended): the declared prefix is a rule about where connectors
+    // are BORN — enforced on the creating write (`connector_birth_refusal`) —
+    // NOT a call-time allowlist. "Connectors outside a declared prefix remain
+    // admissible and are governed by D1 rules 1 and 3 at call time only"
+    // (amendment item 6, as corrected 2026-09-02). An earlier draft of this
+    // module had that backwards and refused them here.
     if !valid_object_path(&req.connector) {
         return Err(EgressError::new(
             EGRESS_CONNECTOR_INVALID,
             format!(
                 "connector path {:?} is not an object path; rule connector-path",
                 req.connector
-            ),
-        ));
-    }
-    if !path_under_prefix_pattern(&cfg.connector_prefix, &req.connector) {
-        return Err(EgressError::new(
-            EGRESS_CONNECTOR_INVALID,
-            format!(
-                "connector path {:?} is not under the declared connector prefix {:?} \
-                 (RESTACT_EGRESS_CONNECTOR_PREFIX); rule connector-prefix",
-                req.connector, cfg.connector_prefix
             ),
         ));
     }
@@ -893,8 +927,7 @@ fn connector_policy(state: &AppState, connector: &str) -> Result<ObjectPolicyRec
             format!("the connector at {connector:?} carries an unparseable `$policy`"),
         )
     })?;
-    let owner_only = |list: &[String]| list.len() == 1 && list[0] == "owner";
-    if !owner_only(&rec.write) || !owner_only(&rec.delete) {
+    if !is_owner_only(&rec.write) || !is_owner_only(&rec.delete) {
         return Err(ungoverned(
             "owner-only",
             format!(
@@ -965,10 +998,7 @@ fn validate_record(
         ));
     }
     let host_l = host.to_ascii_lowercase();
-    if host_l.parse::<std::net::IpAddr>().is_ok()
-        || host_l.starts_with('[')
-        || host_l.contains(':')
-    {
+    if is_address_spelling(&host_l) {
         return Err(invalid(
             "destination-ip-literal",
             format!(
@@ -1221,11 +1251,41 @@ fn request_path(target: &str) -> Result<&str, String> {
     };
     request_path_ok(path)?;
     if let Some(q) = query {
-        if q.bytes().any(|b| !(0x21..=0x7e).contains(&b) || b == b'#') {
-            return Err("the query carries a control character, whitespace, or '#'".into());
+        if q.bytes()
+            .any(|b| !(0x21..=0x7e).contains(&b) || b == b'#' || b == b'\\')
+        {
+            return Err(
+                "the query carries a control character, whitespace, '#', or a backslash".into(),
+            );
         }
+        // A malformed escape in the query is refused for the same reason as in
+        // the path — but `%25` is legitimate there (an encoded percent in a
+        // parameter value is ordinary), so only well-formedness is required.
+        well_formed_escapes(q)?;
     }
     Ok(path)
+}
+
+/// Every `%` in `s` introduces exactly two hex digits. A bare or truncated `%`
+/// is refused rather than passed to an upstream that may decode it differently
+/// than this host reads it (fix round 1, I4).
+fn well_formed_escapes(s: &str) -> Result<(), String> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let ok = i + 2 < b.len()
+                && b[i + 1].is_ascii_hexdigit()
+                && b[i + 2].is_ascii_hexdigit();
+            if !ok {
+                return Err("it carries a '%' that does not introduce two hex digits".into());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 /// The path half of [`request_path`], also used to validate each
@@ -1238,13 +1298,25 @@ fn request_path_ok(path: &str) -> Result<(), String> {
     if path.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return Err("it carries a control character or whitespace".into());
     }
+    // A backslash is a segment separator to enough upstreams (and filesystems
+    // behind them) to be one here: `\..\..` walked straight out of a
+    // `pathPrefixes` containment that only looked for `/..` (fix round 1, I4).
+    // `valid_object_path` refuses it for the same reason, so the two path
+    // vocabularies agree.
+    if path.contains('\\') {
+        return Err("it carries a backslash".into());
+    }
+    well_formed_escapes(path)?;
     // Percent-encoded `.` and `/` are refused OUTRIGHT rather than decoded: a
     // decoder here would be a second, divergent implementation of the segment
     // rules below, and every traversal these could express is expressible
-    // literally by an honest caller.
+    // literally by an honest caller. `%25` — the encoded percent, i.e. the first
+    // byte of every DOUBLE-encoded escape — is refused with them: one decode by
+    // an upstream turns `%252e` back into `%2e`, and this host must not be the
+    // one that could not see it.
     let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") {
-        return Err("it carries a percent-encoded '.' or '/'".into());
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%25") {
+        return Err("it carries a percent-encoded '.', '/', or '%'".into());
     }
     // `/` alone has no segments and is a legitimate target.
     if path == "/" {
@@ -1270,6 +1342,70 @@ fn url_path_under(path: &str, prefix: &str) -> bool {
         return true;
     }
     path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+/// OQ5's creating-write rule (the 2026-09-02 amendment, item 6): an object
+/// **created** under the declared connector prefix must be born governed — its
+/// creating write carries its own `$policy`, whose `write` and `delete` are each
+/// exactly `["owner"]` (D1 rule 3, read literally per A3).
+///
+/// `Some(err)` refuses the write. `None` — the answer for every host that never
+/// set `RESTACT_EGRESS_ALLOW`, for every path outside the prefix, and for every
+/// write that is not a creation — leaves the data plane byte-identical to before
+/// this ADR.
+///
+/// The predicate is **positional, not structural**: the host still cannot tell a
+/// connector from any other object by its members (D1 rule 1's own reason for
+/// biting at call time). What the prefix supplies is a place whose occupants must
+/// be born governed. The call-time refusals of D1 rules 1 and 3 are retained
+/// unchanged — this only removes the window in which an ungoverned connector
+/// object sits inheritable-readable under a governing anchor until something
+/// first calls through it.
+///
+/// `incoming_policy` is the `$policy` the creating write itself carries, already
+/// canonicalized by the data plane (so this never re-parses caller JSON in a
+/// second, divergent way).
+pub(crate) fn connector_birth_refusal(
+    egress: Option<&EgressConfig>,
+    object_path: &str,
+    creating: bool,
+    incoming_policy: Option<&str>,
+) -> Option<EgressError> {
+    let cfg = egress?;
+    if !creating || !path_under_prefix_pattern(&cfg.connector_prefix, object_path) {
+        return None;
+    }
+    let refuse = |why: &str| {
+        Some(EgressError::new(
+            CONNECTOR_BIRTH_UNGOVERNED,
+            format!(
+                "{object_path:?} is created under the declared connector prefix {:?} \
+                 (RESTACT_EGRESS_CONNECTOR_PREFIX), so it must be born governed: {why}. A \
+                 connector is a capability — holding `read` on one means the host will splice \
+                 its owner's credential on my behalf — and a capability is never inherited by \
+                 accident (ADR-0094 D1 rules 1 and 3, amendment item 6); rule born-governed",
+                cfg.connector_prefix
+            ),
+        ))
+    };
+    let Some(raw) = incoming_policy else {
+        return refuse("the creating write carries no `$policy` of its own");
+    };
+    let Ok(rec) = serde_json::from_str::<ObjectPolicyRecord>(raw) else {
+        return refuse("its `$policy` does not parse");
+    };
+    if !is_owner_only(&rec.write) || !is_owner_only(&rec.delete) {
+        return refuse("its `$policy` must carry `write` and `delete` lists that are each exactly [\"owner\"]");
+    }
+    None
+}
+
+/// D1 rule 3 as A3 reads it: LITERALLY the single matcher `owner`. Every other
+/// list refuses — one that names the owner by a different matcher
+/// (`sub:<subject>`), one that adds anything beside it, and one that omits the
+/// dimension (leaving the host's own default, which is not a list anyone wrote).
+fn is_owner_only(list: &[String]) -> bool {
+    list.len() == 1 && list[0] == "owner"
 }
 
 /// The single outbound seam. **T24b.21/.22 own everything past this line** —
@@ -1531,8 +1667,15 @@ mod tests {
     }
 
     /// Run one call and require a refusal with `code`, asserting the outbound
-    /// seam was never reached.
-    fn refused(state: &AppState, principal: &Principal, req: &MediatedRequest, code: &str) {
+    /// seam was never reached. Returns the refusal so a caller can pin the RULE
+    /// its detail names — several distinct rules share one code, and a test that
+    /// checks only the code can pass for the wrong reason (fix round 1, C2).
+    fn refused(
+        state: &AppState,
+        principal: &Principal,
+        req: &MediatedRequest,
+        code: &str,
+    ) -> EgressError {
         refused_with(state, &cfg(), principal, req, code)
     }
 
@@ -1542,16 +1685,29 @@ mod tests {
         principal: &Principal,
         req: &MediatedRequest,
         code: &str,
-    ) {
+    ) -> EgressError {
         let before = sends();
-        match dispatch(state, cfg, principal, req) {
-            Err(e) => assert_eq!(e.code, code, "wrong refusal: {e}"),
+        let e = match dispatch(state, cfg, principal, req) {
+            Err(e) => {
+                assert_eq!(e.code, code, "wrong refusal: {e}");
+                e
+            }
             Ok(r) => panic!("expected {code}, got a response: {r:?}"),
-        }
+        };
         assert_eq!(
             sends(),
             before,
             "a refused call must never reach the outbound seam"
+        );
+        e
+    }
+
+    /// Assert the refusal names `rule` in its detail (D9: "the detail names the
+    /// rule that refused").
+    fn assert_rule(e: &EgressError, rule: &str) {
+        assert!(
+            e.detail.contains(&format!("rule {rule}")),
+            "expected rule {rule}, got: {e}"
         );
     }
 
@@ -1559,23 +1715,47 @@ mod tests {
 
     #[test]
     fn an_anonymous_principal_is_denied() {
-        let st = good_state();
-        refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
+        // Fix round 1 (C2): the connector here is `read:["public"]`, so the read
+        // gate would admit anonymous — anonymity is the ONLY thing that can
+        // refuse this call, and the rule name pins WHICH check did it. With an
+        // owner-only connector (the earlier fixture) deleting the anonymous
+        // check outright left the test green, because the read gate refused with
+        // the same code.
+        let st = state_with_connector(&[(
+            "$policy",
+            r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+        )]);
+        let e = refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
+        assert_rule(&e, "anonymous");
+        // The same public-read connector admits an authenticated caller all the
+        // way to the seam — so the refusal above is about the principal, not
+        // about this fixture being unusable.
+        match dispatch(&st, &cfg(), &alice(), &req()) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
     }
 
     #[test]
     fn a_sub_token_principal_is_denied() {
         // ADR-0092's v1 authority is one read operation; nothing this surface
         // does is that. Refused centrally, like every other sub-token gate.
-        let st = good_state();
-        refused(&st, &alice_sub_token(), &req(), EGRESS_DENIED);
+        // Public-read connector + the rule assertion, for C2's reason above:
+        // alice OWNS the owner-only fixture, so the read gate would have
+        // admitted her sub-token and only the sub-token check can refuse here.
+        let st = state_with_connector(&[(
+            "$policy",
+            r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#,
+        )]);
+        let e = refused(&st, &alice_sub_token(), &req(), EGRESS_DENIED);
+        assert_rule(&e, "sub-token");
     }
 
     #[test]
     fn the_worker_role_refuses_the_whole_surface() {
         // D2.2: ONE execution locus. A worker never resolves a secret value.
         let st = good_state();
-        let out = mediated_call_inner(&st, &[], true, req());
+        let out = mediated_call_inner(&st, &alice(), true, req());
         match out {
             Some(Err(e)) => assert_eq!(e.code, EGRESS_UNAVAILABLE_IN_WORKER, "{e}"),
             other => panic!("expected the worker refusal, got {other:?}"),
@@ -1606,24 +1786,65 @@ mod tests {
     }
 
     #[test]
-    fn a_connector_outside_the_declared_prefix_is_refused() {
-        // OQ5, taken: connectors live under the operator-declared prefix.
+    fn a_governed_connector_outside_the_declared_prefix_is_admitted() {
+        // Fix round 1 (I5) — the amendment as corrected in 39887ab: "Connectors
+        // outside a declared prefix remain admissible and are governed by D1
+        // rules 1 and 3 at call time only." The prefix declares a PLACE whose
+        // occupants must be born governed (the creating-write rule below); it
+        // is not a call-time allowlist, and the earlier implementation had it
+        // backwards.
         let st = state_with(&[("ws/1/rogue/api", connector(&[]))]);
         let r = MediatedRequest::new("ws/1/rogue/api", "GET", "/v1/things");
-        refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+        match dispatch(&st, &cfg(), &alice(), &r) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
+        // ... and D1 rules 1 + 3 are the only thing governing it there.
+        let st = state_with(&[("ws/1/rogue/api", connector(&[("$policy", "")]))]);
+        refused(&st, &alice(), &r, EGRESS_CONNECTOR_UNGOVERNED);
+    }
+
+    // ---- OQ5's creating-write rule (the amendment, item 6) -----------------
+
+    fn birth(path: &str, policy: Option<&str>, creating: bool) -> Option<EgressError> {
+        connector_birth_refusal(Some(&cfg()), path, creating, policy)
     }
 
     #[test]
-    fn the_declared_prefix_itself_is_never_a_connector() {
-        // A positional prefix admits objects UNDER it, never the prefix node
-        // itself and nothing shorter — otherwise `ws/{ws}/connectors` would make
-        // the folder object a callable capability. (Found by mutating
-        // `path_under_prefix_pattern`'s length guard: nothing else caught it.)
-        for path in ["ws/1/connectors", "ws/1", "ws"] {
-            let st = state_with(&[(path, connector(&[]))]);
-            let r = MediatedRequest::new(path, "GET", "/v1/things");
-            refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+    fn a_creating_write_under_the_prefix_needs_a_born_owner_only_policy() {
+        // No policy at all in the creating write.
+        let e = birth(CONN, None, true).expect("refused");
+        assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED);
+        assert_rule(&e, "born-governed");
+        // A policy that admits a second writer or deleter.
+        for policy in [
+            r#"{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}"#,
+            r#"{"read":["owner"],"write":["owner"],"delete":["public"]}"#,
+            r#"{"read":["owner"]}"#,
+            r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
+        ] {
+            let e = birth(CONN, Some(policy), true).expect("refused");
+            assert_eq!(e.code, CONNECTOR_BIRTH_UNGOVERNED, "{policy}");
         }
+        // Exactly D1 rule 3's lists: created.
+        assert!(birth(CONN, Some(OWNER_ONLY), true).is_none());
+    }
+
+    #[test]
+    fn the_birth_rule_binds_only_creating_writes_under_the_declared_prefix() {
+        // An UPDATE to an existing object is not gated — D1 rule 3 still bites
+        // at call time.
+        assert!(birth(CONN, None, false).is_none());
+        // Outside the prefix, nothing is gated at write time at all.
+        assert!(birth("ws/1/rogue/api", None, true).is_none());
+        // The prefix NODE itself is a place, not an occupant.
+        assert!(birth("ws/1/connectors", None, true).is_none());
+        assert!(birth("ws/1", None, true).is_none());
+        // A deeper descendant of a connector IS under the prefix.
+        assert!(birth("ws/1/connectors/api/child", None, true).is_some());
+        // And with the feature absent the rule does not exist: a host that never
+        // set RESTACT_EGRESS_ALLOW writes exactly as it did before this ADR.
+        assert!(connector_birth_refusal(None, CONN, true, None).is_none());
     }
 
     #[test]
@@ -1638,6 +1859,34 @@ mod tests {
         ] {
             let r = MediatedRequest::new(p, "GET", "/v1/things");
             refused(&st, &alice(), &r, EGRESS_CONNECTOR_INVALID);
+        }
+    }
+
+    #[test]
+    fn a_request_path_with_a_backslash_or_double_encoding_is_refused() {
+        // Fix round 1 (I4): `\..\..` and `%252e%252e` both walked out of a
+        // `pathPrefixes` containment that only looked for `..`, `//` and a
+        // single layer of percent-encoding. A backslash is a segment separator
+        // to enough upstreams to count as one here, and `%25` is the first byte
+        // of every double-encoded escape.
+        let st = state_with_connector(&[("pathPrefixes", r#"["/v1/safe"]"#)]);
+        for p in [
+            r"/v1/safe/x\..\..\admin",
+            "/v1/safe/%252e%252e/admin",
+            "/v1/safe/%2%65%2e/admin",
+            "/v1/safe/%zz/admin",
+            "/v1/safe/%2/admin",
+            "/v1/safe/x%",
+        ] {
+            let r = MediatedRequest::new(CONN, "GET", p);
+            let e = refused(&st, &alice(), &r, EGRESS_NOT_ALLOWED);
+            assert_rule(&e, "request-target");
+        }
+        // A well-formed escape that is neither `.`, `/` nor `%` still passes.
+        let r = MediatedRequest::new(CONN, "GET", "/v1/safe/a%20b?q=100%25");
+        match dispatch(&st, &cfg(), &alice(), &r) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
         }
     }
 
@@ -1825,12 +2074,41 @@ mod tests {
     }
 
     #[test]
-    fn an_ip_literal_destination_is_refused() {
-        // v1: the operator allowlist is the ONLY place an address is spelled.
-        for host in ["203.0.113.7", "::1", "[2001:db8::1]", "169.254.169.254"] {
+    fn an_address_in_a_non_dotted_quad_spelling_is_refused() {
+        // Fix round 1 (I3): `is_dns_name` admitted every inet_aton spelling of
+        // an address — `2130706433`, `0x7f000001` and `127.1` all resolve to
+        // 127.0.0.1 through getaddrinfo, so the "DNS names only" rule was a
+        // spelling rule, not an address rule.
+        for host in [
+            "2130706433",
+            "0x7f000001",
+            "0X7F000001",
+            "127.1",
+            "017700000001",
+            "example.com.1",
+        ] {
             let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
             let st = state_with_connector(&[("destination", &d)]);
-            refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, "destination-ip-literal");
+        }
+    }
+
+    #[test]
+    fn an_ip_literal_destination_is_refused() {
+        // v1: the operator allowlist is the ONLY place an address is spelled.
+        for host in [
+            "203.0.113.7",
+            "::1",
+            "[2001:db8::1]",
+            "169.254.169.254",
+            "::ffff:127.0.0.1",
+            "[::ffff:7f00:1]",
+        ] {
+            let d = format!(r#"{{"host":"{host}","port":"443","tls":"required"}}"#);
+            let st = state_with_connector(&[("destination", &d)]);
+            let e = refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+            assert_rule(&e, "destination-ip-literal");
         }
     }
 

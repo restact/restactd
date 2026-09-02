@@ -266,9 +266,13 @@ the ADR. The interlock is deliberately ASYMMETRIC: set WITHOUT the ADR-0087 secr
 service, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, the process **refuses to start** with an
 `error:` line naming the missing variable; the mount without the allowlist boots unchanged) /
 `RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is set: the POSITIONAL prefix connector
-objects live under, e.g. `ws/{ws}/connectors` — `*` and `{seg}` both match one segment. The host
-learns one prefix and nothing about any individual connector; a call through a connector outside it
-is refused `egress-connector-invalid`) / `RESTACT_EGRESS_ALLOW_LOOPBACK` (presence-checked
+objects live under, e.g. `ws/{ws}/connectors` — `*` and `{seg}` both match one segment. It is a rule
+about where connectors are **born**, not a call-time allowlist: a data-plane write that CREATES an
+object under it must carry its own `$policy` with `write`/`delete` each exactly `["owner"]`, else
+the write is refused `connector-birth-ungoverned` (422). Updates of existing objects are untouched,
+and connectors outside the prefix stay callable — governed by D1 rules 1 and 3 at call time
+(`egress-connector-ungoverned`). The host learns one prefix and nothing about any individual
+connector) / `RESTACT_EGRESS_ALLOW_LOOPBACK` (presence-checked
 acknowledgement, **deterministic test harnesses only**: a `127.0.0.1`/`::1`/`localhost` allowlist
 entry is honored only under it and is a FATAL boot error without it — never silently dropped; boot
 prints one `warning:` line naming the override) / `RESTACT_EGRESS_MAX_INFLIGHT` (process-wide
@@ -315,10 +319,13 @@ a worked example).
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
-  born-governed/owner-only checks, and the D8 boot interlock. Its principal is resolved INSIDE the
-  surface from the route context's own request headers through `authenticate_request` — there is no
-  `Principal` parameter and no way to add one (ADR-0094's 2026-09-02 amendment A1: a handler that
-  could name a principal could spend any principal's credential).
+  born-governed/owner-only checks (at call time AND on the creating write —
+  `connector_birth_refusal`, called from `data_plane.rs` beside the ADR-0087 mount mediation), and
+  the D8 boot interlock. Its principal is **not** a parameter and is **never** re-derived from
+  `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
+  could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
+  headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094's 2026-09-02
+  amendment A1: a native route that could name a principal could spend any principal's credential).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a

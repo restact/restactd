@@ -284,6 +284,25 @@ async fn get_as(state: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, S
 }
 
 /// PUT a JSON object body with a bearer token (data-plane write as a principal).
+/// As [`put_json_as`], but returning the response BODY too — for the refusals
+/// whose problem document names a `restact_code` and a rule (ADR-0094).
+async fn put_json_body(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
 async fn put_json_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> StatusCode {
     let req = Request::builder()
         .method("PUT")
@@ -10836,6 +10855,14 @@ async fn sub_token_cannot_reach_a_custom_embedder_route() {
 /// executor's own store so the connector exists with its own `$policy` without
 /// a data-plane policy write.
 fn egress_state(configured: bool) -> Arc<AppState> {
+    egress_state_with(configured, Default::default())
+}
+
+/// As [`egress_state`], but with an explicit trusted-forwarded-identity posture
+/// (ADR-0026 Phase 1) — the posture that makes C1's forgery vector real: with a
+/// subject header configured, `authenticate_request` consults it FIRST, so a
+/// header a handler could append would name the principal.
+fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let connector: std::collections::BTreeMap<String, String> = [
         ("$owner", "alice"),
@@ -10854,11 +10881,7 @@ fn egress_state(configured: bool) -> Arc<AppState> {
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
         .expect("seed connector");
     let exec = WasmtimeExecutor::new(store).expect("exec");
-    let st = mk_state(
-        Arc::new(exec),
-        Some(TEST_SECRET.to_vec()),
-        Default::default(),
-    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), trusted);
     if !configured {
         return st;
     }
@@ -11004,6 +11027,177 @@ async fn a_sub_token_never_reaches_the_mediated_call() {
         body.contains("sub-token"),
         "the central wrapper refusal, not the handler's: {body}"
     );
+}
+
+/// C1 (fix round 1) — **A1 by execution, not by reading.** `RouteContext` is
+/// handed to the handler BY VALUE and `headers` is `pub`, so a handler can append
+/// or replace anything on it. On a trusted-forwarded-identity deployment,
+/// appending one header names any principal — and while `mediated_call` resolved
+/// the principal from `self.headers`, an ANONYMOUS inbound request reached the
+/// send seam as the connector's owner. The principal is now resolved by the
+/// route wrapper from `parts.headers` BEFORE the handler runs and carried in a
+/// `pub(crate)` field the handler cannot reach; the forged header is inert.
+#[tokio::test]
+async fn a_handler_cannot_forge_the_principal_by_appending_a_trusted_header() {
+    let st = egress_state_with(
+        true,
+        crate::auth::TrustedHeaders {
+            subject_header: Some("x-forwarded-user".into()),
+            ..Default::default()
+        },
+    );
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(|rc: crate::RouteContext| {
+            // The handler mutates its own context, exactly as it may.
+            let mut rc = rc;
+            rc.headers
+                .push(("x-forwarded-user".to_string(), "alice".to_string()));
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+            match rc.mediated_call(req) {
+                None => Ok(crate::RouteResponse::status(404, "none")),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    let app = crate::build_router(st, routes);
+    // Inbound: no credential at all.
+    let (s, body) = egress_probe(app, None, b"").await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an anonymous inbound request must stay anonymous: {body}"
+    );
+    assert_eq!(body, "egress-denied");
+}
+
+/// C1's second half: the same forgery by SUBSTITUTING the bearer. Bob calls;
+/// the handler swaps in alice's token. The call must still be judged as bob —
+/// who cannot read the connector — not as alice, who owns it.
+#[tokio::test]
+async fn a_handler_cannot_forge_the_principal_by_substituting_the_bearer() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/egress",
+        std::sync::Arc::new(move |rc: crate::RouteContext| {
+            let mut rc = rc;
+            rc.headers.retain(|(k, _)| k != "authorization");
+            rc.headers
+                .push(("authorization".to_string(), format!("Bearer {alice}")));
+            let req = crate::MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
+            match rc.mediated_call(req) {
+                None => Ok(crate::RouteResponse::status(404, "none")),
+                Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
+                Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
+            }
+        }),
+    );
+    let routes = builder.take_routes();
+    let app = crate::build_router(st, routes);
+    let (s, body) = egress_probe(app, Some(&bob), b"").await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "the call must run as the INBOUND principal (bob), not the swapped-in one: {body}"
+    );
+    assert_eq!(body, "egress-denied");
+}
+
+/// I5 (fix round 1) — OQ5's creating-write rule at the real data plane
+/// (ADR-0094 amendment item 6). An object CREATED under the declared connector
+/// prefix must be born governed: its creating write carries its own `$policy`
+/// whose `write`/`delete` are each exactly `["owner"]`. What the prefix removes
+/// is the window in which an ungoverned connector object sits
+/// inheritable-readable under a governing anchor until something first calls
+/// through it.
+#[tokio::test]
+async fn a_create_under_the_connector_prefix_must_be_born_governed() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // No `$policy` at all.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"destination":"{}"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
+    assert!(body.contains("rule born-governed"), "{body}");
+    // A `$policy` that admits a second writer.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"$policy":{"read":["owner"],"write":["owner","role:ops"],"delete":["owner"]}}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
+    // A binary create can never be born governed — a blob PUT carries no policy.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/ws/1/connectors/blob")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Nothing was created by any of the three refusals.
+    assert_eq!(
+        get_as(&st, "/v1/ws/1/connectors/new", &alice).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Exactly D1 rule 3's lists: created.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/new",
+        &alice,
+        br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"destination":"{}"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// The rule binds CREATION only. An update of an object that already exists
+/// under the prefix is an ordinary write — D1 rule 3 still bites at call time —
+/// and a create OUTSIDE the prefix is not gated at write time at all.
+#[tokio::test]
+async fn the_birth_rule_leaves_updates_and_other_prefixes_alone() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // `ws/1/connectors/api` was seeded (it exists): an update carrying no
+    // `$policy` is untouched by the rule.
+    let (s, body) = put_json_body(
+        &st,
+        "/v1/ws/1/connectors/api",
+        &alice,
+        br#"{"note":"an ordinary update"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    // Outside the declared prefix, a policy-less create is ordinary too.
+    let (s, body) = put_json_body(&st, "/v1/ws/1/rogue/api", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// D8 again, from the write side: with the feature unconfigured the rule does
+/// not exist, and a host that never set `RESTACT_EGRESS_ALLOW` writes exactly as
+/// it did before this ADR — including at paths that would be under a prefix if
+/// one had been declared.
+#[tokio::test]
+async fn the_birth_rule_does_not_exist_when_egress_is_unconfigured() {
+    let st = egress_state(false);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or

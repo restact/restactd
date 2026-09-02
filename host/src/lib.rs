@@ -417,11 +417,20 @@ pub struct RouteContext {
     /// The host's own shared state — PRIVATE, host-populated, and unreachable
     /// from an embedder (the struct is `#[non_exhaustive]` and has no
     /// constructor, so no downstream crate can build a `RouteContext` at all).
-    /// [`RouteContext::mediated_call`] (ADR-0094) needs it to run the host's one
-    /// identity chain over `headers` and to reach the egress configuration; A1
-    /// requires that resolution to happen INSIDE the surface, so the state has to
-    /// travel with the context rather than being named by the handler.
+    /// [`RouteContext::mediated_call`] (ADR-0094) reaches the egress
+    /// configuration through it.
     pub(crate) state: Arc<AppState>,
+    /// The principal the host's identity chain resolved for THIS inbound
+    /// request, before the handler ran (ADR-0094 A1). **`pub(crate)`, and it
+    /// must stay that way**: `headers` below is `pub` and this context is handed
+    /// to the handler BY VALUE, so a handler can append a trusted-identity
+    /// header or swap the bearer at will — a `mediated_call` that re-derived its
+    /// principal from `self.headers` would run as whoever the handler named,
+    /// which is exactly the "any native route can spend any principal's
+    /// credential" hole A1 exists to close. Resolved once, in
+    /// `custom_route_handler`, from the REQUEST's own `parts.headers`; anonymous
+    /// when the request carried no credential or one that did not verify.
+    pub(crate) principal: Principal,
     /// The request method (`GET`/`POST`/…).
     pub method: String,
     /// The matched request path (e.g. `/.well-known/webfinger`).
@@ -1515,10 +1524,18 @@ fn custom_route_handler(
                 // the embedder's own logic would reject differently all reach the
                 // handler exactly as before this fix (zero behavior change for
                 // every principal that isn't a genuine sub-token).
-                if let Ok(principal) = authenticate_request(&state, &parts.headers).await {
-                    if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
-                        return resp;
-                    }
+                // ADR-0094 A1 (fix round 1): this ONE resolution is also the
+                // principal `RouteContext::mediated_call` spends. It reads the
+                // REQUEST's headers, here, before the handler can touch
+                // anything. An authentication ERROR (invalid/expired token,
+                // wrong secret, ...) still reaches the handler exactly as
+                // before — it just carries the anonymous principal, which the
+                // mediated call refuses.
+                let principal = authenticate_request(&state, &parts.headers)
+                    .await
+                    .unwrap_or_else(|_| Principal::anonymous());
+                if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
+                    return resp;
                 }
                 // Bound the body read; an oversized body is a clean 413, not a silently
                 // empty request fed to the handler (B3).
@@ -1543,6 +1560,7 @@ fn custom_route_handler(
                 let rc = RouteContext {
                     exec: RouteExecutor { inner: state.exec.clone() },
                     state: state.clone(),
+                    principal,
                     method: parts.method.as_str().to_string(),
                     path: parts.uri.path().to_string(),
                     query: parts.uri.query().unwrap_or("").to_string(),

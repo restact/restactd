@@ -213,6 +213,25 @@ pub(crate) fn data_plane_op(
                     object_path,
                 );
             }
+            // ADR-0094 amendment item 6: a BINARY create under the declared
+            // connector prefix can never be born governed — a blob PUT carries
+            // no `$policy` at all — so it is refused there. Checked before the
+            // quota debit so a refused write costs nothing.
+            if is_binary {
+                if let Some(e) = crate::egress::connector_birth_refusal(
+                    state.egress.as_deref(),
+                    object_path,
+                    !state.exec.object_exists(object_path),
+                    None,
+                ) {
+                    return problem(
+                        StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
+                        e.code,
+                        e.detail,
+                        object_path,
+                    );
+                }
+            }
             if is_binary {
                 let tenant = principal.label();
                 let n = body.len() as u64;
@@ -418,6 +437,32 @@ pub(crate) fn data_plane_op(
             // `if_match`), so the compare and the write are one atomic step — two
             // racing conditional PUTs resolve to exactly one 204 and one 412, not the
             // old best-effort last-writer-wins window.
+            // ADR-0094's creating-write rule (the 2026-09-02 amendment, item 6),
+            // the ADR-0087 mount-mediation precedent above: a write that CREATES
+            // an object under the declared connector prefix must carry its own
+            // owner-only `$policy`. Positional, not structural — the host still
+            // cannot tell a connector from any other object, so what the prefix
+            // supplies is a PLACE whose occupants must be born governed. Inert
+            // (`None`) unless `RESTACT_EGRESS_ALLOW` configured the feature, so
+            // every host that never asked for egress writes exactly as before.
+            //
+            // The create/update classification races a concurrent first write in
+            // the FAIL-SAFE direction only: a create seen as an update cannot
+            // happen (the object does not exist yet), while an update seen as a
+            // create merely demands the policy the object must already carry.
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                state.egress.as_deref(),
+                object_path,
+                !state.exec.object_exists(object_path),
+                incoming.get("$policy").map(String::as_str),
+            ) {
+                return problem(
+                    StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
+                    e.code,
+                    e.detail,
+                    object_path,
+                );
+            }
             // Meter client data-plane writes against the per-tenant quota so an
             // unauthenticated caller can't fill the store unbounded (review
             // H-sec3). Host-initiated seeding (bootstrap_docs) calls object_put

@@ -138,6 +138,7 @@ fn restact_status(code: &str) -> StatusCode {
         | "secret-denied"
         | "placeholder-in-caller-data" => StatusCode::FORBIDDEN,       // 403
         "egress-connector-invalid"
+        | "connector-birth-ungoverned"
         | "connector-typed-not-http"
         | "egress-method-refused"
         | "splice-slot-conflict"
@@ -151,6 +152,9 @@ fn restact_status(code: &str) -> StatusCode {
         // and the T24b.21/.22 send seam (501).
         "secret-unresolvable" | "egress-unavailable-in-worker" => StatusCode::SERVICE_UNAVAILABLE,
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
+        // T24b.22 DELETES this row when the send lands — not only the producer
+        // in `egress.rs`. A code left here outlives its behaviour and becomes a
+        // status a guest verb can claim by returning the string.
         "egress-not-implemented" => StatusCode::NOT_IMPLEMENTED,       // 501
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
