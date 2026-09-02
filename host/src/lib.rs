@@ -484,7 +484,12 @@ impl RouteResponse {
     /// Set the status on an already-built response (builder style) — used by
     /// the ADR-0094 demo route to answer with the refusal's own status while
     /// keeping a JSON body.
-    pub fn with_status_for_demo(mut self, status: u16) -> Self {
+    ///
+    /// `pub(crate)`, not `pub` (M4, fix round 2): nothing outside this crate
+    /// needs it today — `configure_host`, its one caller, is in the same
+    /// crate — and a demo-named method is not a shape to freeze into the
+    /// permanent embedder-facing API on the strength of one internal use.
+    pub(crate) fn with_status_for_demo(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
@@ -604,11 +609,18 @@ impl HostBuilder {
 }
 
 /// The stock host's extension set. By default it registers NOTHING (behavior is
-/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds a
-/// demo native verb `sys:objects` — a function that lists the caller's readable object
-/// paths via the native `query` capability (run-as-caller ACL) — so the native-verb
-/// path can be exercised end-to-end (and under process isolation, since the worker
-/// inherits the env and re-runs this).
+/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds
+/// THREE demo surfaces, none of which exist on a default host (I8, fix round 2 — this
+/// comment used to name only the first):
+/// - the native verb `sys:objects` — a function that lists the caller's readable
+///   object paths via the native `query` capability (run-as-caller ACL) — so the
+///   native-verb path can be exercised end-to-end (and under process isolation, since
+///   the worker inherits the env and re-runs this).
+/// - `GET /.well-known/demo-webfinger`, a custom route (ADR-0052 Phase 2).
+/// - `POST /demo/egress` (ADR-0094), a custom route that performs a CREDENTIALED
+///   outbound call through [`crate::RouteContext::mediated_call`] on the caller's own
+///   principal — this one is new surface with real consequences if exposed
+///   off-box, not an inert read like the other two.
 fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
     let demo = env_bool("RESTACT_DEMO_NATIVE");

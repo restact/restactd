@@ -130,8 +130,9 @@ fn restact_status(code: &str) -> StatusCode {
         // ADR-0087 R5: the mediated secrets mount's backend was unreachable.
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,              // 503
         // ADR-0094 D9: the mediated outbound call's taxonomy. Each code maps to
-        // a DISTINCT caller fallback; the names are the ADR's, and the four this
-        // implementation adds beyond D9's table are marked in `egress.rs`.
+        // a DISTINCT caller fallback; the names are the ADR's, and the codes
+        // this implementation adds beyond D9's table are marked (+) in
+        // `egress.rs`.
         "egress-denied"
         | "egress-connector-ungoverned"
         | "egress-not-allowed"
@@ -140,6 +141,8 @@ fn restact_status(code: &str) -> StatusCode {
         | "secret-not-bound"
         | "secret-not-mount"
         | "secret-denied"
+        // (+) fix round 2, C1: a resolved value under D7.1's scrub floor.
+        | "secret-too-short"
         | "placeholder-in-caller-data" => StatusCode::FORBIDDEN,       // 403
         "egress-connector-invalid"
         | "connector-birth-ungoverned"

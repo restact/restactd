@@ -708,24 +708,50 @@ implementation needed that D9 does not name, each chosen so it maps to a distinc
 | `connector-birth-ungoverned` | 422 | amendment item 6's creating-write rule. A SEPARATE code from `egress-connector-ungoverned` (403), deliberately: that one refuses a CALL through a stored connector, this one refuses the SHAPE of a write, and one code cannot carry two statuses |
 | `secret-not-utf8` | 503 | D4.5 forbids interpretation, so a value that cannot be spelled into a header or a JSON string is refused rather than sent mangled; D9's six `secret-*` rows assume a value that can be spelled |
 | `egress-unavailable-in-worker` | 503 | D2.2 requires the worker-role refusal but names no code |
+| `secret-too-short` | 403 | D7.1's scrub floor (below, fix round 2): a value under it cannot be redacted from a response without also redacting ordinary text of the same length, so the call is refused before it is spliced; D9's `secret-*` rows assume a value the scrub can protect |
+| `mediated-egress-unavailable` | 404 | D8's "the feature does not exist on this host" — [`EgressError::UNAVAILABLE`], the code an embedder's route answers with when the surface returns `None`; D9 does not name a code for this because D8 states the BEHAVIOR (a 404, embedder-composed) without minting a `restact_code` for it |
 
 The frozen draft's own reserved `quota` (429) is reused for a caller over one of D6's three egress
 dimensions — a quota refusal is a quota refusal wherever it happens — rather than overloading
 `egress-busy`, which means "every slot is full, retry now".
 
-**Open question 3 is closed: the scrub granularity is 16 bytes.** The draft asked whether that
-constant was right; the implementation adopts it, and the D7 fixture is what settles it — a value
-planted so that a truncation cut falls INSIDE it is still caught, because every 16-byte window of
-every resolved value is a needle. A shorter window would begin redacting ordinary text; a longer one
-would miss exactly the split case the fixture plants.
+**Open question 3 is closed: the scrub granularity is 16 bytes, PLUS a resolve-time floor and a
+fixed set of re-encodings (fix round 2 — the review's own execution found the first answer
+incomplete).** The draft asked whether the window constant was right; the implementation adopts 16
+bytes for one half of the mechanism, and the D7 fixture is what settles it — a value planted so that
+a truncation cut falls INSIDE it is still caught, because every 16-byte window of every resolved
+value >= 16 bytes is a needle. But a window-only scrub protects nothing shorter than the window, and
+nothing re-encoded before it comes back — both demonstrated live against the round-1 implementation
+(a 12-byte value echoed whole; a 20-byte value survived a JSON-escaping upstream because the escape
+split its longest matched run to 11 bytes). Two more pieces close it:
+
+- **A resolve-time floor (`MIN_SECRET_LEN`, 8 bytes, `secret-too-short` above).** A value this short
+  cannot be scrubbed at all without also redacting ordinary text of the same length — there is no
+  window size that both catches every occurrence of an 8-byte secret and never catches an unrelated
+  8-byte string. Below the floor, the call is refused before it is ever spliced or sent — the host
+  does not choose between leaking it and over-redacting; it never sends it.
+- **A fixed set of exact-match re-encodings**, learned per resolved value alongside the raw bytes:
+  its JSON-string-escaped form (what an echoed JSON body carries), its percent-encoded form (upper
+  and lower hex), and its base64 (standard + URL-safe, padded + unpadded). These are the
+  re-encodings a caller-facing plane is plausible to carry the value in; a re-encoding outside this
+  list (a cipher, a hash, a third-party transform an upstream applies) is NOT caught, and the
+  structural guarantee — this host never formats a resolved value into a string itself — is what
+  covers those, not this backstop.
+
+A shorter window would begin redacting ordinary text; a longer one would miss exactly the split case
+the fixture plants — that argument still holds for the >= 16-byte raw-fragment case the window
+mechanism exists for. It was never an argument that 16 bytes was the only granularity a scrub needed.
 
 **Residual, stated rather than discovered: D6's three quota dimensions are tallied in-process per
 node.** `egress_calls`, `egress_bytes` and `egress_wall_ms` follow the `storage` dimension's posture
 (ADR-0053), which is per-node even on the PostgreSQL backend. Cross-node egress accounting needs a
-`quota_usage` schema migration; the `QuotaStore` trait is widened with default methods so that
-migration is purely additive when an operator needs it. On an N-node cluster the effective egress
-caps are therefore N× the configured value — the same documented over-count the storage dimension
-carries.
+`quota_usage` schema migration. Corrected at fix round 2: an earlier draft of this residual claimed
+the `QuotaStore` trait is ALREADY widened with default methods for that migration — false; `quota.rs`'s
+trait carries no egress method today, matching the `storage` dimension's own precedent (also untouched,
+also a stated follow-up, never implemented here). The migration will widen `QuotaStore` additively
+when an operator needs cross-node egress accounting; nothing is widened yet. On an N-node cluster the
+effective egress caps are therefore N× the configured value — the same documented over-count the
+storage dimension carries.
 
 **Residual: the positive TLS path has no local test.** D5.3's rejection cases ARE tested (a
 certificate for another name, and a self-signed certificate for the right name, both refused against

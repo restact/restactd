@@ -87,6 +87,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
+./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
@@ -157,7 +158,10 @@ mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls
 default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR` *or* `RESTACT_DATABASE_URL` — the worker
 re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo bootstrap path),
-`RESTACT_DEMO_NATIVE` (set `1` → register the demo native verb `sys:objects`, ADR-0052),
+`RESTACT_DEMO_NATIVE` (set `1` → register THREE demo surfaces, none present on a default host: the
+native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
+(ADR-0052 Phase 2), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
+CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →

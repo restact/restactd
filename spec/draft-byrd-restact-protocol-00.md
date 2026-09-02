@@ -1247,19 +1247,28 @@ MUST resolve the declared name, verify EVERY resolved address against the ranges
 reach (loopback, private, link-local, unique-local, multicast, unspecified, and cloud-metadata
 addresses), refuse the call if ANY of them is blocked rather than choosing among them, and connect to
 exactly one verified address without a second lookup. TLS MUST be used and verified against the
-declared name. A `3xx` response MUST be returned to the caller as a refusal and MUST NOT be followed:
-a redirect names a destination the owner never declared.
+declared name — except a destination an operator has explicitly acknowledged as a deterministic test
+harness, which a server MAY admit despite failing the range check above and MAY reach over plain
+`http` instead of TLS; absent that explicit acknowledgement, such a destination MUST be refused. A
+`3xx` response MUST be returned to the caller as a refusal and MUST NOT be followed: a redirect names
+a destination the owner never declared.
 
 **Bounds.** Request and response bytes, header count and header bytes, and wall-clock time MUST be
 bounded; a response cut at its bound MUST be reported as truncated rather than served as if complete;
 returned response headers MUST be a fixed allowlist that excludes cookies and authorization echoes.
 
-**The invariant.** A resolved value MUST NOT appear in the response returned to the caller (body,
-headers or error detail), in any Problem Details response, in any log line, audit record, event
-payload or stored object, or in the server's standard output or error streams. Servers SHOULD scrub
-responses for it as a backstop against an upstream that echoes it; the primary guarantee is that the
-value is never formatted into a string at all. Every call, including every refusal, SHOULD be audited
-by reference PATH — never by value, and never by value length.
+**The invariant.** A server MUST NOT format a resolved value into any string it could return, log,
+audit, or persist — the value MUST be carried as opaque bytes through substitution and never
+concatenated into a request line, header name, path, or diagnostic message of its own. This
+structural rule, not after-the-fact recognition, is what a response, log line, audit record, or
+stored object being free of the value depends on. Servers SHOULD ALSO scrub responses for a resolved
+value as a backstop against an upstream that echoes it back (an error page quoting a header it
+received, a `Location` built from the request); this is advisory, not a MUST, because no fixed scrub
+granularity or encoding list can catch every re-encoding an upstream might apply, and a value short
+enough that scrubbing it would also redact ordinary text of the same length cannot be protected by a
+scrub at all. A server SHOULD refuse to splice a value shorter than whatever floor its own scrub can
+protect, rather than send one it could not recover if echoed. Every call, including every refusal,
+SHOULD be audited by reference PATH — never by value, and never by value length.
 
 **Discovery.** A server supporting this profile MUST advertise `mediated-egress`.
 

@@ -436,4 +436,13 @@ impl WasmtimeExecutor {
     pub fn quota_debit_egress(&self, principal: &str, bytes: u64, wall_ms: u64) {
         self.ctx.quotas.debit_egress(principal, bytes, wall_ms);
     }
+
+    /// Test seam (fix round 2, I4): the three egress tallies for `principal`,
+    /// so an `egress.rs` test can assert what actually landed in the ledger
+    /// after a call — not just that the returned `EgressError` carries the
+    /// right numbers, which proved nothing about whether `meter` ran at all.
+    #[cfg(test)]
+    pub(crate) fn egress_usage_for_test(&self, principal: &str) -> (u64, u64, u64) {
+        self.ctx.quotas.egress_usage(principal)
+    }
 }

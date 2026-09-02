@@ -12,17 +12,23 @@
 # on BOTH executor backends (in-process and RESTACT_ISOLATION=process, ADR-0019):
 #   (1) discovery advertises `mediated-egress` only when RESTACT_EGRESS_ALLOW is
 #       configured — and the mount alone advertises nothing (the D8 asymmetry);
+#       and POST /demo/egress is itself ABSENT without RESTACT_DEMO_NATIVE (M6);
 #   (2) the D8 interlock: RESTACT_EGRESS_ALLOW without a secrets mount, and
-#       without RESTACT_EGRESS_CONNECTOR_PREFIX, each REFUSE to boot;
+#       without RESTACT_EGRESS_CONNECTOR_PREFIX, each REFUSE to boot (bounded by
+#       `timeout`, since a broken interlock BOOTS and blocks forever, I3);
 #   (3) the creating-write rule (amendment item 6): a create under the declared
 #       connector prefix without an owner-only `$policy` is refused 422, with
 #       one is admitted, and an update is untouched;
 #   (4) a full credentialed round trip: a governed connector + a mount-resident
 #       reference bound back to it, spliced host-side into the origin's
 #       Authorization header — the origin stub proves it RECEIVED the value while
-#       the caller's response and the host's own log never contain it (D7);
-#   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect,
-#       a path outside `pathPrefixes`, an unreadable connector.
+#       the caller's response and the host's own log never contain it (D7); AND
+#       an ECHOING origin's laundering attempt is caught live by the D7.1 scrub
+#       (I2) — the positive-control pair, `$MARKER` absent + `[redacted:secret]`
+#       present, so the assertion dies with the mechanism;
+#   (5) refusals by name: a caller-planted `${secret:` placeholder, a redirect
+#       the origin itself answers with (reachable, under `pathPrefixes`, M1), a
+#       path outside `pathPrefixes`, an unreadable connector.
 # Run from the repo root:  ./scripts/egress-test.sh
 set -u
 
@@ -63,12 +69,6 @@ MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
 # ---- the loopback origin stub ----------------------------------------------
 ORIGIN_LOG=$(mktemp); ORIGIN_PORT=""
-start_origin() {
-  python3 - "$ORIGIN_LOG" >"$ORIGIN_LOG.port" 2>/dev/null &
-  ORIGIN_PID=$!
-  sleep 0.5
-  ORIGIN_PORT=$(cat "$ORIGIN_LOG.port" 2>/dev/null | tr -d '\n')
-}
 cat > /tmp/egress-origin-$$.py <<'PYEOF'
 import http.server, socketserver, sys, threading
 LOG = sys.argv[1]
@@ -83,9 +83,23 @@ class H(http.server.BaseHTTPRequestHandler):
                 f.write(self.rfile.read(n).decode("utf-8", "replace") + "\n")
     def do_GET(self):
         self._log_request()
-        if self.path.startswith("/redirect"):
+        # M1 (fix round 2): under /v1, so it is REACHABLE — the connector's
+        # own pathPrefixes is ["/v1"], and a bare /redirect (outside it) was
+        # refused before the origin ever heard from it, making this branch
+        # dead code the suite's own header claimed was exercised.
+        if self.path.startswith("/v1/redirect"):
             self.send_response(302); self.send_header("Location", "https://evil.example.net/x")
             self.send_header("Content-Length", "0"); self.end_headers(); return
+        # I2 (fix round 2): echoes the spliced credential back as the WHOLE
+        # response body — the D7 laundering attempt the suite's own header
+        # (item 4) claimed to check but never actually reached, because the
+        # ORIGINAL stub answered a fixed body that never contained anything
+        # the caller sent.
+        if self.path.startswith("/v1/echo"):
+            auth = self.headers.get("Authorization", "").encode()
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(auth))); self.end_headers()
+            self.wfile.write(auth); return
         body = b'{"origin":"ok"}'
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -143,19 +157,28 @@ trap cleanup EXIT
 EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors"
 
 # ---- (2) the D8 interlock: both halves are FATAL ----------------------------
+# I3 (fix round 2): EXECUTED — under a mutation that disables the interlock,
+# the host BOOTS instead of refusing, and `out=$(env … "$HOST_BIN" 2>&1)`
+# blocks forever on the still-open pipe (nothing here ever kills a host that
+# doesn't exit on its own). In CI that burns the whole job's timeout instead
+# of reporting the regression this cell exists to catch. `timeout 10` bounds
+# it; `chk` already fails on anything but rc 1 (including 124, timeout's own
+# exit code for "the command was killed"), so no separate check is needed —
+# the comment says so because it is easy to assume a `timeout` wrapper alone
+# is a fix without also confirming the existing assertion still catches it.
 IPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-out=$(env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
+out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
 has "interlock: and names the mount" "$out" "RESTACT_SECRETS_MOUNT"
 SEC2=$(mktemp -d)/s.json; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
 printf '{}' > "$SEC2"; chmod 600 "$SEC2"
-out=$(env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
+out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_SECRETS_URL="file:$SEC2" \
       RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a connector prefix refuses to boot" "$rc" "1"
 has "interlock: and names the prefix" "$out" "RESTACT_EGRESS_CONNECTOR_PREFIX"
-out=$(env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="127.0.0.1:9" \
+out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="127.0.0.1:9" \
       RESTACT_SECRETS_URL="file:$SEC2" \
       RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
@@ -171,6 +194,19 @@ for ISO in "" "process"; do
   disc=$(curl -s "http://$B/.well-known/restact")
   hasnt "$LABEL: the mount alone advertises no mediated-egress" "$disc" '"mediated-egress"'
   has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
+  stop_host
+
+  # M6 (fix round 2): the egress feature configured but WITHOUT
+  # RESTACT_DEMO_NATIVE — POST /demo/egress is new public-ish surface that
+  # performs a CREDENTIALED outbound call, and round 1 had no test proving it
+  # is absent without its gate (`start_host` hard-codes RESTACT_DEMO_NATIVE=1,
+  # so no round-1 boot ever omitted it). `RESTACT_DEMO_NATIVE=` (empty, last
+  # on the `env` line) overrides the earlier `=1` — `env`'s own last-wins
+  # semantics on a repeated key.
+  start_host "$EGRESS_ENV RESTACT_DEMO_NATIVE=" "$ISO" \
+    || { bad "$LABEL: host without RESTACT_DEMO_NATIVE failed to start"; continue; }
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress?connector=x&target=%2F")
+  chk "$LABEL: POST /demo/egress is ABSENT without RESTACT_DEMO_NATIVE" "$code" "404"
   stop_host
 
   start_host "$EGRESS_ENV" "$ISO" || { bad "$LABEL: configured host failed to start"; continue; }
@@ -222,10 +258,30 @@ JSON
   stored=$(grep -rl "$MARKER" "$DATA" 2>/dev/null | head -1)
   chk "$LABEL: D7 — no stored object contains the value" "${stored:-none}" "none"
 
+  # I2 (fix round 2): the D7 laundering attempt, LIVE — the origin echoes the
+  # spliced Authorization header back as its WHOLE response body. EXECUTED
+  # against the pre-fix suite (the fixed-body stub, no echo path): the same
+  # mutation that deletes the in-process scrub (`if true || scrubber.is_empty()`)
+  # left this suite green, because nothing the origin answered ever carried
+  # the value to begin with — the positive-control pair below is what makes
+  # the assertion die with the mechanism it exists to catch.
+  resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fecho" \
+    -H "Authorization: Bearer $ALICE")
+  hasnt "$LABEL: D7 — an echoing origin's laundering attempt fails: no value" "$resp" "$MARKER"
+  has   "$LABEL: ... and the redaction is VISIBLE, not silent" "$resp" '[redacted:secret]'
+
   # ---- (5) refusals by name -------------------------------------------------
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=POST" \
     -H "Authorization: Bearer $ALICE" --data-binary '{"k":"${secret:ws/1/secrets/key}"}')
   has "$LABEL: a caller-planted placeholder is refused" "$resp" "placeholder-in-caller-data"
+  # M1 (fix round 2): the redirect assertion now actually REACHES the origin's
+  # redirect branch — `/v1/redirect` is under the connector's own
+  # `pathPrefixes`, unlike round 1's `/redirect`, which was refused by the
+  # pathPrefixes gate below WITHOUT the origin ever answering, making the
+  # stub's redirect branch dead code the suite's header claimed was covered.
+  resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fredirect" \
+    -H "Authorization: Bearer $ALICE")
+  has "$LABEL: a redirect from the origin is refused, never followed" "$resp" "egress-redirect-refused"
   resp=$(curl -s -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fredirect" \
     -H "Authorization: Bearer $ALICE")
   has "$LABEL: a path outside pathPrefixes is refused" "$resp" "egress-not-allowed"

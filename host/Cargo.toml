@@ -164,4 +164,3 @@ rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring
 # The TLS listener that fixture serves from: the SAME rustls major already in
 # the tree (ureq's), so the test origin and the host speak one implementation.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
