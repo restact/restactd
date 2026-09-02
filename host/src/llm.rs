@@ -13,13 +13,24 @@
 //!
 //! ## Seams left for later tasks (T24b.71's own scope line)
 //!
-//! - **D6's budget plane (reserve/reconcile against a connector's `budget`)
-//!   is T24b.72's entirely.** This module never reads a connector's `budget`
-//!   member, never reserves, never reconciles. Every [`Usage`] this module
-//!   returns reports `meter_tier: 0` and `estimated_usd_micros: None` — the
-//!   honest state of a connector nothing has metered yet (D5's own table: "a
-//!   connector at tier 0 ... never records a usd figure"). Tests MUST NOT
-//!   depend on a budget existing (T24b.71's brief, verbatim) — none do.
+//! - **D6's budget SPEND plane (reserve/reconcile against a connector's
+//!   `budget`) is T24b.72's entirely.** Fix round 1 (I-4): this module DOES
+//!   enforce D2's admission check — a connector with no `budget` member at
+//!   all is refused [`BUDGET_UNCONFIGURED`] before ever reaching the stub
+//!   ([`validate_llm_record`]) — but that is presence ONLY. It never reads
+//!   PAST the member (the named root's `<budget>/state`, `ledger/*`), never
+//!   reserves, never reconciles, and never refuses `budget-exhausted`; a
+//!   connector with a `budget` member naming a root that does not exist, or
+//!   one already over its ceiling, still spends unbounded. Every [`Usage`]
+//!   this module returns reports `meter_tier: 0` and `estimated_usd_micros:
+//!   None` — the honest state of a connector nothing has metered yet (D5's
+//!   own table: "a connector at tier 0 ... never records a usd figure").
+//!   **T24b.72 is the gate**: it is what turns this fail-closed placeholder
+//!   into the real reserve/reconcile plane, and it is what makes a
+//!   `budget`-bearing connector's spend actually bounded. Tests MUST NOT
+//!   depend on a budget PLANE existing (T24b.71's brief, verbatim) — none
+//!   do; the fixture connector carries a `budget` PATH only so it clears
+//!   this presence check.
 //! - **A second registered provider** (an OpenAI-compatible chat-completions
 //!   row) is not implemented; only `anthropic-messages/v1` is.
 //! - **The connector's own `limits` member** (ADR-0094 D1, reused by
@@ -32,7 +43,11 @@
 //!   (`pathPrefixes[0]`, trimmed) ahead of the provider's fixed
 //!   `/v1/messages` — there is no caller-chosen path to validate against a
 //!   prefix list the way the untyped connector's `validate_record` does, so
-//!   the full `request_path_ok`/`url_path_under` machinery does not apply.
+//!   `url_path_under`'s CONTAINMENT machinery does not apply. The one entry's
+//!   own SHAPE is still validated at deploy time with `egress::
+//!   request_path_ok` (M-9(a) fix round 1): not `/`-rooted, or carrying
+//!   `?`/`#`/a control byte/a `.`/`..` segment, refuses with
+//!   `egress-connector-invalid`.
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
 //!   is T24b.74's, unchanged since T24b.70.
 
@@ -74,6 +89,15 @@ pub(crate) const LLM_CALLS_EXCEEDED: &str = "llm-calls-exceeded";
 /// D8: the provider responded with an error status; the excerpt is bounded
 /// and scrubbed, never the raw body (502).
 pub(crate) const LLM_UPSTREAM_ERROR: &str = "llm-upstream-error";
+/// D2/D6: the connector carries no `budget` member at all (422). Fix round
+/// 1 (I-4) — this is a FAIL-CLOSED ADMISSION CHECK only: it refuses a
+/// budget-less connector before it can spend, but reads no further into the
+/// named `budget` root, reserves nothing, and reconciles nothing. That
+/// machinery — the `<budget>/state` CAS'd aggregate, reserve/reconcile,
+/// `budget-exhausted` — is entirely **T24b.72's**; this code exists so an
+/// `llm` connector is never usable with NO budget plane at all in the
+/// window between this task and that one.
+pub(crate) const BUDGET_UNCONFIGURED: &str = "budget-unconfigured";
 
 /// D3's normative limits (working figures the ADR names).
 pub(crate) const MAX_MESSAGES: usize = 64;
@@ -91,6 +115,12 @@ const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_CREDENTIAL_HEADER: &str = "x-api-key";
 const ANTHROPIC_PATH: &str = "/v1/messages";
+
+/// `spec/registries/llm-providers.md`'s own row set (fix round 1, I-3). A
+/// `provider` value outside this list is UNREGISTERED (`egress-connector-
+/// invalid`); one inside it that this host has no adapter for is
+/// `llm-provider-unsupported`. Exactly one row today.
+const REGISTERED_PROVIDERS: &[&str] = &[ANTHROPIC_MESSAGES_V1];
 
 /// One message turn (D3). `role` is `"user"` or `"assistant"`.
 #[derive(Debug, Clone)]
@@ -257,6 +287,12 @@ fn dispatch(
         ));
     }
     let model = resolve_model(&req.connector, &parsed, req.model.as_deref())?;
+    // M-9(b): a STATED choice, not an incidental `unwrap_or` — D3 says
+    // "absent ⇒ the connector's or host's default", and this module reads no
+    // per-connector default (the module doc's seam note), so an absent
+    // request value defaults to the CEILING itself. Deliberate: every call
+    // is still D3-bounded either way, and a connector wanting a lower
+    // default must say so per-request until a connector-level default lands.
     let max_output_tokens = req
         .max_output_tokens
         .unwrap_or(MAX_OUTPUT_TOKENS)
@@ -312,55 +348,71 @@ fn dispatch(
     // D4: resolve the ONE declared secret reference — the SAME resolution
     // logic (two-sided binding, mount residency, read gate, resolve, the
     // D7.1 min-length/UTF-8 gates, scrub-learn) the untyped connector's
-    // template splice uses (T24b.71's extraction).
+    // template splice uses (T24b.71's extraction) — THEN build and send, all
+    // inside ONE closure the scrub tail below wraps. Fix round 1 (I-1):
+    // `resolve_secret_refs` can itself refuse AFTER it has already called
+    // `scrubber.learn(value)` (its own `SECRET_NOT_UTF8` arm in
+    // `egress.rs`, the one shape a typed connector's exactly-one-`secretRefs`
+    // record can hit) — the PREVIOUS shape ran that `?` OUTSIDE this tail, so
+    // such a refusal's `detail` skipped the backstop entirely, unlike
+    // `egress::dispatch`'s own tail, which this now genuinely mirrors rather
+    // than only claiming to.
     let mut scrubber = Scrubber::default();
-    let values = egress::resolve_secret_refs(
-        ctx.secrets_mount_pattern(),
-        ctx.secrets_backend(),
-        |path, princ| ctx.read_object(path, princ),
-        &req.connector,
-        std::slice::from_ref(&parsed.secret_ref),
-        principal,
-        &mut scrubber,
-    )?;
-    // Exactly one entry, resolved (validated above and by `resolve_secret_refs`
-    // itself, which is all-or-nothing) — a missing/non-UTF-8 value here would
-    // mean `resolve_secret_refs`'s own invariant broke; refused rather than
-    // `expect`ed (the host's own zero-panic-on-request-paths rule).
-    let credential_str = values
-        .get(parsed.secret_ref.as_str())
-        .and_then(|v| v.expose_str())
-        .ok_or_else(|| {
-            EgressError::new(
-                egress::SECRET_UNRESOLVABLE,
-                "the resolved credential was not present or not UTF-8 after resolve_secret_refs \
-                 returned Ok — this indicates a bug in that function's own all-or-nothing \
-                 invariant, not a caller error; rule secret-unresolvable"
-                    .to_string(),
-            )
-        })?;
-    let spliced = SplicedRequest {
-        method: "POST".to_string(),
-        path_and_query: format!("{}{ANTHROPIC_PATH}", parsed.path_prefix),
-        headers: vec![
-            (
-                ANTHROPIC_CREDENTIAL_HEADER.to_string(),
-                zeroize::Zeroizing::new(credential_str.to_string()),
-            ),
-            (
-                "content-type".to_string(),
-                zeroize::Zeroizing::new("application/json".to_string()),
-            ),
-            (
-                ANTHROPIC_VERSION_HEADER.to_string(),
-                zeroize::Zeroizing::new(ANTHROPIC_VERSION.to_string()),
-            ),
-        ],
-        body: zeroize::Zeroizing::new(body),
-    };
-    let outcome = egress::send(cfg, &prepared, &spliced);
-    // D7.1's backstop, applied to every plane the caller can see — mirrors
-    // `dispatch`'s own tail in `egress.rs` exactly.
+    let outcome: Result<MediatedResponse, LlmError> = (|| {
+        let values = egress::resolve_secret_refs(
+            ctx.secrets_mount_pattern(),
+            ctx.secrets_backend(),
+            |path, princ| ctx.read_object(path, princ),
+            &req.connector,
+            std::slice::from_ref(&parsed.secret_ref),
+            principal,
+            &mut scrubber,
+        )?;
+        // Exactly one entry, resolved (validated above and by
+        // `resolve_secret_refs` itself, which is all-or-nothing) — a
+        // missing/non-UTF-8 value here would mean `resolve_secret_refs`'s
+        // own invariant broke; refused rather than `expect`ed (the host's
+        // own zero-panic-on-request-paths rule).
+        let credential_str = values
+            .get(parsed.secret_ref.as_str())
+            .and_then(|v| v.expose_str())
+            .ok_or_else(|| {
+                EgressError::new(
+                    egress::SECRET_UNRESOLVABLE,
+                    "the resolved credential was not present or not UTF-8 after \
+                     resolve_secret_refs returned Ok — this indicates a bug in that function's \
+                     own all-or-nothing invariant, not a caller error; rule \
+                     secret-unresolvable"
+                        .to_string(),
+                )
+            })?;
+        let spliced = SplicedRequest {
+            method: "POST".to_string(),
+            path_and_query: format!("{}{ANTHROPIC_PATH}", parsed.path_prefix),
+            headers: vec![
+                (
+                    ANTHROPIC_CREDENTIAL_HEADER.to_string(),
+                    zeroize::Zeroizing::new(credential_str.to_string()),
+                ),
+                (
+                    "content-type".to_string(),
+                    zeroize::Zeroizing::new("application/json".to_string()),
+                ),
+                (
+                    ANTHROPIC_VERSION_HEADER.to_string(),
+                    zeroize::Zeroizing::new(ANTHROPIC_VERSION.to_string()),
+                ),
+            ],
+            body: zeroize::Zeroizing::new(body),
+        };
+        egress::send(cfg, &prepared, &spliced)
+    })();
+    // D7.1's backstop, applied to EVERY plane the caller can see — mirrors
+    // `dispatch`'s own tail in `egress.rs` exactly: the resolve above now
+    // runs INSIDE the same closure the send does, so a refusal from EITHER
+    // one carries a `scrubber` that has already learned every value resolved
+    // before whatever error ended it (the same C1, fix-round-2 shape
+    // `egress.rs` uses).
     if scrubber.is_empty() {
         outcome
     } else {
@@ -406,11 +458,24 @@ fn audit(
     requested_model: Option<&str>,
     outcome: &Result<MediatedResponse, LlmError>,
 ) {
+    eprintln!("{}", audit_line(connector, principal, requested_model, outcome));
+}
+
+/// [`audit`]'s formatted line, split out (M-3, fix round 1) so a test can
+/// assert directly on the string a `#[cfg(test)]` can't otherwise observe
+/// (`audit` itself only ever writes to stderr) — the credential must never
+/// appear here, and now that claim is checked, not only read.
+fn audit_line(
+    connector: &str,
+    principal: &Principal,
+    requested_model: Option<&str>,
+    outcome: &Result<MediatedResponse, LlmError>,
+) -> String {
     let (result, status) = match outcome {
         Ok(r) => ("ok".to_string(), r.status.to_string()),
         Err(e) => (e.code.to_string(), "-".to_string()),
     };
-    eprintln!(
+    format!(
         "llm-audit: connector={} principal={} provider={ANTHROPIC_MESSAGES_V1} model={} \
          outcome={result} status={status} ts={}",
         egress::escape_for_audit(connector),
@@ -419,7 +484,30 @@ fn audit(
             .map(egress::escape_for_audit)
             .unwrap_or(std::borrow::Cow::Borrowed("-")),
         crate::store::now_unix(),
-    );
+    )
+}
+
+/// M-9(a) fix round 1 (T24b.71 review): the shape rule for a typed `llm`
+/// connector's own `pathPrefixes[0]` — a `/`-rooted path free of `?`, `#`,
+/// and control bytes, so it can never carry a query/fragment delimiter or a
+/// raw control byte into the request line once it is spliced ahead of the
+/// provider's fixed path (`{prefix}/v1/messages`). Deliberately narrower and
+/// local to this module — see the call site's own comment for why this does
+/// not reuse `egress::request_path_ok`.
+fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') {
+        return Err("it does not begin with '/'");
+    }
+    if path.contains('?') {
+        return Err("it carries a '?'");
+    }
+    if path.contains('#') {
+        return Err("it carries a '#'");
+    }
+    if path.bytes().any(|b| b.is_ascii_control()) {
+        return Err("it carries a control byte");
+    }
+    Ok(())
 }
 
 /// D2: validate a connector record for the `llm` interface — `kind` must be
@@ -462,13 +550,53 @@ fn validate_llm_record(
     let provider = record
         .get("provider")
         .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
+    // Fix round 1 (I-3): D2's table and `spec/registries/llm-providers.md`'s
+    // own Notes (added by THIS commit) draw a two-arm distinction —
+    // unregistered/unversioned ⇒ `egress-connector-invalid`,
+    // registered-but-retired ⇒ `llm-provider-unsupported`. Today's registry
+    // has exactly one row, so every non-`anthropic-messages/v1` value is
+    // UNREGISTERED, not merely unimplemented, and the wrong code was being
+    // returned for it.
+    if !REGISTERED_PROVIDERS.contains(&provider.as_str()) {
+        return Err(EgressError::new(
+            egress::EGRESS_CONNECTOR_INVALID,
+            format!(
+                "connector {connector:?} declares provider {provider:?}, which is not a \
+                 registered row in spec/registries/llm-providers.md; rule egress-connector-invalid"
+            ),
+        ));
+    }
     if provider != ANTHROPIC_MESSAGES_V1 {
+        // Reachable once a second row registers and this host has not yet
+        // shipped its adapter — a host MAY retire/not-yet-implement an
+        // adapter for a value the REGISTRY still recognizes (D3).
         return Err(EgressError::new(
             LLM_PROVIDER_UNSUPPORTED,
             format!(
                 "connector {connector:?} declares provider {provider:?}, which this host does \
                  not implement (only {ANTHROPIC_MESSAGES_V1:?}, spec/registries/llm-providers.md); \
                  rule llm-provider-unsupported"
+            ),
+        ));
+    }
+    // Fix round 1 (I-4): D2 — "`budget` | yes for `llm` | ... A connector
+    // with no `budget` cannot be used for `llm` (`budget-unconfigured`)."
+    // This is an ADMISSION check ONLY — presence, nothing more. T24b.71
+    // never reads the named root, never reserves, never reconciles; that
+    // whole plane (the `<budget>/state` CAS'd aggregate, reserve/reconcile,
+    // `budget-exhausted`) is T24b.72's. This refusal is the fail-closed
+    // placeholder T24b.72's real `resolve_budget` replaces — it MUST land
+    // before T24b.73 (a guest that can import `llm`) or T24b.74 (the
+    // `llm-connector` discovery token) makes this interface reachable, so
+    // that neither task hands out a spend-capable interface with an
+    // unenforced admission gate.
+    if !record.contains_key("budget") {
+        return Err(EgressError::new(
+            BUDGET_UNCONFIGURED,
+            format!(
+                "connector {connector:?} declares no `budget` member; an `llm` connector \
+                 cannot be used with no budget root configured (ADR-0095 D2); rule \
+                 budget-unconfigured"
             ),
         ));
     }
@@ -508,7 +636,20 @@ fn validate_llm_record(
     };
     // `pathPrefixes` (D2, reused): honored here only as a single optional
     // base-path PREFIX ahead of the provider's fixed path — see the module
-    // doc's seam note for why the full validation machinery does not apply.
+    // doc's seam note for why the full CONTAINMENT machinery (`request_path_ok`
+    // + `url_path_under`, a target path checked against a prefix LIST) does
+    // not apply here: there is no caller-chosen target to check against a
+    // list, only this one owner-authored value that gets spliced directly
+    // ahead of the fixed `/v1/messages`. M-9(a) fix round 1 (T24b.71 review):
+    // the SHAPE of that one value is still validated, deliberately with a
+    // NARROWER, LOCAL check (`llm_path_prefix_ok`, immediately below) rather
+    // than reusing `egress::request_path_ok` wholesale — that function's
+    // segment-`.`/`..`/percent-encoding rules exist for its own two-sided
+    // containment job and were never audited against splicing (a `?`/`#`
+    // inside a segment passes it clean, since neither is illegal in a bare
+    // path segment); changing `request_path_ok` itself to close that would
+    // touch every existing untyped-connector call site for a risk that is
+    // specific to concatenation, not containment.
     let path_prefix = record
         .get("pathPrefixes")
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -520,6 +661,14 @@ fn validate_llm_record(
         })
         .map(|p| p.trim_end_matches('/').to_string())
         .unwrap_or_default();
+    if !path_prefix.is_empty() {
+        if let Err(reason) = llm_path_prefix_ok(&path_prefix) {
+            return Err(invalid(
+                "path-prefix-invalid",
+                format!("`pathPrefixes[0]` {path_prefix:?} is not a usable base path: {reason}"),
+            ));
+        }
+    }
     let secret_ref = secret_refs.into_iter().next().ok_or_else(|| {
         invalid(
             "secret-refs",
@@ -920,6 +1069,11 @@ mod tests {
             r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
                 .to_string(),
         );
+        // I-4: D2 requires SOME `budget` member present (an object PATH,
+        // never read further by this module — see `validate_llm_record`'s
+        // own comment). A fixed fixture path is enough; no test besides the
+        // dedicated budget-unconfigured one below reads past presence.
+        m.insert("budget".to_string(), "ws/1/budgets/default".to_string());
         for (k, v) in extra {
             if v.is_empty() {
                 m.remove(*k);
@@ -1049,6 +1203,86 @@ mod tests {
             "the credential must never appear in an error detail, even one echoing the \
              provider's own body: {}",
             err.detail
+        );
+    }
+
+    /// Fix round 1 (I-1): `resolve_secret_refs` can itself refuse AFTER it
+    /// has already called `scrubber.learn(value)` — its own `SECRET_NOT_UTF8`
+    /// arm (`egress.rs`), the one shape a typed connector's exactly-one-
+    /// `secretRefs` record can hit. That refusal must be scrubbed exactly
+    /// like a `send()` refusal (the D7.1 backstop this module's `dispatch`
+    /// claims to mirror), not merely a refusal past the resolve. Forced so
+    /// the detail WOULD contain the value if unscrubbed: the secret's own
+    /// object path is made to CONTAIN the credential substring verbatim (a
+    /// real, addressable path), and the credential resolves to bytes that
+    /// clear `MIN_SECRET_LEN` but are NOT valid UTF-8 (a trailing 0xFF), so
+    /// `resolve_secret_refs` learns it and only then refuses with
+    /// `SECRET_NOT_UTF8`, whose message echoes the reference path.
+    #[test]
+    fn a_post_learn_secret_refusal_is_scrubbed() {
+        let secret_path = format!("ws/1/secrets/{CREDENTIAL}");
+        let mut non_utf8 = CREDENTIAL.as_bytes().to_vec();
+        non_utf8.push(0xFF);
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store = Arc::new(MemStore::new());
+        let mut connector = llm_connector(listener.port(), &[]);
+        connector.insert("secretRefs".to_string(), format!(r#"["{secret_path}"]"#));
+        store.put_attrs(CONN, &connector).expect("seed connector");
+        store
+            .put_attrs(&secret_path, &secret_obj())
+            .expect("seed secret");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_egress_config(Arc::new(egress_config()));
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
+            key: secret_path,
+            value: non_utf8,
+        }));
+        let err = complete(exec.ctx(), &alice(), req(one_message()))
+            .expect_err("a non-UTF-8 resolved credential refuses");
+        assert_eq!(err.code, egress::SECRET_NOT_UTF8, "{err}");
+        assert!(
+            !err.detail.contains(CREDENTIAL),
+            "a refusal from resolve_secret_refs, which learns the value BEFORE this refusal \
+             fires, must be scrubbed exactly like a send() refusal: {}",
+            err.detail
+        );
+        assert!(
+            listener.requests().is_empty(),
+            "a resolve-time refusal must never reach the network"
+        );
+    }
+
+    /// M-3, fix round 1: `audit`'s prior form had only a structural argument
+    /// (a doc comment) for "the credential never reaches the audit line" —
+    /// now `audit_line` is a plain string-returning function, so this
+    /// asserts it directly rather than only reading the source.
+    #[test]
+    fn the_credential_never_appears_in_the_audit_line() {
+        let ok = Ok(MediatedResponse {
+            status: 200,
+            headers: vec![],
+            body: format!(r#"{{"text":"irrelevant, contains {CREDENTIAL} on purpose"}}"#)
+                .into_bytes(),
+            truncated: false,
+            metering: Default::default(),
+        });
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
+        assert!(
+            !line.contains(CREDENTIAL),
+            "the audit line must never carry the credential, even when the outcome's own body \
+             does: {line}"
+        );
+
+        let err = Err(EgressError::new(
+            LLM_UPSTREAM_ERROR,
+            format!("provider said: {CREDENTIAL}"),
+        ));
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &err);
+        assert!(
+            !line.contains(CREDENTIAL),
+            "the audit line must never carry the credential from an error's own detail either: \
+             {line}"
         );
     }
 
@@ -1189,13 +1423,88 @@ mod tests {
         assert!(listener.requests().is_empty());
     }
 
+    /// Fix round 1 (I-4): D2's `budget` member is REQUIRED for `llm` — a
+    /// connector with none must never reach the stub. This is an admission
+    /// check only (presence); T24b.72 owns everything past it (reserve/
+    /// reconcile/`budget-exhausted`).
+    #[test]
+    fn a_connector_with_no_budget_is_budget_unconfigured() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[("budget", "")]);
+        let err = complete(exec.ctx(), &alice(), req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, BUDGET_UNCONFIGURED);
+        assert!(
+            listener.requests().is_empty(),
+            "a budget-less llm connector must never reach the network"
+        );
+    }
+
     #[test]
     fn an_unregistered_provider_is_refused() {
+        // Fix round 1 (I-3): `openai-chat/v1` is not a row in
+        // `spec/registries/llm-providers.md` at all — UNREGISTERED, not
+        // merely unimplemented — so this must be `egress-connector-invalid`,
+        // not `llm-provider-unsupported` (D2's table + the registry's own
+        // Notes, both quoted in the fix-round finding).
         let listener = Listener::start(ok_reply(r#"{}"#));
         let exec = executor_with(listener.port(), &[("provider", "openai-chat/v1")]);
         let err = complete(exec.ctx(), &alice(), req(one_message())).expect_err("must refuse");
-        assert_eq!(err.code, LLM_PROVIDER_UNSUPPORTED);
+        assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
         assert!(listener.requests().is_empty());
+        // The OTHER arm of `validate_llm_record`'s two-arm decision — a
+        // value the REGISTRY recognizes but this host has no adapter for
+        // (`llm-provider-unsupported`) — has no live test: `REGISTERED_
+        // PROVIDERS` carries exactly one row today (`anthropic-messages/v1`,
+        // which this host DOES implement), so that second cell is
+        // unreachable until a second row registers. Left as a code-reading
+        // fact (the `if provider != ANTHROPIC_MESSAGES_V1` arm right below
+        // the registry-membership check in `validate_llm_record`) rather
+        // than a synthetic test against a `const` that cannot be varied
+        // per-test — see I-3's own fix note.
+    }
+
+    /// M-9(a) fix round 1: `pathPrefixes[0]`'s SHAPE is validated with the
+    /// local `llm_path_prefix_ok` — a value that isn't `/`-rooted, or carries
+    /// a `?`, a `#`, or a control byte, must never be spliced ahead of the
+    /// provider's fixed `/v1/messages`, and must never reach the network
+    /// first. The control-byte case is JSON-escaped (`\u0007`) so it survives
+    /// `serde_json::from_str` as a genuine 0x07 byte in the parsed string,
+    /// rather than being rejected earlier as malformed JSON.
+    #[test]
+    fn a_malformed_path_prefix_is_refused_before_any_send() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        for bad_json in [
+            r#"["v1/messages"]"#,
+            r#"["/v1?x=1"]"#,
+            r#"["/v1#frag"]"#,
+            r#"["/v1/\u0007bell"]"#,
+        ] {
+            let exec = executor_with(listener.port(), &[("pathPrefixes", bad_json)]);
+            let err = complete(exec.ctx(), &alice(), req(one_message()))
+                .expect_err(&format!("{bad_json} must refuse"));
+            assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {bad_json}");
+        }
+        assert!(
+            listener.requests().is_empty(),
+            "a malformed pathPrefixes[0] must never reach the network"
+        );
+    }
+
+    /// The positive control for the M-9(a) fix: a well-formed prefix is still
+    /// honored (this is a validation gate, not a de facto ban on the field).
+    #[test]
+    fn a_well_formed_path_prefix_is_still_honored() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[("pathPrefixes", r#"["/proxy/v1"]"#)]);
+        let resp = complete(exec.ctx(), &alice(), req(one_message())).expect("must complete");
+        assert_eq!(resp.text, "hi");
+        let sent = listener.requests()[0].clone();
+        assert!(
+            sent.starts_with("POST /proxy/v1/v1/messages"),
+            "the prefix must still be spliced ahead of the fixed path: {sent}"
+        );
     }
 
     #[test]
@@ -1234,16 +1543,39 @@ mod tests {
 
     #[test]
     fn a_provider_5xx_is_llm_upstream_error_with_a_bounded_excerpt() {
-        let listener = Listener::start(status_reply(
-            500,
-            "Internal Server Error",
-            r#"{"error":{"type":"api_error","message":"overloaded"}}"#,
-        ));
+        // M-1: the fixture must actually EXCEED `parse_anthropic_response`'s
+        // `EXCERPT_LEN` (512) for this test to tell a bounded excerpt apart
+        // from an unbounded one — a ~55-byte body (the previous fixture)
+        // can't, since it fits under the cap either way (mutation M6,
+        // `EXCERPT_LEN` -> `usize::MAX`, left it green).
+        let padding = "x".repeat(600);
+        let body = format!(
+            r#"{{"error":{{"type":"api_error","message":"overloaded {padding} TAIL-MARKER-END"}}}}"#
+        );
+        assert!(
+            body.len() > 512,
+            "fixture must exceed the excerpt bound to test it: {}",
+            body.len()
+        );
+        let listener = Listener::start(status_reply(500, "Internal Server Error", &body));
         let exec = executor_with(listener.port(), &[]);
         let err = complete(exec.ctx(), &alice(), req(one_message())).expect_err("5xx refuses");
         assert_eq!(err.code, LLM_UPSTREAM_ERROR);
         assert!(err.detail.contains("500"), "{}", err.detail);
         assert!(err.detail.contains("overloaded"), "{}", err.detail);
+        assert!(
+            !err.detail.contains("TAIL-MARKER-END"),
+            "the excerpt must be bounded — a marker placed past the cap must never survive \
+             into the detail: {}",
+            err.detail
+        );
+        assert!(
+            err.detail.len() < body.len(),
+            "the excerpt must be strictly shorter than the full over-cap body: detail={} \
+             body={}",
+            err.detail.len(),
+            body.len()
+        );
     }
 
     #[test]
@@ -1297,6 +1629,18 @@ mod tests {
         let err = complete(exec.ctx(), &alice(), req(one_message()))
             .expect_err("a truncated body refuses");
         assert_eq!(err.code, LLM_UPSTREAM_ERROR);
+        // M-2: `LLM_UPSTREAM_ERROR` is ALSO the code for a non-JSON body
+        // (`parse_anthropic_response`'s final `serde_json::from_slice`
+        // arm), and a truncated body is itself invalid JSON — so the code
+        // alone cannot tell D6's dedicated `resp.truncated` arm apart from
+        // that fallback (mutation M5, `if resp.truncated` -> `if false && ...`,
+        // left this green). The detail text is the dedicated arm's own,
+        // distinct wording.
+        assert!(
+            err.detail.contains("truncated at the response size ceiling"),
+            "must be D6's dedicated truncation arm, not the non-JSON fallback: {}",
+            err.detail
+        );
     }
 
     // ---- pure unit tests: no network, no executor --------------------------

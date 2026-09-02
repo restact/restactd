@@ -166,6 +166,10 @@ fn restact_status(code: &str) -> StatusCode {
         // `egress-unavailable-in-worker` (an isolation worker never resolves a
         // secret value; T24b.70's linker-level seam).
         "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
+        // D2/D6: the connector carries no `budget` member at all — an
+        // admission check only (T24b.71, fix round 1, I-4); T24b.72 owns
+        // reserve/reconcile/`budget-exhausted` past this point.
+        "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422
         // D8: the connector's `provider` is not a registered/implemented row.
         "llm-provider-unsupported" => StatusCode::UNPROCESSABLE_ENTITY, // 422
         // D8: a call through `llm` named a connector of another kind.
@@ -309,6 +313,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         // D8's own `llm` typed-connector codes (T24b.71).
+        assert_eq!(
+            restact_status("budget-unconfigured"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert_eq!(
             restact_status("llm-provider-unsupported"),
             StatusCode::UNPROCESSABLE_ENTITY
