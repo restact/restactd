@@ -192,17 +192,6 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
-    /// Does `object_path` hold stored data of its own — the host's own
-    /// existence test (see the trait doc on
-    /// [`crate::executors::Executor::object_exists`])?
-    pub fn object_exists(&self, object_path: &str) -> bool {
-        self.ctx
-            .store
-            .get_attrs(object_path)
-            .map(|attrs| !attrs.is_empty())
-            .unwrap_or(false)
-    }
-
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
@@ -1090,6 +1079,27 @@ impl ExecCtx {
                 policy_write_authorized,
             )?;
             drop(effective);
+            // ADR-0094 amendment item 6: an object CREATED under the declared
+            // connector prefix must be born governed — its creating write
+            // carries its own `$policy` whose `write`/`delete` are each exactly
+            // `["owner"]`. Placed HERE, after the write-authorization gates
+            // above, for two reasons: an unauthorized writer must get the
+            // authorization refusal and never this one (otherwise the 422/403
+            // split is an existence oracle for the prefix), and `was_created` is
+            // decided under this lock, so the create/update classification
+            // cannot race a concurrent first write. Inert — and free — unless
+            // the feature is configured (`egress_connector_prefix` is `None`).
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                object_path,
+                was_created,
+                incoming.get("$policy").map(String::as_str),
+            ) {
+                return Err(InvokeError::Refused {
+                    code: e.code.to_string(),
+                    detail: e.detail,
+                });
+            }
             for (name, value) in &incoming {
                 fresh.insert(name.clone(), value.clone());
             }
@@ -1174,6 +1184,21 @@ impl ExecCtx {
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
                 )));
+            }
+            // ADR-0094 amendment item 6, the binary half: a blob PUT carries no
+            // `$policy` at all, so an object born under the declared connector
+            // prefix this way can never be born governed and is refused. After
+            // the two gates above, for the same reasons as the JSON path.
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                path,
+                created,
+                None,
+            ) {
+                return Err(InvokeError::Refused {
+                    code: e.code.to_string(),
+                    detail: e.detail,
+                });
             }
             let owner = owner_existing.unwrap_or_else(|| caller.clone());
             self.store

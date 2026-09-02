@@ -468,6 +468,14 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// A HOST-side rule refused the write, naming its own reserved
+    /// `restact_code` (ADR-0094's creating-write rule is the first: an object
+    /// born under the declared connector prefix without its own owner-only
+    /// `$policy`). Distinct from [`Self::Guest`], which carries a code the GUEST
+    /// chose; the status comes from the same reserved code→status table either
+    /// way, so a host rule with its own registered code does not need a bespoke
+    /// variant per rule.
+    Refused { code: String, detail: String },
 }
 
 impl std::fmt::Display for InvokeError {
@@ -491,6 +499,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }
     }
 }

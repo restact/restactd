@@ -208,9 +208,6 @@ impl Executor for WasmtimeExecutor {
     ) -> bool {
         WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
     }
-    fn object_exists(&self, object_path: &str) -> bool {
-        WasmtimeExecutor::object_exists(self, object_path)
-    }
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }

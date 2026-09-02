@@ -502,11 +502,6 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, Vec<u8>)> {
         self.inner.object_get_blob(object_path, principal)
     }
-    fn object_exists(&self, object_path: &str) -> bool {
-        // A stored-state fact, not verb execution — answered in-process like
-        // `object_own_policy_raw` below.
-        self.inner.object_exists(object_path)
-    }
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         // A stored-attribute read over already-committed shared-store state, not
         // verb execution — safe to answer in-process, exactly like

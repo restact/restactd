@@ -569,6 +569,29 @@ fn is_dns_name(h: &str) -> bool {
     })
 }
 
+/// The declared connector prefix, or `None` when the feature does not exist —
+/// the ONE home of that both-or-neither rule for readers outside `serve()`
+/// (`secrets::secrets_mount_pattern_from_env` is the precedent it follows).
+///
+/// `RESTACT_EGRESS_CONNECTOR_PREFIX` alone means nothing: D8 makes
+/// `RESTACT_EGRESS_ALLOW` the feature's on-switch, and a host with a stray
+/// prefix exported and no allowlist must stay byte-identical. Read from the
+/// environment rather than from [`AppState`] so the ENGINE — which enforces the
+/// creating-write rule inside the object write lock, and which also runs in a
+/// `RESTACT_ISOLATION=process` worker that inherits this env at spawn — reaches
+/// the same answer as the parent (the `governed_creation` /
+/// `secrets_mount_pattern` posture). `serve()`'s interlock still owns every
+/// FATAL case; this helper only reports the resulting prefix.
+pub(crate) fn connector_prefix_from_env() -> Option<String> {
+    let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok()?;
+    if allow.trim().is_empty() {
+        return None;
+    }
+    let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok()?;
+    let prefix = prefix.trim().trim_end_matches('/');
+    (!prefix.is_empty()).then(|| prefix.to_string())
+}
+
 /// Read the egress configuration from the environment and apply D8's interlock,
 /// exactly once, at boot. `mount_in_service` is whether the ADR-0087 secrets
 /// mount was actually opened (`open_secrets_backend_from_env` returned a
@@ -1366,25 +1389,24 @@ fn url_path_under(path: &str, prefix: &str) -> bool {
 /// canonicalized by the data plane (so this never re-parses caller JSON in a
 /// second, divergent way).
 pub(crate) fn connector_birth_refusal(
-    egress: Option<&EgressConfig>,
+    connector_prefix: Option<&str>,
     object_path: &str,
     creating: bool,
     incoming_policy: Option<&str>,
 ) -> Option<EgressError> {
-    let cfg = egress?;
-    if !creating || !path_under_prefix_pattern(&cfg.connector_prefix, object_path) {
+    let prefix = connector_prefix?;
+    if !creating || !path_under_prefix_pattern(prefix, object_path) {
         return None;
     }
     let refuse = |why: &str| {
         Some(EgressError::new(
             CONNECTOR_BIRTH_UNGOVERNED,
             format!(
-                "{object_path:?} is created under the declared connector prefix {:?} \
+                "{object_path:?} is created under the declared connector prefix {prefix:?} \
                  (RESTACT_EGRESS_CONNECTOR_PREFIX), so it must be born governed: {why}. A \
                  connector is a capability — holding `read` on one means the host will splice \
                  its owner's credential on my behalf — and a capability is never inherited by \
-                 accident (ADR-0094 D1 rules 1 and 3, amendment item 6); rule born-governed",
-                cfg.connector_prefix
+                 accident (ADR-0094 D1 rules 1 and 3, amendment item 6); rule born-governed"
             ),
         ))
     };
@@ -1807,7 +1829,7 @@ mod tests {
     // ---- OQ5's creating-write rule (the amendment, item 6) -----------------
 
     fn birth(path: &str, policy: Option<&str>, creating: bool) -> Option<EgressError> {
-        connector_birth_refusal(Some(&cfg()), path, creating, policy)
+        connector_birth_refusal(Some(PREFIX), path, creating, policy)
     }
 
     #[test]

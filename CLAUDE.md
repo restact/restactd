@@ -320,8 +320,9 @@ a worked example).
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   born-governed/owner-only checks (at call time AND on the creating write —
-  `connector_birth_refusal`, called from `data_plane.rs` beside the ADR-0087 mount mediation), and
-  the D8 boot interlock. Its principal is **not** a parameter and is **never** re-derived from
+  `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
+  write-authorization gates, so it costs no extra store read and an unauthorized writer never learns
+  whether the object existed), and the D8 boot interlock. Its principal is **not** a parameter and is **never** re-derived from
   `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
   could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
   headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094's 2026-09-02

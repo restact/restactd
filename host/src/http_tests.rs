@@ -10880,7 +10880,14 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
     .collect();
     crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector)
         .expect("seed connector");
-    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    if configured {
+        // The creating-write rule (ADR-0094 amendment item 6) lives in the
+        // ENGINE, inside the object write lock — via the executor's own captured
+        // prefix, set here rather than through process env (which would race a
+        // parallel test).
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    }
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), trusted);
     if !configured {
         return st;
@@ -11198,6 +11205,98 @@ async fn the_birth_rule_does_not_exist_when_egress_is_unconfigured() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// N1 (fix round 2) — the birth rule must be inert AND FREE when the feature is
+/// unconfigured. The first cut passed `!state.exec.object_exists(path)` as an
+/// EAGER argument in `data_plane.rs`, so every data-plane PUT on every host paid
+/// a full attribute read (an fs read + parse on `FsStore`, a round trip on
+/// PostgreSQL) for a rule that was not even enabled — while the comment beside it
+/// claimed the rule was inert. The check now runs inside the engine's own write
+/// lock over the attrs that write already loaded, so it costs NO store read at
+/// all, configured or not.
+#[tokio::test]
+async fn the_birth_rule_costs_no_store_read_of_its_own() {
+    async fn reads_for_one_create(configured: bool) -> usize {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+        if configured {
+            exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        }
+        let st = mk_state(
+            Arc::new(exec),
+            Some(TEST_SECRET.to_vec()),
+            Default::default(),
+        );
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let before = store.read_calls();
+        assert_eq!(
+            put_json_as(
+                &st,
+                "/v1/ws/1/connectors/new",
+                &alice,
+                br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]},"k":"v"}"#,
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+        store.read_calls() - before
+    }
+    let off = reads_for_one_create(false).await;
+    let on = reads_for_one_create(true).await;
+    assert_eq!(
+        off, on,
+        "the same create read the store {off} times unconfigured and {on} times configured — \
+         the rule must add no read in either posture"
+    );
+}
+
+/// N2 (fix round 2) — the refusal must never be an existence oracle. With the
+/// rule ahead of the write-authorization gates, an unauthorized creating write
+/// under the prefix answered `422 connector-birth-ungoverned` while an
+/// unauthorized write to an EXISTING object answered `403` — so anyone could
+/// probe which connector paths were taken. The rule now runs after those gates.
+#[tokio::test]
+async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
+    let store = Arc::new(MemStore::new());
+    // A marked governing anchor at `ws/1`, owned by alice: a first write beneath
+    // it needs the anchor's `write` policy (ADR-0062 rule 5 / ADR-0085).
+    let anchor: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        (
+            "$policy",
+            r#"{"read":["public"],"write":["owner"],"delete":["owner"],"inherit":true}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1", &anchor).expect("seed anchor");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &bob, br#"{"k":"v"}"#).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "an unauthorized writer must get the AUTHORIZATION refusal, never the birth rule's: {body}"
+    );
+    assert!(
+        !body.contains("connector-birth-ungoverned"),
+        "the birth refusal leaks whether the object existed: {body}"
+    );
+    // The control: the anchor's owner IS authorized, so she reaches the birth
+    // rule — and is refused by it, because her write carries no `$policy`.
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("connector-birth-ungoverned"), "{body}");
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or

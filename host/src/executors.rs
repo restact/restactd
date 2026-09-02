@@ -366,16 +366,6 @@ pub trait Executor: Send + Sync {
     /// precedent).
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String>;
 
-    /// Does `object_path` exist — i.e. does it hold stored data of its own? The
-    /// host's own definition of existence (ADR-0031: "has its own stored data",
-    /// the same `attrs.is_empty()` test `read_object_from_attrs`,
-    /// `object_policy` and `object_delete` apply), answered host-internally with
-    /// no principal and no ACL, so it is an existence fact and never a
-    /// disclosure: its one caller (ADR-0094's creating-write rule, amendment
-    /// item 6) uses it only to tell a CREATE from an UPDATE, and returns the
-    /// same refusal to everyone.
-    fn object_exists(&self, object_path: &str) -> bool;
-
     /// Delete a bare object's stored data (`DELETE /v1/<obj>`; ADR-0028/0030). When
     /// `cascade` (a coupled object-binding mode), also remove the verbs bound
     /// exactly to this object and their shared state — but ONLY if `principal` may
