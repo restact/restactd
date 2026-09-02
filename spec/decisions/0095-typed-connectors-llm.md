@@ -546,3 +546,145 @@ for "classify this string"). The budget plane would still be built on the embedd
 [ADR-0087]: 0087-secrets-backend-and-mediated-mount.md
 [ADR-0093]: 0093-remote-mcp-facet.md
 [ADR-0094]: 0094-mediated-outbound-call.md
+
+## Amendment (2026-09-02) — budget root ownership, embedder shape adoption, rollover, elevated verbs, completion taint, open questions
+
+The downstream consumer's owner ruled on 2026-09-02 — in the same ruling that accepted [ADR-0087]
+and adopted [ADR-0094]'s companion amendment — that this ADR is adopted **with the items below**,
+plus dispositions for three of its open questions. They are one corrected rule, four clarifications
+that state consumer-side obligations the host does not enforce, and the open-question answers:
+**no D-section is rewritten and no decision changes direction**. This ADR's own `Status` stays
+`proposed` until the implementing change lands (the [ADR-0093] sequencing).
+
+### 1 — D2: a budget root is bound to the connector by **owner**, not by governing anchor
+
+D2's `budget` row reads:
+
+> The object path of a **budget root** (D6) whose governing anchor ([ADR-0062]) is the same as the
+> connector's own. A connector with no `budget` cannot be used for `llm` (`budget-unconfigured`).
+
+**Replaced by:** the object path of a budget root (D6) whose `<b>/state` has the same **effective
+`$owner`** as the connector object itself — resolved the way [ADR-0062] resolves any effective
+record: the object's own `$owner` where it carries one, the governing anchor's otherwise. A
+connector with no `budget`, or one whose budget `state` resolves to a different owner, cannot be
+used for `llm` (`budget-unconfigured`, unchanged).
+
+Why: the anchor rule refuses layouts it was never aimed at. A budget root that is **itself** a
+marked (`inherit:true`) anchor — the shape the downstream consumer already deploys, and the shape
+D6's own birth idiom encourages — has no governing anchor above it in the sense a literal
+same-anchor comparison tests, so a connector under a workspace anchor plus a budget at a marked
+root beneath it fails the comparison even though **one principal owns both**. Ownership equality is
+the property the rule was protecting (nobody bills a stranger's ceiling; no cross-owner budget), it
+is decidable on the two records the host already reads, and it admits both layouts. Nothing else in
+D2 or D6 changes: `state` must still carry its own `$policy` with `write`/`delete` owner-only
+(`budget-ungoverned`), and the host still never creates it.
+
+### 2 — Context and D6: the embedder **adopts** this object shape; it does not co-exist with another
+
+Context promises "every token spent landing on the **same spend plane** as the embedder's own agent
+turns", and D6's "Embedder-enforced" paragraph has the embedder's own spend kinds "ledger into the
+**same** `<b>/state` and `<b>/ledger/<seq>` through the ordinary data plane". Read as describing a
+*merge* of two pre-existing ledgers, that is wrong. Stated plainly:
+
+> There is **one** `state` shape and **one** row shape — D6's, exactly as written: usd micros as
+> decimal-integer strings, `bySubject`, `subCeilings`, `nextLedgerSeq`, and rows at the
+> pre-increment sequence. An embedder that already keeps a ledger of another shape (other member
+> names, other units, another row-key discipline) **migrates to this shape** as the act of adopting
+> the feature. "One spend plane" is a post-migration property, not an automatic consequence of
+> turning the token on.
+
+The latitude D6 grants is exactly and only this: **the host places no meaning on `kind` values it
+did not write**. Member names, units, the period discipline, and the sequence discipline are
+host-read and are not embedder-variable. (Concretely, at the time of this ruling the downstream
+consumer's own ledger spells money as JSON *numbers* in dollars under different member names, and
+keys rows by its own counter — so for that consumer the migration is real work, scheduled with the
+feature rather than assumed away by it.)
+
+### 3 — D6: rollover is a property of the object, so **every** writer applies it
+
+D6 specifies rollover from the host's side only — the `periodStart`/`periodSeconds` row ("On a
+reserve at or past `periodStart + periodSeconds`, the host rolls over under the same CAS: …") and
+reserve step 1 ("roll the period if due"). With two writers on one object, that leaves a hole:
+during any period in which **no** verb-tier typed call happens, the embedder's own CAS'd writes
+accumulate into a period that has already expired, and the ceiling then silently governs more than
+one period's spend.
+
+> **Any writer** — the host on a reserve, or the embedder on any of its own CAS'd writes to
+> `<b>/state` — that observes `now ≥ periodStart + periodSeconds` MUST apply the **identical**
+> rollover formula D6 states, in the same CAS write, **before** applying its own deltas.
+
+The formula is unchanged and is not restated here; D6's row is its single home. Confinement by
+enumeration is likewise unchanged: `periodStart` and `lastPeriodSpentUsdMicros` are already inside
+the host's enumerated write set, and `periodSeconds`, `ceiling*` and `subCeilings` stay owner-only
+data-plane members for both writers. Roll-on-reserve (open question 5) remains the draft's shape;
+this amendment makes it roll-on-**write**, which is the same trigger seen from both writers.
+
+### 4 — D6.5: an elevated (`runs_as=owner`) verb importing `llm` makes its `execute` policy the spend policy
+
+D6.5 settles billing under an authority switch:
+
+> The **billed principal is the real caller** — under `runs_as=owner` ([ADR-0044] rule 4) the
+> connector `read` is evaluated for the switched frame, but `principal` on the row and the
+> sub-ceiling consulted are the real caller's, exactly as quota already works.
+
+The consumer-side consequence, stated because it is not visible at the call site: since the
+connector `read` use-grant is evaluated for the **switched** frame, an elevated verb that imports
+`llm` spends the *owner's* connector on behalf of **every principal its own `execute` list
+admits** — that list, not the connector's `read` list, is the effective spend policy for calls
+through it. Embedders therefore deploy such verbs with an `execute` narrowed to exactly the
+principals they mean to hand the credential to, and never add an `llm` import to an **existing**
+elevated verb without re-reading its `execute` list first.
+
+Host behavior is unchanged — this is the [ADR-0044] idiom working as designed, and the row still
+names the real caller. It is recorded here because an embedder that already runs elevated verbs for
+unrelated reasons (a ledger appender, an outbox enqueuer) can widen a credential's reach by adding
+one import to one of them.
+
+### 5 — D3: the embedder owns provenance and taint of completion text on its side of the boundary
+
+D3 fixes the host's obligation:
+
+> The completion `text` is **opaque untrusted data** to the verb and to everything downstream — the
+> host never interprets, parses, or executes it, and a verb that renders it does so under the same
+> presentation-catalog rules as any other string.
+
+What that sentence does **not** create is any provenance marking. There is no verb-tier equivalent
+of an agent-plane read-taint latch, and this ADR does not add one: a verb that reads a completion
+and writes it into an object is writing model-authored content, and the host stamps nothing on that
+write, publishes nothing distinguishing about it, and cannot tell a later reader where the bytes
+came from. **Provenance and taint on the embedder's side of the boundary are the embedder's**, and
+an embedder that runs such a latch on its agent plane owes its own trust-boundary record a decision
+about what a verb-tier completion means there. Recorded so the absence is a stated non-guarantee
+rather than an assumed one.
+
+### 6 — Open-question dispositions (2, 3, 4)
+
+- **Open question 2 — the per-tree call cap** (a host constant vs. an env ceiling): **the
+  constant**, as the draft prefers. "A tree is not an agent loop" stays a host fact rather than an
+  operator-tunable one; an operator who could raise it could turn a bounded tree into a loop
+  without any record changing.
+- **Open question 4 — keep `purity` on the connector**: **kept**, as the draft prefers. The rule
+  worth pinning now is "absent ⇒ effectful", and the member is already consumed by the embedder's
+  agent-plane executor; that it cannot widen `llm.complete` (D4.1) is the point, not an argument
+  against carrying it.
+- **Open question 3 — the bidirectional worker channel**: **remains deferred**, and is named here
+  as the single increment that lifts *both* refusals in one change — typed calls under
+  `RESTACT_ISOLATION=process` (D7) and `NativeCtx` mediated calls ([ADR-0094] D2.2 and its own open
+  question 4). Its `DEFERRED.md` trigger row stands exactly as D7 describes it. Until it lands, the
+  isolation answer stays a named refusal, never a weaker locus.
+
+Open questions 1, 5 and 6 are untouched and remain the maintainer's.
+
+### 7 — The consumer's spend-plane home, recorded as an embedder convention
+
+The downstream consumer's owner ruled (its north-star agent-harness plan, ruling 5) that its budget
+home is **one anchor-scoped root per workspace — `ws/<wsid>/budget` — with per-agent
+`subCeilings`**, rather than a budget root per agent. Recorded here because D6's `subCeilings` and
+`bySubject` were designed for exactly that layout, and this ADR's "Consequences if accepted"
+already anticipates it ("its agent plane creates `<b>/state` at the anchor it chose — anchor-scoped,
+per-agent sub-ceilings").
+
+This is an **embedder convention, not a host rule**. The host neither knows nor enforces a budget's
+position: item 1's owner-equality rule admits a per-workspace root and a per-agent root alike, and
+a different embedder may choose either. It is stated so that "one spend plane" has a concrete
+address in the consumer's tree and so that the migration in item 2 has a destination.
