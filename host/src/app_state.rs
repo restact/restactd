@@ -245,6 +245,14 @@ pub(crate) struct AppState {
     /// (`egress::egress_from_env`, whose interlock is fatal at boot rather than
     /// discovered on first use), so a parallel test can't flip it mid-flight.
     pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
+    /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
+    /// is configured. The SAME handle `serve()` wired into the engine, held here
+    /// so ADR-0094's splice — `resolve()`'s first and only caller — can reach it
+    /// from the server process WITHOUT a value-returning method on the
+    /// `Executor` seam. Present only in the parent: an `AppState` exists only
+    /// where the HTTP plane is served, which is exactly D2.2's "one execution
+    /// locus" for a credentialed call.
+    pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
 }
 
 impl AppState {

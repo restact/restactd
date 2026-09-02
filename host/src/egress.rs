@@ -65,6 +65,30 @@ use crate::store::ObjectPolicyRecord;
 // send seam, or for the worker-role refusal D2.2 requires.
 // ---------------------------------------------------------------------------
 
+/// D4.1: the placeholder names a reference the connector does not declare in
+/// `secretRefs` (D9, 403).
+pub(crate) const SECRET_NOT_DECLARED: &str = "secret-not-declared";
+/// D4.1's other half: the secret reference's own `connectors` member does not
+/// list this connector, so the secret's owner never bound it here (D9, 403).
+pub(crate) const SECRET_NOT_BOUND: &str = "secret-not-bound";
+/// D4.2: the placeholder names an object outside the configured secrets mount —
+/// the splice path must never become a second way to read an ordinary object
+/// (D9, 403).
+pub(crate) const SECRET_NOT_MOUNT: &str = "secret-not-mount";
+/// D4.3: the calling principal cannot read the secret reference — the
+/// use-grant's second half (D9, 403).
+pub(crate) const SECRET_DENIED: &str = "secret-denied";
+/// D4.6: a declared reference did not resolve (backend unreachable, key absent).
+/// The WHOLE call refuses; there is never a partial send with an empty
+/// credential (D9, 503).
+pub(crate) const SECRET_UNRESOLVABLE: &str = "secret-unresolvable";
+/// D4.4: the caller chose a header name, or occupied a body slot, the connector
+/// owner reserved for a splice (D9, 422).
+pub(crate) const SPLICE_SLOT_CONFLICT: &str = "splice-slot-conflict";
+/// D4.4: the caller's body is not JSON while the connector declares body slots
+/// (D9, 422).
+pub(crate) const SPLICE_BODY_NOT_JSON: &str = "splice-body-not-json";
+
 /// The principal lacks `read` in the connector's own policy, or is anonymous /
 /// a path-scoped sub-token (D9, 403). The detail always names the rule.
 pub(crate) const EGRESS_DENIED: &str = "egress-denied";
@@ -245,6 +269,81 @@ impl EgressError {
 impl std::fmt::Display for EgressError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.detail)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D4/D7 — the value types. Nothing here has a `Display`, a `Serialize`, or a
+// `Debug` that can print material: D7's invariant is that a resolved value never
+// enters a caller-visible or persisted string, and the primary guarantee is
+// structural — the host never formats the bytes at all — not the T24b.23 scrub.
+// ---------------------------------------------------------------------------
+
+/// One resolved secret value, alive only while a request is being built.
+///
+/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
+/// `{:?}` on any structure that transitively holds one — a tracing span, a
+/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
+/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
+/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
+/// splicer below.
+pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+
+impl SecretValue {
+    fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the value, never its LENGTH (D9: "never values, never lengths").
+        f.write_str("[redacted:secret]")
+    }
+}
+
+/// The request as it will go on the wire: the caller's data with the
+/// connector's `splice` templates substituted (D4.4/D4.5). Header values and the
+/// body zeroize on drop, and its `Debug` prints no content — a spliced request
+/// carries credentials by construction.
+#[derive(Default)]
+pub(crate) struct SplicedRequest {
+    pub(crate) method: String,
+    pub(crate) path_and_query: String,
+    pub(crate) headers: Vec<(String, zeroize::Zeroizing<String>)>,
+    pub(crate) body: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SplicedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SplicedRequest {{ method: {:?}, path_and_query: {:?}, headers: {} \
+             [redacted], body: [redacted] }}",
+            self.method,
+            self.path_and_query,
+            self.headers.len()
+        )
+    }
+}
+
+/// A connector's `splice` templates (D1): the ONLY two places a `${secret:…}`
+/// placeholder is honored. Owner-written, so a template is safe to print — it
+/// names references, never values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Splice {
+    /// `header-name` → template.
+    pub(crate) headers: Vec<(String, String)>,
+    /// RFC 6901 JSON pointer → template.
+    pub(crate) body: Vec<(String, String)>,
+}
+
+impl Splice {
+    fn is_empty(&self) -> bool {
+        self.headers.is_empty() && self.body.is_empty()
+    }
+    fn templates(&self) -> impl Iterator<Item = &String> {
+        self.headers.iter().chain(self.body.iter()).map(|(_, t)| t)
     }
 }
 
@@ -788,7 +887,289 @@ fn dispatch(
             ),
         )
     })?;
-    send(&prepared, req)
+    // D4: the affinity rules, the resolve, and the substitution — the ONLY place
+    // in this host where a secret value exists — happen here, after every
+    // refusal above and inside the in-flight slot, so a resolved value's
+    // lifetime is exactly the request being built.
+    let spliced = splice_request(state, &prepared, req)?;
+    send(&prepared, &spliced)
+}
+
+/// D4 rules 1-6: bind, resolve, and substitute — in that order, so that no
+/// refusal past this point has ever touched the backend, and no value exists
+/// before every rule that could refuse has passed.
+fn splice_request(
+    state: &AppState,
+    prepared: &Prepared,
+    req: &MediatedRequest,
+) -> Result<SplicedRequest, EgressError> {
+    let mut spliced = SplicedRequest {
+        method: req.method.clone(),
+        path_and_query: req.path_and_query.clone(),
+        headers: req
+            .headers
+            .iter()
+            .map(|(n, v)| (n.clone(), zeroize::Zeroizing::new(v.clone())))
+            .collect(),
+        body: zeroize::Zeroizing::new(req.body.clone()),
+    };
+    // A credential-free connector: the caller's data goes as-is. Nothing is
+    // resolved, and `resolve()` is not called at all.
+    if prepared.splice.is_empty() {
+        return Ok(spliced);
+    }
+    // D4.4's caller-shape refusals FIRST — they are decidable from the caller's
+    // own request, so a caller that chose a reserved name never causes a backend
+    // round trip, and `resolve()` is never reached on a refusal path.
+    for (name, _) in &prepared.splice.headers {
+        if req.headers.iter().any(|(n, _)| n == name) {
+            return Err(EgressError::new(
+                SPLICE_SLOT_CONFLICT,
+                format!(
+                    "the caller supplied the header {name:?}, which connector {:?} reserves for \
+                     a splice; rule splice-slot-conflict",
+                    prepared.connector
+                ),
+            ));
+        }
+    }
+    let mut body_doc: Option<serde_json::Value> = None;
+    if !prepared.splice.body.is_empty() {
+        let doc: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| {
+            EgressError::new(
+                SPLICE_BODY_NOT_JSON,
+                format!(
+                    "connector {:?} declares body splice slots, so the caller's body must be \
+                     JSON; rule splice-body-not-json",
+                    prepared.connector
+                ),
+            )
+        })?;
+        for (pointer, _) in &prepared.splice.body {
+            if doc
+                .pointer(pointer)
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
+            {
+                return Err(EgressError::new(
+                    SPLICE_SLOT_CONFLICT,
+                    format!(
+                        "the caller's body already occupies {pointer:?}, which connector {:?} \
+                         reserves for a splice; rule splice-slot-conflict",
+                        prepared.connector
+                    ),
+                ));
+            }
+        }
+        body_doc = Some(doc);
+    }
+    // D4.1-D4.3, per declared reference. Every check that can refuse runs for
+    // EVERY reference before any value is resolved (D4.6's all-or-nothing).
+    let principal = &prepared.principal;
+    for reference in &prepared.secret_refs {
+        // D4.2: mount-resident only. A placeholder naming an ordinary object is
+        // refused — its members are already readable through the data plane, and
+        // the splice must never become a second way to read one.
+        let on_mount = state
+            .secrets_mount
+            .as_deref()
+            .map(|pattern| crate::secrets::mount_matches(pattern, reference))
+            .unwrap_or(false);
+        if !on_mount {
+            return Err(EgressError::new(
+                SECRET_NOT_MOUNT,
+                format!(
+                    "{reference:?} is not under the configured secrets mount; rule \
+                     secret-not-mount"
+                ),
+            ));
+        }
+        // D4.3: `read` on the reference, under the CALLING principal, through the
+        // host's ordinary object read path — the use-grant's second half (D3).
+        // Absent and denied are one refusal, as everywhere else.
+        let record = state
+            .exec
+            .object_get(reference, principal)
+            .ok_or_else(|| {
+                EgressError::new(
+                    SECRET_DENIED,
+                    format!(
+                        "no secret reference readable at {reference:?} for this principal; rule \
+                         secret-denied"
+                    ),
+                )
+            })?;
+        // D4.1: the secret's own side of the binding. The reference lists the
+        // connectors it may ride; a grantee who creates their own connector and
+        // names this reference gets nothing, because the reference does not name
+        // theirs. Byte-for-byte, with no normalization on either side.
+        let bound = record
+            .get("connectors")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.as_array().map(|a| {
+                    a.iter()
+                        .any(|c| c.as_str() == Some(prepared.connector.as_str()))
+                })
+            })
+            .unwrap_or(false);
+        if !bound {
+            return Err(EgressError::new(
+                SECRET_NOT_BOUND,
+                format!(
+                    "the secret reference {reference:?} does not list connector {:?} in its \
+                     `connectors` member — a secret travels only where BOTH its owners point; \
+                     rule secret-not-bound",
+                    prepared.connector
+                ),
+            ));
+        }
+    }
+    // D4.6: resolve every declared reference, or send nothing. The first and only
+    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    let backend = state.secrets_backend.as_ref().ok_or_else(|| {
+        EgressError::new(
+            SECRET_UNRESOLVABLE,
+            "no secrets backend is in service on this host; rule secret-unresolvable".to_string(),
+        )
+    })?;
+    let mut values: std::collections::BTreeMap<&str, SecretValue> =
+        std::collections::BTreeMap::new();
+    for reference in &prepared.secret_refs {
+        // The backend key is the reference's own concrete path (ADR-0087 R7) —
+        // the same derivation `secret_mount_put` writes under.
+        match backend.resolve(reference) {
+            Ok(Some(bytes)) => {
+                values.insert(reference.as_str(), SecretValue(bytes));
+            }
+            // Absent key or backend failure: the WHOLE call refuses. There is
+            // never a partial send with an empty credential. The detail names
+            // the reference PATH and nothing else — never the error's own text,
+            // which a backend could echo material into.
+            Ok(None) | Err(_) => {
+                return Err(EgressError::new(
+                    SECRET_UNRESOLVABLE,
+                    format!(
+                        "the secret reference {reference:?} did not resolve; the call is refused \
+                         rather than sent without it; rule secret-unresolvable"
+                    ),
+                ))
+            }
+        }
+    }
+    // D4.5: whole-value substitution inside the OWNER's templates, byte for byte.
+    // No encoding, no templating, no escaping — except the JSON string escaping
+    // `serde_json` applies when a body slot is serialized.
+    for (name, template) in &prepared.splice.headers {
+        spliced
+            .headers
+            .push((name.clone(), substitute(template, &values)));
+    }
+    if let Some(mut doc) = body_doc {
+        for (pointer, template) in &prepared.splice.body {
+            let value = substitute(template, &values);
+            set_at_pointer(&mut doc, pointer, &value).map_err(|why| {
+                EgressError::new(
+                    SPLICE_SLOT_CONFLICT,
+                    format!(
+                        "connector {:?} cannot write its splice slot {pointer:?}: {why}; rule \
+                         splice-slot-conflict",
+                        prepared.connector
+                    ),
+                )
+            })?;
+        }
+        // `to_vec` on a document that now holds material: straight into a
+        // zeroizing buffer, never through an intermediate `String`.
+        spliced.body = zeroize::Zeroizing::new(
+            serde_json::to_vec(&doc).map_err(|_| {
+                EgressError::new(
+                    SPLICE_BODY_NOT_JSON,
+                    "the spliced body could not be serialized; rule splice-body-not-json"
+                        .to_string(),
+                )
+            })?,
+        );
+        // The intermediate document held the values too — drop it explicitly,
+        // before anything else runs.
+        drop(doc);
+    }
+    Ok(spliced)
+}
+
+/// Replace every `${secret:<ref>}` in `template` with the resolved bytes,
+/// verbatim (D4.5). Every reference is present by construction: `validate_record`
+/// refused any template naming an undeclared one, and `splice_request` resolved
+/// every declared one before calling this.
+fn substitute(
+    template: &str,
+    values: &std::collections::BTreeMap<&str, SecretValue>,
+) -> zeroize::Zeroizing<String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find("${secret:") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "${secret:".len()..];
+        match after.find('}') {
+            Some(close) => {
+                let path = &after[..close];
+                if let Some(v) = values.get(path) {
+                    // Whole-value substitution: the resolved bytes, not a
+                    // reinterpretation of them. Non-UTF-8 material is spliced
+                    // lossily rather than refused — a header value must be a
+                    // string, and an owner storing binary material for a header
+                    // slot has already chosen its encoding (D4.5).
+                    out.push_str(&String::from_utf8_lossy(v.expose()));
+                }
+                rest = &after[close + 1..];
+            }
+            // Unreachable: `placeholders` refused an unterminated marker at
+            // validation time. Emit nothing rather than the marker itself.
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    zeroize::Zeroizing::new(out)
+}
+
+/// Write `value` at RFC 6901 `pointer` in `doc`, creating missing intermediate
+/// OBJECT nodes (never overwriting an existing one — the caller's occupied slots
+/// were refused above). `Err` when an existing intermediate is not an object, so
+/// a caller cannot make the owner's slot unwritable and have it silently skipped.
+fn set_at_pointer(
+    doc: &mut serde_json::Value,
+    pointer: &str,
+    value: &str,
+) -> Result<(), String> {
+    let segments: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    if segments.is_empty() {
+        return Err("the whole-document pointer \"\" is not a slot".into());
+    }
+    let (last, parents) = match segments.split_last() {
+        Some(split) => split,
+        // Unreachable: `segments` is non-empty above.
+        None => return Err("the pointer names no slot".into()),
+    };
+    let mut cur = doc;
+    for seg in parents {
+        let obj = cur
+            .as_object_mut()
+            .ok_or_else(|| format!("{seg:?} is not inside a JSON object"))?;
+        cur = obj
+            .entry(seg.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    }
+    let obj = cur
+        .as_object_mut()
+        .ok_or_else(|| format!("{last:?} is not inside a JSON object"))?;
+    obj.insert(last.clone(), serde_json::Value::String(value.to_string()));
+    Ok(())
 }
 
 /// Every gate a mediated call passes before the outbound seam sees it, in an
@@ -908,9 +1289,12 @@ fn validate(
             ),
         ));
     }
-    validate_record(cfg, &req.connector, &record, path)?;
+    let (secret_refs, splice) = validate_record(cfg, &req.connector, &record, path)?;
     Ok(Prepared {
         connector: req.connector.clone(),
+        secret_refs,
+        splice,
+        principal: principal.clone(),
     })
 }
 
@@ -971,7 +1355,7 @@ fn validate_record(
     connector: &str,
     record: &std::collections::BTreeMap<String, String>,
     request_path: &str,
-) -> Result<(), EgressError> {
+) -> Result<(Vec<String>, Splice), EgressError> {
     let invalid = |rule: &str, why: String| {
         EgressError::new(
             EGRESS_CONNECTOR_INVALID,
@@ -1084,8 +1468,47 @@ fn validate_record(
         }
         _ => {}
     }
-    if let Some(raw) = splice {
-        validate_splice(raw).map_err(|why| invalid("splice", why))?;
+    let splice = match splice {
+        Some(raw) => parse_splice(raw).map_err(|why| invalid("splice", why))?,
+        None => Splice::default(),
+    };
+    // D4.1's connector side + D4.5's all-or-nothing wiring, decided HERE — before
+    // any value exists and independently of the caller. Every placeholder a
+    // template carries must name a declared reference, and every declared
+    // reference must be carried by some template: a connector that declares a
+    // secret it never splices, or splices one it never declared, is half-written,
+    // and a capability is never half-honored (D1).
+    let mut referenced: Vec<String> = Vec::new();
+    for template in splice.templates() {
+        for path in placeholders(template).map_err(|why| invalid("splice", why))? {
+            if !valid_object_path(path) {
+                return Err(invalid(
+                    "splice",
+                    format!("`${{secret:{path}}}` does not name an object path"),
+                ));
+            }
+            if !secret_refs.iter().any(|r| r == path) {
+                return Err(EgressError::new(
+                    SECRET_NOT_DECLARED,
+                    format!(
+                        "connector {connector:?} splices `${{secret:{path}}}`, which is not in \
+                         its `secretRefs`; rule secret-not-declared"
+                    ),
+                ));
+            }
+            referenced.push(path.to_string());
+        }
+    }
+    for r in &secret_refs {
+        if !referenced.iter().any(|p| p == r) {
+            return Err(invalid(
+                "splice",
+                format!(
+                    "`secretRefs` declares {r:?}, which no `splice` template references — a \
+                     declared secret with no slot to ride in is a half-written capability"
+                ),
+            ));
+        }
     }
     // `pathPrefixes`: absent = any path on the destination.
     if let Some(raw) = record.get("pathPrefixes") {
@@ -1155,14 +1578,15 @@ fn validate_record(
             }
         }
     }
-    Ok(())
+    Ok((secret_refs, splice))
 }
 
 /// D1: `splice` is `{"headers": {"<lowercase-name>": "<template>"}, "body":
-/// {"<json-pointer>": "<template>"}}`. Shape only — the substitution itself, and
-/// the `splice-slot-conflict` / `splice-body-not-json` caller-shape refusals,
-/// are T24b.21's.
-fn validate_splice(raw: &str) -> Result<(), String> {
+/// {"<json-pointer>": "<template>"}}`, parsed into the ordered [`Splice`] the
+/// splicer walks. Shape only — which references a template may name is D4.1's
+/// business (checked by the caller against `secretRefs`), and the substitution
+/// itself happens only in the send path, after every refusal.
+fn parse_splice(raw: &str) -> Result<Splice, String> {
     let v: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| "`splice` is not JSON".to_string())?;
     let obj = v
@@ -1173,6 +1597,7 @@ fn validate_splice(raw: &str) -> Result<(), String> {
             return Err(format!("`splice.{key}` is neither `headers` nor `body`"));
         }
     }
+    let mut out = Splice::default();
     if let Some(headers) = obj.get("headers") {
         let map = headers
             .as_object()
@@ -1188,9 +1613,10 @@ fn validate_splice(raw: &str) -> Result<(), String> {
                     "`splice.headers` name {name:?} is not a lowercase header name"
                 ));
             }
-            if !template.is_string() {
-                return Err(format!("`splice.headers.{name}` is not a string template"));
-            }
+            let t = template
+                .as_str()
+                .ok_or_else(|| format!("`splice.headers.{name}` is not a string template"))?;
+            out.headers.push((name.clone(), t.to_string()));
         }
     }
     if let Some(body) = obj.get("body") {
@@ -1203,12 +1629,36 @@ fn validate_splice(raw: &str) -> Result<(), String> {
                     "`splice.body` key {pointer:?} is not an RFC 6901 JSON pointer"
                 ));
             }
-            if !template.is_string() {
-                return Err(format!("`splice.body.{pointer}` is not a string template"));
-            }
+            let t = template
+                .as_str()
+                .ok_or_else(|| format!("`splice.body.{pointer}` is not a string template"))?;
+            out.body.push((pointer.clone(), t.to_string()));
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// D4's placeholder grammar, `\$\{secret:([^}]+)\}`, scanned over ONE
+/// owner-written template. Returns the captured reference paths in order.
+/// An unterminated `${secret:` is an error rather than literal text: a template
+/// the owner meant as a splice must never be sent as-is with the marker still in
+/// it (the D4.4 reasoning, from the owner's side).
+fn placeholders(template: &str) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    let mut rest = template;
+    while let Some(at) = rest.find("${secret:") {
+        let after = &rest[at + "${secret:".len()..];
+        let close = after
+            .find('}')
+            .ok_or_else(|| "a `${secret:` placeholder is not closed with `}`".to_string())?;
+        let path = &after[..close];
+        if path.is_empty() {
+            return Err("a `${secret:}` placeholder names no reference".to_string());
+        }
+        out.push(path);
+        rest = &after[close + 1..];
+    }
+    Ok(out)
 }
 
 /// A2's examination of caller-supplied data. Returns WHERE the marker was found
@@ -1433,9 +1883,14 @@ fn is_owner_only(list: &[String]) -> bool {
 /// The single outbound seam. **T24b.21/.22 own everything past this line** —
 /// the D4 splice, D5's resolve/verify/pin/TLS/redirect rules, and D6's bounds.
 /// Until they land this refuses, and nothing in this crate opens a socket.
-fn send(prepared: &Prepared, _req: &MediatedRequest) -> Result<MediatedResponse, EgressError> {
+fn send(prepared: &Prepared, spliced: &SplicedRequest) -> Result<MediatedResponse, EgressError> {
+    // T24b.22 sends `spliced` — the fully substituted request — and nothing
+    // else; until then it is only observed by the tests that prove the splice
+    // happened. The underscore binding keeps the parameter named for the reader
+    // (and for the next task) without an unused warning in a non-test build.
+    let _ = &spliced;
     #[cfg(test)]
-    tests::note_send_attempt();
+    tests::note_send_attempt(spliced);
     Err(EgressError::new(
         EGRESS_NOT_IMPLEMENTED,
         format!(
@@ -1451,8 +1906,19 @@ fn send(prepared: &Prepared, _req: &MediatedRequest) -> Result<MediatedResponse,
 /// A validated, authorized call, ready for the outbound seam.
 #[derive(Debug)]
 struct Prepared {
-    /// The connector's object path, for the audit record (T24b.23).
+    /// The connector's object path, for the audit record (T24b.23) and for D4.1's
+    /// two-sided check (the reference must name THIS connector back).
     connector: String,
+    /// The connector's declared secret set (D1), with its wiring already
+    /// validated: every entry is referenced by at least one template, and every
+    /// template's placeholders name an entry.
+    secret_refs: Vec<String>,
+    /// The owner-written splice templates: the only two substitution sites.
+    splice: Splice,
+    /// The principal the call runs as — carried so D4.3's `read` check on each
+    /// secret reference is made against the SAME principal every gate above
+    /// used, never re-derived.
+    principal: Principal,
 }
 
 #[cfg(test)]
@@ -1461,6 +1927,7 @@ mod tests {
     use crate::auth::SubScope;
     use crate::store::{MemStore, Store};
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Every refusal test asserts the outbound seam was NOT reached: `send` is
     // the ONLY place an outbound request could ever originate, and it bumps
@@ -1475,12 +1942,39 @@ mod tests {
     // that keeps this from passing vacuously.
     thread_local! {
         static SEND_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The LAST request handed to the seam, as plain bytes — the only place
+        /// in the test suite that looks at spliced material, so a test can prove
+        /// the substitution actually happened (and, in T24b.23's fixture, that
+        /// nothing else ever sees it).
+        static LAST_SENT: std::cell::RefCell<Option<SentRequest>> =
+            const { std::cell::RefCell::new(None) };
     }
-    pub(super) fn note_send_attempt() {
+    /// What the seam received, as plain bytes: (headers, body).
+    type SentRequest = (Vec<(String, String)>, Vec<u8>);
+
+    pub(super) fn note_send_attempt(spliced: &SplicedRequest) {
         SEND_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        let headers = spliced
+            .headers
+            .iter()
+            .map(|(n, v)| (n.clone(), v.to_string()))
+            .collect();
+        LAST_SENT.with(|c| *c.borrow_mut() = Some((headers, spliced.body.to_vec())));
     }
     fn sends() -> usize {
         SEND_ATTEMPTS.with(|c| c.get())
+    }
+    /// The headers + body the seam last received on THIS thread.
+    fn last_sent() -> SentRequest {
+        LAST_SENT.with(|c| c.borrow().clone()).expect("the seam was never reached")
+    }
+    fn sent_header(name: &str) -> String {
+        last_sent()
+            .0
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("no header {name} was sent"))
     }
 
     const PREFIX: &str = "ws/{ws}/connectors";
@@ -2188,7 +2682,11 @@ mod tests {
     }
 
     #[test]
-    fn a_well_formed_credentialed_connector_reaches_the_send_seam() {
+    fn a_well_formed_credentialed_connector_validates_and_reaches_the_splice() {
+        // The D1 record validates — and the call then dies at D4.2, because
+        // this host has no secrets mount in service for the reference to live
+        // under. (The full D4 path, with a mount and a backend, is
+        // `a_declared_bound_readable_secret_is_spliced_whole_into_its_header`.)
         let st = state_with_connector(&[
             ("secretRefs", r#"["ws/1/secrets/key"]"#),
             (
@@ -2201,10 +2699,9 @@ mod tests {
                 r#"{"maxRequestBytes":"512","maxResponseBytes":"4096","timeoutMs":"2500"}"#,
             ),
         ]);
-        match dispatch(&st, &cfg(), &alice(), &req()) {
-            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
-            Ok(_) => panic!("nothing may succeed before the send lands"),
-        }
+        let r = req().with_body(b"{}".to_vec());
+        let e = refused(&st, &alice(), &r, SECRET_NOT_MOUNT);
+        assert_rule(&e, "secret-not-mount");
     }
 
     // ---- D6: the in-flight bound ------------------------------------------
@@ -2262,6 +2759,357 @@ mod tests {
         // ... and a refusal on the SAME thread leaves it alone.
         refused(&st, &Principal::anonymous(), &req(), EGRESS_DENIED);
         assert_eq!(sends(), before + 1);
+    }
+
+    // ---- D4: destination affinity, resolve, and the splice ----------------
+
+    const SECRET: &str = "ws/1/secrets/key";
+    const MOUNT: &str = "ws/{ws}/secrets/{name}";
+    const SENTINEL: &str = "sk_live_PLANTED_SENTINEL_never_logged";
+    const SENTINEL2: &str = "second_PLANTED_SENTINEL_value";
+
+    /// A secrets backend that STORES values (so a splice can be observed
+    /// end-to-end) and counts `resolve` calls (so a refusal path can be proven
+    /// never to have reached the backend at all).
+    struct CountingBackend {
+        values: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        resolves: AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl CountingBackend {
+        fn new(entries: &[(&str, &str)]) -> Arc<Self> {
+            Arc::new(Self {
+                values: std::sync::Mutex::new(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                        .collect(),
+                ),
+                resolves: AtomicUsize::new(0),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+        fn resolves(&self) -> usize {
+            self.resolves.load(Ordering::SeqCst)
+        }
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::SeqCst);
+        }
+    }
+    impl crate::secrets::SecretsBackend for CountingBackend {
+        fn put(&self, _key: &str, _value: &[u8]) -> std::io::Result<crate::secrets::SecretMeta> {
+            unreachable!("the splice never writes")
+        }
+        fn meta(&self, _key: &str) -> std::io::Result<Option<crate::secrets::SecretMeta>> {
+            Ok(None)
+        }
+        fn delete(&self, _key: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resolve(
+            &self,
+            key: &str,
+        ) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("backend unreachable"));
+            }
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|v| zeroize::Zeroizing::new(v.clone())))
+        }
+        fn ping(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn label(&self) -> &'static str {
+            "counting(test)"
+        }
+    }
+
+    /// A secret reference object under the mount: owner alice, owner-only read,
+    /// and (by default) bound back to [`CONN`] through its `connectors` member.
+    fn secret_obj(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("$owner".to_string(), "alice".to_string());
+        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        m.insert("version".to_string(), "1".to_string());
+        m.insert(
+            "connectors".to_string(),
+            format!("[\"{CONN}\"]"),
+        );
+        for (k, v) in extra {
+            if v.is_empty() {
+                m.remove(*k);
+            } else {
+                m.insert((*k).to_string(), (*v).to_string());
+            }
+        }
+        m
+    }
+
+    /// The credentialed baseline: a connector declaring one reference and
+    /// splicing it into `authorization`, plus that reference on the mount.
+    fn credentialed(
+        connector_extra: &[(&str, &str)],
+        secret_extra: &[(&str, &str)],
+        entries: &[(&str, &str)],
+    ) -> (Arc<AppState>, Arc<CountingBackend>) {
+        let mut c: Vec<(&str, &str)> = vec![
+            ("secretRefs", r#"["ws/1/secrets/key"]"#),
+            (
+                "splice",
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+            ),
+        ];
+        c.extend_from_slice(connector_extra);
+        let backend = CountingBackend::new(entries);
+        // Every backend entry that lives under the mount also gets its reference
+        // OBJECT, bound back to this connector — the two-sided binding is the
+        // baseline, and each test breaks exactly the half it is about.
+        let mut objects: Vec<(&str, BTreeMap<String, String>)> =
+            vec![(CONN, connector(&c)), (SECRET, secret_obj(secret_extra))];
+        for (key, _) in entries {
+            if *key != SECRET && crate::secrets::mount_matches(MOUNT, key) {
+                objects.push((key, secret_obj(secret_extra)));
+            }
+        }
+        let st = state_with(&objects);
+        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        (st, backend)
+    }
+
+    #[test]
+    fn a_declared_bound_readable_secret_is_spliced_whole_into_its_header() {
+        // D4.1 both sides, D4.2, D4.3, D4.5, D4.6 — the happy path, and the
+        // FIRST caller of `SecretsBackend::resolve()` in this host's history.
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        match dispatch(&st, &cfg(), &alice(), &req()) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
+        assert_eq!(
+            sent_header("authorization"),
+            format!("Bearer {SENTINEL}"),
+            "the resolved bytes replace the placeholder inside the OWNER's template, verbatim"
+        );
+        assert_eq!(backend.resolves(), 1, "exactly one resolve per declared ref");
+    }
+
+    #[test]
+    fn a_reference_that_does_not_bind_the_connector_back_is_refused() {
+        // D4.1's secret-side half: the grantee who creates their own connector
+        // and lists someone else's reference gets nothing.
+        for connectors in [r#"[]"#, r#"["ws/1/connectors/other"]"#, ""] {
+            let (st, backend) =
+                credentialed(&[], &[("connectors", connectors)], &[(SECRET, SENTINEL)]);
+            let e = refused(&st, &alice(), &req(), SECRET_NOT_BOUND);
+            assert_rule(&e, "secret-not-bound");
+            assert_eq!(backend.resolves(), 0, "a refusal never reaches the backend");
+        }
+    }
+
+    #[test]
+    fn a_template_naming_an_undeclared_reference_is_refused() {
+        // D4.1's connector-side half.
+        let (st, backend) = credentialed(
+            &[(
+                "splice",
+                r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/other}"}}"#,
+            )],
+            &[],
+            &[(SECRET, SENTINEL)],
+        );
+        let e = refused(&st, &alice(), &req(), SECRET_NOT_DECLARED);
+        assert_rule(&e, "secret-not-declared");
+        assert_eq!(backend.resolves(), 0);
+    }
+
+    #[test]
+    fn a_declared_reference_no_template_references_is_refused() {
+        // D4.5's all-or-nothing wiring, from the other side: a declared secret
+        // with no slot to ride in is a half-written capability.
+        let (st, backend) = credentialed(
+            &[("secretRefs", r#"["ws/1/secrets/key","ws/1/secrets/spare"]"#)],
+            &[],
+            &[(SECRET, SENTINEL)],
+        );
+        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
+        assert_eq!(backend.resolves(), 0);
+    }
+
+    #[test]
+    fn an_off_mount_reference_is_refused() {
+        // D4.2: the splice must never become a second way to read an ordinary
+        // object's members.
+        let mut m = BTreeMap::new();
+        m.insert("$owner".to_string(), "alice".to_string());
+        m.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        m.insert("connectors".to_string(), format!("[\"{CONN}\"]"));
+        let backend = CountingBackend::new(&[("ws/1/plain/key", SENTINEL)]);
+        let st = state_with(&[
+            (
+                CONN,
+                connector(&[
+                    ("secretRefs", r#"["ws/1/plain/key"]"#),
+                    (
+                        "splice",
+                        r#"{"headers":{"authorization":"Bearer ${secret:ws/1/plain/key}"}}"#,
+                    ),
+                ]),
+            ),
+            ("ws/1/plain/key", m),
+        ]);
+        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let e = refused(&st, &alice(), &req(), SECRET_NOT_MOUNT);
+        assert_rule(&e, "secret-not-mount");
+        assert_eq!(backend.resolves(), 0);
+    }
+
+    #[test]
+    fn a_reference_the_caller_cannot_read_is_refused() {
+        // D4.3 / D3's second half: `read` on the reference is the splice grant,
+        // under the CALLING principal. Bob is named in the connector's own read
+        // list but not the secret's — the exact shape a grant flow produces
+        // halfway through.
+        let (st, backend) = credentialed(
+            &[(
+                "$policy",
+                r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#,
+            )],
+            &[],
+            &[(SECRET, SENTINEL)],
+        );
+        let e = refused(&st, &bob(), &req(), SECRET_DENIED);
+        assert_rule(&e, "secret-denied");
+        assert_eq!(backend.resolves(), 0);
+    }
+
+    #[test]
+    fn an_unresolvable_reference_refuses_the_whole_call() {
+        // D4.6: never a partial send with an empty credential.
+        for entries in [&[][..], &[(SECRET, SENTINEL)][..]] {
+            let (st, backend) = credentialed(&[], &[], entries);
+            if !entries.is_empty() {
+                backend.set_fail(true); // reachable key, unreachable backend
+            }
+            let e = refused(&st, &alice(), &req(), SECRET_UNRESOLVABLE);
+            assert_rule(&e, "secret-unresolvable");
+            assert!(
+                !e.detail.contains(SENTINEL),
+                "a refusal detail never carries material: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_caller_header_colliding_with_a_splice_slot_is_refused() {
+        // D4.4: the caller chose a name the owner reserved.
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        let r = req().with_header("Authorization", "Bearer caller-chosen");
+        let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
+        assert_rule(&e, "splice-slot-conflict");
+        assert_eq!(backend.resolves(), 0, "a caller-shape refusal never resolves");
+    }
+
+    #[test]
+    fn a_non_json_body_with_body_slots_is_refused() {
+        // D4.4: the caller sent the wrong shape.
+        let (st, backend) = credentialed(
+            &[(
+                "splice",
+                r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
+            )],
+            &[],
+            &[(SECRET, SENTINEL)],
+        );
+        for body in [&b"not json"[..], &b""[..]] {
+            let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(body.to_vec());
+            let e = refused(&st, &alice(), &r, SPLICE_BODY_NOT_JSON);
+            assert_rule(&e, "splice-body-not-json");
+        }
+        assert_eq!(backend.resolves(), 0);
+    }
+
+    #[test]
+    fn an_occupied_body_slot_is_refused() {
+        let (st, backend) = credentialed(
+            &[(
+                "splice",
+                r#"{"body":{"/auth/token":"${secret:ws/1/secrets/key}"}}"#,
+            )],
+            &[],
+            &[(SECRET, SENTINEL)],
+        );
+        let r = MediatedRequest::new(CONN, "POST", "/v1/things")
+            .with_body(br#"{"auth":{"token":"caller-chosen"}}"#.to_vec());
+        let e = refused(&st, &alice(), &r, SPLICE_SLOT_CONFLICT);
+        assert_rule(&e, "splice-slot-conflict");
+        assert_eq!(backend.resolves(), 0);
+        // A null at the slot is NOT occupied — the owner's value fills it.
+        let r = MediatedRequest::new(CONN, "POST", "/v1/things")
+            .with_body(br#"{"auth":{"token":null},"keep":"me"}"#.to_vec());
+        match dispatch(&st, &cfg(), &alice(), &r) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
+        let body = String::from_utf8(last_sent().1).expect("utf8");
+        assert!(body.contains(SENTINEL), "the slot was filled: {body}");
+        assert!(body.contains("\"keep\":\"me\""), "the caller's data survives: {body}");
+    }
+
+    #[test]
+    fn two_references_splice_into_a_header_and_a_body_slot() {
+        // D4.5 across both slot kinds, and one resolve per reference.
+        let (st, backend) = credentialed(
+            &[
+                (
+                    "secretRefs",
+                    r#"["ws/1/secrets/key","ws/1/secrets/second"]"#,
+                ),
+                (
+                    "splice",
+                    r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"},"body":{"/auth/token":"tok-${secret:ws/1/secrets/second}"}}"#,
+                ),
+            ],
+            &[],
+            &[(SECRET, SENTINEL), ("ws/1/secrets/second", SENTINEL2)],
+        );
+        let _ = &st; // (the second reference is seeded by `credentialed` below)
+        let r = MediatedRequest::new(CONN, "POST", "/v1/things").with_body(b"{}".to_vec());
+        match dispatch(&st, &cfg(), &alice(), &r) {
+            Err(e) => assert_eq!(e.code, EGRESS_NOT_IMPLEMENTED, "{e}"),
+            Ok(_) => panic!("nothing may succeed before the send lands"),
+        }
+        assert_eq!(sent_header("authorization"), format!("Bearer {SENTINEL}"));
+        let body = String::from_utf8(last_sent().1).expect("utf8");
+        assert!(body.contains(&format!("tok-{SENTINEL2}")), "{body}");
+        assert_eq!(backend.resolves(), 2, "exactly one resolve per reference");
+    }
+
+    #[test]
+    fn secret_carrying_types_never_print_material() {
+        // D7's structural half: nothing that holds a resolved value can format
+        // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
+        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let printed = format!("{v:?}");
+        assert!(!printed.contains(SENTINEL), "{printed}");
+        assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
+        let spliced = SplicedRequest {
+            method: "POST".into(),
+            path_and_query: "/v1/things".into(),
+            headers: vec![(
+                "authorization".into(),
+                zeroize::Zeroizing::new(format!("Bearer {SENTINEL}")),
+            )],
+            body: zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()),
+        };
+        let printed = format!("{spliced:?}");
+        assert!(!printed.contains(SENTINEL), "{printed}");
+        // The request line IS printable — D9 audits it verbatim.
+        assert!(printed.contains("/v1/things"), "{printed}");
     }
 
     #[test]

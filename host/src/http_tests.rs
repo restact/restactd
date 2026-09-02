@@ -160,7 +160,22 @@ fn mk_state_bound(
         // tests that need it override via `with_egress` before building any
         // router (the `with_mcp_enabled` idiom).
         egress: None,
+        secrets_backend: None,
     })
+}
+
+/// The same state with a secrets mount + backend in service (ADR-0087 D3), which
+/// ADR-0094's splice resolves through. Call BEFORE any router/request holds a
+/// second `Arc` reference — the `with_mcp_enabled` idiom below.
+pub(crate) fn with_secrets(
+    state: Arc<AppState>,
+    mount: &str,
+    backend: std::sync::Arc<dyn crate::secrets::SecretsBackend>,
+) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.secrets_mount = Some(mount.to_string());
+    st.secrets_backend = Some(backend);
+    Arc::new(st)
 }
 
 /// The same state with mediated egress configured (ADR-0094 tests). Call BEFORE
@@ -477,6 +492,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
         egress: None,
+        secrets_backend: None,
     })
 }
 
@@ -7586,6 +7602,7 @@ fn oidc_state() -> Arc<AppState> {
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         mcp_enabled: false,
         egress: None,
+        secrets_backend: None,
     })
 }
 
@@ -11297,6 +11314,84 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     let (s, body) = put_json_body(&st, "/v1/ws/1/connectors/new", &alice, br#"{"k":"v"}"#).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("connector-birth-ungoverned"), "{body}");
+}
+
+/// ADR-0094 D4 end-to-end over the REAL surfaces (T24b.21): a real
+/// `FileSecretsBackend` on a temp mount, a governed connector and a governed
+/// secret reference bound to each other, the call driven through an embedder's
+/// own route as an authenticated principal — and the planted value must reach
+/// the send seam spliced into the owner's header while appearing NOWHERE in the
+/// response the caller sees.
+#[tokio::test]
+async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
+    const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
+    let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("secrets.json");
+    let _ = std::fs::remove_file(&file);
+    let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
+    crate::secrets::SecretsBackend::put(&backend, "ws/1/secrets/key", PLANTED.as_bytes())
+        .expect("plant the secret");
+
+    let store = Arc::new(MemStore::new());
+    let owner_only = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    let connector: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        ("$policy", owner_only),
+        (
+            "destination",
+            r#"{"host":"api.example.com","port":"443","tls":"required"}"#,
+        ),
+        ("secretRefs", r#"["ws/1/secrets/key"]"#),
+        (
+            "splice",
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let reference: std::collections::BTreeMap<String, String> = [
+        ("$owner", "alice"),
+        ("$policy", owner_only),
+        ("version", "1"),
+        ("connectors", r#"["ws/1/connectors/api"]"#),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/api", &connector).unwrap();
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &reference).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let st = with_egress(st, cfg);
+    let st = with_secrets(st, "ws/{ws}/secrets/{name}", std::sync::Arc::new(backend));
+
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let app = egress_probe_app(st);
+    // The seam still refuses (T24b.22 sends), but everything before it ran: the
+    // reference resolved and its value was spliced into the owner's slot.
+    let (s, body) = egress_probe(app, Some(&alice), b"").await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(
+        !body.contains(PLANTED),
+        "D7: the value must not appear in anything the caller sees: {body}"
+    );
+    let _ = std::fs::remove_file(&file);
 }
 
 /// M4: a sub-token scoped to `ws/1` must NOT be admitted for `ws/10` or

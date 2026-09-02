@@ -319,6 +319,10 @@ a worked example).
   `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
+  D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
+  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
   write-authorization gates, so it costs no extra store read and an unauthorized writer never learns

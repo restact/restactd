@@ -1149,6 +1149,10 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         mcp_enabled,
+        // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the
+        // engine got above, so the splice resolves through one backend and one
+        // boot check — and only ever in this process.
+        secrets_backend: secrets_backend.clone(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
