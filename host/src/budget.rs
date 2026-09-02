@@ -2078,6 +2078,76 @@ mod tests {
         );
     }
 
+    /// n-2's other half: [`reconcile`]'s totals-FIRST order — the opposite of
+    /// [`release`]'s row-first order above, and deliberately so (the ruling
+    /// clause). Same construction (a row governed by someone else's
+    /// `$policy`, seeded directly alongside totals standing in for an
+    /// already-admitted reservation), but the assertion is the MIRROR of the
+    /// row-first test's: under totals-first, `reconcile_totals`'s CAS has
+    /// already landed (`reservedUsdMicros` -> 0, `spentUsdMicros` -> the
+    /// actual) by the time `update_row`'s write is discovered to be refused,
+    /// so totals show the settlement even though `reconcile()` still
+    /// surfaces the row's `Err`. Under a (wrong) row-first reconcile, the
+    /// row's `?` would return before `reconcile_totals` ever ran, and totals
+    /// would stay at the pre-reconcile figures — this is exactly what a
+    /// reverted totals-first-to-row-first mutation flips, and this test
+    /// catches it (unlike `reconcile_crash_between_totals_and_the_row_…`
+    /// below, whose two idempotent no-op arms mask an ordering swap).
+    #[test]
+    fn reconcile_totals_first_a_governed_row_leaves_totals_updated_even_when_the_row_write_fails() {
+        let e = exec();
+        let eve = owner_p("eve");
+        let mut row_attrs = BTreeMap::new();
+        row_attrs.insert(
+            "$policy".to_string(),
+            json!({"read": ["public"], "write": ["role:nope"], "delete": ["role:nope"], "inherit": false}).to_string(),
+        );
+        row_attrs.insert("kind".to_string(), "verb-llm".to_string());
+        row_attrs.insert("principal".to_string(), "bob".to_string());
+        row_attrs.insert("calls".to_string(), "1".to_string());
+        row_attrs.insert("usdMicros".to_string(), "500".to_string());
+        row_attrs.insert("estimate".to_string(), "true".to_string());
+        row_attrs.insert("cacheState".to_string(), "unknown".to_string());
+        row_attrs.insert("reservedAt".to_string(), "0".to_string());
+        e.object_put("ws/b/ledger/1", &eve, row_attrs, None)
+            .expect("seed a row the budget owner cannot write");
+
+        let mut totals = base_totals(0);
+        totals["reservedUsdMicros"] = Value::String("500".to_string());
+        totals["calls"] = Value::String("1".to_string());
+        totals["bySubject"] = json!({"bob": {"reservedUsdMicros": "500", "calls": "1"}});
+        totals["nextLedgerSeq"] = Value::String("2".to_string());
+        totals["openReservations"] =
+            json!({"1": {"principal": "bob", "usdMicros": "500", "reservedAt": "0"}});
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals.to_string())]),
+        );
+
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = Reservation {
+            seq: 1,
+            estimate_usd_micros: 500,
+            principal: "bob".to_string(),
+        };
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 0)
+            .expect_err("the row write is refused — reconcile() must surface it");
+
+        let after = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&after, "reservedUsdMicros"),
+            0,
+            "totals-first: reconcile_totals already landed before the row's refusal surfaced"
+        );
+        assert_eq!(
+            json_dec0(&after, "spentUsdMicros"),
+            500,
+            "totals-first: the actual was already banked before the row's refusal surfaced"
+        );
+    }
+
     /// n-3: the reviewer's probe P2 promoted to a shipped test — releasing
     /// the SAME reservation twice must never eat an UNRELATED live
     /// reservation's headroom. This is the only test that exercises
