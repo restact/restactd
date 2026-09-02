@@ -158,10 +158,6 @@ fn restact_status(code: &str) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
-        // T24b.22 DELETES this row when the send lands — not only the producer
-        // in `egress.rs`. A code left here outlives its behaviour and becomes a
-        // status a guest verb can claim by returning the string.
-        "egress-not-implemented" => StatusCode::NOT_IMPLEMENTED,       // 501
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)

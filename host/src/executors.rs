@@ -391,6 +391,18 @@ pub trait Executor: Send + Sync {
     /// Record one metered operation (e.g. a data-plane write) against `tenant`.
     fn quota_debit(&self, tenant: &str, fuel: u64);
 
+    /// ADR-0094 D6: `Some(hit)` when `tenant` is at or over one of the three
+    /// egress caps, counting the call about to run. Checked BEFORE a mediated
+    /// call (the `quota_storage_exceeded` precedent). Default `None` — a backend
+    /// with no egress accounting never gates.
+    fn quota_egress_exceeded(&self, _tenant: &str) -> Option<QuotaHit> {
+        None
+    }
+
+    /// ADR-0094 D6: record one mediated call's measured bytes + wall time
+    /// against `tenant`. Default no-op; the in-process executor tallies it.
+    fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
+
     /// `Some(hit)` when storing `additional` blob bytes would push `tenant` over
     /// its storage quota (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). Checked before
     /// a blob `PUT`. The default is `None` (no storage cap); the in-process

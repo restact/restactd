@@ -208,6 +208,12 @@ impl Executor for WasmtimeExecutor {
     ) -> bool {
         WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
     }
+    fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
+        WasmtimeExecutor::quota_egress_exceeded(self, tenant)
+    }
+    fn quota_debit_egress(&self, tenant: &str, bytes: u64, wall_ms: u64) {
+        WasmtimeExecutor::quota_debit_egress(self, tenant, bytes, wall_ms)
+    }
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }

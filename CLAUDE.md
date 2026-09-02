@@ -326,7 +326,11 @@ a worked example).
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
   write-authorization gates, so it costs no extra store read and an unauthorized writer never learns
-  whether the object existed), and the D8 boot interlock. Its principal is **not** a parameter and is **never** re-derived from
+  whether the object existed), the D8 boot interlock, and D5's send discipline (operator allowlist on
+  the DECLARED name; resolve once, verify EVERY resolved address against the blocked ranges, pin ONE
+  — so there is no DNS-rebinding window; TLS verification on with SNI and `Host` the declared name;
+  redirects refused, never followed) with D6's bounds, response-header allowlist, truncation flag,
+  Tier-0 metering and the `egress-audit:` line. Its principal is **not** a parameter and is **never** re-derived from
   `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
   could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
   headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094's 2026-09-02

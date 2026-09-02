@@ -2142,6 +2142,19 @@ impl WasmtimeExecutor {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
     }
 
+    /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
+    #[cfg(test)]
+    pub(crate) fn set_egress_quota_caps(
+        &mut self,
+        calls: Option<u64>,
+        bytes: Option<u64>,
+        wall_ms: Option<u64>,
+    ) {
+        let mut q = crate::quota::Quotas::for_test(None, None);
+        q.set_egress_caps(calls, bytes, wall_ms);
+        self.ctx.quotas = Arc::new(q);
+    }
+
     /// Test seam: set the ADR-0094 connector prefix without touching the
     /// process environment (which would race a parallel test), mirroring
     /// `set_secrets_mount_pattern` directly below. Production derives it from

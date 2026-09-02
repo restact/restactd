@@ -10889,7 +10889,10 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
         ),
         (
             "destination",
-            r#"{"host":"api.example.com","port":"443","tls":"required"}"#,
+            // `localhost` resolves from /etc/hosts (no network in any test) and,
+            // without the D5.5 acknowledgement, is refused at D5.2 as loopback —
+            // AFTER every gate under test has run, and before any socket exists.
+            r#"{"host":"localhost","port":"9","tls":"required"}"#,
         ),
     ]
     .into_iter()
@@ -10910,9 +10913,13 @@ fn egress_state_with(configured: bool, trusted: crate::auth::TrustedHeaders) -> 
         return st;
     }
     let cfg = match crate::egress::decide_egress_boot(
-        Some("api.example.com:443"),
+        Some("localhost:9"),
         Some("ws/{ws}/connectors"),
-        false,
+        // The D5.5 acknowledgement: these fixtures point at loopback port 9
+        // (discard), where nothing listens — so a call that survives every gate
+        // gets an instant connection refusal on the loopback interface. No test
+        // in this file ever leaves the machine.
+        true,
         true,
         Default::default(),
     ) {
@@ -11004,8 +11011,10 @@ async fn mediated_call_as_the_connector_owner_reaches_the_send_seam() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let app = egress_probe_app(egress_state(true));
     let (s, body) = egress_probe(app, Some(&alice), b"").await;
-    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
-    assert_eq!(body, "egress-not-implemented");
+    // Reached the send: every gate this test is about ran, and the call died on
+    // an instant loopback connection refusal (nothing listens on port 9).
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body, "egress-upstream-error");
 }
 
 /// D3: a principal who cannot read the connector gets the refusal an absent
@@ -11340,7 +11349,10 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
         ("$policy", owner_only),
         (
             "destination",
-            r#"{"host":"api.example.com","port":"443","tls":"required"}"#,
+            // `localhost` resolves from /etc/hosts (no network in any test) and,
+            // without the D5.5 acknowledgement, is refused at D5.2 as loopback —
+            // AFTER every gate under test has run, and before any socket exists.
+            r#"{"host":"localhost","port":"9","tls":"required"}"#,
         ),
         ("secretRefs", r#"["ws/1/secrets/key"]"#),
         (
@@ -11369,9 +11381,13 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
         Default::default(),
     );
     let cfg = match crate::egress::decide_egress_boot(
-        Some("api.example.com:443"),
+        Some("localhost:9"),
         Some("ws/{ws}/connectors"),
-        false,
+        // The D5.5 acknowledgement: these fixtures point at loopback port 9
+        // (discard), where nothing listens — so a call that survives every gate
+        // gets an instant connection refusal on the loopback interface. No test
+        // in this file ever leaves the machine.
+        true,
         true,
         Default::default(),
     ) {
@@ -11386,7 +11402,11 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     // The seam still refuses (T24b.22 sends), but everything before it ran: the
     // reference resolved and its value was spliced into the owner's slot.
     let (s, body) = egress_probe(app, Some(&alice), b"").await;
-    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{body}");
+    // Everything up to and including the splice ran; the call then reached the
+    // network and found nothing listening on loopback port 9. The point of the
+    // test is what the caller sees: never the planted value.
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("egress-upstream-error"), "{body}");
     assert!(
         !body.contains(PLANTED),
         "D7: the value must not appear in anything the caller sees: {body}"

@@ -425,4 +425,15 @@ impl WasmtimeExecutor {
     pub fn quota_debit_storage(&self, principal: &str, bytes: u64) {
         self.ctx.quotas.debit_storage(principal, bytes);
     }
+
+    /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
+    /// about to run?
+    pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
+        self.ctx.quotas.egress_exceeded(principal)
+    }
+
+    /// ADR-0094 D6: record one mediated call's measured facts.
+    pub fn quota_debit_egress(&self, principal: &str, bytes: u64, wall_ms: u64) {
+        self.ctx.quotas.debit_egress(principal, bytes, wall_ms);
+    }
 }
