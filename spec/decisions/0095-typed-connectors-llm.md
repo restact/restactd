@@ -564,10 +564,13 @@ D2's `budget` row reads:
 > connector's own. A connector with no `budget` cannot be used for `llm` (`budget-unconfigured`).
 
 **Replaced by:** the object path of a budget root (D6) whose `<b>/state` has the same **effective
-`$owner`** as the connector object itself — resolved the way [ADR-0062] resolves any effective
-record: the object's own `$owner` where it carries one, the governing anchor's otherwise. A
-connector with no `budget`, or one whose budget `state` resolves to a different owner, cannot be
-used for `llm` (`budget-unconfigured`, unchanged).
+`$owner`** as the connector object itself — where the effective `$owner` of a record that carries
+its own `$policy` is its own `$owner` ([ADR-0062] resolution step 1), which both of these records
+do by D1 rule 1 and D6's `budget-ungoverned` rule, so the check is a **string equality on the two
+stored `$owner` values**. (An object with no own `$policy` resolves `owner` matchers against the
+nearest marked anchor's `$owner`, [ADR-0062] step 2; no connector and no budget `state` may be in
+that state.) A connector with no `budget`, or one whose budget `state` resolves to a different
+owner, cannot be used for `llm` (`budget-unconfigured`, unchanged).
 
 Why: the anchor rule refuses layouts it was never aimed at. A budget root that is **itself** a
 marked (`inherit:true`) anchor — the shape the downstream consumer already deploys, and the shape
@@ -593,9 +596,9 @@ turns", and D6's "Embedder-enforced" paragraph has the embedder's own spend kind
 > the feature. "One spend plane" is a post-migration property, not an automatic consequence of
 > turning the token on.
 
-The latitude D6 grants is exactly and only this: **the host places no meaning on `kind` values it
-did not write**. Member names, units, the period discipline, and the sequence discipline are
-host-read and are not embedder-variable. (Concretely, at the time of this ruling the downstream
+The only latitude D6 grants over the object's **shape** is this: **the host places no meaning on
+`kind` values it did not write**. Member names, units, the period discipline, and the sequence
+discipline are host-read and are not embedder-variable. (Concretely, at the time of this ruling the downstream
 consumer's own ledger spells money as JSON *numbers* in dollars under different member names, and
 keys rows by its own counter — so for that consumer the migration is real work, scheduled with the
 feature rather than assumed away by it.)
@@ -616,8 +619,10 @@ one period's spend.
 The formula is unchanged and is not restated here; D6's row is its single home. Confinement by
 enumeration is likewise unchanged: `periodStart` and `lastPeriodSpentUsdMicros` are already inside
 the host's enumerated write set, and `periodSeconds`, `ceiling*` and `subCeilings` stay owner-only
-data-plane members for both writers. Roll-on-reserve (open question 5) remains the draft's shape;
-this amendment makes it roll-on-**write**, which is the same trigger seen from both writers.
+data-plane members for both writers. **Open question 5 is untouched**: rollover stays *lazy*
+(applied by a writer that finds the period expired) rather than scheduled on a timer, exactly as
+the draft prefers; what this item changes is not *when* the lazy trigger fires but *who* honors
+it — every writer on the object, not the host alone.
 
 ### 4 — D6.5: an elevated (`runs_as=owner`) verb importing `llm` makes its `execute` policy the spend policy
 
@@ -681,8 +686,8 @@ The downstream consumer's owner ruled (its north-star agent-harness plan, ruling
 home is **one anchor-scoped root per workspace — `ws/<wsid>/budget` — with per-agent
 `subCeilings`**, rather than a budget root per agent. Recorded here because D6's `subCeilings` and
 `bySubject` were designed for exactly that layout, and this ADR's "Consequences if accepted"
-already anticipates it ("its agent plane creates `<b>/state` at the anchor it chose — anchor-scoped,
-per-agent sub-ceilings").
+already anticipates it ("its agent plane creates `<b>/state` at the anchor it chose
+(anchor-scoped, per-agent sub-ceilings)").
 
 This is an **embedder convention, not a host rule**. The host neither knows nor enforces a budget's
 position: item 1's owner-equality rule admits a per-workspace root and a per-agent root alike, and

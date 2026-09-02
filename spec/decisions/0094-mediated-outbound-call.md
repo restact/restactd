@@ -524,6 +524,7 @@ spliced host-side) and would have to carry both halves.
    proposal time, matching the ADR-0087/0092/0093 precedent rather than the registry's literal
    "in service" definition; the maintainer may prefer the Reserved table until implementation.
 
+[ADR-0031]: 0031-object-policy-inheritance-accessors.md
 [ADR-0044]: 0044-runs-as-owner.md
 [ADR-0051]: 0051-host-capability-tier-broker.md
 [ADR-0052]: 0052-native-verbs-and-embedding-api.md
@@ -561,14 +562,19 @@ D2 obligation 1 decides *whose* authority a mediated call carries:
 That is the decision; this is the **mechanism**, now normative, because the decision is not
 self-enforcing against the surrounding idiom:
 
-- `mediated_call` MUST resolve the calling principal **itself**, from the `RouteContext`'s own
-  request headers, through the host's identity chain (`authenticate_request`) — the same chain
-  `/v1` dispatch uses, with no second path and no embedder-supplied shortcut.
+- The principal MUST be resolved by the **host**, through its own identity chain
+  (`authenticate_request`), from the inbound request the `RouteContext` was built from — either
+  inside `mediated_call` from the context's own headers, or by a host-populated field on
+  `RouteContext` the handler cannot set. No embedder-supplied shortcut and no second path.
 - It MUST NOT accept a `Principal` — or any other caller-nominated identity — as a parameter, in
   any form.
-- A `RouteContext` that was **not** constructed from an authenticated inbound request resolves no
-  principal and therefore yields `egress-denied` with rule `anonymous` (D2.1's existing refusal,
-  reached structurally rather than by a separate check).
+- A `RouteContext` whose headers carry no credential the identity chain accepts resolves the
+  anonymous principal and therefore yields `egress-denied`, rule `anonymous` (D2.1's existing
+  refusal, reached structurally rather than by a separate check).
+- D2.1's **second** refusal is unaffected and equally structural: a path-scoped sub-token
+  ([ADR-0092]) is refused centrally, before this surface is reached, on the [ADR-0093] D3
+  precedent. "Resolved by the host, and only that way" governs *which* principal the call carries;
+  it does not widen *which kinds* of principal may carry one.
 
 Why this must be spelled out: at rev `8a1560d` `RouteContext` (`host/src/lib.rs:404-418`) carries
 method, path, query, headers and body, and hands the handler a `RouteExecutor` whose every method
@@ -610,11 +616,17 @@ D1 rule 3 states the requirement and its refusal:
 > (`egress-connector-ungoverned`, the rule named)
 
 "Admits any other writer" is the underspecified half. **The check is literal**: the stored record's
-`write` and `delete` lists MUST each be exactly the single matcher `owner` — the bare string
-`"owner"` and the one-element array `["owner"]` are the same record under the policy engine's
-single-string-or-array acceptance ([ADR-0007]/[ADR-0032]), and **every other list refuses**,
-including one that names the owner by a different matcher (`sub:<the owner's subject>`) or that
-adds anything beside it (`["owner", "role:ops"]`).
+`write` and `delete` lists MUST each be exactly the single matcher `owner` — a JSON array of
+exactly one element, the string `"owner"` (the stored `$policy` record's `write`/`delete` members
+are arrays; [ADR-0031]/[ADR-0062]), and **every other list refuses**, including one that names the
+owner by a different matcher (`sub:<the owner's subject>`) or that adds anything beside it
+(`["owner", "role:ops"]`).
+
+**A `$policy` that omits `write`/`delete` entirely is refused too, deliberately.** An omitted
+dimension already falls back to the host's own default, which *is* owner-only — so the refusal buys
+no additional authority narrowing; it buys the record **saying so**, which is what D1's
+"born governed, born explicit" posture is for. A capability's governance must be readable off the
+stored bytes, not reconstructed from a host default a reader has to know.
 
 The alternative reading — "compute whether the list happens to admit only the owner" — makes a
 capability's governance check depend on a semantic-equivalence judgement over matchers whose
@@ -653,6 +665,12 @@ plane's side" — a sentence that is true only for part of the MCP transport. St
 > of reach of a credentialed mediated call and stay credential-free until a later ADR widens the
 > surface deliberately. ([ADR-0093]'s facet is the *ingress* side and is unaffected by this
 > paragraph.)
+>
+> **This is a scope statement, not a refusal**: nothing in D5/D6 inspects the response's content
+> type, so the surface reads *any* response as one bounded body — an SSE-answering server yields a
+> truncated, useless body rather than an error. A caller cannot know in advance which a server
+> will do; an embedder that receives `content-type: text/event-stream` has reached a server
+> outside this scope, and reading that as a normal response is its own bug to catch.
 
 ### 6 — Open question 5 is taken: connectors are declared by prefix
 
@@ -660,15 +678,19 @@ Open question 5 asked whether the embedder should declare a connector prefix (th
 `RESTACT_SECRETS_MOUNT` shape) so D1 rule 1's born-explicit rule can refuse at the **creating
 write** instead of at the first call. **Taken**, as the question itself notes it is additive and
 strictly stronger: connectors live under an operator/embedder-declared prefix, and a write that
-creates a connector-shaped object under it without its own `$policy` — or with a `write`/`delete`
-list that is not D1 rule 3's — is refused at that write. The implementing change owns the spelling
-of the declaration and the exact creation-time predicate.
+creates an object under that prefix without its own `$policy` — or with a `write`/`delete` list
+that is not D1 rule 3's — is refused at that write. The predicate is positional, not structural:
+the host still cannot tell a connector from any other object by its members (D1 rule 1's own
+reason for biting at call time), so what the prefix supplies is a **place** whose occupants must
+be born governed. The implementing change owns the spelling of the declaration and the exact
+creation-time predicate.
+
+This narrows D1's closing "Nothing in the host knows *where* connectors live": the host learns
+**one declared prefix**, and nothing about any individual connector. Connectors outside a declared
+prefix remain admissible and are governed by D1 rules 1 and 3 at call time only.
 
 The call-time refusals of D1 rules 1 and 3 are **retained unchanged** (defense in depth, and the
 only rule available for any object outside a declared prefix): what the prefix removes is the
 window in which an ungoverned connector object sits inheritable-readable under a governing anchor
 until something first calls through it. Open questions 1, 2, 3, 4 and 6 are untouched by this
 amendment and remain the maintainer's.
-
-[ADR-0007]: 0007-authorization-policy-with-moo-profile.md
-[ADR-0032]: 0032-canonical-verb-policy-matchers.md
