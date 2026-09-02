@@ -481,6 +481,14 @@ impl RouteResponse {
             headers: Vec::new(),
         }
     }
+    /// Set the status on an already-built response (builder style) — used by
+    /// the ADR-0094 demo route to answer with the refusal's own status while
+    /// keeping a JSON body.
+    pub fn with_status_for_demo(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
     /// Add a response header (builder style).
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
@@ -751,6 +759,58 @@ fn configure_host() -> HostBuilder {
             ))
         });
         b = b.register_route("GET", "/.well-known/demo-webfinger", wf);
+
+        // ADR-0094: the embedder's side of the mediated outbound call. The host
+        // mints NO route for egress by design ("an embedder that wants its
+        // clients to reach a mediated call registers its own route and inherits
+        // every bound"), so the black-box suite needs exactly this shim to
+        // exercise the surface over HTTP — and it doubles as the worked example
+        // of what such a route looks like.
+        //
+        // `POST /demo/egress?connector=<object path>&target=</path?query>` with
+        // the request body forwarded as the outbound body. It names no
+        // principal: `mediated_call` resolves that itself (A1).
+        let eg: RouteHandler = Arc::new(|rc: RouteContext| {
+            let param = |k: &str| {
+                rc.query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                    .map(|v| v.replace("%2F", "/").replace("%3F", "?"))
+            };
+            let connector = param("connector")
+                .ok_or_else(|| RouteError::new(400, "?connector= is required"))?;
+            let target = param("target").unwrap_or_else(|| "/".to_string());
+            let method = param("method").unwrap_or_else(|| "GET".to_string());
+            let mut req = MediatedRequest::new(connector, method, target);
+            if !rc.body.is_empty() {
+                req = req.with_body(rc.body.clone());
+            }
+            match rc.mediated_call(req) {
+                // D8: the feature does not exist on this host.
+                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                Some(Err(e)) => {
+                    let body = serde_json::json!({
+                        "restact_code": e.code,
+                        "detail": e.detail,
+                        "wall_ms": e.metering.wall_ms,
+                    });
+                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default())
+                        .with_status_for_demo(e.status()))
+                }
+                Some(Ok(r)) => {
+                    let body = serde_json::json!({
+                        "status": r.status,
+                        "truncated": r.truncated,
+                        "bytes_in": r.metering.bytes_in,
+                        "bytes_out": r.metering.bytes_out,
+                        "headers": r.headers,
+                        "body": String::from_utf8_lossy(&r.body),
+                    });
+                    Ok(RouteResponse::json(serde_json::to_vec(&body).unwrap_or_default()))
+                }
+            }
+        });
+        b = b.register_route("POST", "/demo/egress", eg);
     }
     b
 }

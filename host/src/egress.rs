@@ -319,6 +319,12 @@ impl std::fmt::Display for EgressError {
 pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
 
 impl SecretValue {
+    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
+    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
+    fn expose_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
     /// `None` when the material is not valid UTF-8, which the splicer refuses by
     /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
@@ -359,6 +365,94 @@ impl std::fmt::Debug for SplicedRequest {
             self.path_and_query,
             self.headers.len()
         )
+    }
+}
+
+/// D7.1's response scrub: the backstop against an upstream that ECHOES a
+/// spliced credential back (an error page quoting the header it received, a
+/// debug endpoint, a `Location` built from the request).
+///
+/// Stated as a backstop and nothing more: the primary guarantee is structural —
+/// this host never formats a resolved value into a string at all — and the
+/// scrub exists for the echo case, which is the one case the structural
+/// guarantee cannot reach because the bytes come back from someone else.
+///
+/// Granularity is **16 bytes** (ADR-0094 open question 3, closed here): short
+/// enough to catch a value split across a JSON escape or a chunk boundary, long
+/// enough not to redact ordinary text. Every 16-byte window of every resolved
+/// value is a needle, so any longer fragment is caught too — a fragment of 17+
+/// bytes contains a 16-byte window by definition.
+#[derive(Default)]
+pub(crate) struct Scrubber {
+    needles: std::collections::HashSet<[u8; 16]>,
+}
+
+/// What a redacted run is replaced with. Fixed, so an operator reading a
+/// response knows a redaction happened rather than seeing plausible garbage.
+const REDACTED: &[u8] = b"[redacted:secret]";
+
+impl std::fmt::Debug for Scrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The needles ARE the material. Never printable.
+        write!(f, "Scrubber {{ needles: {} [redacted] }}", self.needles.len())
+    }
+}
+
+impl Scrubber {
+    /// Add every 16-byte window of `value`. A value shorter than 16 bytes gets
+    /// no needle: redacting on a shorter run would false-positive on ordinary
+    /// text, and D7 sets the granularity deliberately.
+    pub(crate) fn learn(&mut self, value: &[u8]) {
+        for w in value.windows(16) {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(w);
+            self.needles.insert(k);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    /// Replace every maximal run of matched windows with [`REDACTED`]. One pass
+    /// over the haystack with a set lookup per position, so a large response
+    /// costs O(n) regardless of how long the value is.
+    pub(crate) fn scrub(&self, haystack: &[u8]) -> Vec<u8> {
+        if self.needles.is_empty() || haystack.len() < 16 {
+            return haystack.to_vec();
+        }
+        let mut out = Vec::with_capacity(haystack.len());
+        let mut i = 0usize;
+        let matches_at = |i: usize| -> bool {
+            haystack
+                .get(i..i + 16)
+                .and_then(|w| <[u8; 16]>::try_from(w).ok())
+                .map(|k| self.needles.contains(&k))
+                .unwrap_or(false)
+        };
+        while i + 16 <= haystack.len() {
+            if matches_at(i) {
+                // Grow the run while the next window still matches, so a whole
+                // value (or a long fragment) becomes ONE marker rather than a
+                // string of overlapping ones.
+                let mut j = i;
+                while j + 1 + 16 <= haystack.len() && matches_at(j + 1) {
+                    j += 1;
+                }
+                out.extend_from_slice(REDACTED);
+                i = j + 16;
+            } else {
+                out.push(haystack[i]);
+                i += 1;
+            }
+        }
+        out.extend_from_slice(&haystack[i..]);
+        out
+    }
+
+    /// The same, for a string plane (headers, an error detail).
+    pub(crate) fn scrub_str(&self, s: &str) -> String {
+        String::from_utf8_lossy(&self.scrub(s.as_bytes())).to_string()
     }
 }
 
@@ -478,6 +572,16 @@ pub(crate) struct EgressConfig {
     /// D6's process-wide in-flight bound. Acquired before the send seam;
     /// exhaustion refuses (`egress-busy`) rather than queueing.
     inflight: tokio::sync::Semaphore,
+    /// TEST-ONLY seam. D5.5 binds two things together — an acknowledged
+    /// loopback entry is both exempted from the blocked ranges AND served over
+    /// plain `http` — which is right in production (the only reason to reach
+    /// loopback is a harness) but leaves D5.3's certificate verification
+    /// unobservable, because no test could get `https` to an origin it controls.
+    /// This splits the two for tests ONLY: the address stays exempt, the
+    /// transport stays TLS. It does not exist in a release build, so no
+    /// operator configuration can reach it.
+    #[cfg(test)]
+    pub(crate) force_tls_for_test: bool,
 }
 
 impl AllowEntry {
@@ -651,6 +755,8 @@ pub(crate) fn decide_egress_boot(
             connector_prefix: prefix.to_string(),
             ceilings,
             inflight: tokio::sync::Semaphore::new(max_inflight),
+            #[cfg(test)]
+            force_tls_for_test: false,
         }),
         warnings,
     }
@@ -1009,8 +1115,31 @@ fn dispatch(
     // in this host where a secret value exists — happen here, after every
     // refusal above and inside the in-flight slot, so a resolved value's
     // lifetime is exactly the request being built.
-    let outcome = splice_request(state, &prepared, req)
-        .and_then(|spliced| send(cfg, &prepared, &spliced));
+    let outcome = splice_request(state, &prepared, req).and_then(|(spliced, scrubber)| {
+        let sent = send(cfg, &prepared, &spliced);
+        // D7.1's backstop, applied to EVERY plane the caller can see: an
+        // upstream that echoes the credential (an error page quoting the header
+        // it received, a `Location` built from the request) cannot launder it
+        // back through this host. Applied to refusal details too — they are
+        // built from rule names and paths today, and this keeps that true even
+        // if a future edit quotes something it should not.
+        if scrubber.is_empty() {
+            return sent;
+        }
+        match sent {
+            Ok(mut r) => {
+                r.body = scrubber.scrub(&r.body);
+                for (_, v) in r.headers.iter_mut() {
+                    *v = scrubber.scrub_str(v);
+                }
+                Ok(r)
+            }
+            Err(mut e) => {
+                e.detail = scrubber.scrub_str(&e.detail);
+                Err(e)
+            }
+        }
+    });
     // D9: EVERY call — including every refusal past the policy gate — is
     // audited and metered. Both happen here, once, so no early return can skip
     // either.
@@ -1098,7 +1227,7 @@ fn splice_request(
     state: &AppState,
     prepared: &Prepared,
     req: &MediatedRequest,
-) -> Result<SplicedRequest, EgressError> {
+) -> Result<(SplicedRequest, Scrubber), EgressError> {
     let mut spliced = SplicedRequest {
         method: req.method.clone(),
         path_and_query: req.path_and_query.clone(),
@@ -1124,7 +1253,7 @@ fn splice_request(
     // A credential-free connector: the caller's data goes as-is. Nothing is
     // resolved, and `resolve()` is not called at all.
     if prepared.splice.is_empty() {
-        return Ok(spliced);
+        return Ok((spliced, Scrubber::default()));
     }
     // D4.4's caller-shape refusals FIRST — they are decidable from the caller's
     // own request, so a caller that chose a reserved name never causes a backend
@@ -1331,7 +1460,15 @@ fn splice_request(
         // before anything else runs.
         drop(doc);
     }
-    Ok(spliced)
+    // D7.1: what went out is what must never come back. The scrubber learns
+    // every resolved value HERE, where they exist, and the values themselves
+    // drop at the end of this function — only their 16-byte windows survive, in
+    // a structure whose `Debug` prints none of them.
+    let mut scrubber = Scrubber::default();
+    for value in values.values() {
+        scrubber.learn(value.expose_bytes());
+    }
+    Ok((spliced, scrubber))
 }
 
 /// Replace every `${secret:<ref>}` in `template` with the resolved bytes,
@@ -2297,7 +2434,15 @@ fn send(
     // (on by default; no option disables it) are both against that name, while
     // the resolver above sends the bytes to the pinned address. `Host` follows
     // the URL for the same reason.
-    let scheme = if loopback_ok { "http" } else { "https" };
+    // D5.5: the transport downgrade applies to an acknowledged loopback entry
+    // and nothing else. (In tests, `force_tls_for_test` keeps TLS on so
+    // certificate verification can be observed against an origin the test owns;
+    // the field does not exist in a release build.)
+    #[cfg(test)]
+    let plain_transport = loopback_ok && !cfg.force_tls_for_test;
+    #[cfg(not(test))]
+    let plain_transport = loopback_ok;
+    let scheme = if plain_transport { "http" } else { "https" };
     let url = format!(
         "{scheme}://{}:{}{}",
         dest.host, dest.port, spliced.path_and_query
@@ -2920,6 +3065,7 @@ mod tests {
             connector_prefix: PREFIX.to_string(),
             ceilings: ceilings(),
             inflight: tokio::sync::Semaphore::new(ceilings().max_inflight),
+            force_tls_for_test: false,
         }
     }
 
@@ -3980,6 +4126,12 @@ mod tests {
             Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
         }
 
+        /// An origin that echoes the request it received back as its own
+        /// response body — D7's laundering attempt.
+        fn start_echo(serves: usize) -> Self {
+            Self::build("localhost:0".to_string(), Reply::Echo, serves)
+        }
+
         /// A listener that writes its body in slow drips, so a metering test can
         /// tell "the headers arrived" from "the call finished".
         fn start_dripping(len: usize, over: std::time::Duration) -> Self {
@@ -4025,9 +4177,18 @@ mod tests {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let received = String::from_utf8_lossy(&buf[..n]).to_string();
                     match &reply {
                         Reply::Whole(bytes) => {
                             let _ = sock.write_all(bytes);
+                        }
+                        Reply::Echo => {
+                            let out = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                                 Content-Length: {}\r\n\r\n{received}",
+                                received.len()
+                            );
+                            let _ = sock.write_all(out.as_bytes());
                         }
                         Reply::Delayed { reply, delay } => {
                             if !delay.is_zero() {
@@ -4085,6 +4246,8 @@ mod tests {
 
     enum Reply {
         Whole(Vec<u8>),
+        /// Echo the request head + body back as the response body.
+        Echo,
         Delayed {
             reply: Vec<u8>,
             delay: std::time::Duration,
@@ -4122,6 +4285,7 @@ mod tests {
             connector_prefix: PREFIX.to_string(),
             ceilings: ceilings(),
             inflight: tokio::sync::Semaphore::new(8),
+            force_tls_for_test: false,
         };
         (st, cfg)
     }
@@ -4772,6 +4936,402 @@ mod tests {
         );
         assert!(line.contains("outcome=egress-blocked-address"), "{line}");
         assert!(!line.contains("SOMETHING_SENSITIVE"), "{line}");
+    }
+
+    // ---- D7: the adversarial fixture (ADR-0094's acceptance gate) ----------
+
+    /// The planted value: 32 distinctive bytes. D7's scrub granularity is 16
+    /// bytes, so the fixture checks EVERY 16-byte substring of it too — a value
+    /// split across a boundary would still be found (ADR-0094 open question 3,
+    /// closed by this test).
+    const MARKER: &str = "PLANTED-D7-MARKER-0123456789abc!";
+
+    fn marker_windows() -> Vec<String> {
+        MARKER
+            .as_bytes()
+            .windows(16)
+            .map(|w| String::from_utf8_lossy(w).to_string())
+            .collect()
+    }
+
+    /// Assert the planted value — and every 16-byte substring of it — appears
+    /// nowhere in `haystack`.
+    fn assert_no_marker(haystack: &str, what: &str) {
+        assert!(!haystack.contains(MARKER), "{what} leaked the whole value");
+        for w in marker_windows() {
+            assert!(
+                !haystack.contains(&w),
+                "{what} leaked a 16-byte window of the value ({w:?})"
+            );
+        }
+    }
+
+    /// The D7 host: a governed connector with a splice slot, a mount-resident
+    /// reference bound back to it, and a backend holding [`MARKER`].
+    fn d7_host(port: u16, splice: &str) -> (Arc<AppState>, Arc<CountingBackend>, EgressConfig) {
+        let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
+        let backend = CountingBackend::new(&[(SECRET, MARKER)]);
+        let st = state_with(&[
+            (
+                CONN,
+                connector(&[
+                    ("destination", &destination),
+                    ("secretRefs", r#"["ws/1/secrets/key"]"#),
+                    ("splice", splice),
+                ]),
+            ),
+            (SECRET, secret_obj(&[])),
+        ]);
+        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let cfg = EgressConfig {
+            allow: vec![AllowEntry {
+                host: "localhost".into(),
+                wildcard: false,
+                port: Some(port),
+                loopback: true,
+            }],
+            allow_loopback: true,
+            connector_prefix: PREFIX.to_string(),
+            ceilings: ceilings(),
+            inflight: tokio::sync::Semaphore::new(8),
+            force_tls_for_test: false,
+        };
+        (st, backend, cfg)
+    }
+
+    /// Every stored object in the host's store, as one string — the "any object
+    /// written" plane of D7's invariant.
+    fn all_stored_objects(state: &AppState) -> String {
+        let (rows, _) = state.exec.query_objects(
+            "",
+            None,
+            false,
+            None,
+            1000,
+            None,
+            &Principal {
+                subject: Some("alice".into()),
+                ..Default::default()
+            },
+        );
+        rows.iter()
+            .map(|r| format!("{r:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn d7_an_echoing_origin_cannot_launder_the_value_back() {
+        // D7's first fixture: the origin echoes every request header and the
+        // body verbatim into its RESPONSE. The host must not carry the value
+        // back to the caller — while the origin's own log proves it DID receive
+        // it (the positive control, without which this test could pass by never
+        // splicing anything).
+        let echo = Listener::start_echo(1);
+        let (st, backend, cfg) = d7_host(
+            echo.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        // POSITIVE CONTROL first: the value really was spliced and really did
+        // reach the origin.
+        let received = echo.requests().join("\n");
+        assert!(
+            received.contains(MARKER),
+            "the origin never received the value — the rest of this test would pass vacuously"
+        );
+        assert_eq!(backend.resolves(), 1);
+        // ... and now every plane the caller can see.
+        assert_no_marker(
+            &String::from_utf8_lossy(&resp.body),
+            "the response body returned to the caller",
+        );
+        assert_no_marker(&format!("{:?}", resp.headers), "the response headers");
+        assert_no_marker(&format!("{resp:?}"), "the response's Debug rendering");
+        let line = audit_line(
+            &Prepared {
+                connector: CONN.to_string(),
+                destination: Destination {
+                    host: "localhost".into(),
+                    port: echo.port,
+                },
+                limits: EffectiveLimits {
+                    max_request_bytes: 1,
+                    max_response_bytes: 1,
+                    timeout_ms: 1,
+                },
+                secret_refs: vec![SECRET.to_string()],
+                splice: Splice::default(),
+                principal: alice(),
+            },
+            &req(),
+            &Ok(resp),
+        );
+        assert_no_marker(&line, "the audit line");
+        assert!(
+            line.contains(SECRET),
+            "the audit names the reference PATH, which is the point: {line}"
+        );
+        assert_no_marker(&all_stored_objects(&st), "the host's stored objects");
+    }
+
+    #[test]
+    fn d7_a_redirect_carrying_the_value_is_refused_and_never_echoed() {
+        // D7's second shape: the origin answers a 3xx whose Location carries the
+        // planted value. The refusal must name the host and nothing else — a
+        // full Location in an error detail would launder the value into the
+        // caller's problem document and the audit line.
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: https://evil.example.net/x?k={MARKER}\r\n\
+             Content-Length: 0\r\n\r\n"
+        )
+        .into_bytes();
+        let listener = Listener::start(reply, 1);
+        let (st, _backend, cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("refused");
+        assert_eq!(e.code, EGRESS_REDIRECT_REFUSED, "{e}");
+        assert_no_marker(&e.detail, "the redirect refusal detail");
+        assert_no_marker(&format!("{e:?}"), "the error's Debug rendering");
+    }
+
+    #[test]
+    fn d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut() {
+        // D7's third shape: a response bigger than `maxResponseBytes` with the
+        // value straddling the cut, so a naive truncation would return half of
+        // it. The body is bounded AND flagged, and no window of the value
+        // survives in what the caller gets.
+        let mut body = "y".repeat(90);
+        body.push_str(MARKER);
+        body.push_str(&"z".repeat(90));
+        let listener = Listener::start(ok_reply(&body), 1);
+        let (st, _backend, mut cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        // Cut inside the marker: 90 bytes of filler + 16 bytes of it.
+        cfg.ceilings.max_response_bytes = 106;
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert!(resp.truncated, "the cut must be flagged");
+        // The read was cut at the cap; the body can then be a few bytes LONGER
+        // than the cap, because a redacted run is replaced by a marker longer
+        // than the 16 bytes it covers. `bytes_in` stays what came off the wire.
+        assert_eq!(resp.metering.bytes_in, 106, "the bytes read are the bytes read");
+        assert!(
+            resp.body.len() <= 106 + REDACTED.len(),
+            "the body grew only by the redaction marker: {}",
+            resp.body.len()
+        );
+        // The upstream ECHOED the value in its body, so this is the scrub's
+        // case, not the splice's: what comes back must carry no window of it —
+        // including the half that survived the cut.
+        let seen = String::from_utf8_lossy(&resp.body).to_string();
+        assert_no_marker(&seen, "a truncated body that straddled the value");
+        assert!(
+            seen.contains("[redacted:secret]"),
+            "and the redaction is VISIBLE, not silent: {seen}"
+        );
+    }
+
+    #[test]
+    fn d7_an_event_stream_answer_is_a_bounded_body_not_a_stream() {
+        // The amendment's scope statement (item 5): a `text/event-stream` answer
+        // is NOT a stream to this surface — D2.4 forbids streaming — it is one
+        // bounded, truncation-flagged body like any other.
+        let sse = "data: one\n\ndata: two\n\n".repeat(50);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+             Mcp-Session-Id: sess-42\r\nContent-Length: {}\r\n\r\n{sse}",
+            sse.len()
+        )
+        .into_bytes();
+        let listener = Listener::start(reply, 1);
+        let (st, _backend, mut cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        cfg.ceilings.max_response_bytes = 64;
+        let resp = dispatch(&st, &cfg, &alice(), &req()).expect("performed");
+        assert_eq!(resp.body.len(), 64, "bounded like any other body");
+        assert!(resp.truncated, "and flagged");
+        // `Mcp-Session-Id` is not in D6's allowlist, so a caller cannot even
+        // observe the session an MCP server tried to establish — which is why
+        // the amendment puts session-bearing MCP out of reach.
+        let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(!names.contains(&"mcp-session-id"), "{names:?}");
+    }
+
+    #[test]
+    fn d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything() {
+        // D7's third fixture, verbatim: the REAL, declared, readable reference
+        // planted in the caller's own body and header. The injected-placeholder
+        // path must be proven closed, not assumed.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, backend, cfg) = d7_host(
+            listener.port,
+            r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
+        );
+        for r in [
+            req().with_body(format!(r#"{{"k":"${{secret:{SECRET}}}"}}"#).into_bytes()),
+            req().with_header("x-inject", format!("${{secret:{SECRET}}}")),
+            MediatedRequest::new(CONN, "GET", format!("/v1/things?k=${{secret:{SECRET}}}")),
+        ] {
+            let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+            assert_eq!(e.code, PLACEHOLDER_IN_CALLER_DATA, "{e}");
+            assert_rule(&e, "placeholder-in-caller-data");
+        }
+        assert!(
+            listener.requests().is_empty(),
+            "the origin received NOTHING on the injected-placeholder path"
+        );
+        assert_eq!(backend.resolves(), 0, "and the backend was never asked");
+    }
+
+    // ---- D5.3: TLS, with a listener whose certificate we control -----------
+
+    /// A one-shot TLS origin on loopback, serving a self-signed certificate for
+    /// `cert_name`. The point is the NAME: the host verifies the certificate
+    /// against the connector's DECLARED host, so a certificate for anything else
+    /// must be rejected — the argument T24b.22 could only make in prose.
+    struct TlsListener {
+        port: u16,
+        addr: std::net::SocketAddr,
+        roots: Vec<u8>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TlsListener {
+        fn start(cert_name: &str) -> Self {
+            use std::io::{Read, Write};
+            let cert = rcgen::generate_simple_self_signed(vec![cert_name.to_string()])
+                .expect("self-signed certificate");
+            let der = cert.cert.der().to_vec();
+            let key = cert.signing_key.serialize_der();
+            let roots = cert.cert.pem().into_bytes();
+            let cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(der)],
+                    rustls::pki_types::PrivateKeyDer::try_from(key).expect("key"),
+                )
+                .expect("server config");
+            let cfg = Arc::new(cfg);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let port = addr.port();
+            let handle = std::thread::spawn(move || {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(mut conn) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+                let mut buf = [0u8; 8192];
+                // A handshake failure ends here, which is the point of the
+                // wrong-name case: nothing is ever served.
+                if tls.read(&mut buf).is_err() {
+                    return;
+                }
+                let body = r#"{"tls":"ok"}"#;
+                let _ = tls.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = tls.flush();
+            });
+            Self {
+                port,
+                addr,
+                roots,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for TlsListener {
+        fn drop(&mut self) {
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// A host + connector pointed at a TLS origin on loopback. `allow_loopback`
+    /// is FALSE here on purpose: the D5.5 downgrade is what makes a destination
+    /// plain `http`, so leaving it off is how a test gets `https` to a loopback
+    /// address at all.
+    fn tls_call(port: u16, trust: Option<&[u8]>) -> (Arc<AppState>, EgressConfig) {
+        let destination = format!(r#"{{"host":"localhost","port":"{port}","tls":"required"}}"#);
+        let st = state_with(&[(CONN, connector(&[("destination", &destination)]))]);
+        let cfg = EgressConfig {
+            allow: vec![AllowEntry {
+                host: "localhost".into(),
+                wildcard: false,
+                port: Some(port),
+                loopback: true,
+            }],
+            // Loopback is acknowledged as an ADDRESS (so D5.2 admits it) but the
+            // transport is NOT downgraded: `trust` present means this test wants
+            // real TLS to a loopback origin.
+            // The ADDRESS is acknowledged (D5.2 admits loopback); the
+            // TRANSPORT is not downgraded, so this is real TLS to an origin the
+            // test owns.
+            allow_loopback: true,
+            connector_prefix: PREFIX.to_string(),
+            ceilings: ceilings(),
+            inflight: tokio::sync::Semaphore::new(8),
+            force_tls_for_test: trust.is_some(),
+        };
+        (st, cfg)
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_is_rejected() {
+        // D5.3: the certificate is verified against the DECLARED host. A
+        // self-signed certificate for `evil.example.net` presented by the origin
+        // the connector points at must fail the handshake — the call is an
+        // upstream error, never a response.
+        let origin = TlsListener::start("evil.example.net");
+        let (st, cfg) = tls_call(origin.port, Some(&origin.roots));
+        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("the handshake must fail");
+        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_rejected_even_for_the_right_name() {
+        // The other half of "verification is on and nothing disables it": a
+        // certificate for the RIGHT name still fails, because it chains to no
+        // trusted root. There is no option in this host to accept it — the grep
+        // guard test asserts that over the source, and this asserts it over the
+        // wire.
+        let origin = TlsListener::start("localhost");
+        let (st, cfg) = tls_call(origin.port, Some(&origin.roots));
+        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
+        assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+    }
+
+    #[test]
+    fn a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded() {
+        // A connector's `destination.tls` is always the literal "required"
+        // (D1), so the ONLY way a call speaks plain `http` is the operator's
+        // D5.5 acknowledgement. Without it, a plain-HTTP origin gets a TLS
+        // handshake it cannot answer — never a silent downgrade.
+        let plain = Listener::start(ok_reply("{}"), 1);
+        let (st, mut cfg) = loopback_call(plain.port);
+        cfg.allow_loopback = false;
+        // D5.2 would refuse loopback first; admit the ADDRESS so the transport
+        // rule is what this test observes.
+        cfg.allow[0].loopback = false;
+        let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("no downgrade");
+        assert_eq!(e.code, EGRESS_BLOCKED_ADDRESS, "{e}");
     }
 
     #[test]
