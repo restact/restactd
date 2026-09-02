@@ -43,6 +43,10 @@ pub struct DeployedVerb {
     pub granted_data: bool,
     /// Whether the host GRANTS the event-publish capability (⊆ declared; ADR-0030).
     pub granted_event: bool,
+    /// Whether the host GRANTS the `llm` typed-connector capability (⊆
+    /// declared; ADR-0095). A `function`-kind verb can never have this true in
+    /// practice — deploy refuses a `function` that declares `llm` (D4).
+    pub granted_llm: bool,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/javascript`. Surfaced in discovery.
     pub source_media_type: String,
@@ -110,6 +114,7 @@ pub struct VerbInfo {
     pub granted_compose: bool,
     pub granted_data: bool,
     pub granted_event: bool,
+    pub granted_llm: bool,
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -381,6 +386,7 @@ impl Registry {
                     granted_compose: e.dv.granted_compose,
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
+                    granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -412,6 +418,7 @@ impl Registry {
                     granted_compose: e.dv.granted_compose,
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
+                    granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -544,6 +551,7 @@ mod tests {
             granted_compose: false,
             granted_data: false,
             granted_event: false,
+            granted_llm: false,
             source_media_type: "application/wasm".into(),
             source_sha256: None,
             produces: None,

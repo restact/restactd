@@ -878,6 +878,79 @@ async fn upload_rejects_non_component_and_disallowed_imports() {
     }
 }
 
+/// A minimal, single-import wasm COMPONENT built from WAT text: valid enough to
+/// pass `compile_code`'s `Component::from_binary` + import-name introspection
+/// (ADR-0095's D4 deploy-time purity check reads only DECLARED import names, not
+/// a working export), without needing a full example guest crate. Mirrors the
+/// `wat::parse_str` technique the invalid-component-proposal probes below
+/// already use, applied to import DECLARATION rather than a bad proposal.
+fn component_importing(interface: &str) -> Vec<u8> {
+    wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
+        .expect("a component with one bare func import must be valid WAT")
+}
+
+/// A component with no imports at all (a `function` that never declares `llm`).
+fn component_with_no_imports() -> Vec<u8> {
+    wat::parse_str("(component)").expect("an empty component must be valid WAT")
+}
+
+#[tokio::test]
+async fn deploy_refuses_function_importing_llm_six_cells() {
+    // D4 (ADR-0095): a `function`'s DECLARED imports must never include the
+    // effectful `rest-act:plugin/llm` typed-connector interface — refused AT
+    // DEPLOY (400 forbidden-side-effect), not just at runtime. Six cells:
+    // {action, function, view (a function tagged `produces` presentation)} ×
+    // {imports llm, does not} — only function×llm and view×llm refuse; `view`
+    // is a ROLE tag over the same `VerbKind::Function`, so this also pins that
+    // the role tag cannot bypass the VerbKind-based purity check.
+    let st = fresh_state();
+    let with_llm = component_importing("rest-act:plugin/llm@0.1.0");
+    let without_llm = component_with_no_imports();
+    let view_q = "&produces=application%2Fvnd.restact.ui%2Bjson";
+
+    // action + llm import -> admitted.
+    let (s, body) =
+        upload(&st, "verb=six/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
+    assert_eq!(s, StatusCode::CREATED, "action+llm should deploy: {body}");
+
+    // action + no llm import -> admitted.
+    let (s, body) =
+        upload(&st, "verb=six/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
+    assert_eq!(s, StatusCode::CREATED, "action+no-llm should deploy: {body}");
+
+    // function + llm import -> REFUSED.
+    let (s, body) =
+        upload(&st, "verb=six/c:probe&kind=function", Some("application/wasm"), &with_llm).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "function+llm must refuse: {body}");
+    assert!(body.contains("forbidden-side-effect"), "{body}");
+
+    // function + no llm import -> admitted.
+    let (s, body) = upload(&st, "verb=six/d:probe&kind=function", Some("application/wasm"), &without_llm)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "function+no-llm should deploy: {body}");
+
+    // view (function + presentation produces) + llm import -> REFUSED.
+    let (s, body) = upload(
+        &st,
+        &format!("verb=six/e:probe&kind=function{view_q}"),
+        Some("application/wasm"),
+        &with_llm,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "view+llm must refuse: {body}");
+    assert!(body.contains("forbidden-side-effect"), "{body}");
+
+    // view + no llm import -> admitted.
+    let (s, body) = upload(
+        &st,
+        &format!("verb=six/f:probe&kind=function{view_q}"),
+        Some("application/wasm"),
+        &without_llm,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "view+no-llm should deploy: {body}");
+}
+
 #[tokio::test]
 async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -5462,6 +5535,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_compose: true,
         grant_data: false,
         grant_event: false,
+        grant_llm: false,
         produces: None,
         runs_as_owner: false,
         invoker_grant: false,

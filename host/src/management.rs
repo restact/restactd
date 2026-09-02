@@ -27,6 +27,11 @@ pub(crate) struct UploadParams {
     /// Capability grant: `deny` withholds the event-publish capability even if the
     /// component imports it (ADR-0030). Default: grant what's declared.
     event: Option<String>,
+    /// Capability grant: `deny` withholds the `llm` typed-connector capability
+    /// even if the component imports it (ADR-0095). Default: grant what's
+    /// declared — but D4's deploy-time purity check runs first, so a
+    /// `function` that imports `llm` is refused regardless of this param.
+    llm: Option<String>,
     /// Output media type the invocation response should carry (e.g. `text/html`).
     /// Absent → the default `application/octet-stream` (ADR-0023).
     produces: Option<String>,
@@ -270,6 +275,7 @@ pub(crate) async fn upload_module(
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
+    let grant_llm = p.llm.as_deref() != Some("deny");
     // Validate `produces` at the management plane so a bad value fails visibly
     // here (201 + silently-dropped header otherwise; review M2).
     if let Some(pr) = &p.produces {
@@ -325,6 +331,7 @@ pub(crate) async fn upload_module(
         grant_compose,
         grant_data,
         grant_event,
+        grant_llm,
         produces: p.produces.clone(),
         runs_as_owner,
         invoker_grant,
@@ -544,6 +551,13 @@ pub(crate) async fn upload_module(
         }
         Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
             problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, &p.verb)
+        }
+        Err(GateOrDeploy::Deploy(DeployError::FunctionEffectfulImport(m))) => {
+            // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
+            // refusal carries the SAME name a runtime forbidden-side-effect
+            // refusal would (the ADR states "deploy rejects (400)" for this
+            // shape — 400, not the runtime path's 403).
+            problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, &p.verb)
         }
     }
 }
@@ -803,6 +817,13 @@ pub(crate) fn property_op(
                 Some(Err(DeployError::InvalidCallGraph(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
                 }
+                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
+                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
+                    // refusal carries the SAME name a runtime forbidden-side-effect
+                    // refusal would (the ADR states "deploy rejects (400)" for this
+                    // shape — 400, not the runtime path's 403).
+                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
+                }
                 None => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
@@ -1006,6 +1027,13 @@ pub(crate) fn property_op(
                 }
                 Some(Err(DeployError::InvalidCallGraph(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-call-graph", m, route)
+                }
+                Some(Err(DeployError::FunctionEffectfulImport(m))) => {
+                    // D4 (ADR-0095): quotes the D8-reserved code so the deploy-time
+                    // refusal carries the SAME name a runtime forbidden-side-effect
+                    // refusal would (the ADR states "deploy rejects (400)" for this
+                    // shape — 400, not the runtime path's 403).
+                    problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, route)
                 }
                 None => problem(
                     StatusCode::NOT_FOUND,

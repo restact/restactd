@@ -244,6 +244,11 @@ pub struct NativeVerbSpec {
     pub granted_compose: bool,
     pub granted_data: bool,
     pub granted_event: bool,
+    /// Whether this native verb is granted the `llm` typed-connector
+    /// capability (ADR-0095). Default false — a native verb is host Rust code,
+    /// never a wasm import declaration, so this exists only for embedding-API
+    /// symmetry with the other grant flags; nothing in this task sets it true.
+    pub granted_llm: bool,
     pub produces: Option<String>,
     pub data_properties: Vec<crate::policy::PropertyDef>,
     pub runs_as_owner: bool,
@@ -264,6 +269,7 @@ impl NativeVerbSpec {
             granted_compose: false,
             granted_data: false,
             granted_event: false,
+            granted_llm: false,
             produces: None,
             data_properties: Vec::new(),
             runs_as_owner: false,
@@ -289,6 +295,7 @@ impl WasmtimeExecutor {
             granted_compose: spec.granted_compose,
             granted_data: spec.granted_data,
             granted_event: spec.granted_event,
+            granted_llm: spec.granted_llm,
             source_media_type: "application/x-native".to_string(),
             source_sha256: None,
             produces: spec.produces,

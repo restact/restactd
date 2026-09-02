@@ -651,6 +651,7 @@ mod tests {
             grant_compose: true,
             grant_data: true,
             grant_event: true,
+            grant_llm: true,
             produces: Some("text/plain".to_string()),
             runs_as_owner: false,
             invoker_grant: false,

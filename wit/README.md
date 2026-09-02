@@ -17,15 +17,20 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-object` | `host`, `object`, `identity` | `invoke` | a verb that reads/writes its object's data (`plugin` ⊕ gated `object`; ADR-0023) |
 | `plugin-object-compose` | `host`, `compose`, `object`, `identity` | `invoke` | data access **and** composition |
 | `plugin-object-event` | `host`, `object`, `identity`, `event` | `invoke` | data access **and** event publish (`plugin-object` ⊕ gated `event`; ADR-0039) |
-| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | the full superset the reference host binds (data access, composition, **and** event publish) |
+| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | data access, composition, **and** event publish (superseded as the host-bound superset by the row below; ADR-0095) |
+| `plugin-llm` | `host`, `llm` | `invoke` | a verb that performs bounded model completions only (`plugin` ⊕ gated `llm`; ADR-0095) |
+| `plugin-object-llm` | `host`, `object`, `identity`, `llm` | `invoke` | data access **and** bounded model completions (`plugin-object` ⊕ gated `llm`; ADR-0095) |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full superset the reference host binds (data access, composition, event publish, **and** bounded model completions) |
 
 The `object` interface and the two `*-object*` worlds are defined additively in
-[`object.wit`](object.wit), and the `identity` interface + `plugin-identity` world in
-[`identity.wit`](identity.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
+[`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
+[`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
+[`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
 (the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is byte-unchanged,
 so already-compiled components keep linking. See
-[ADR-0023](../spec/decisions/0023-object-data-capability.md) and
-[ADR-0027](../spec/decisions/0027-caller-identity-capability.md) for why these are same-package
+[ADR-0023](../spec/decisions/0023-object-data-capability.md),
+[ADR-0027](../spec/decisions/0027-caller-identity-capability.md), and
+[ADR-0095](../spec/decisions/0095-typed-connectors-llm.md) for why these are same-package
 additions rather than a version bump or a sibling package.
 
 - **`invoke(payload) -> result<payload, invocation-error>`** — the verb entry point (all worlds).
@@ -44,6 +49,13 @@ additions rather than a version bump or a sibling package.
 - **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`
   (ADR-0039), and subject to function purity (a `function` may not publish). Added additively in
   [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.
+- **`llm`** — `complete(request)` one bounded, synchronous, text-only model completion through a
+  governed connector object; **gated** like `compose`/`object`/`event` (ADR-0095), EFFECTFUL BY
+  CONSTRUCTION (a `function` may not import it at all — deploy refuses; a `function` frame that
+  somehow reaches it is refused `forbidden-side-effect`), and refused under process isolation
+  (`RESTACT_ISOLATION=process`) until a bidirectional worker channel lands. Added additively in
+  [`llm.wit`](llm.wit) as the `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm`
+  worlds — the last of which is now the world the reference host binds.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition and ADR-0009).
@@ -64,9 +76,10 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 The package is **frozen at `0.1.0`** (Phase 3). The freeze split the earlier combined world — which
 imported `compose` unconditionally, contradicting the "composition is optional and gated" design
 (ADR-0009) — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
-reference host binds the superset (`plugin-object-compose-event`, which transitively imports `host`,
-`compose`, `object`, the ambient `identity`, and `event`) and can instantiate verbs built against any
-world, since Wasmtime wires only the imports a component actually declares.
+reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
+`host`, `compose`, `object`, the ambient `identity`, `event`, and `llm`; ADR-0095) and can
+instantiate verbs built against any world, since Wasmtime wires only the imports a component
+actually declares.
 
 Imports are designed so the WASI 0.3 async upgrade (`stream<T>` / `future<T>`) is a refactor, not a
 rewrite. Publishing the frozen package to an OCI registry via `wkg` is tracked as a release/tooling

@@ -82,6 +82,40 @@ fn validate_function_call_edges(
     Ok(())
 }
 
+/// D4 (ADR-0095): a `function` MUST NOT import the `llm` typed-connector
+/// interface — `llm.complete` is EFFECTFUL BY CONSTRUCTION (it spends money, is
+/// non-deterministic, and leaves the prompt with a counterparty), so no
+/// connector `purity` member can make it safe for a `function` (a `GET`,
+/// cacheable, side-effect-free by the draft's §HTTP Method Semantics). This is
+/// checked against the DECLARED import set — same shape as
+/// [`validate_function_call_edges`] above, and for the same reason: catching
+/// the contradiction at deploy rather than leaving it to the runtime
+/// `forbidden-side-effect` refusal alone (`llm::Host::complete`'s own
+/// belt-and-braces check, unreachable in practice once this guards deploy).
+///
+/// Scope note (T24b.70): only [`WasmtimeExecutor::deploy`]'s wasm-component
+/// path calls this. `deploy_source`'s `imports` are the SHARED script runner's
+/// declared imports (its world is the superset), not this verb's own — once a
+/// rebuilt runner imports `llm` (T24b.73), applying this same check there
+/// would refuse EVERY function-kind source-language verb, not just ones that
+/// actually call `llm.complete`. Resolving that interaction (a runner variant
+/// without `llm`, or a different granularity) is T24b.73's job; until then
+/// `declares_llm(&runtime.imports)` stays false against the current runner, so
+/// the gap this note names is inert today.
+fn validate_function_llm_purity(
+    kind: VerbKind,
+    imports: &[String],
+) -> std::result::Result<(), DeployError> {
+    if kind == VerbKind::Function && declares_llm(imports) {
+        return Err(DeployError::FunctionEffectfulImport(
+            "a function may not import the effectful rest-act:plugin/llm typed-connector \
+             interface (ADR-0095 D4); deploy it as an action, or drop the llm import"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate any `*:<verbName>` compose patterns in the declared call list
 /// (ADR-0043). A token starting with `*` must be exactly the supported
 /// whole-path wildcard form, and a `function` may not declare one at all —
@@ -133,6 +167,7 @@ impl WasmtimeExecutor {
             grant_compose,
             grant_data,
             grant_event,
+            grant_llm,
             produces,
             runs_as_owner,
             invoker_grant,
@@ -148,6 +183,11 @@ impl WasmtimeExecutor {
         if let Err(bad) = check_imports(&imports) {
             return Err(DeployError::DisallowedImport(bad));
         }
+        // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
+        // typed-connector import — checked against the DECLARED set, beside
+        // `validate_function_call_edges` above (same purity-contradiction shape,
+        // caught fast at deploy rather than left to the runtime refusal alone).
+        validate_function_llm_purity(kind, &imports)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -155,6 +195,12 @@ impl WasmtimeExecutor {
         // Event publish (ADR-0039): granted iff declared AND not denied at deploy
         // (`?event=deny`), symmetric with compose/object.
         let granted_event = declares_event(&imports) && grant_event;
+        // `llm` typed connector (ADR-0095): granted iff declared AND not denied
+        // at deploy (`?llm=deny`), symmetric with compose/object/event. The D4
+        // check just above already refuses a `function` that declares it, so a
+        // `Function` kind can never reach this with `declares_llm(&imports)`
+        // true.
+        let granted_llm = declares_llm(&imports) && grant_llm;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -186,6 +232,7 @@ impl WasmtimeExecutor {
             granted_compose,
             granted_data,
             granted_event,
+            granted_llm,
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
@@ -204,7 +251,7 @@ impl WasmtimeExecutor {
         // We compiled `component` to validate; warm the lazy pre-cache with it so
         // the first invocation after deploy doesn't recompile (PERF-C2).
         if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposeEventPre::new(ip) {
+            if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
                 self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
             }
         }
@@ -224,6 +271,7 @@ impl WasmtimeExecutor {
                 granted_compose,
                 granted_data,
                 granted_event,
+                granted_llm,
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
@@ -273,7 +321,7 @@ impl WasmtimeExecutor {
             principal: Principal::anonymous(),
             invoker: Principal::anonymous(),
             invoker_granted: false,
-            effective: CapSet { compose: false, data: false, event: false },
+            effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
             data: None,
             request: None,
@@ -296,6 +344,7 @@ impl WasmtimeExecutor {
             grant_compose,
             grant_data,
             grant_event,
+            grant_llm,
             produces,
             runs_as_owner,
             invoker_grant,
@@ -305,6 +354,14 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        // D4 (ADR-0095) is DELIBERATELY not enforced here — see
+        // `validate_function_llm_purity`'s doc comment (T24b.70 scope note): the
+        // shared runner's imports are the world SUPERSET, not this verb's own,
+        // so applying the same declared-import check here would (once a rebuilt
+        // runner imports `llm`, T24b.73) refuse every function-kind script verb
+        // rather than only ones that actually import it. `granted_llm` below
+        // still gates the EFFECTIVE grant, and `llm::Host::complete`'s own
+        // function-kind runtime refusal stays the backstop for a source verb.
         let runtime = self
             .ctx
             .script_runtime(&source_media_type)
@@ -347,6 +404,11 @@ impl WasmtimeExecutor {
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
         let granted_event = declares_event(&runtime.imports) && grant_event;
+        // `llm` typed connector (ADR-0095): granted iff the shared runner
+        // declares the `llm` import. The current prebuilt runner predates it
+        // (T24b.73 rebuilds it), so source verbs are not yet granted `llm`
+        // regardless of `grant_llm`.
+        let granted_llm = declares_llm(&runtime.imports) && grant_llm;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
@@ -376,6 +438,7 @@ impl WasmtimeExecutor {
             granted_compose,
             granted_data,
             granted_event,
+            granted_llm,
             produces: produces.clone(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
@@ -404,6 +467,7 @@ impl WasmtimeExecutor {
                 granted_compose,
                 granted_data,
                 granted_event,
+                granted_llm,
                 source_media_type: source_media_type.clone(),
                 produces,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
@@ -435,7 +499,7 @@ impl WasmtimeExecutor {
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         // Warm the lazy pre-cache so the first script invocation doesn't compile.
         if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposeEventPre::new(ip) {
+            if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
                 self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
             }
         }
@@ -444,5 +508,116 @@ impl WasmtimeExecutor {
             .lock_safe()
             .insert(media_type.to_string(), ScriptRuntime { sha256: sha256.clone(), imports });
         Ok(sha256)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MemStore;
+
+    fn opts(kind: VerbKind, grant_llm: bool) -> DeployOptions {
+        DeployOptions {
+            kind,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// A minimal, single-import wasm COMPONENT built from WAT: valid enough for
+    /// `compile_code`'s `Component::from_binary` + import introspection (no
+    /// working export needed) — the same technique `http_tests.rs`'s
+    /// `component_importing` helper uses at the HTTP layer, exercised here
+    /// directly against the executor.
+    fn component_importing(interface: &str) -> Vec<u8> {
+        wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
+            .expect("a component with one bare func import must be valid WAT")
+    }
+
+    #[test]
+    fn validate_function_llm_purity_refuses_only_function_with_llm() {
+        let with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
+        let without_llm = vec!["rest-act:plugin/host@0.1.0".to_string()];
+
+        assert!(validate_function_llm_purity(VerbKind::Action, &with_llm).is_ok());
+        assert!(validate_function_llm_purity(VerbKind::Action, &without_llm).is_ok());
+        assert!(validate_function_llm_purity(VerbKind::Function, &without_llm).is_ok());
+
+        let err = validate_function_llm_purity(VerbKind::Function, &with_llm)
+            .expect_err("function + llm import must refuse");
+        assert!(
+            matches!(&err, DeployError::FunctionEffectfulImport(m) if m.contains("ADR-0095")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn declares_llm_true_from_a_real_compiled_components_import_list() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let wasm = component_importing("rest-act:plugin/llm@0.1.0");
+        let (_component, imports) = exec.compile_code(&wasm).expect("compiles");
+        assert!(
+            declares_llm(&imports),
+            "a REAL compiled component's own import list must be seen by declares_llm: {imports:?}"
+        );
+
+        let wasm_no_llm = component_importing("rest-act:plugin/event@0.1.0");
+        let (_component, imports) = exec.compile_code(&wasm_no_llm).expect("compiles");
+        assert!(!declares_llm(&imports), "{imports:?}");
+    }
+
+    #[test]
+    fn deploy_refuses_a_function_component_that_imports_llm() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let wasm = component_importing("rest-act:plugin/llm@0.1.0");
+
+        // `DeployInfo` (the `Ok` payload) carries no `Debug` impl, so match
+        // rather than `expect_err`/`unwrap_err` (both require `T: Debug`).
+        match exec.deploy("d4:probe", &wasm, opts(VerbKind::Function, true)) {
+            Err(DeployError::FunctionEffectfulImport(_)) => {}
+            Err(other) => panic!("expected FunctionEffectfulImport, got {other:?}"),
+            Ok(_) => panic!("a function importing llm must be refused at deploy"),
+        }
+
+        // The SAME component deployed as an action succeeds — the refusal is
+        // about the DECLARED import + KIND, not the bytes.
+        exec.deploy("d4:probe", &wasm, opts(VerbKind::Action, true))
+            .expect("action importing llm must deploy");
+    }
+
+    #[test]
+    fn granted_llm_is_persisted_and_re_derived_across_a_registry_restart() {
+        // Grant persisted: deploy an action-kind verb that imports `llm` and
+        // grants it, on a durable (shared) store.
+        let store = Arc::new(MemStore::new());
+        let exec1 = WasmtimeExecutor::new(store.clone()).expect("build executor 1");
+        let wasm = component_importing("rest-act:plugin/llm@0.1.0");
+        exec1
+            .deploy("restart:probe", &wasm, opts(VerbKind::Action, true))
+            .expect("deploy with llm granted");
+        let before = exec1.verb_info("restart:probe").expect("deployed");
+        assert!(before.granted_llm, "freshly deployed grant must be true");
+
+        // Re-derived: a SECOND executor over the SAME store simulates a process
+        // restart (`WasmtimeExecutor::new` calls `load_from_store`, which
+        // re-derives `granted_llm = rec.granted_llm && declares_llm(&imports)`
+        // exactly where `granted_event`/`granted_compose`/`granted_data` do —
+        // `host/src/wasm_exec/lifecycle.rs`'s `index_record`).
+        let exec2 = WasmtimeExecutor::new(store).expect("build executor 2");
+        let after = exec2.verb_info("restart:probe").expect("reloaded from store");
+        assert!(after.granted_llm, "the grant must survive a registry reload");
+        assert_eq!(after.imports, before.imports);
     }
 }

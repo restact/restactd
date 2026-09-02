@@ -25,18 +25,25 @@ pub struct CapSet {
     pub data: bool,
     /// Event publish (the `event` interface; ADR-0039).
     pub event: bool,
+    /// Typed-connector `llm.complete` (the `llm` interface; ADR-0095). Like
+    /// `event`, EFFECTFUL — a `function` frame never carries this true in
+    /// practice (deploy refuses a `function` that imports `llm`; ADR-0095 D4)
+    /// but the attenuation still flows down a composition tree exactly like
+    /// `compose`/`data`/`event` so a descendant never exceeds an ancestor.
+    pub llm: bool,
 }
 
 impl CapSet {
     /// The full host grant (the ceiling for a request root).
     pub fn all() -> Self {
-        Self { compose: true, data: true, event: true }
+        Self { compose: true, data: true, event: true, llm: true }
     }
     pub fn intersect(self, other: CapSet) -> Self {
         Self {
             compose: self.compose && other.compose,
             data: self.data && other.data,
             event: self.event && other.event,
+            llm: self.llm && other.llm,
         }
     }
 }
@@ -54,6 +61,12 @@ pub(crate) fn declares_data(imports: &[String]) -> bool {
 /// Does this import set declare the (gated) event-publish capability (ADR-0039)?
 pub(crate) fn declares_event(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/event"))
+}
+
+/// Does this import set declare the (gated) `llm` typed-connector capability
+/// (ADR-0095 D1/D3)?
+pub(crate) fn declares_llm(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
@@ -184,6 +197,13 @@ pub enum DeployError {
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
     InvalidCallGraph(String),
+    /// D4 (ADR-0095): a `function`'s declared imports include the EFFECTIVE
+    /// `rest-act:plugin/llm` typed-connector capability — `llm.complete` spends
+    /// money, is non-deterministic, and leaves the prompt with a counterparty,
+    /// so no connector `purity` member can make it safe for a `function` (a
+    /// `GET`, cacheable, side-effect-free by the draft's §HTTP Method
+    /// Semantics). Carries the reserved code `forbidden-side-effect` (D8) → 400.
+    FunctionEffectfulImport(String),
 }
 
 impl std::fmt::Display for DeployError {
@@ -197,6 +217,7 @@ impl std::fmt::Display for DeployError {
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
+            DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
         }
     }
 }
@@ -231,6 +252,12 @@ pub struct DeployOptions {
     /// Grant the (gated) event-publish capability if the component declares it
     /// (ADR-0039). Same rule: a grant only ever withholds, never adds.
     pub grant_event: bool,
+    /// Grant the (gated) `llm` typed-connector capability if the component
+    /// declares it (ADR-0095). Same rule: a grant only ever withholds a
+    /// declared capability, never adds one — and D4's deploy-time purity check
+    /// runs BEFORE this ever matters for a `function` (a `function` that
+    /// declares `llm` is refused regardless of this flag).
+    pub grant_llm: bool,
     /// Output media type the verb's invocation response carries (e.g.
     /// `text/html`). `None` → the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -560,13 +587,24 @@ mod tests {
         assert!(CapSet::all().compose);
         assert!(CapSet::all().data);
         assert!(CapSet::all().event);
-        let denied = CapSet::all().intersect(CapSet { compose: false, data: false, event: false });
+        assert!(CapSet::all().llm);
+        let denied = CapSet::all()
+            .intersect(CapSet { compose: false, data: false, event: false, llm: false });
         assert!(!denied.compose);
         assert!(!denied.data);
         assert!(!denied.event);
+        assert!(!denied.llm);
         assert!(CapSet::all().intersect(CapSet::all()).compose);
         assert!(CapSet::all().intersect(CapSet::all()).data);
         assert!(CapSet::all().intersect(CapSet::all()).event);
+        assert!(CapSet::all().intersect(CapSet::all()).llm);
+        // A parent that lacks `llm` narrows a child that has it granted — the
+        // attenuation E-3 describes, exercised on the new capability (ADR-0095
+        // D1 rule 2: "a callee never holds a typed interface its caller's frame
+        // lacks").
+        let parent_no_llm = CapSet { compose: true, data: true, event: true, llm: false };
+        let child_has_llm = CapSet::all();
+        assert!(!parent_no_llm.intersect(child_has_llm).llm);
     }
 
     #[test]
@@ -574,6 +612,18 @@ mod tests {
         assert!(declares_event(&["rest-act:plugin/event@0.1.0".to_string()]));
         assert!(!declares_event(&["rest-act:plugin/object@0.1.0".to_string()]));
         assert!(!declares_event(&[]));
+    }
+
+    #[test]
+    fn declares_llm_detects_llm_import() {
+        assert!(declares_llm(&["rest-act:plugin/llm@0.1.0".to_string()]));
+        assert!(declares_llm(&[
+            "rest-act:plugin/host".to_string(),
+            "rest-act:plugin/llm".to_string(),
+        ]));
+        assert!(!declares_llm(&["rest-act:plugin/event@0.1.0".to_string()]));
+        assert!(!declares_llm(&["rest-act:plugin/object@0.1.0".to_string()]));
+        assert!(!declares_llm(&[]));
     }
 
     #[test]

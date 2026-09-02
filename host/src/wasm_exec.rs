@@ -83,13 +83,18 @@ use frame::{
 };
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
-// The host binds the SUPERSET world (host + compose + object), so it can
-// instantiate verbs built against any of `plugin`, `plugin-compose`,
-// `plugin-object`, or `plugin-object-compose`: Wasmtime only wires the imports a
-// component actually declares, so a verb that imports neither `compose` nor
-// `object` simply never has them linked — deny-by-default falls out for free.
+// The host binds the SUPERSET world (host + compose + object + event + llm), so
+// it can instantiate verbs built against any of `plugin`, `plugin-compose`,
+// `plugin-object`, `plugin-object-compose`, `plugin-object-event`,
+// `plugin-object-compose-event`, `plugin-llm`, or `plugin-object-llm`: Wasmtime
+// only wires the imports a component actually declares, so a verb that imports
+// neither `compose` nor `object` nor `event` nor `llm` simply never has them
+// linked — deny-by-default falls out for free. ADR-0095 renamed the bound
+// superset world from `plugin-object-compose-event` to
+// `plugin-object-compose-event-llm` (T24b.70) — additive, so every
+// already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
-    world: "plugin-object-compose-event",
+    world: "plugin-object-compose-event-llm",
     path: "../wit",
 });
 
@@ -98,7 +103,7 @@ wasmtime::component::bindgen!({
 use rest_act::plugin::types::LogLevel;
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
-type VerbPre = Arc<PluginObjectComposeEventPre<HostState>>;
+type VerbPre = Arc<PluginObjectComposeEventLlmPre<HostState>>;
 
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
@@ -271,7 +276,7 @@ impl ExecCtx {
             .instantiate_pre(&component)
             .map_err(|e| InvokeError::Trap(e.to_string()))?;
         let pre = Arc::new(
-            PluginObjectComposeEventPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
+            PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
@@ -1546,6 +1551,83 @@ impl rest_act::plugin::event::Host for HostState {
     }
 }
 
+/// D7 (ADR-0095): whether a completion call must be refused because THIS frame
+/// runs in an isolation worker (`RESTACT_ISOLATION=process`) rather than the
+/// server process — a credentialed call has ONE execution locus (mirroring
+/// [ADR-0094] D2.2's `mediated_call_inner`, `host/src/egress.rs`). Split out as
+/// a pure predicate over `in_worker` so the refusal is unit-testable without
+/// mutating the process environment. Checked FIRST in `llm::Host::complete`,
+/// before capability grant or purity, per D7's "before any policy read, budget
+/// reserve, or I/O" — T24b.71 finishes the isolation refusal (the actual
+/// adapter/budget machinery this seam stands in for); the predicate itself
+/// lands now.
+///
+/// [ADR-0094]: ../../spec/decisions/0094-mediated-outbound-call.md
+fn llm_worker_refusal(in_worker: bool) -> Option<InvocationError> {
+    if !in_worker {
+        return None;
+    }
+    Some(ie(
+        "typed-call-unavailable-under-isolation",
+        "a typed-connector call (llm.complete) runs only in the server process \
+         (ADR-0095 D7); an isolation worker never resolves a secret value"
+            .to_string(),
+    ))
+}
+
+// llm.complete — one bounded, synchronous, text-only model completion through a
+// governed connector object (ADR-0095). Linked only for a verb whose world
+// imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
+// down the tree like `compose`/`object`/`event`; D1 rule 2), refused for a
+// `function` frame (D4 — belt-and-braces: deploy's `validate_function_llm_purity`
+// already refuses a `function` that DECLARES `llm`, so reaching this arm as a
+// function is unreachable in practice), and refused under process isolation
+// (D7). What remains — the real provider adapter, the budget reserve/reconcile,
+// and every other D8 refusal code — is T24b.71's; this stub returns
+// `llm-not-implemented` (beyond D8's table, like `egress-not-implemented` in
+// `host/src/egress.rs` — a seam marker, never a fake completion).
+impl rest_act::plugin::llm::Host for HostState {
+    fn complete(
+        &mut self,
+        req: rest_act::plugin::llm::CompletionRequest,
+    ) -> std::result::Result<rest_act::plugin::llm::Completion, InvocationError> {
+        // D7: before ANYTHING else — capability grant, purity, or the (T24b.71)
+        // budget/adapter machinery — refuse under isolation. Unreachable in
+        // practice today (a worker never links a custom route or holds a typed
+        // connector's secret), stated structurally rather than assumed, exactly
+        // like ADR-0094's own worker refusal.
+        if let Some(e) = llm_worker_refusal(std::env::var("RESTACT_WORKER").is_ok()) {
+            return Err(e);
+        }
+        if !self.effective.llm {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the llm typed-connector capability",
+                    self.verb
+                ),
+            ));
+        }
+        // Function purity (C2/D4): `llm.complete` is effectful by construction —
+        // it spends money, is non-deterministic, and leaves the prompt with a
+        // counterparty. A `function` frame receives `forbidden-side-effect`.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not call llm.complete", self.verb),
+            ));
+        }
+        let _ = req;
+        Err(ie(
+            "llm-not-implemented",
+            format!(
+                "verb '{}': the llm typed-connector adapter is not yet implemented (T24b.71)",
+                self.verb
+            ),
+        ))
+    }
+}
+
 fn ie(code: &str, message: String) -> InvocationError {
     InvocationError {
         code: code.to_string(),
@@ -1627,6 +1709,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     rest_act::plugin::object::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::event::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::identity::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::llm::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     linker
         .instance("rest-act:plugin/compose@0.1.0")?
         .func_wrap("invoke", compose_invoke_trampoline)?;
@@ -1786,6 +1869,7 @@ fn invoke_core(
         compose: dv.granted_compose,
         data: dv.granted_data,
         event: dv.granted_event,
+        llm: dv.granted_llm,
     });
 
     // Authorization: execute is checked against the request's caller at EVERY
@@ -2319,3 +2403,26 @@ fn run_tree(
 }
 
 // The `Executor` trait impl for `WasmtimeExecutor` lives in `executor_impl`.
+
+#[cfg(test)]
+mod llm_seam_tests {
+    use super::*;
+
+    /// D7 (ADR-0095): the worker-isolation refusal is a pure predicate over
+    /// `in_worker`, so it is unit-testable WITHOUT mutating the process
+    /// environment — mirroring ADR-0094's own `mediated_call_inner` test shape.
+    #[test]
+    fn llm_worker_refusal_fires_only_under_worker() {
+        assert!(llm_worker_refusal(false).is_none());
+        let e = llm_worker_refusal(true).expect("must refuse under a worker");
+        assert_eq!(e.code, "typed-call-unavailable-under-isolation");
+    }
+
+    #[test]
+    fn capset_default_all_grants_llm() {
+        // The request root's capability CEILING includes `llm` — attenuation
+        // narrows it per-verb from there (E-3 / ADR-0095 D1 rule 2), exactly
+        // like `compose`/`data`/`event`.
+        assert!(CapSet::all().llm);
+    }
+}

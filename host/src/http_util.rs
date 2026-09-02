@@ -161,6 +161,16 @@ fn restact_status(code: &str) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
+        // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
+        // typed-connector interface — same status as ADR-0094's own
+        // `egress-unavailable-in-worker` (an isolation worker never resolves a
+        // secret value; T24b.70's linker-level seam).
+        "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
+        // (+) T24b.70's seam marker for the not-yet-built adapter/budget
+        // machinery (D8 has no row for this — the parallel of `egress.rs`'s own
+        // `egress-not-implemented`, beyond its ADR's table). T24b.71 replaces
+        // the `llm.complete` stub that returns it.
+        "llm-not-implemented" => StatusCode::NOT_IMPLEMENTED,          // 501
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -283,6 +293,14 @@ mod tests {
         // 2026-08-08) — same family as `unsupported-feature`.
         assert_eq!(restact_status("unsupported-feature"), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
+        // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
+        // — same status family as ADR-0094's `egress-unavailable-in-worker`.
+        assert_eq!(
+            restact_status("typed-call-unavailable-under-isolation"),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // T24b.70's not-yet-built seam marker (beyond D8's table).
+        assert_eq!(restact_status("llm-not-implemented"), StatusCode::NOT_IMPLEMENTED);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);

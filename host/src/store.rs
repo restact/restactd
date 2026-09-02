@@ -82,6 +82,15 @@ pub struct DeploymentRecord {
     // verb that never imports `event` is unaffected.
     #[serde(default = "grant_true")]
     pub granted_event: bool,
+    // Capability grant: whether the host grants the `llm` typed-connector
+    // capability (⊆ declared; ADR-0095). Default true; AND-ed with
+    // declares_llm at index time, so a verb that never imports `llm` — every
+    // pre-ADR-0095 manifest — is unaffected. A `function`-kind verb can never
+    // have this true in practice: deploy refuses a `function` that declares
+    // `llm` (D4), so no pre-existing manifest can be a function with this flag
+    // meaningfully set.
+    #[serde(default = "grant_true")]
+    pub granted_llm: bool,
     // Output media type the invocation response carries (e.g. `text/html`);
     // absent → default `application/octet-stream` (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2363,6 +2372,7 @@ mod tests {
             granted_compose: true,
             granted_data: true,
             granted_event: true,
+            granted_llm: true,
             produces: Some("text/html".to_string()),
             source_sha256: None,
             data_properties: vec![],
