@@ -180,6 +180,19 @@ fn restact_status(code: &str) -> StatusCode {
         // D8: the provider responded with an error status (a bounded, scrubbed
         // excerpt — never the raw body).
         "llm-upstream-error" => StatusCode::BAD_GATEWAY,               // 502
+        // ADR-0095 D8's error taxonomy for the `llm` typed-connector budget
+        // plane (amendment §8's spelling; `budget.rs`, T24b.72): no `budget`
+        // configured on the connector, an unusable/legacy-shaped envelope, or
+        // the budget's own owner not matching the connector's own owner (D2
+        // amendment item 1, B1).
+        "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422
+        // `<b>/state` is writable by someone other than its own owner — the
+        // budget is not governed the way D6's write-authority rule requires.
+        "budget-ungoverned" => StatusCode::FORBIDDEN,                  // 403
+        // Transient: the period's root or subject usd/call ceiling would be
+        // exceeded. Never retried by the host; the detail names which ceiling
+        // bound.
+        "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -333,6 +346,10 @@ mod tests {
             restact_status("llm-upstream-error"),
             StatusCode::BAD_GATEWAY
         );
+        // ADR-0095 D8's budget-plane taxonomy (amendment §8, T24b.72).
+        assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
+        assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);

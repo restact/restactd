@@ -192,6 +192,25 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
+    /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
+    /// the `wasm_exec` module tree — a thin wrapper over
+    /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
+    /// has to `write_object_props_pre`. Added for ADR-0095 amendment §8's budget
+    /// plane (`budget.rs`, T24b.72): its concurrency tests drive the embedder's
+    /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
+    /// `totals` property) to prove it serializes against the host's own
+    /// `object_put`+`If-Match` writes under the SAME per-object write lock.
+    pub(crate) fn object_set_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: String,
+        expected: Option<String>,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        self.ctx.object_set_at_if(path, name, value, expected, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
