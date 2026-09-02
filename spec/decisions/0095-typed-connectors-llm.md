@@ -761,6 +761,7 @@ Inside `totals` (a JSON object; each value a decimal-integer string unless noted
 | `bySubject` | host and embedder | An object (not a nested JSON string): `{"<principal>": {"spentUsdMicros", "reservedUsdMicros", "calls"}}`. Entries created at zero when first touched; `reservedUsdMicros` host-written only. |
 | `nextLedgerSeq` | any writer that appends a row | The pre-increment sequence, **inside the envelope**, so the row key and the totals bump are one CAS — for both writers. This closes the consumer's recorded residual (a crash between a separate sequence CAS and the totals CAS lost one charge); there is no longer a write between the two. |
 | `openReservations` | host only | `{"<seq>": {"principal", "usdMicros", "reservedAt"}}` — the host's own in-flight reservations, keyed by their row's sequence. The one member this item adds beyond D6's list, and it is what makes D6 step 4 implementable: an expiry fold that had to *find* unreconciled rows would scan the ledger on every reserve (O(rows), at the moment a runaway caller is producing them fastest), and an in-memory set does not survive the crash the fold exists for. Reconcile removes the entry; the fold removes it; rollover carries it. |
+| `foldedReservations` | host only | **T24b.72 fix round 3.** `{"<seq>": {"estimate", "foldedAt"}}` — a seq the fold (step 4) has just moved OUT of `openReservations`, carrying the ORIGINAL held estimate (never the settled figure a row-consultation banked instead) and when it was folded. This is what makes reconcile (step 3) and release (step 5) idempotent by state THE HOST'S OWN TOTALS CAS COMMITTED, never by the ledger row, which may be absent or whose own write may fail: `openReservations[seq]` present, `foldedReservations[seq]` present, or neither are the ONLY three states either function ever consults. Bounded: an entry older than the fold horizon (`3 × RESTACT_EGRESS_MAX_WALL_MS`, the same constant the fold's own expiry uses) past its own `foldedAt` is pruned by the NEXT fold pass — a reconcile or release arriving after that prune is the "neither" state, a documented, estimate-bounded loss of the row's own audit completion (never of money: the fold already banked the conservative estimate as spent, which is the correct terminal figure for a call whose settlement never arrived). |
 
 **Every writer carries through what it does not own.** A writer that rewrites `totals` reads the
 envelope, changes only the sub-members it is entitled to, and writes back **every other sub-member
@@ -804,49 +805,74 @@ check are unchanged; only *where the numbers live* moves:
    D9's existing "try later" code): under the object write lock the two writers serialize, so this
    is starvation, not a new failure class.
 2. **Perform** the call — unchanged.
-3. **Reconcile** — I-2 (T24b.72 fix round 2): idempotent by the **row's own state**, not by
-   re-deriving it from `totals` — read the row first; if it already carries `reconciledAt` **or**
-   `releasedAt`, this reconcile is a no-op on both `totals` and the row (return the existing usage
-   figures unchanged, never re-apply a correction). Otherwise: read `totals`, `reservedUsdMicros
-   −= estimate` (saturating at zero: a carried-through error must never go negative),
-   `spentUsdMicros += actual` (tier 2: usage × `pricing`, rounded **up** to the micro; tier 1 or a
-   tier-2 response with no usage block: the estimate; tier 0: zero), the same on
-   `bySubject[principal]`, remove `openReservations[seq]`, write under `If-Match`, retry on
-   `412`; then write the row (`usdMicros`, `estimate:"false"`, tokens, `cacheState`,
-   `reconciledAt := now`) — the ONE terminal reconcile write. **A folded row (item 4, below) is
-   not final** — it carries `folded`/`foldedAt` and a banked estimate but no `reconciledAt`, so
-   exactly one later reconcile still applies to it: it overwrites the banked estimate with the
-   real usage and applies the actual − estimate correction to `totals` (the `folded` stamp itself
-   is carried through, unchanged, as a UI hint). **The immutability rule, restated precisely: a
-   row is terminal — and never rewritten again, by reconcile, fold, or release — once it carries
-   `reconciledAt` or `releasedAt`; `folded`/`foldedAt` alone do NOT make a row terminal.**
-4. **Fold** (inside any reserve's read-modify-write, before its own deltas) — for each expired
-   entry, consult its row first. If the row is already **terminal** (`reconciledAt` or
-   `releasedAt` present — m-3, T24b.72 fix round 2: this is how a crash between item 5's two
-   writes self-heals, below), bank the row's own real figure as spent, never the held estimate —
-   this is what stops a self-healed released row (settled at `0`) from being double-billed
-   against the estimate it once held. Otherwise bank the held estimate, conservatively, as
-   before. Either way: `reservedUsdMicros −= <the entry's own originally held estimate>` (always
-   the estimate — what `reserve` actually set aside — regardless of which figure gets banked as
-   spent), `spentUsdMicros += <the banked figure>`, the same on `bySubject[principal]`, remove the
-   entry. If the row exists and is **not yet terminal**, stamp it `folded:"true"`, `foldedAt :=
-   now`, `estimate:"true"` — I-1 (T24b.72 fix round 2): the fold **never** sets `reconciledAt` — a
-   folded row is a placeholder, not final; item 3, above, is the one and only reconcile that
-   settles it for good. If the row exists and is already terminal, the fold does not rewrite it.
-   If the row does not exist at all (a crash between the reserve CAS and the row write) the
-   accounting still lands and the ledger keeps a hole, which readers already tolerate.
-5. **Release** (I-4, T24b.72 fix round 2) — the compensating path for a failure strictly *after*
-   reserve opens a reservation (and births its row) but strictly *before* the first byte of the
-   request leaves the socket (e.g. secret resolution failing). Such a call never happened as far
-   as the counterparty is concerned, so it is released, not billed: the row is written terminal
-   FIRST — `usdMicros:"0"`, `calls:"0"`, `estimate:"true"`, `released:"true"`, `releasedAt :=
-   now` (row-first is deliberate — the alternative order can strand a row non-terminal forever if
-   the row write then fails, since the totals write already removed the `openReservations` entry
-   the fold would otherwise revisit) — then the compensating totals write: `reservedUsdMicros −=
-   estimate`, `calls -= 1` (no call happened, so the row and the totals agree at `calls:"0"`), the
-   same on `bySubject[principal]`, remove `openReservations[seq]`, under `If-Match`, retry on
-   `412` — a no-op if a concurrent fold already claimed this reservation (item 4's self-heal).
-   `spentUsdMicros` is **never** touched by a release.
+3. **Reconcile** — n-1/n-3 (T24b.72 fix round 3): idempotent by the state THE TOTALS CAS ITSELF
+   COMMITS, **never** by the row, which may be absent (a crash between a prior call's totals write
+   and its row write, or this reconcile's own retry racing a row that was never born) or whose own
+   write may fail. One CAS on `totals`, three arms decided from the SAME read:
+   (1) `openReservations[seq]` present — the normal path: `reservedUsdMicros -= estimate`
+   (saturating at zero: a carried-through error must never go negative), `spentUsdMicros += actual`
+   (tier 2: usage × `pricing`, rounded **up** to the micro; tier 1 or a tier-2 response with no
+   usage block: the estimate; tier 0: zero), the same on `bySubject[principal]`, remove the entry;
+   (2) absent, `foldedReservations[seq]` present — a fold (item 4) already banked the estimate as a
+   placeholder spend; apply ONLY the `actual − estimate` correction (root and `bySubject`) and
+   remove that entry; (3) neither — already reconciled, already released, or the folded entry aged
+   past its prune horizon (a documented, estimate-bounded loss of the row's own audit completion,
+   never of money) — a no-op on totals. Write under `If-Match`, retry on `412` from the top (all
+   three arms re-decided on every retry). Then — regardless of which arm ran — write the row
+   (`usdMicros`, `estimate` per outcome (`"false"` for a tier-2 response WITH a usage block,
+   `"true"` for every other outcome — tier 0, tier 1, a tier-2 response with none, and a failed
+   call all reconcile at a conservative estimate), tokens, `cacheState`, `reconciledAt := now`) —
+   the ONE terminal reconcile write, and idempotent in its own right: a row that already carries
+   `reconciledAt` or `releasedAt` is left byte-identical, so a retry that lands in arm 3 (totals
+   already resolved by an earlier attempt) still COMPLETES the row if it hasn't been written yet.
+   **A folded row (item 4, below) is not final** — it carries `folded`/`foldedAt` and a banked
+   estimate but no `reconciledAt`, so exactly one later reconcile still applies to it: it overwrites
+   the banked estimate with the real usage (the `folded` stamp itself is carried through, unchanged,
+   as a UI hint). **The immutability rule, restated precisely: a row is terminal — and never
+   rewritten again, by reconcile, fold, or release — once it carries `reconciledAt` or
+   `releasedAt`; `folded`/`foldedAt` alone do NOT make a row terminal.**
+4. **Fold** (inside any reserve's read-modify-write, before its own deltas) — first, prune
+   `foldedReservations`: any entry whose `foldedAt + 3 × RESTACT_EGRESS_MAX_WALL_MS ≤ now` is
+   removed (the fold horizon — the same constant this step's own expiry check uses below), so the
+   member stays bounded; this runs unconditionally, even when nothing new expires this pass. Then,
+   for each expired `openReservations` entry, consult its row. If the row is already **terminal**
+   (`reconciledAt` or `releasedAt` present — m-3, T24b.72 fix round 2: this is how a crash between
+   item 5's two writes self-heals, below), bank the row's own real figure as spent, never the held
+   estimate — this is what stops a self-healed released row (settled at `0`) from being
+   double-billed against the estimate it once held. Otherwise bank the held estimate,
+   conservatively, as before. Either way: `reservedUsdMicros −= <the entry's own originally held
+   estimate>` (always the estimate — what `reserve` actually set aside — regardless of which figure
+   gets banked as spent), `spentUsdMicros += <the banked figure>`, the same on
+   `bySubject[principal]`, remove the entry from `openReservations`, and record it in
+   `foldedReservations[seq] := {estimate: <the originally held estimate>, foldedAt: now}`
+   (T24b.72 fix round 3) — the estimate here is ALWAYS the held figure, never the banked one, since
+   a later reconcile/release needs what was actually reserved. If the row exists and is **not yet
+   terminal**, stamp it `folded:"true"`, `foldedAt := now`, `estimate:"true"` — I-1 (T24b.72 fix
+   round 2): the fold **never** sets `reconciledAt` — a folded row is a placeholder, not final; item
+   3, above, is the one and only reconcile that settles it for good. If the row exists and is
+   already terminal, the fold does not rewrite it. If the row does not exist at all (a crash
+   between the reserve CAS and the row write) the accounting still lands and the ledger keeps a
+   hole, which readers already tolerate.
+5. **Release** (I-4, T24b.72 fix round 2; n-1/n-3, T24b.72 fix round 3) — the compensating path for
+   a failure strictly *after* reserve opens a reservation (and births its row) but strictly
+   *before* the first byte of the request leaves the socket (e.g. secret resolution failing). Such
+   a call never happened as far as the counterparty is concerned, so it is released, not billed:
+   the row is written terminal FIRST — `usdMicros:"0"`, `calls:"0"`, `estimate:"true"`,
+   `released:"true"`, `releasedAt := now` (row-first is deliberate and PINNED by a test that makes
+   the row write genuinely fail while the totals write would otherwise succeed — the alternative
+   order can strand a row non-terminal forever if the row write then fails, since the totals write
+   already removed the `openReservations` entry the fold would otherwise revisit) — then the SAME
+   three arms as item 3's `reconcile`, decided from one read of `totals`: (1) `openReservations[seq]`
+   present (the `still_open` guard, PINNED against eating an UNRELATED live reservation's headroom
+   on a second release) — the exact inverse of `reserve`'s deltas: `reservedUsdMicros -= estimate`,
+   `calls -= 1` (no call happened, so the row and the totals agree at `calls:"0"`), the same on
+   `bySubject[principal]`, remove the entry; (2) absent, `foldedReservations[seq]` present — the
+   call never happened, but a fold already banked its estimate as a placeholder spend; the
+   correction is `spentUsdMicros -= estimate` (that placeholder spend comes back out —
+   `reservedUsdMicros`/`calls` are untouched, the fold already resolved both), then remove that
+   entry; (3) neither — already resolved on totals (a concurrent fold's self-heal, or a prior
+   release/reconcile) — a no-op. `spentUsdMicros` is **never** touched by arm 1; it is corrected,
+   never billed, by arm 2.
 
 **Rollover (item 3), restated over the envelope — with one change to D6's formula.** Any writer
 that observes `now ≥ periodStart + periodSeconds × 1000` applies, in the same CAS as its own
@@ -865,25 +891,31 @@ writers — an accrual CAS must never be able to move the window. Rollover stays
 **Confinement by enumeration, restated:** the host's budget writes are **the `totals` member of
 `<b>/state`, and `<b>/ledger/<seq>` rows — nothing else.** Inside `totals` the host writes only
 `periodStart`, `spentUsdMicros`, `reservedUsdMicros`, `calls`, `lastPeriodSpentUsdMicros`,
-`bySubject[*].{spentUsdMicros, reservedUsdMicros, calls}`, `nextLedgerSeq` and `openReservations`,
-and carries everything else through. `budget-ungoverned` (state's own `$policy` must have `write`
+`bySubject[*].{spentUsdMicros, reservedUsdMicros, calls}`, `nextLedgerSeq`, `openReservations` and
+`foldedReservations` (T24b.72 fix round 3), and carries everything else through. `budget-ungoverned` (state's own `$policy` must have `write`
 and `delete` exactly `["owner"]`) and `budget-unconfigured` (no `budget`, item 1's owner
 inequality, no `state`) are unchanged; this item adds to `budget-unconfigured` only the
 unusable-envelope and legacy-top-level cases named above.
 
 **The rows.** One ledger, one grouping key: every row on this plane — host- or embedder-written —
 carries `kind`, `principal` (the billed subject, D6's name — the host's rows and the consumer's must
-agree on the word a reader groups by), `usdMicros`, `calls`, `estimate`, `reservedAt` (**epoch-ms
-decimal-integer strings**, the envelope's unit, superseding D6's RFC 3339), and optionally
-`connector`; `cacheState` is `warm|cold|unknown` wherever a row carries it. A row reaches exactly
-one of three placeholder-or-terminal states (host-specific member names; T24b.72 fix round 2):
-`folded`/`foldedAt` — a placeholder (item 4, above) banking a conservative estimate, NOT terminal,
-may still be reconciled exactly once; `reconciledAt` — terminal, the one real reconcile (item 3);
-`released`/`releasedAt` — terminal, the pre-send compensating write (item 5), never billed.
-Kind-specific members are otherwise free on both sides (the host's `verb`, `meterTier`, the token
-counts; the consumer's `runRef`), and the host still places no meaning on `kind` values it did not
-write. The row key stays the bare pre-increment sequence, read from `totals.nextLedgerSeq` in the
-same CAS that bumps it; the birth `$policy` and owner-only mutability are unchanged. **Immutability,
+agree on the word a reader groups by), `usdMicros`, `calls`, `estimate`, `reservedAt`, and
+optionally `connector`; `cacheState` is `warm|cold|unknown` wherever a row carries it. `reservedAt`,
+`foldedAt`, `reconciledAt` and `releasedAt` — every timestamp this plane's rows carry — are
+**epoch-ms decimal-integer strings**, the envelope's own unit, superseding D6's RFC 3339. n-6
+(T24b.72 fix round 3): a row reaches **at most one TERMINAL state** — `reconciledAt` (the one real
+reconcile, item 3) or `released`/`releasedAt` (the pre-send compensating write, item 5, never
+billed) — and never both; `folded`/`foldedAt` (host-specific member names; T24b.72 fix round 2) is
+NOT terminal and may COEXIST with either: a folded row that is later reconciled carries
+`folded`/`foldedAt` **and** `reconciledAt` together (the fold stamp is carried through, unchanged,
+as a UI hint), and a born row whose call never settles carries none of the three. n-7: a folded row
+whose reconcile never arrives — the fold horizon exists precisely for calls whose settlement never
+lands — stays `folded`/`foldedAt` **forever**, by design: this is the ordinary, not the edge, case
+for a runaway or abandoned call, and it does not mean "a reconcile is still coming". Kind-specific
+members are otherwise free on both sides (the host's `verb`, `meterTier`, the token counts; the
+consumer's `runRef`), and the host still places no meaning on `kind` values it did not write. The
+row key stays the bare pre-increment sequence, read from `totals.nextLedgerSeq` in the same CAS
+that bumps it; the birth `$policy` and owner-only mutability are unchanged. **Immutability,
 restated precisely: a row is never rewritten once it carries `reconciledAt` OR `releasedAt`** —
 `folded`/`foldedAt` alone do not confer immutability.
 

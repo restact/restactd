@@ -2106,8 +2106,13 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut plane: Option<BudgetPlane> = None;
-        let result = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane);
-        assert!(result.is_err(), "the secret reference is never seeded, so D4's read gate refuses");
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane)
+            .expect_err("the secret reference is never seeded, so D4's read gate refuses");
+        // n-8 (T24b.72 fix round 3): assert the error CODE, not merely that
+        // dispatch failed — the same strengthening `i5_…` already applies,
+        // so a future regression that fails EARLIER for an unrelated reason
+        // is self-detecting rather than silently passing this test.
+        assert_eq!(err.code, egress::SECRET_DENIED);
         assert!(
             plane.is_none(),
             "m-1: plane_out must stay None on a pre-send failure — otherwise complete's post-parse \
