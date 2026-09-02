@@ -87,6 +87,24 @@ fn set_dec(map: &mut Map<String, Value>, key: &str, v: u128) {
     map.insert(key.to_string(), Value::String(v.to_string()));
 }
 
+/// C1 (T24b.72 fix round 1): `spentUsdMicros += (actual − estimate)`,
+/// saturating in BOTH directions (M-1: every accrual member is store-supplied
+/// and this host runs no `[profile] overflow-checks` override, so a release
+/// build wraps silently on overflow — `saturating_add`/`saturating_sub`
+/// throughout this module cost nothing and turn a wrap into a clamp). Used
+/// exactly once, on the "this reservation was already folded" branch of
+/// [`reconcile`]: `fold_expired` already banked `estimate` as spent, so only
+/// the DELTA between that banked figure and the real usage belongs here.
+fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, estimate: u128) {
+    let current = json_dec0(map, "spentUsdMicros");
+    let corrected = if actual >= estimate {
+        current.saturating_add(actual - estimate)
+    } else {
+        current.saturating_sub(estimate - actual)
+    };
+    set_dec(map, "spentUsdMicros", corrected);
+}
+
 /// A top-level `<b>/state` property (owner-written configuration, never inside
 /// `totals`) as a decimal-integer string.
 fn attr_dec(attrs: &BTreeMap<String, String>, key: &str) -> Option<u128> {
@@ -338,7 +356,7 @@ pub(crate) fn reserve(
         let root_spent = json_dec0(&env, "spentUsdMicros");
 
         if let Some(cc) = attr_dec(&attrs, "ceilingCalls") {
-            if root_calls + 1 > cc {
+            if root_calls.saturating_add(1) > cc {
                 return Err(exhausted(format!(
                     "root call ceiling ({cc}) reached on {:?}",
                     budget.state_path
@@ -347,7 +365,7 @@ pub(crate) fn reserve(
         }
         if req.meter_tier >= 1 {
             if let Some(cu) = attr_dec(&attrs, "ceilingUsdMicros") {
-                if root_spent + root_reserved + req.estimate_usd_micros > cu {
+                if root_spent.saturating_add(root_reserved).saturating_add(req.estimate_usd_micros) > cu {
                     return Err(exhausted(format!(
                         "root usd ceiling ({cu}) would be exceeded on {:?}",
                         budget.state_path
@@ -362,7 +380,7 @@ pub(crate) fn reserve(
                     .and_then(Value::as_object)
                     .map(|e| (json_dec0(e, "spentUsdMicros"), json_dec0(e, "reservedUsdMicros")))
                     .unwrap_or((0, 0));
-                if s_spent + s_reserved + req.estimate_usd_micros > sc {
+                if s_spent.saturating_add(s_reserved).saturating_add(req.estimate_usd_micros) > sc {
                     return Err(exhausted(format!(
                         "subject {:?}'s sub-ceiling ({sc}) would be exceeded on {:?}",
                         req.principal, budget.state_path
@@ -372,21 +390,21 @@ pub(crate) fn reserve(
         }
 
         // Admitted: apply this reserve's own deltas.
-        set_dec(&mut env, "reservedUsdMicros", root_reserved + req.estimate_usd_micros);
-        set_dec(&mut env, "calls", root_calls + 1);
+        set_dec(&mut env, "reservedUsdMicros", root_reserved.saturating_add(req.estimate_usd_micros));
+        set_dec(&mut env, "calls", root_calls.saturating_add(1));
         {
             let mut by_subject = get_obj(&env, "bySubject");
             let mut entry = get_obj(&by_subject, &req.principal);
             let sr = json_dec0(&entry, "reservedUsdMicros");
             let sc = json_dec0(&entry, "calls");
-            set_dec(&mut entry, "reservedUsdMicros", sr + req.estimate_usd_micros);
-            set_dec(&mut entry, "calls", sc + 1);
+            set_dec(&mut entry, "reservedUsdMicros", sr.saturating_add(req.estimate_usd_micros));
+            set_dec(&mut entry, "calls", sc.saturating_add(1));
             put_obj(&mut by_subject, &req.principal, entry);
             put_obj(&mut env, "bySubject", by_subject);
         }
         let seq = json_dec(&env, "nextLedgerSeq")
             .ok_or_else(|| unconfigured("`totals.nextLedgerSeq` disappeared mid-call"))?;
-        set_dec(&mut env, "nextLedgerSeq", seq + 1);
+        set_dec(&mut env, "nextLedgerSeq", seq.saturating_add(1));
         {
             let mut open = get_obj(&env, "openReservations");
             let mut entry = Map::new();
@@ -480,24 +498,53 @@ pub(crate) fn reconcile(
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
 
-        let root_reserved = json_dec0(&env, "reservedUsdMicros").saturating_sub(reservation.estimate_usd_micros);
-        let root_spent = json_dec0(&env, "spentUsdMicros") + actual;
-        set_dec(&mut env, "reservedUsdMicros", root_reserved);
-        set_dec(&mut env, "spentUsdMicros", root_spent);
-        {
-            let mut by_subject = get_obj(&env, "bySubject");
-            let mut entry = get_obj(&by_subject, &reservation.principal);
-            let sr = json_dec0(&entry, "reservedUsdMicros").saturating_sub(reservation.estimate_usd_micros);
-            let ss = json_dec0(&entry, "spentUsdMicros") + actual;
-            set_dec(&mut entry, "reservedUsdMicros", sr);
-            set_dec(&mut entry, "spentUsdMicros", ss);
-            put_obj(&mut by_subject, &reservation.principal, entry);
-            put_obj(&mut env, "bySubject", by_subject);
-        }
-        {
-            let mut open = get_obj(&env, "openReservations");
-            open.remove(&reservation.seq.to_string());
-            put_obj(&mut env, "openReservations", open);
+        // C1 (T24b.72 fix round 1): `openReservations[seq]` is the presence
+        // record of an UNFOLDED reservation. Present -> this is the normal
+        // path: move the estimate out of `reserved` and bank `actual` as
+        // spent. Absent -> a concurrent reserve's fold already moved this
+        // reservation's ESTIMATE from reserved to spent (§8 step 4) before
+        // this reconcile could land; billing `actual` again here on top of
+        // that would double-charge the same call. Apply ONLY the correction
+        // between what the fold already banked (the estimate) and the real
+        // usage this reconcile now knows, and touch neither
+        // `reservedUsdMicros` nor `calls` again — the fold already resolved
+        // both, and there is no `openReservations` entry left to remove.
+        let seq_key = reservation.seq.to_string();
+        let still_open = env
+            .get("openReservations")
+            .and_then(Value::as_object)
+            .map(|o| o.contains_key(&seq_key))
+            .unwrap_or(false);
+
+        if still_open {
+            let root_reserved = json_dec0(&env, "reservedUsdMicros").saturating_sub(reservation.estimate_usd_micros);
+            let root_spent = json_dec0(&env, "spentUsdMicros").saturating_add(actual);
+            set_dec(&mut env, "reservedUsdMicros", root_reserved);
+            set_dec(&mut env, "spentUsdMicros", root_spent);
+            {
+                let mut by_subject = get_obj(&env, "bySubject");
+                let mut entry = get_obj(&by_subject, &reservation.principal);
+                let sr = json_dec0(&entry, "reservedUsdMicros").saturating_sub(reservation.estimate_usd_micros);
+                let ss = json_dec0(&entry, "spentUsdMicros").saturating_add(actual);
+                set_dec(&mut entry, "reservedUsdMicros", sr);
+                set_dec(&mut entry, "spentUsdMicros", ss);
+                put_obj(&mut by_subject, &reservation.principal, entry);
+                put_obj(&mut env, "bySubject", by_subject);
+            }
+            {
+                let mut open = get_obj(&env, "openReservations");
+                open.remove(&seq_key);
+                put_obj(&mut env, "openReservations", open);
+            }
+        } else {
+            correct_spent_after_fold(&mut env, actual, reservation.estimate_usd_micros);
+            {
+                let mut by_subject = get_obj(&env, "bySubject");
+                let mut entry = get_obj(&by_subject, &reservation.principal);
+                correct_spent_after_fold(&mut entry, actual, reservation.estimate_usd_micros);
+                put_obj(&mut by_subject, &reservation.principal, entry);
+                put_obj(&mut env, "bySubject", by_subject);
+            }
         }
 
         let mut incoming = BTreeMap::new();
@@ -529,7 +576,7 @@ fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128)
     for (seq_str, entry) in open.iter() {
         let Some(obj) = entry.as_object() else { continue };
         let reserved_at = json_dec0(obj, "reservedAt");
-        if reserved_at + fold_after_ms <= now_ms {
+        if reserved_at.saturating_add(fold_after_ms) <= now_ms {
             let principal = obj.get("principal").and_then(Value::as_str).unwrap_or_default().to_string();
             let usd = json_dec0(obj, "usdMicros");
             expired.push((seq_str.clone(), principal, usd));
@@ -544,10 +591,10 @@ fn fold_expired(env: &mut Map<String, Value>, now_ms: u128, fold_after_ms: u128)
     let mut by_subject = get_obj(env, "bySubject");
     for (_seq, principal, usd) in &expired {
         root_reserved = root_reserved.saturating_sub(*usd);
-        root_spent += usd;
+        root_spent = root_spent.saturating_add(*usd);
         let mut entry = get_obj(&by_subject, principal);
         let sr = json_dec0(&entry, "reservedUsdMicros").saturating_sub(*usd);
-        let ss = json_dec0(&entry, "spentUsdMicros") + usd;
+        let ss = json_dec0(&entry, "spentUsdMicros").saturating_add(*usd);
         set_dec(&mut entry, "reservedUsdMicros", sr);
         set_dec(&mut entry, "spentUsdMicros", ss);
         put_obj(&mut by_subject, principal, entry);
@@ -637,10 +684,22 @@ fn birth_row(
     exec.write_object_props_pre(&row_path, owner_principal, incoming, None).map(|_| ())
 }
 
-/// The compensating write when a reserve's row birth is refused: undo exactly
-/// the deltas [`reserve`] applied (root + subject `reservedUsdMicros`/`calls`),
-/// remove the `openReservations` entry. `nextLedgerSeq` is NOT rolled back — the
-/// sequence is consumed, never reused.
+/// The compensating write when a reservation must be undone before it ever
+/// bills anything: the exact inverse of the deltas [`reserve`] applied (root
+/// and subject `reservedUsdMicros`/`calls`), remove the `openReservations`
+/// entry. `nextLedgerSeq` is NOT rolled back — the sequence is consumed,
+/// never reused.
+///
+/// C1 (T24b.72 fix round 1): guarded by the SAME `openReservations[seq]`
+/// presence check [`reconcile`] uses. If a concurrent reserve's fold already
+/// folded this reservation (banked its estimate as spent, removed the entry)
+/// before this release could land, there is nothing left to release — a
+/// second, unconditional decrement would eat an unrelated in-flight
+/// reservation's headroom. This function never corrects `spentUsdMicros` in
+/// that case (unlike [`reconcile`]'s absent-branch): a release means "this
+/// call never happened", and the fold already recorded the conservative
+/// estimate as spent, which is the correct terminal figure for a call that
+/// never actually shipped.
 fn release_reservation(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -660,6 +719,19 @@ fn release_reservation(
         let attrs = exec
             .read_object(&budget.state_path, owner_principal)
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
+
+        let seq_key = seq.to_string();
+        let still_open = attrs
+            .get("totals")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .and_then(|env| env.get("openReservations").and_then(Value::as_object).cloned())
+            .map(|o| o.contains_key(&seq_key))
+            .unwrap_or(false);
+        if !still_open {
+            return Ok(());
+        }
+
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
 
@@ -679,7 +751,7 @@ fn release_reservation(
         }
         {
             let mut open = get_obj(&env, "openReservations");
-            open.remove(&seq.to_string());
+            open.remove(&seq_key);
             put_obj(&mut env, "openReservations", open);
         }
 
@@ -687,6 +759,83 @@ fn release_reservation(
         incoming.insert("totals".to_string(), serialize_totals(&env)?);
         match exec.write_object_props_pre(
             &budget.state_path,
+            owner_principal,
+            incoming,
+            Some(WritePrecondition::IfMatch(etag)),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(InvokeError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// I5 (T24b.72 fix round 1): the compensating path for a PRE-SEND failure —
+/// secret resolution, or anything else that can fail strictly after
+/// [`reserve`] opens a reservation (and births its row) but strictly before
+/// the first byte of the request leaves the socket. Such a call never
+/// happened as far as the counterparty is concerned, so it is released, not
+/// billed: [`release_reservation`]'s guarded compensating totals write (a
+/// no-op if a concurrent fold already claimed this reservation), then the
+/// row is written terminal — `usdMicros: "0"`, `released: "true"`,
+/// `reconciledAt` set (immutable from then on, exactly like a real
+/// reconcile). `llm::dispatch` calls this; `llm::complete`'s own post-parse
+/// reconcile never runs for a call that never reaches [`BudgetPlane`] at all.
+pub(crate) fn release(
+    exec: &ExecCtx,
+    budget: &BudgetRef,
+    reservation: &Reservation,
+    wall_budget: Duration,
+    now_ms: u128,
+) -> Result<(), InvokeError> {
+    let owner_principal = registrant_principal(&budget.owner);
+    release_reservation(
+        exec,
+        budget,
+        &owner_principal,
+        reservation.seq,
+        &reservation.principal,
+        reservation.estimate_usd_micros,
+        wall_budget,
+    )?;
+    release_row(exec, budget, &owner_principal, reservation.seq, now_ms, wall_budget)
+}
+
+/// The row half of [`release`]: mark `<b>/ledger/<seq>` terminal without
+/// billing it. Idempotent and tolerant exactly like [`update_row`] — a
+/// missing row (the birth itself never landed) or an already-reconciled one
+/// (a concurrent fold beat this release to it) is a no-op, never an error.
+fn release_row(
+    exec: &ExecCtx,
+    budget: &BudgetRef,
+    owner_principal: &Principal,
+    seq: u128,
+    now_ms: u128,
+    wall_budget: Duration,
+) -> Result<(), InvokeError> {
+    let row_path = format!("{}/{}", budget.ledger_prefix, seq);
+    let dl = deadline(wall_budget);
+    loop {
+        if Instant::now() >= dl {
+            return Err(busy(
+                "releasing a pre-send-failed reservation's row could not win its compare-and-swap within the call's wall budget",
+            ));
+        }
+        let Some(attrs) = exec.read_object(&row_path, owner_principal) else {
+            return Ok(());
+        };
+        if attrs.contains_key("reconciledAt") {
+            return Ok(());
+        }
+        let etag = object_etag(&attrs);
+        let mut incoming = BTreeMap::new();
+        incoming.insert("usdMicros".to_string(), "0".to_string());
+        incoming.insert("estimate".to_string(), "true".to_string());
+        incoming.insert("cacheState".to_string(), "unknown".to_string());
+        incoming.insert("released".to_string(), "true".to_string());
+        incoming.insert("reconciledAt".to_string(), now_ms.to_string());
+        match exec.write_object_props_pre(
+            &row_path,
             owner_principal,
             incoming,
             Some(WritePrecondition::IfMatch(etag)),
@@ -801,7 +950,7 @@ mod tests {
     use crate::wasm_exec::WasmtimeExecutor;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
 
     fn exec() -> WasmtimeExecutor {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
@@ -1107,7 +1256,73 @@ mod tests {
         let row2 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
         assert_eq!(row1, row2);
         let end = read_totals(&e, "ws/b", "alice");
-        assert_eq!(json_dec0(&end, "spentUsdMicros"), 1_000, "a second reconcile still double-bills totals — this is a known seam, not asserted away");
+        // C1 fix (T24b.72 fix round 1): the first reconcile already removed
+        // `openReservations["1"]`, so the second reconcile takes the
+        // already-folded branch and applies a zero correction (actual ==
+        // estimate == 500 both times) — totals stay 500, not 1,000.
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            500,
+            "a second reconcile must be a true no-op on totals too, not just on the row"
+        );
+    }
+
+    /// C1 (T24b.72 fix round 1, reviewer's reproduction): a reservation that
+    /// has already been folded (its `openReservations` entry removed, its
+    /// estimate already banked from reserved to spent) must be reconciled
+    /// exactly ONCE for real money. Before the fix, `reconcile` applied its
+    /// totals deltas unconditionally, so the SAME call was banked twice —
+    /// once by the fold, once by the reconcile that arrives after it.
+    #[test]
+    fn reconcile_after_fold_applies_only_the_correction_not_a_second_charge() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        // A later reserve, at/after the fold horizon, folds seq 1: 500 moves
+        // reserved -> spent, banked at the (only figure available) estimate.
+        reserve(e.ctx(), &b, req("carol", 0, 0), WALL, FOLD_AFTER, FOLD_AFTER).expect("folds seq 1");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 500, "the fold banked the estimate");
+
+        // The original call finally reconciles, arriving late, at the SAME
+        // estimate (Tier1 always bills the estimate as `actual`) — this must
+        // be a zero correction, not a second full charge.
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, FOLD_AFTER + 10).expect("reconciles");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            500,
+            "ONE call must bank ONE charge; the fold already banked it, so a same-estimate \
+             reconcile must apply a zero correction, not double-bill"
+        );
+    }
+
+    /// I1 (T24b.72 fix round 1): the row's birth `$policy`/`$owner` — ADR-0087's
+    /// birth idiom, and §8's "the birth `$policy`, owner-only mutability …
+    /// unchanged" sentence — had ZERO test surface before this. Pinned by
+    /// reading the row back through the host's ordinary `object_owner`/
+    /// `object_own_policy_raw` (the SAME accessors `resolve_budget` itself
+    /// uses on `state`), never by reaching into `birth_row`'s internals.
+    #[test]
+    fn ledger_row_is_born_with_state_owner_and_state_read_matchers_write_delete_owner_only() {
+        let e = exec();
+        seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
+
+        let owner = e.ctx().object_owner("ws/b/ledger/1").expect("the row has an $owner");
+        assert_eq!(owner, "alice", "the row's $owner is state's own $owner (first-writer-owns)");
+
+        let policy_raw = e.ctx().object_own_policy_raw("ws/b/ledger/1").expect("the row has its own $policy");
+        let policy: ObjectPolicyRecord = serde_json::from_str(&policy_raw).expect("the row's $policy parses");
+        assert_eq!(
+            policy.read,
+            vec!["public".to_string()],
+            "the row's read matchers are state's own $policy.read at birth (the seed's)"
+        );
+        assert_eq!(policy.write, vec!["owner".to_string()], "the row's write is owner-only");
+        assert_eq!(policy.delete, vec!["owner".to_string()], "the row's delete is owner-only");
     }
 
     // ---- ceilings ----------------------------------------------------------
@@ -1135,6 +1350,23 @@ mod tests {
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let err = reserve(e.ctx(), &b, req("bob", 1, 1_001), WALL, 1_000, FOLD_AFTER).expect_err("over root ceiling");
         assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
+    }
+
+    /// M-2 (T24b.72 fix round 1): the review's Mutation M5 (`> cu` → `>= cu`
+    /// at `budget.rs:334`) SURVIVED all existing tests — only the N+1 case
+    /// (`reserve_refuses_root_usd_ceiling`) was covered. An estimate exactly
+    /// AT the ceiling must be admitted, not refused.
+    #[test]
+    fn reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), totals_str(&base_totals(0)));
+        attrs.insert("ceilingUsdMicros".to_string(), "1000".to_string());
+        seed_state(&e, "ws/b", "alice", attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 1_000), WALL, 1_000, FOLD_AFTER)
+            .expect("an estimate exactly AT the ceiling is admitted, not refused");
+        assert_eq!(r.estimate_usd_micros, 1_000);
     }
 
     #[test]
@@ -1405,42 +1637,83 @@ mod tests {
     // ---- concurrency: the host's `object_put`+If-Match vs an embedder's own --
     // ---- writer -- both funnel through the same per-object write lock --------
 
-    /// Spawn `rounds` host-reserve threads racing `rounds` embedder-writer
-    /// threads (parameterized by `embedder_write`, either an `If-Match` `PUT`
-    /// (a1) or a verb-tier `set-at-if` (a2)) against the same `<b>/state`. Both
-    /// writer kinds bump `spentUsdMicros` by `EMBEDDER_DELTA` on each of their
-    /// successful writes. Asserts zero lost updates on EITHER side and that the
-    /// race actually produced `412`s (real contention, not just serialized
-    /// no-ops).
+    /// Spawn `RESERVE_ROUNDS` host-reserve threads racing `WRITER_ROUNDS`
+    /// embedder-writer threads (parameterized by `embedder_write`, either an
+    /// `If-Match` `PUT` (a1) or a verb-tier `set-at-if` (a2)) against the same
+    /// `<b>/state`. Both writer kinds bump `spentUsdMicros` by
+    /// `EMBEDDER_DELTA` on each of their successful writes. Asserts zero lost
+    /// updates on EITHER side and that the race actually produced `412`s
+    /// (real contention, not just serialized no-ops).
+    ///
+    /// I4 (T24b.72 fix round 1): the review traced one observed
+    /// `concurrency_a2` flake (~1/45 runs at load ≈ 14–17) to 12
+    /// embedder-writer threads BUSY-SPINNING (no yield, no backoff) against
+    /// 12 host-reserve threads each given only a 5s wall budget, on a
+    /// 4-physical-core box — a starvation race the reserve side could lose.
+    /// The fix: ≤ 4 writer threads, a `yield_now()` between retries (no
+    /// busy-spin), and a 60s reserve wall budget. That fix alone still left
+    /// this repro RED at real load (7 of 20 runs failed the "at least one
+    /// real 412" assertion — retries observed: 0): `std::thread::spawn`
+    /// returns as soon as the OS accepts the thread, not once it actually
+    /// runs, so on a loaded box the reserve threads could finish their
+    /// entire read-compute-CAS before the last writer thread was even
+    /// scheduled once, collapsing the race to serialized, non-overlapping
+    /// writes. A `Barrier` gating every racing thread's FIRST write attempt
+    /// on every other racing thread reaching that same point removes the
+    /// spawn-order staggering and makes the first round genuinely
+    /// concurrent, so contention is structural, not hoped for.
     const EMBEDDER_DELTA: u128 = 7;
+    const RESERVE_ROUNDS: u64 = 12;
+    const WRITER_ROUNDS: u64 = 4;
+    const RESERVE_WALL_BUDGET: Duration = Duration::from_secs(60);
 
     fn run_concurrency_pair(embedder_write: fn(&WasmtimeExecutor, &Principal, u128) -> Result<(), InvokeError>) {
         let e = Arc::new(exec());
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
         let b = Arc::new(resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves"));
-        let conflicts = Arc::new(AtomicU64::new(0));
-        const ROUNDS: u64 = 12;
+        // I4: instrumented so the assertion below PROVES contention occurred
+        // rather than merely being consistent with it.
+        let observed_precondition_failed_retries = Arc::new(AtomicU64::new(0));
+        // I4 (fix round 1): `std::thread::spawn` returns as soon as the OS
+        // has accepted the thread, not once it is actually scheduled and
+        // running -- on a loaded box the RESERVE_ROUNDS threads can each
+        // read-compute-CAS and finish before the last WRITER_ROUNDS thread
+        // is even scheduled for the first time, so the race collapses to
+        // serialized, non-overlapping writes and `retries` observes 0. A
+        // `Barrier` released only once every racing thread has reached its
+        // first write attempt removes that spawn-order staggering and makes
+        // the first round of writes genuinely concurrent, so contention is
+        // no longer a matter of luck.
+        let start = Arc::new(Barrier::new((RESERVE_ROUNDS + WRITER_ROUNDS) as usize));
 
         let mut reserve_handles = Vec::new();
-        for i in 0..ROUNDS {
+        for i in 0..RESERVE_ROUNDS {
             let e2 = e.clone();
             let b2 = b.clone();
+            let start2 = start.clone();
             reserve_handles.push(std::thread::spawn(move || {
-                reserve(e2.ctx(), &b2, req("bob", 0, 0), Duration::from_secs(5), 1_000 + u128::from(i), FOLD_AFTER)
-                    .expect("host reserve always eventually wins its CAS")
+                start2.wait();
+                reserve(e2.ctx(), &b2, req("bob", 0, 0), RESERVE_WALL_BUDGET, 1_000 + u128::from(i), FOLD_AFTER)
+                    // I4(a): name the real cause on failure rather than a
+                    // generic `.expect(...)` message.
+                    .unwrap_or_else(|e| panic!("host reserve failed: {e:?}"))
             }));
         }
         let mut writer_handles = Vec::new();
-        for _ in 0..ROUNDS {
+        for _ in 0..WRITER_ROUNDS {
             let e2 = e.clone();
-            let c2 = conflicts.clone();
+            let c2 = observed_precondition_failed_retries.clone();
+            let start2 = start.clone();
             writer_handles.push(std::thread::spawn(move || {
                 let p = owner_p("alice");
+                start2.wait();
                 loop {
                     match embedder_write(&e2, &p, EMBEDDER_DELTA) {
                         Ok(()) => break,
                         Err(InvokeError::PreconditionFailed(_)) => {
                             c2.fetch_add(1, Ordering::Relaxed);
+                            // I4(b): yield between retries — no busy-spin.
+                            std::thread::yield_now();
                             continue;
                         }
                         Err(other) => panic!("unexpected error: {other:?}"),
@@ -1456,13 +1729,14 @@ mod tests {
         }
 
         let end = read_totals(&e, "ws/b", "alice");
-        assert_eq!(json_dec0(&end, "calls"), ROUNDS as u128, "every host reserve landed, zero lost updates");
+        assert_eq!(json_dec0(&end, "calls"), RESERVE_ROUNDS as u128, "every host reserve landed, zero lost updates");
         assert_eq!(
             json_dec0(&end, "spentUsdMicros"),
-            EMBEDDER_DELTA * ROUNDS as u128,
+            EMBEDDER_DELTA * WRITER_ROUNDS as u128,
             "every embedder write landed, zero lost updates"
         );
-        assert!(conflicts.load(Ordering::Relaxed) > 0, "the race actually produced contention (412s observed)");
+        let retries = observed_precondition_failed_retries.load(Ordering::Relaxed);
+        assert!(retries >= 1, "the race must produce at least one real 412 (contention proven, not hoped for): {retries}");
     }
 
     /// a1: an embedder's data-plane `If-Match` `PUT` — `object_put` with the
@@ -1476,6 +1750,17 @@ mod tests {
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let mut incoming = BTreeMap::new();
         incoming.insert("totals".to_string(), serialize_totals(&env)?);
+        // I4 (fix round 1): widen the read-to-write window with a short
+        // sleep so this simulated embedder's read/compute/write cycle
+        // overlaps the other 15 racing threads' attempts on real wall-clock
+        // time regardless of how many cores the scheduler actually grants
+        // this process at any instant -- a bare read+write pair can complete
+        // in nanoseconds and never truly interleave with anything even when
+        // every thread is released at once (see `run_concurrency_pair`'s
+        // `Barrier`), which is what produced the observed 0-retry flakes.
+        // A real embedder's round trip (JS engine, network) is never this
+        // fast, so this also better models what it stands in for.
+        std::thread::sleep(Duration::from_millis(2));
         exec.object_put("ws/b/state", p, incoming, Some(&etag)).map(|_| ())
     }
 
@@ -1489,6 +1774,9 @@ mod tests {
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
         let next_raw = serialize_totals(&env)?;
+        // I4 (fix round 1): see `if_match_write`'s comment -- same widened
+        // read-to-write window, same reason.
+        std::thread::sleep(Duration::from_millis(2));
         exec.object_set_at_if("ws/b/state", "totals", next_raw, Some(prev_raw), p)
     }
 

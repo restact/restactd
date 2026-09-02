@@ -15,17 +15,26 @@
 //!
 //! Every call reserves against and reconciles to the connector's `budget`
 //! root — [`budget::resolve_budget`] (reads `budget`/B1's owner-equality over
-//! the connector's own `$owner`), then [`budget::reserve`] right before the
-//! D4 credential splice (after the quota/in-flight checks, which stay
-//! UNCHARGED against the budget — routine, expected refusals that must never
-//! open a reservation), and [`budget::reconcile`] once, in [`complete`],
-//! after the response parse — so a Tier-2 reconciliation sees the parsed
-//! usage block. A pre-send failure AFTER reserve (secret resolution only —
-//! everything else is checked before reserve) leaves the reservation open;
-//! §8 step 4's fold reclaims it, exactly as a crash between reserve and
-//! reconcile would. `dispatch` threads the opened reservation back to
-//! `complete` through the `plane_out` out-parameter rather than restructuring
-//! every one of its own early returns.
+//! the connector's own `$owner`), then [`budget::reserve`] right after the
+//! quota/in-flight checks (which stay UNCHARGED against the budget — routine,
+//! expected refusals that must never open a reservation), and
+//! [`budget::reconcile`] once, in [`complete`], after the response parse — so
+//! a Tier-2 reconciliation sees the parsed usage block.
+//!
+//! **A pre-send failure RELEASES, never bills (I5, T24b.72 fix round 1).**
+//! Everything between `reserve` and `egress::send` — D4's secret resolution
+//! is the only fallible step left there, everything else is checked before
+//! `reserve` — runs BEFORE `plane_out` is ever set. Such a failure calls
+//! [`budget::release`] itself (a compensating, guarded totals write plus a
+//! terminal `released` row) rather than leaving the reservation open for
+//! §8 step 4's fold to rediscover minutes later; `dispatch` only sets
+//! `plane_out` immediately before the send, so `complete`'s post-parse
+//! reconcile runs ONLY for a call that actually reached the network — a
+//! post-send failure (timeout, upstream error, scrub failure) still
+//! reconciles at the estimate, conservative, never zero, exactly as a crash
+//! between `reserve` and `reconcile` would. `dispatch` threads the opened
+//! reservation back to `complete` through the `plane_out` out-parameter
+//! rather than restructuring every one of its own early returns.
 //!
 //! ## Seams left for later tasks
 //!
@@ -95,6 +104,23 @@ pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 /// `wasm_exec.rs`), shared down a composition tree exactly like the fuel
 /// pool; this is the cap it is checked against.
 pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
+
+/// The fold horizon (amendment §8 step 4), as a multiplier of the call's own
+/// wall budget — the ONE place this number lives (spec/decisions/0095's §8
+/// text points here rather than restating it).
+///
+/// T24b.72 fix round 1 (2026-09-02), C1: `2 × wall` put the fold horizon
+/// exactly adjacent to the worst-case gap between `reserve` admitting a call
+/// and `reconcile` landing it — a call can spend up to one wall budget in
+/// `reserve`'s own CAS retry loop plus the send, and `reconcile` is given
+/// ANOTHER full wall budget for its own CAS retry loop, so `2 × wall` left
+/// zero margin: a concurrent reserve could fold a reservation the instant
+/// before its own reconcile landed, and reconcile would then double-bill (the
+/// C1 fix makes that specific double-bill impossible even so, but the fold
+/// horizon should not be racing it in the first place). `3 × wall` (the send
+/// wall, plus reconcile's own CAS wall, plus one full wall of margin)
+/// restores the margin that was missing.
+const FOLD_HORIZON_WALL_MULTIPLIER: u128 = 3;
 
 /// `spec/registries/llm-providers.md` — the one row this host implements.
 const ANTHROPIC_MESSAGES_V1: &str = "anthropic-messages/v1";
@@ -499,7 +525,7 @@ fn dispatch(
     let budget_ref = budget::resolve_budget(ctx, parsed.budget.as_deref(), &connector_owner)
         .map_err(budget_err)?;
     let wall_budget = Duration::from_millis(cfg.ceilings.max_wall_ms);
-    let fold_after_ms = u128::from(cfg.ceilings.max_wall_ms) * 2;
+    let fold_after_ms = u128::from(cfg.ceilings.max_wall_ms) * FOLD_HORIZON_WALL_MULTIPLIER;
     // Zero at tier 0 (D5's table: "never records a usd figure"); the
     // connector's own conservative per-call reservation at tier ≥ 1
     // (required and parsed by `validate_llm_record`).
@@ -527,20 +553,19 @@ fn dispatch(
         fold_after_ms,
     )
     .map_err(budget_err)?;
-    *plane_out = Some(BudgetPlane {
-        budget: budget_ref,
-        reservation,
-        wall_budget,
-        meter_tier: parsed.meter_tier,
-        estimate_usd_micros,
-        pricing: parsed.pricing.clone(),
-    });
+    // I5 (T24b.72 fix round 1): `plane_out` is NOT set yet — everything from
+    // here through the request build can still fail BEFORE the first byte of
+    // the request leaves the socket, and a pre-send failure RELEASES the
+    // reservation (never bills it, and never leaves it for the fold to
+    // rediscover minutes later). `plane_out` is set only once we are about to
+    // call `egress::send` — see below.
+    //
     // D4: resolve the ONE declared secret reference — the SAME resolution
     // logic (two-sided binding, mount residency, read gate, resolve, the
     // D7.1 min-length/UTF-8 gates, scrub-learn) the untyped connector's
     // template splice uses (T24b.71's extraction).
     let mut scrubber = Scrubber::default();
-    let values = egress::resolve_secret_refs(
+    let values = match egress::resolve_secret_refs(
         ctx.secrets_mount_pattern(),
         ctx.secrets_backend(),
         |path, princ| ctx.read_object(path, princ),
@@ -548,23 +573,32 @@ fn dispatch(
         std::slice::from_ref(&parsed.secret_ref),
         principal,
         &mut scrubber,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            // Best-effort: a release CAS failure must never mask the real
+            // (secret-resolution) error the caller needs to see.
+            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms());
+            return Err(e);
+        }
+    };
     // Exactly one entry, resolved (validated above and by `resolve_secret_refs`
     // itself, which is all-or-nothing) — a missing/non-UTF-8 value here would
     // mean `resolve_secret_refs`'s own invariant broke; refused rather than
     // `expect`ed (the host's own zero-panic-on-request-paths rule).
-    let credential_str = values
-        .get(parsed.secret_ref.as_str())
-        .and_then(|v| v.expose_str())
-        .ok_or_else(|| {
-            EgressError::new(
+    let credential_str = match values.get(parsed.secret_ref.as_str()).and_then(|v| v.expose_str()) {
+        Some(s) => s,
+        None => {
+            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms());
+            return Err(EgressError::new(
                 egress::SECRET_UNRESOLVABLE,
                 "the resolved credential was not present or not UTF-8 after resolve_secret_refs \
                  returned Ok — this indicates a bug in that function's own all-or-nothing \
                  invariant, not a caller error; rule secret-unresolvable"
                     .to_string(),
-            )
-        })?;
+            ));
+        }
+    };
     let spliced = SplicedRequest {
         method: "POST".to_string(),
         path_and_query: format!("{}{ANTHROPIC_PATH}", parsed.path_prefix),
@@ -584,6 +618,20 @@ fn dispatch(
         ],
         body: zeroize::Zeroizing::new(body),
     };
+    // I5: `plane_out` is set HERE, immediately before the send — everything
+    // above this line (reserve, secret resolution, request build) that could
+    // still fail released the reservation itself rather than leaving it for
+    // `complete`'s post-parse reconcile; everything from here on (the send
+    // itself, and any post-send failure — timeout, upstream error, scrub
+    // failure) reconciles at the estimate, conservative, never zero.
+    *plane_out = Some(BudgetPlane {
+        budget: budget_ref,
+        reservation,
+        wall_budget,
+        meter_tier: parsed.meter_tier,
+        estimate_usd_micros,
+        pricing: parsed.pricing.clone(),
+    });
     let outcome = egress::send(cfg, &prepared, &spliced);
     // D7.1's backstop, applied to every plane the caller can see — mirrors
     // `dispatch`'s own tail in `egress.rs` exactly.
@@ -1954,5 +2002,74 @@ mod tests {
             Some("0"),
             "reserved was released back to zero by the reconcile"
         );
+    }
+
+    /// I2 (T24b.72 fix round 1): the host keys `bySubject` by the raw invoker
+    /// `sub` (`billed_principal.label()`), never a synthesized name.
+    /// Tabularasa's agent principal IS that raw sub —
+    /// `agent:<wsid>:<slug>` (ADR-0023 D5; `ws_budgetCharge.js:300`/`:381`
+    /// requires `invoker == that string`) — so a host-mediated LLM call
+    /// already lands under the SAME `bySubject` key a consumer-mediated one
+    /// would. Pinned here rather than left as a prose claim only.
+    #[test]
+    fn d6_5_by_subject_key_is_the_raw_invoker_sub_matching_the_consumers_agent_principal() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ));
+        let exec = executor_with(listener.port(), &[]);
+        let agent = Principal {
+            subject: Some("agent:ws1:slug".into()),
+            ..Default::default()
+        };
+        complete(exec.ctx(), &alice(), &agent, TEST_VERB, req(one_message())).expect("completes");
+        let totals = budget_totals(&exec);
+        let by_subject = totals.get("bySubject").and_then(Value::as_object).expect("bySubject");
+        assert!(
+            by_subject.contains_key("agent:ws1:slug"),
+            "the bySubject key must equal the invoker sub verbatim: {by_subject:?}"
+        );
+    }
+
+    /// I5 (T24b.72 fix round 1): a failure BEFORE the first byte of the
+    /// request leaves the socket (here, D4's secret-read gate: the connector
+    /// names a secret reference that was never seeded) must RELEASE the
+    /// reservation `dispatch` already opened, never bill it. Before the fix,
+    /// `plane_out` was set immediately after `reserve` — before secret
+    /// resolution — so `complete`'s post-parse reconcile ran for a call that
+    /// never reached the network and billed the full estimate.
+    #[test]
+    fn i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it() {
+        let listener = Listener::start(ok_reply(
+            r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#,
+        ));
+        let missing_secret = format!("{SECRET}-missing");
+        let exec = executor_with(
+            listener.port(),
+            &[
+                ("meterTier", "1"),
+                ("estimateUsdMicrosPerCall", "500"),
+                ("secretRefs", format!(r#"["{missing_secret}"]"#).as_str()),
+            ],
+        );
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("the secret reference is never seeded, so D4's read gate refuses");
+        assert_eq!(err.code, egress::SECRET_DENIED);
+        assert!(listener.requests().is_empty(), "a pre-send failure must never reach the network");
+
+        let totals = budget_totals(&exec);
+        assert_eq!(
+            totals.get("spentUsdMicros").and_then(Value::as_str).unwrap_or("0"),
+            "0",
+            "a pre-send failure must never bill anything"
+        );
+        assert_eq!(
+            totals.get("reservedUsdMicros").and_then(Value::as_str).unwrap_or("0"),
+            "0",
+            "the reservation must be released back to zero, not left open for the fold"
+        );
+        let row = budget_row(&exec, 1);
+        assert_eq!(row.get("usdMicros").map(String::as_str), Some("0"), "the row is released, not billed at the estimate");
+        assert_eq!(row.get("released").map(String::as_str), Some("true"));
+        assert!(row.contains_key("reconciledAt"), "the row is written terminal, not left open for the fold");
     }
 }

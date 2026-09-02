@@ -326,8 +326,10 @@ is `read` on the connector; the budget is the owner's instrument, not the caller
    `estimate`, tokens, `reconciledAt` — after which the row is immutable). An upstream failure after
    the send (timeout with no usage block) reconciles at the estimate — conservative, never zero.
 4. **Expired reservations**: on any reserve, a row whose `reconciledAt` is absent and whose
-   `reservedAt` is older than `RESTACT_EGRESS_MAX_WALL_MS` × 2 is folded as spent-at-estimate (a
-   crash between 1 and 3), on both the root and the subject totals. Conservative by construction;
+   `reservedAt` is older than the fold horizon amendment §8 gives (a multiple of
+   `RESTACT_EGRESS_MAX_WALL_MS` — read there for the exact multiplier and why; stated once, not
+   duplicated here, so the two never drift against each other again) is folded as spent-at-estimate
+   (a crash between 1 and 3), on both the root and the subject totals. Conservative by construction;
    the embedder's UI may show it as such.
 5. The **billed principal is the real caller** — under `runs_as=owner` ([ADR-0044] rule 4) the
    connector `read` is evaluated for the switched frame, but `principal` on the row and the
@@ -781,8 +783,13 @@ check are unchanged; only *where the numbers live* moves:
 1. **Reserve** — read `state` as the owner; refuse `budget-unconfigured` if `totals` is absent, is
    not a JSON object, or lacks a usable `periodStart` or `nextLedgerSeq` (never defaulted — a
    defaulted `periodStart` invents a period and a defaulted sequence renumbers a ledger);
-   **fold** every `openReservations` entry whose `reservedAt + 2 × RESTACT_EGRESS_MAX_WALL_MS ≤
-   now` (below); **roll** the period if due (below); compare — root `calls + 1 > ceilingCalls`, at
+   **fold** every `openReservations` entry whose `reservedAt + 3 × RESTACT_EGRESS_MAX_WALL_MS ≤
+   now` (below; **T24b.72 fix round 1, 2026-09-02: raised from `2 ×` to `3 ×`** — the review's C1
+   found `2 ×` left the fold horizon exactly adjacent to the worst case a reserve plus its
+   reconcile can take, so a concurrent fold and a landing reconcile could double-bill the same
+   call; `3 ×` — the send wall, plus reconcile's own CAS wall, plus one full wall of margin —
+   restores the margin, and the C1 fix additionally makes that specific double-bill impossible
+   even at the boundary); **roll** the period if due (below); compare — root `calls + 1 > ceilingCalls`, at
    tier ≥ 1 root `spent + reserved + estimate > ceilingUsdMicros`, and, only when
    `subCeilings[principal]` exists, subject `spent + reserved + estimate >
    subCeilings[principal].ceilingUsdMicros` — refusing `budget-exhausted` with the binding one named;
