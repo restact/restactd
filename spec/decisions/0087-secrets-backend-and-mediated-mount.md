@@ -1,6 +1,6 @@
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
 
-- Status: proposed
+- Status: accepted 2026-09-02 — implemented in three tranches: [PR #66](https://github.com/cognitivegears/restact/pull/66) (tranche (a) — the `SecretsBackend` trait, the file adapter, and D3's both-or-neither boot interlocks), [PR #67](https://github.com/cognitivegears/restact/pull/67) (tranche (b) — the OpenBao adapter behind the `openbao` Cargo feature), and [PR #68](https://github.com/cognitivegears/restact/pull/68) (tranche (c) — the mediated mount, D4–D8: value-stripping PUT, metadata-only GET, purge-before-reference DELETE, the born-owner-only `$policy` stamp, the `secrets-management` discovery token, and metadata-only audit). Advertised at `host/src/discovery.rs:261` and consumed downstream since the consumer's M18 secrets milestone. **Amended by ADR-0094** (the `Amended by` line below): its host-side splice-and-send call is `resolve()`'s first and only consumer, and answers the `read`-vs-`use` question deferred here.
 - Date: 2026-08-11
 - Env flags: `RESTACT_SECRETS_URL` + `RESTACT_SECRETS_MOUNT` (both-or-neither; unset by
   default — unset means the feature does not exist); `RESTACT_SECRETS_TOKEN_FILE` (OpenBao
