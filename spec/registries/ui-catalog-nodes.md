@@ -23,8 +23,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0081](../decisions/0081-route-rule-empty-path.md),
 [ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md),
 [ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md),
-[ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md), and
-[ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md).
+[ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md),
+[ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md), and
+[ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -610,10 +611,20 @@ A chip.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `label` | string | no | Rendered as the chip's text; nullish → empty text (malformed-input rule). |
+| `tone` | `"ok"` \| `"warn"` \| `"danger"` \| `"neutral"` | no (default: the untoned treatment) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to the untoned treatment (below), and the raw value MUST never reach a class name or attribute (text rule). A consumed value selects the client's own semantic treatment for that meaning — success, caution, danger, muted respectively; the palette, the contrast, and any accompanying non-color cue are the client's and are non-normative. The field is presentational only: it MUST NOT change what text renders, MUST NOT make the chip interactive, and carries no authorization, validation, or enforcement meaning. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
+**The untoned treatment (Since v0.15).** With no consumed `tone` a badge renders as it always has:
+this registry does not constrain that treatment, and a client MAY derive it from the label
+(deriving a hue by hashing the label is one shipped choice) or use a single neutral chip. What the
+registry does now say is that a treatment derived from the label MUST NOT be applied when `tone`
+is consumed — a label-derived hue is arbitrary with respect to meaning, so "out of stock" can
+otherwise render in a client's success color. Authors who need the meaning carried supply `tone`;
+a pre-v0.15 client ignores it (unknown-field rule) and renders the untoned treatment, which is
+exactly today's rendering.
+
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `tone`: v0.15). Status: provisional.
 
 ### `link`
 
@@ -638,6 +649,8 @@ A button that invokes an action verb, then refreshes the view.
 | `label` | string | yes | Rendered as the button's text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
 | `input` | object | no | Passed as the invocation payload; absent → `{}`. |
 | `confirm` | string | no | Present (presence rule) and non-empty after stringification → activation becomes a two-step inline confirm: the first activation transforms the control in place into a confirm state that displays the confirm text **as text** with explicit confirm and cancel affordances; only the confirming activation invokes the verb; cancel restores the control. The client MUST NOT use `window.confirm` or any blocking dialog. Advisory UX, never a security control (advisory-validation rule) — the server enforces preconditions regardless. Absent, nullish, or empty → single-step activation. |
+| `emphasis` | `"primary"` \| `"default"` | no (default `default`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `default`, and the raw value MUST never reach a class name or attribute (text rule). `primary` marks the surface's principal control. A client that consumes it gives the control **at most the visual weight it gives a `form` submit**, and MUST NOT change the control's behavior on its account — the same route, the same payload, the same `confirm` step, the same notification. The registry places no cap on how many `action` nodes in one document carry `primary`; a client MUST render every one of them and MUST NOT suppress, reorder, or de-duplicate on that basis (an author emitting several has simply made none of them principal). |
+| `tone` | `"default"` \| `"danger"` | no (default `default`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `default`, and the raw value MUST never reach a class name or attribute (text rule). `danger` marks a control whose invocation is destructive; a client that consumes it renders the control in its own danger treatment (palette, contrast, and any non-color cue non-normative). Presentational only, and **never a security control**: it MUST NOT change the route, the payload, or whether the verb is invoked, it does not itself introduce a confirmation step, and the server enforces every precondition regardless (advisory-validation rule). Authors marking a control `danger` SHOULD also supply `confirm`; the two fields are independent and either may appear without the other. |
 
 On activation the client disables the control synchronously, then invokes the verb. On success it
 surfaces an `ok` notification and re-renders the current view so the action's effect is visible;
@@ -645,7 +658,22 @@ on failure it re-enables the control and surfaces an `err` notification (notific
 non-normative). Inside a linked `card`, activation MUST NOT also activate the card's link (see
 `card`).
 
-Since: v0 (`confirm`: v0.2). Status: provisional.
+`emphasis` and `tone` are independent axes and any combination is legal, including
+`emphasis: "primary"` with `tone: "danger"` — a destructive control can be the principal one on a
+surface whose whole purpose is that act. A client resolves the combination in its own visual
+system; the registry does not rank them, and it specifies no absolute visual weight anywhere —
+`emphasis`'s cap is deliberately **relative** to a treatment the client already has (its own
+`form` submit), because an absolute one would be unimplementable in a registry that never
+prescribes appearance.
+
+Both fields are minted on `action` only. A `form`'s submit is the surface's principal control by
+construction and needs no marker; a `link` navigates rather than commits, so a danger treatment on
+one would name no destructive act. The fields travel with the `action` node wherever it appears —
+a `card.actions` entry, a `toolbar` item, a `menu` entry — because those carriers add no behavior
+of their own and every entry keeps its own contract; a client renders the treatment in whatever
+form its compact or disclosed context allows.
+
+Since: v0 (`confirm`: v0.2; `emphasis`, `tone`: v0.15). Status: provisional.
 
 ### `form`
 
@@ -753,13 +781,14 @@ An accented note; `hero` carries a page thesis.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `style` | `"info"` \| `"hero"` \| `"ok"` \| `"warn"` | no (default `info`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `info`, and the raw value MUST never reach a class name or attribute (text rule). |
+| `style` | `"info"` \| `"hero"` \| `"ok"` \| `"warn"` \| `"danger"` | no (default `info`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `info`, and the raw value MUST never reach a class name or attribute (text rule). `danger` (Since v0.15) carries a refusal or a destructive outcome — a request the server declined, or something the reader has lost — and a client that consumes it renders the note in its own danger treatment, distinct from `warn`'s caution treatment (palette, contrast, and any non-color cue non-normative). Presentational only: it changes no other client obligation on this node, and a pre-v0.15 client falls back to `info` by this same row. |
 | `title` | string | no | Rendered as the callout's title, as text; omitted when absent (presence rule). |
 | `value` | string | no | The callout's body, always rendered, as text; nullish → empty text (malformed-input rule). |
 | `edit` | edit facet | no | Per the **`edit` facet contract**, governing the body. Unlike the component carriers, this node has a canonical display string: `value` defaults to this node's `value` (see the `edit` facet's `value` row). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1 (`move`, `remove`: v0.4; `edit`: v0.8 amendment, 2026-07-30). Status: provisional.
+Since: v0.1 (`move`, `remove`: v0.4; `edit`: v0.8 amendment, 2026-07-30; `style: "danger"`: v0.15).
+Status: provisional.
 
 ### `tabs`
 
