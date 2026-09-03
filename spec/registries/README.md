@@ -11,7 +11,7 @@ become the initial contents of the corresponding IANA registries.
 | REST/ACT Capability Interfaces | [`capability-interfaces.md`](capability-interfaces.md) | draft §Capability Model; `x-restact-verb.capabilities.interfaces`; the frozen `wit/world.wit` |
 | REST/ACT Source Languages | [`source-languages.md`](source-languages.md) | draft §Verb code; `x-restact-verb.sourceMediaType` |
 | REST/ACT UI Catalog Node Types | [`ui-catalog-nodes.md`](ui-catalog-nodes.md) | [`../presentation-verbs.md`](../presentation-verbs.md); `application/vnd.restact.ui+json` documents |
-| REST/ACT LLM Providers | [`llm-providers.md`](llm-providers.md) | [ADR-0095](../decisions/0095-typed-connectors-llm.md); a `kind:"llm"` connector object's `provider` member (proposed) |
+| REST/ACT LLM Providers | [`llm-providers.md`](llm-providers.md) | [ADR-0095](../decisions/0095-typed-connectors-llm.md); a `kind:"llm"` connector object's `provider` member (accepted 2026-09-02) |
 | REST/ACT Feature Tokens | [`feature-tokens.md`](feature-tokens.md) | draft §Conformance, §Discovery; `service.features`; the `featureToken` enum in [`../../openapi/x-restact-extension.schema.json`](../../openapi/x-restact-extension.schema.json) |
 
 ## Registration policy

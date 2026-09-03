@@ -1,6 +1,7 @@
 # ADR-0095 — Typed connectors: `rest-act:plugin/egress` re-dispositioned as a framework, `rest-act:plugin/llm` as its first interface, and the budget spend plane (feature `llm-connector`)
 
-- Status: proposed
+- Status: **Accepted** 2026-09-02 (implementation merged — T24b.70–.74; three independent review
+  threads clean or re-reviewed clean; amendment items 1–9 intact)
 - Date: 2026-08-22
 - Builds on: [ADR-0094](0094-mediated-outbound-call.md) (the connector record, the SSRF/affinity/bounds
   rules, and the host-side credential splice are defined there and reused here unchanged)
@@ -559,8 +560,10 @@ The downstream consumer's owner ruled on 2026-09-02 — in the same ruling that 
 and adopted [ADR-0094]'s companion amendment — that this ADR is adopted **with the items below**,
 plus dispositions for three of its open questions. They are one corrected rule, four clarifications
 that state consumer-side obligations the host does not enforce, and the open-question answers:
-**no D-section is rewritten and no decision changes direction**. This ADR's own `Status` stays
-`proposed` until the implementing change lands (the [ADR-0093] sequencing).
+**no D-section is rewritten and no decision changes direction**. This ADR's own `Status` moved to
+**Accepted** on 2026-09-02, once the implementing change (T24b.70–.74, three independent review
+threads clean or re-reviewed clean, `make ci` green modulo the pre-existing cargo-deny-absent gap)
+landed on `main` — the [ADR-0093] sequencing this sentence used to describe.
 
 Item 8 was added later the same day under the same authority, after the consumer's first
 black-box leg for this feature (its `smoke-m24b-llm`) found that D6's literal member list and the
