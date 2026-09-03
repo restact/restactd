@@ -141,6 +141,20 @@ fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
 /// `reservedUsdMicros` was already fully resolved by the fold itself, so
 /// the only thing left to correct is `spentUsdMicros`, against the figure
 /// that actually landed there.
+///
+/// s-5 (T24b.72 re-review 4): each entry serializes to **62 bytes**
+/// (measured, PR6'), so within one fold horizon (`3 ×
+/// RESTACT_EGRESS_MAX_WALL_MS`) the size of `foldedReservations` — like
+/// `openReservations` before it — is bounded by `ceilingCalls` when the
+/// budget sets one (every unclaimed folded entry still holds its
+/// `reserve` `+1` in `calls`, so `|foldedReservations| <= ceilingCalls`
+/// is a hard bound); when `ceilingCalls` is unset (the only ceiling a
+/// `meter_tier == 0` caller answers to) the bound is soft, set instead by
+/// the wall budget and the caller's own admission rate over that horizon
+/// — no host-side object-size cap refuses the write either way, so an
+/// unbounded-`ceilingCalls` budget under sustained abandoned-call traffic
+/// pays only in re-serialization cost on every totals CAS, never a
+/// refusal.
 fn folded_banked(env: &Map<String, Value>, seq_key: &str) -> Option<u128> {
     env.get("foldedReservations")
         .and_then(Value::as_object)
@@ -2777,6 +2791,121 @@ mod tests {
             json_dec0(&end, "reservedUsdMicros"),
             500,
             "totals are untouched by the no-op reconcile"
+        );
+    }
+
+    /// PR4a (s-3, T24b.72 re-review 4): the mirror of PR2/PR8 —
+    /// release-after-reconcile, no fold involved. A full `reconcile()`
+    /// already consumed `openReservations[seq]` (arm 1: `reserved -= 500`,
+    /// `spent += 200`) and marked the row `Terminal(200)`; a `release()`
+    /// arriving afterward finds neither `openReservations` nor
+    /// `foldedReservations` still carrying this seq (release_reservation's
+    /// arm 3, decided from totals alone, never the row) and its row-half is
+    /// separately a no-op on an already-terminal row — so `spentUsdMicros`
+    /// and `calls` must be byte-identical before and after. `reserved-after-
+    /// reconcile is unpinned` per the finding — this pins it.
+    #[test]
+    fn release_after_a_full_reconcile_is_a_true_no_op_pr4a() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        let tier2 = ReconcileOutcome::Tier2 {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            usd_micros: 200,
+        };
+        reconcile(e.ctx(), &b, r.clone(), tier2, WALL, 1, FOLD_AFTER).expect("full reconcile");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 200, "arm 1 banked the actual");
+        assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 0, "arm 1 released the estimate");
+        assert_eq!(json_dec0(&mid, "calls"), 1);
+        release(e.ctx(), &b, &r, WALL, 2, FOLD_AFTER)
+            .expect("release, arm 3 (neither open nor folded) — a true no-op");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            200,
+            "PR4a: release-after-reconcile never touches spentUsdMicros"
+        );
+        assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
+        assert_eq!(
+            json_dec0(&end, "calls"),
+            1,
+            "PR4a: release-after-reconcile never decrements calls a second time"
+        );
+    }
+
+    /// PR4b (s-3, T24b.72 re-review 4): release-after-reconcile AFTER a
+    /// fold banked the estimate first — a fold banks 500 as a placeholder
+    /// spend (r-1), the reconcile's arm 2 corrects it to the real 200
+    /// (`spent -= (banked − actual)` since `actual < banked`) and consumes
+    /// `foldedReservations[seq]`, then a `release()` arriving afterward
+    /// finds neither map still carrying this seq — the same true no-op as
+    /// PR4a, reached via the fold path instead of the direct-reconcile one.
+    #[test]
+    fn release_after_a_reconcile_that_followed_a_fold_is_a_true_no_op_pr4b() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1: banks the 500 estimate as a placeholder spend");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 500, "fold banked the estimate");
+        assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 0);
+        assert_eq!(
+            json_dec0(&mid, "calls"),
+            2,
+            "fold never touches calls (r-5) — bob's original reserve (1) plus carol's own \
+             fold-triggering reserve (1), neither released or reconciled away yet"
+        );
+        let tier2 = ReconcileOutcome::Tier2 {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            usd_micros: 200,
+        };
+        reconcile(e.ctx(), &b, r.clone(), tier2, WALL, FOLD_AFTER + 10, FOLD_AFTER)
+            .expect("arm 2: corrects the banked 500 down to the real 200");
+        let after_reconcile = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&after_reconcile, "spentUsdMicros"),
+            200,
+            "arm 2 corrected the placeholder down to the real actual"
+        );
+        release(e.ctx(), &b, &r, WALL, FOLD_AFTER + 11, FOLD_AFTER)
+            .expect("release, arm 3 (folded entry already consumed) — a true no-op");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            200,
+            "PR4b: release-after-reconcile-after-fold never touches spentUsdMicros again"
+        );
+        assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
+        assert_eq!(
+            json_dec0(&end, "calls"),
+            2,
+            "PR4b: release-after-reconcile-after-fold never decrements calls a second time \
+             (bob's own release is arm 3's no-op; carol's fold-triggering reserve is still live)"
         );
     }
 
