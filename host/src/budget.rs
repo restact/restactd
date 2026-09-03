@@ -87,20 +87,24 @@ fn set_dec(map: &mut Map<String, Value>, key: &str, v: u128) {
     map.insert(key.to_string(), Value::String(v.to_string()));
 }
 
-/// C1 (T24b.72 fix round 1): `spentUsdMicros += (actual − estimate)`,
+/// C1 (T24b.72 fix round 1): `spentUsdMicros += (actual − banked)`,
 /// saturating in BOTH directions (M-1: every accrual member is store-supplied
 /// and this host runs no `[profile] overflow-checks` override, so a release
 /// build wraps silently on overflow — `saturating_add`/`saturating_sub`
 /// throughout this module cost nothing and turn a wrap into a clamp). Used
 /// exactly once, on the "this reservation was already folded" branch of
-/// [`reconcile`]: `fold_expired` already banked `estimate` as spent, so only
-/// the DELTA between that banked figure and the real usage belongs here.
-fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, estimate: u128) {
+/// [`reconcile`]/[`release`]: `fold_expired` already banked `banked` as
+/// spent (r-1, T24b.72 fix round 4 — the fold's row consultation, m-3, can
+/// make this a DIFFERENT, smaller number than the reservation's original
+/// `estimate`; `banked` is always what actually landed in `spentUsdMicros`,
+/// never what was merely held in `reservedUsdMicros`), so only the DELTA
+/// between that banked figure and the real usage belongs here.
+fn correct_spent_after_fold(map: &mut Map<String, Value>, actual: u128, banked: u128) {
     let current = json_dec0(map, "spentUsdMicros");
-    let corrected = if actual >= estimate {
-        current.saturating_add(actual - estimate)
+    let corrected = if actual >= banked {
+        current.saturating_add(actual - banked)
     } else {
-        current.saturating_sub(estimate - actual)
+        current.saturating_sub(banked - actual)
     };
     set_dec(map, "spentUsdMicros", corrected);
 }
@@ -122,19 +126,27 @@ fn row_is_terminal(attrs: &BTreeMap<String, String>) -> bool {
     attrs.contains_key("reconciledAt") || attrs.contains_key("releasedAt")
 }
 
-/// T24b.72 fix round 3 (n-1/n-3): the estimate `totals.foldedReservations[seq]`
-/// carries, if that seq was folded and has not yet been claimed by a
-/// reconcile/release or pruned. This — never the row — is the source of
-/// truth [`reconcile`] and [`release`] correct against for a folded
-/// reservation: the row may be absent, or its own write may have failed,
-/// but this is the same CAS that moved the reservation out of
-/// `openReservations`, so it is authoritative regardless.
-fn folded_estimate(env: &Map<String, Value>, seq_key: &str) -> Option<u128> {
+/// r-1 (T24b.72 fix round 4): `totals.foldedReservations[seq]` records BOTH
+/// figures the fold knew — `estimate` (what was HELD in `reservedUsdMicros`,
+/// always the reservation's own original estimate) and `banked` (what the
+/// fold actually moved INTO `spentUsdMicros` — the row's own settled figure
+/// when the fold consulted an already-terminal row, m-3, else the same
+/// estimate as a conservative placeholder) — if that seq was folded and has
+/// not yet been claimed by a reconcile/release or pruned. This — never the
+/// row — is the source of truth [`reconcile`] and [`release`] correct
+/// against for a folded reservation: the row may be absent, or its own
+/// write may have failed, but this is the same CAS that moved the
+/// reservation out of `openReservations`, so it is authoritative
+/// regardless. Both arm-2 corrections need `banked`, never `estimate` —
+/// `reservedUsdMicros` was already fully resolved by the fold itself, so
+/// the only thing left to correct is `spentUsdMicros`, against the figure
+/// that actually landed there.
+fn folded_banked(env: &Map<String, Value>, seq_key: &str) -> Option<u128> {
     env.get("foldedReservations")
         .and_then(Value::as_object)
         .and_then(|m| m.get(seq_key))
         .and_then(Value::as_object)
-        .and_then(|e| json_dec(e, "estimate"))
+        .and_then(|e| json_dec(e, "banked"))
 }
 
 /// `map[key]` as a JSON object, or an empty one when absent/the wrong shape —
@@ -475,6 +487,8 @@ pub(crate) fn reserve(
                             &req.principal,
                             req.estimate_usd_micros,
                             wall_budget,
+                            now_ms,
+                            fold_after_ms,
                         )?;
                         return Err(ungoverned(format!(
                             "the ledger row at {}/{} could not be created — its own governance \
@@ -505,16 +519,34 @@ pub(crate) fn reserve(
 /// write may fail. [`reconcile_totals`] (below) is the totals half, in one
 /// CAS, with three arms decided from the SAME read: (1) `openReservations`
 /// still carries the seq — the normal path; (2) absent, but
-/// `foldedReservations` carries it — a fold already banked the estimate as a
-/// placeholder spend, so apply only the `actual − estimate` correction and
-/// consume that entry; (3) neither — already reconciled, already released,
-/// or the folded entry aged past the prune horizon (a documented,
-/// estimate-bounded loss of the row's own completion, never of money; §8) —
-/// a no-op on totals. This call then ALWAYS calls [`update_row`], regardless
-/// of which arm ran: `update_row`'s own per-row terminal check is what makes
-/// "the row is (re)written only if it lacks a terminal stamp" true, so a
-/// caller retry after a crash between these two calls still completes the
-/// row even though totals already landed (arm 3, that retry).
+/// `foldedReservations` carries it — a fold already banked its own settled
+/// figure as spend, so apply only the `actual − banked` correction (r-1,
+/// T24b.72 fix round 4) and consume that entry; (3) neither — already
+/// reconciled, already released, or the folded entry aged past the prune
+/// horizon (a documented, estimate-bounded loss of the row's own
+/// completion, never of money; §8) — a no-op on totals. This call then
+/// ALWAYS calls [`update_row`], regardless of which arm ran: `update_row`'s
+/// own per-row terminal check is what makes "the row is (re)written only if
+/// it lacks a terminal stamp" true, so a caller retry after a crash between
+/// these two calls still completes the row even though totals already
+/// landed (arm 3, that retry).
+///
+/// r-2 (T24b.72 fix round 4): restores round 2's I-2 upfront terminal-row
+/// check — deleted in round 3 when idempotency moved onto totals-committed
+/// state (n-1/n-3, above) — IN ADDITION to those three arms, not instead of
+/// them. A row that already carries `reconciledAt` or `releasedAt` means
+/// this call has nothing left to do on EITHER object, checked BEFORE any
+/// `totals` read: without this, a reconcile that arrives after
+/// [`release`]'s row-first write landed but its OWN totals compensation
+/// never ran (the exact m-3 crash) finds `openReservations[seq]` still
+/// present (the compensating write never happened) and arm 1 bills `actual`
+/// in full against a call the row already says never happened (PR8). This
+/// check can ALSO turn a reconcile that would otherwise land in arm 2 (a
+/// fold already ran, `foldedReservations[seq]` present) into a pure no-op
+/// when a release beat it to the row in between — a STRONGER guarantee than
+/// arm 2's own correction (a released call's `spentUsdMicros` is never
+/// touched again at all, not merely corrected back to zero), and it is
+/// this check, not arm 2, that decides that interleaving.
 pub(crate) fn reconcile(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -522,6 +554,7 @@ pub(crate) fn reconcile(
     outcome: ReconcileOutcome,
     wall_budget: Duration,
     now_ms: u128,
+    fold_after_ms: u128,
 ) -> Result<(), InvokeError> {
     let owner_principal = registrant_principal(&budget.owner);
     let actual = match &outcome {
@@ -532,21 +565,50 @@ pub(crate) fn reconcile(
         ReconcileOutcome::Failed => reservation.estimate_usd_micros,
     };
 
-    reconcile_totals(exec, budget, &owner_principal, &reservation, actual, wall_budget)?;
+    // r-2: the upfront row check, read BEFORE touching totals at all.
+    let row_path = format!("{}/{}", budget.ledger_prefix, reservation.seq);
+    if let Some(row_attrs) = exec.read_object(&row_path, &owner_principal) {
+        if row_is_terminal(&row_attrs) {
+            return Ok(());
+        }
+    }
 
-    update_row(exec, budget, &owner_principal, &reservation, &outcome, actual, now_ms, wall_budget)
+    reconcile_totals(
+        exec,
+        budget,
+        &owner_principal,
+        &reservation,
+        actual,
+        wall_budget,
+        now_ms,
+        fold_after_ms,
+    )?;
+
+    update_row(
+        exec,
+        budget,
+        &owner_principal,
+        &reservation,
+        &outcome,
+        actual,
+        now_ms,
+        wall_budget,
+    )
 }
 
 /// [`reconcile`]'s totals half, factored out so the "totals land, THEN the
 /// row" ordering (n-2, T24b.72 fix round 3) is a real code boundary a test
 /// can call directly to simulate a crash between the two, not just a
-/// comment. Three arms, all decided from ONE read of `totals`:
+/// comment. Prunes `foldedReservations` first (r-4, T24b.72 fix round 4 —
+/// every totals-CAS writer prunes, not just [`reserve`]'s fold pass), then
+/// three arms, all decided from ONE read of `totals`:
 /// 1. `openReservations[seq]` present — today's normal path: move the
 ///    estimate out of `reserved`, bank `actual` as spent, remove the entry.
 /// 2. Absent, `foldedReservations[seq]` present — apply ONLY the
-///    `actual − estimate` correction (the fold already banked the estimate)
-///    and remove that entry.
+///    `actual − banked` correction (r-1: the fold already banked `banked`,
+///    never `estimate` — see [`folded_banked`]) and remove that entry.
 /// 3. Neither — a no-op on totals.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_totals(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -554,6 +616,8 @@ fn reconcile_totals(
     reservation: &Reservation,
     actual: u128,
     wall_budget: Duration,
+    now_ms: u128,
+    fold_after_ms: u128,
 ) -> Result<(), InvokeError> {
     let dl = deadline(wall_budget);
     loop {
@@ -565,6 +629,7 @@ fn reconcile_totals(
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
+        prune_folded_reservations(&mut env, now_ms, fold_after_ms);
 
         let seq_key = reservation.seq.to_string();
         let still_open = env
@@ -593,12 +658,12 @@ fn reconcile_totals(
                 open.remove(&seq_key);
                 put_obj(&mut env, "openReservations", open);
             }
-        } else if let Some(estimate) = folded_estimate(&env, &seq_key) {
-            correct_spent_after_fold(&mut env, actual, estimate);
+        } else if let Some(banked) = folded_banked(&env, &seq_key) {
+            correct_spent_after_fold(&mut env, actual, banked);
             {
                 let mut by_subject = get_obj(&env, "bySubject");
                 let mut entry = get_obj(&by_subject, &reservation.principal);
-                correct_spent_after_fold(&mut entry, actual, estimate);
+                correct_spent_after_fold(&mut entry, actual, banked);
                 put_obj(&mut by_subject, &reservation.principal, entry);
                 put_obj(&mut env, "bySubject", by_subject);
             }
@@ -661,10 +726,11 @@ fn prune_folded_reservations(env: &mut Map<String, Value>, now_ms: u128, fold_af
 /// Fold every `openReservations` entry whose `reservedAt + fold_after_ms ≤
 /// now_ms`: move its `usdMicros` from reserved to spent on root and subject,
 /// remove the entry, and record it in `foldedReservations[seq] :=
-/// {estimate, foldedAt}` (T24b.72 fix round 3) so a LATER reconcile/release
-/// can still apply the right correction even with no row to consult. Returns
-/// the folded `(seq, principal, usdMicros)` triples so the caller can
-/// best-effort-stamp their rows once the totals CAS has landed.
+/// {estimate, banked, foldedAt}` (T24b.72 fix round 3, `banked` added by
+/// r-1/fix round 4) so a LATER reconcile/release can still apply the right
+/// correction even with no row to consult. Returns the folded `(seq,
+/// principal, usdMicros)` triples so the caller can best-effort-stamp their
+/// rows once the totals CAS has landed.
 ///
 /// m-3 (T24b.72 fix round 2): normally an expiring entry's own conservative
 /// ESTIMATE is the figure to bank — but if its row is ALREADY terminal
@@ -678,9 +744,16 @@ fn prune_folded_reservations(env: &mut Map<String, Value>, now_ms: u128, fold_af
 /// unconditionally) — never by the settled figure, which can now be a
 /// different, smaller number (e.g. a released row settles at `0` while `500`
 /// was held); only `spentUsdMicros`/the row stamp use the settled figure.
-/// `foldedReservations[seq].estimate` always records the ORIGINAL held
-/// figure too — [`reconcile`]/[`release`]'s own later correction needs what
-/// was actually reserved, not what got banked as a placeholder spend.
+/// r-1 (T24b.72 fix round 4): `foldedReservations[seq]` records BOTH figures
+/// — `estimate` (the ORIGINAL held figure, what `reserve` set aside) AND
+/// `banked` (what THIS call actually added to `spentUsdMicros` — `usd`,
+/// which m-3 can make a DIFFERENT, smaller number than `estimate`). A later
+/// [`reconcile`]/[`release`] arm-2 correction reads `banked`, never
+/// `estimate` — `reservedUsdMicros` was already fully resolved by this
+/// fold, so the only thing left to correct is `spentUsdMicros`, against
+/// what actually landed there. Recording `estimate` too (even though no
+/// arm-2 correction reads it back) keeps the entry self-describing for any
+/// future reader/audit.
 fn fold_expired(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -745,14 +818,22 @@ fn fold_expired(
         put_obj(env, "openReservations", open_mut);
     }
     {
-        // T24b.72 fix round 3: record each newly-folded entry so a later
-        // reconcile/release can apply the right correction from totals-
-        // committed state alone (n-1/n-3) — `estimate` is always the
-        // ORIGINAL held figure, never the settled one.
+        // T24b.72 fix round 3, corrected by r-1 (fix round 4): record each
+        // newly-folded entry so a later reconcile/release can apply the
+        // right correction from totals-committed state alone (n-1/n-3) —
+        // `estimate` is always the ORIGINAL held figure (what
+        // `reservedUsdMicros` was decremented by, above); `banked` is what
+        // was ACTUALLY added to `spentUsdMicros` (`usd`, above — the row's
+        // own settled figure when the row was already terminal, else the
+        // same estimate). A later arm-2 correction (`correct_spent_after_fold`)
+        // must always use `banked`, never `estimate` — subtracting/adding
+        // against a figure that was never banked silently erases or invents
+        // unrelated spend (r-1).
         let mut folded_map = get_obj(env, "foldedReservations");
-        for (seq_str, _principal, held, _usd) in &expired {
+        for (seq_str, _principal, held, usd) in &expired {
             let mut entry = Map::new();
             entry.insert("estimate".to_string(), Value::String(held.to_string()));
+            entry.insert("banked".to_string(), Value::String(usd.to_string()));
             entry.insert("foldedAt".to_string(), Value::String(now_ms.to_string()));
             folded_map.insert(seq_str.clone(), Value::Object(entry));
         }
@@ -839,20 +920,27 @@ fn birth_row(
 /// entry. `nextLedgerSeq` is NOT rolled back — the sequence is consumed,
 /// never reused.
 ///
-/// n-1/n-3 (T24b.72 fix round 3): the SAME three arms as
-/// [`reconcile_totals`], decided from one read of `totals`, never from the
-/// row:
+/// n-1/n-3 (T24b.72 fix round 3), corrected by r-1/r-5 (fix round 4): the
+/// SAME three arms as [`reconcile_totals`], decided from one read of
+/// `totals`, never from the row, and pruning `foldedReservations` first
+/// (r-4 — every totals-CAS writer prunes):
 /// 1. `openReservations[seq]` present (the `still_open` guard survives
 ///    unchanged from C1/round 1 — n-3 pins it: deleting it lets a second
 ///    `release` eat an UNRELATED live reservation's headroom) — today's
 ///    release: the exact inverse of [`reserve`]'s deltas.
 /// 2. Absent, `foldedReservations[seq]` present — the call never happened,
-///    but a fold already banked its estimate as a placeholder spend (§8 item
-///    4); the correction is `spentUsdMicros -= estimate` (that placeholder
-///    spend comes back out) — `reservedUsdMicros`/`calls` are untouched, the
-///    fold already resolved both — then consume that entry.
+///    but a fold already banked `banked` as a placeholder spend (§8 item
+///    4); the correction is `spentUsdMicros -= banked` (r-1: never
+///    `estimate` — that placeholder spend comes back out exactly, whatever
+///    it actually was) — `reservedUsdMicros` is untouched, the fold already
+///    resolved it — and `calls -= 1` on root and subject (r-5: a call that
+///    never happened is never counted, whether the correction runs before OR
+///    after a fold — a fold itself never touches `calls`, so it is still
+///    holding this reservation's `+1` from [`reserve`] until release takes
+///    it back out here) — then consume that entry.
 /// 3. Neither — already resolved on totals (a concurrent fold's self-heal,
 ///    C1's original case, or a prior release/reconcile) — a no-op.
+#[allow(clippy::too_many_arguments)]
 fn release_reservation(
     exec: &ExecCtx,
     budget: &BudgetRef,
@@ -861,6 +949,8 @@ fn release_reservation(
     principal: &str,
     estimate: u128,
     wall_budget: Duration,
+    now_ms: u128,
+    fold_after_ms: u128,
 ) -> Result<(), InvokeError> {
     let dl = deadline(wall_budget);
     loop {
@@ -875,6 +965,7 @@ fn release_reservation(
 
         let etag = object_etag(&attrs);
         let mut env = parse_totals(&attrs)?;
+        prune_folded_reservations(&mut env, now_ms, fold_after_ms);
         let seq_key = seq.to_string();
         let still_open = env
             .get("openReservations")
@@ -902,14 +993,18 @@ fn release_reservation(
                 open.remove(&seq_key);
                 put_obj(&mut env, "openReservations", open);
             }
-        } else if let Some(folded) = folded_estimate(&env, &seq_key) {
-            let root_spent = json_dec0(&env, "spentUsdMicros").saturating_sub(folded);
+        } else if let Some(banked) = folded_banked(&env, &seq_key) {
+            let root_spent = json_dec0(&env, "spentUsdMicros").saturating_sub(banked);
+            let new_calls = json_dec0(&env, "calls").saturating_sub(1);
             set_dec(&mut env, "spentUsdMicros", root_spent);
+            set_dec(&mut env, "calls", new_calls);
             {
                 let mut by_subject = get_obj(&env, "bySubject");
                 let mut entry = get_obj(&by_subject, principal);
-                let ss = json_dec0(&entry, "spentUsdMicros").saturating_sub(folded);
+                let ss = json_dec0(&entry, "spentUsdMicros").saturating_sub(banked);
+                let sc = json_dec0(&entry, "calls").saturating_sub(1);
                 set_dec(&mut entry, "spentUsdMicros", ss);
+                set_dec(&mut entry, "calls", sc);
                 put_obj(&mut by_subject, principal, entry);
                 put_obj(&mut env, "bySubject", by_subject);
             }
@@ -966,9 +1061,17 @@ pub(crate) fn release(
     reservation: &Reservation,
     wall_budget: Duration,
     now_ms: u128,
+    fold_after_ms: u128,
 ) -> Result<(), InvokeError> {
     let owner_principal = registrant_principal(&budget.owner);
-    release_row(exec, budget, &owner_principal, reservation.seq, now_ms, wall_budget)?;
+    release_row(
+        exec,
+        budget,
+        &owner_principal,
+        reservation.seq,
+        now_ms,
+        wall_budget,
+    )?;
     release_reservation(
         exec,
         budget,
@@ -977,6 +1080,8 @@ pub(crate) fn release(
         &reservation.principal,
         reservation.estimate_usd_micros,
         wall_budget,
+        now_ms,
+        fold_after_ms,
     )
 }
 
@@ -1349,7 +1454,7 @@ mod tests {
         assert_eq!(json_dec0(&mid, "reservedUsdMicros"), 0);
         assert_eq!(json_dec0(&mid, "calls"), 1);
 
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier0, WALL, 1_500).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier0, WALL, 1_500, FOLD_AFTER).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 0);
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
@@ -1369,7 +1474,7 @@ mod tests {
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 1_500, FOLD_AFTER).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 500);
         assert_eq!(json_dec0(&end, "reservedUsdMicros"), 0);
@@ -1401,6 +1506,7 @@ mod tests {
             ReconcileOutcome::Tier2 { input_tokens: 100, output_tokens: 40, cache_read_tokens: 10, usd_micros: usd },
             WALL,
             1_500,
+            FOLD_AFTER,
         )
         .expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
@@ -1418,7 +1524,7 @@ mod tests {
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 2, 777), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier2NoUsage, WALL, 1_500).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier2NoUsage, WALL, 1_500, FOLD_AFTER).expect("reconciles");
         let row = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
         assert_eq!(row.get("usdMicros").map(String::as_str), Some("777"));
         assert_eq!(row.get("estimate").map(String::as_str), Some("true"));
@@ -1431,7 +1537,7 @@ mod tests {
         seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]));
         let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
         let r = reserve(e.ctx(), &b, req("bob", 1, 333), WALL, 1_000, FOLD_AFTER).expect("admitted");
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Failed, WALL, 1_500).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Failed, WALL, 1_500, FOLD_AFTER).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(json_dec0(&end, "spentUsdMicros"), 333);
     }
@@ -1450,6 +1556,7 @@ mod tests {
             ReconcileOutcome::Tier2 { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, usd_micros: 200 },
             WALL,
             1_500,
+            FOLD_AFTER,
         )
         .expect("first reconcile");
         let row1 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
@@ -1474,6 +1581,7 @@ mod tests {
             ReconcileOutcome::Tier2 { input_tokens: 9, output_tokens: 9, cache_read_tokens: 0, usd_micros: 999 },
             WALL,
             9_999,
+            FOLD_AFTER,
         )
         .expect("second reconcile is a no-op");
         let row2 = e.object_get("ws/b/ledger/1", &owner_p("alice")).expect("row exists");
@@ -1515,6 +1623,7 @@ mod tests {
             ReconcileOutcome::Tier2 { input_tokens: 5, output_tokens: 5, cache_read_tokens: 0, usd_micros: 200 },
             WALL,
             FOLD_AFTER + 10,
+            FOLD_AFTER,
         )
         .expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
@@ -1549,7 +1658,7 @@ mod tests {
         // The original call finally reconciles, arriving late, at the SAME
         // estimate (Tier1 always bills the estimate as `actual`) — this must
         // be a zero correction, not a second full charge.
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, FOLD_AFTER + 10).expect("reconciles");
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, FOLD_AFTER + 10, FOLD_AFTER).expect("reconciles");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&end, "spentUsdMicros"),
@@ -1893,7 +2002,7 @@ mod tests {
             cache_read_tokens: 0,
             usd_micros: 200,
         };
-        reconcile(e.ctx(), &b, r.clone(), tier2.clone(), WALL, 0).expect("first reconcile");
+        reconcile(e.ctx(), &b, r.clone(), tier2.clone(), WALL, 0, FOLD_AFTER).expect("first reconcile");
         let after1 = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&after1, "spentUsdMicros"),
@@ -1905,7 +2014,7 @@ mod tests {
         // A second reconcile of the SAME reservation (a caller retry that
         // never saw the first call's own success) must be a total no-op —
         // never a second correction.
-        reconcile(e.ctx(), &b, r, tier2, WALL, 0).expect("second reconcile, idempotent");
+        reconcile(e.ctx(), &b, r, tier2, WALL, 0, FOLD_AFTER).expect("second reconcile, idempotent");
         let after2 = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&after2, "spentUsdMicros"),
@@ -2067,7 +2176,7 @@ mod tests {
             estimate_usd_micros: 500,
             principal: "bob".to_string(),
         };
-        release(e.ctx(), &b, &r, WALL, 0)
+        release(e.ctx(), &b, &r, WALL, 0, FOLD_AFTER)
             .expect_err("the row write is refused — release() must surface it");
 
         let after = read_totals(&e, "ws/b", "alice");
@@ -2132,7 +2241,7 @@ mod tests {
             estimate_usd_micros: 500,
             principal: "bob".to_string(),
         };
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 0)
+        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 0, FOLD_AFTER)
             .expect_err("the row write is refused — reconcile() must surface it");
 
         let after = read_totals(&e, "ws/b", "alice");
@@ -2166,7 +2275,7 @@ mod tests {
         let _r2 =
             reserve(e.ctx(), &b, req("carol", 1, 300), WALL, 0, FOLD_AFTER).expect("admitted");
 
-        release(e.ctx(), &b, &r1, WALL, 0).expect("first release");
+        release(e.ctx(), &b, &r1, WALL, 0, FOLD_AFTER).expect("first release");
         let after1 = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&after1, "reservedUsdMicros"),
@@ -2174,7 +2283,7 @@ mod tests {
             "only bob's reservation is released"
         );
 
-        release(e.ctx(), &b, &r1, WALL, 0).expect("second release, idempotent");
+        release(e.ctx(), &b, &r1, WALL, 0, FOLD_AFTER).expect("second release, idempotent");
         let after2 = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&after2, "reservedUsdMicros"),
@@ -2224,7 +2333,7 @@ mod tests {
             "fold banked the estimate as a placeholder spend"
         );
 
-        release(e.ctx(), &b, &r, WALL, FOLD_AFTER).expect("release, arm 2 (folded)");
+        release(e.ctx(), &b, &r, WALL, FOLD_AFTER, FOLD_AFTER).expect("release, arm 2 (folded)");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&end, "reservedUsdMicros"),
@@ -2259,7 +2368,7 @@ mod tests {
 
         // Simulate the crash: land the totals half directly, never call
         // `update_row` — `reconcile()`'s own second step never runs.
-        reconcile_totals(e.ctx(), &b, &owner, &r, 200, WALL).expect("totals landed");
+        reconcile_totals(e.ctx(), &b, &owner, &r, 200, WALL, 0, FOLD_AFTER).expect("totals landed");
         let mid = read_totals(&e, "ws/b", "alice");
         assert_eq!(
             json_dec0(&mid, "spentUsdMicros"),
@@ -2283,7 +2392,7 @@ mod tests {
             cache_read_tokens: 0,
             usd_micros: 200,
         };
-        reconcile(e.ctx(), &b, r, tier2, WALL, 1).expect("retry completes");
+        reconcile(e.ctx(), &b, r, tier2, WALL, 1, FOLD_AFTER).expect("retry completes");
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(end, mid, "(b) the retry is a no-op on totals");
         let row_end = e
@@ -2316,11 +2425,37 @@ mod tests {
         // Force a rollover on this same call too (periodSeconds=10 -> 10_000ms;
         // now=5000 doesn't roll yet, so reconcile at a later "now" to exercise a
         // second reserve past the boundary instead).
-        reconcile(e.ctx(), &b, r, ReconcileOutcome::Tier1, WALL, 6_000).expect("reconciles");
+        reconcile(
+            e.ctx(),
+            &b,
+            r,
+            ReconcileOutcome::Tier1,
+            WALL,
+            6_000,
+            FOLD_AFTER,
+        )
+        .expect("reconciles");
 
         // A later reserve well past the period boundary triggers rollover too.
-        let r2 = reserve(e.ctx(), &b, req("alice_sub", 0, 0), WALL, 50_000, FOLD_AFTER).expect("admitted, rolls over");
-        reconcile(e.ctx(), &b, r2, ReconcileOutcome::Tier0, WALL, 50_100).expect("reconciles");
+        let r2 = reserve(
+            e.ctx(),
+            &b,
+            req("alice_sub", 0, 0),
+            WALL,
+            50_000,
+            FOLD_AFTER,
+        )
+        .expect("admitted, rolls over");
+        reconcile(
+            e.ctx(),
+            &b,
+            r2,
+            ReconcileOutcome::Tier0,
+            WALL,
+            50_100,
+            FOLD_AFTER,
+        )
+        .expect("reconciles");
 
         let end = read_totals(&e, "ws/b", "alice");
         assert_eq!(end.get("x"), Some(&Value::String("1".to_string())), "foreign top-level totals member kept");
@@ -2489,5 +2624,824 @@ mod tests {
     #[test]
     fn concurrency_a2_host_reserve_races_a_verb_tier_set_at_if_writer() {
         run_concurrency_pair(set_at_if_write);
+    }
+    // ======================================================================
+    // T24b.72 fix round 4 — new pinning tests (r-1/r-2 probes, r-3/r-4
+    // mutation-pinning) plus the STRUCTURAL sequence-property test.
+    // ======================================================================
+
+    /// r-1 + r-2 (T24b.72 fix round 4), PR1: after a release whose row write
+    /// landed but totals compensation was lost to a concurrent fold (the
+    /// fold self-heals by consulting the now-terminal row, banking `0`, not
+    /// the held `500`), a caller's retry of the SAME release must be a pure
+    /// no-op — an UNRELATED prior spend survives untouched. Was RED on
+    /// 243d32e: the pre-r-1 fold recorded ONLY `estimate` (no separate
+    /// `banked`), so `release`'s arm-2 correction subtracted the held `500`
+    /// a SECOND time, landing at `500` instead of `1000` (captured:
+    /// `left: 500, right: 1000`).
+    #[test]
+    fn release_retry_after_a_release_crash_and_fold_leaves_unrelated_spend_intact_pr1() {
+        let e = exec();
+        let mut totals = base_totals(0);
+        totals["spentUsdMicros"] = Value::String("1000".to_string());
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&totals))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let owner = owner_p("alice");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        release_row(e.ctx(), &b, &owner, r.seq, 0, WALL)
+            .expect("row released (totals half lost to the simulated crash)");
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1, self-heals against the terminal row");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&mid, "spentUsdMicros"),
+            1000,
+            "the fold's self-heal must bank 0, not the held 500"
+        );
+        release(e.ctx(), &b, &r, WALL, FOLD_AFTER, FOLD_AFTER).expect("release retry");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            1000,
+            "PR1: unrelated spend must survive intact"
+        );
+    }
+
+    /// PR2: the same crash+fold as PR1, but a reconcile arrives instead of a
+    /// release retry. r-2's upfront terminal-row precheck (the row is
+    /// already `released`) makes this a TRUE no-op before any totals CAS —
+    /// so this lands at `1000`, not the review's literal illustrative
+    /// "1200": that number evaluated r-1 in isolation, without r-2's
+    /// precheck also landing in the SAME round (see task-t72-report.md's
+    /// "Fix round 4" for the reconciliation). Was RED on 243d32e: no
+    /// upfront check existed there, so the pre-fix reconcile ran its arm-2
+    /// correction against the held estimate, billing `actual − estimate =
+    /// 200 − 500`, saturating to land at `700` (captured:
+    /// `left: 700, right: 1000`).
+    #[test]
+    fn reconcile_after_a_release_crash_and_fold_is_a_true_no_op_pr2() {
+        let e = exec();
+        let mut totals = base_totals(0);
+        totals["spentUsdMicros"] = Value::String("1000".to_string());
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&totals))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let owner = owner_p("alice");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        release_row(e.ctx(), &b, &owner, r.seq, 0, WALL).expect("row released");
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1, self-heals");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 1000);
+        let tier2 = ReconcileOutcome::Tier2 {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            usd_micros: 200,
+        };
+        reconcile(e.ctx(), &b, r, tier2, WALL, FOLD_AFTER + 10, FOLD_AFTER)
+            .expect("reconcile, intercepted by r-2's upfront check");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            1000,
+            "PR2 (combined r-1+r-2): must be a true no-op"
+        );
+    }
+
+    /// PR8 (r-2): a released row — no fold ever involved — must never be
+    /// billed by a later reconcile. Was RED on 243d32e (no upfront check):
+    /// the pre-fix reconcile found `openReservations[seq]` STILL present
+    /// (the row-first release write landed but the row's own totals
+    /// compensation never ran, simulating that exact crash) and billed the
+    /// full `200` in arm 1 against a call the row already says never
+    /// happened (captured: `left: 200, right: 0`).
+    #[test]
+    fn a_released_row_is_never_billed_by_a_later_reconcile_pr8() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let owner = owner_p("alice");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        release_row(e.ctx(), &b, &owner, r.seq, 0, WALL)
+            .expect("row released, totals compensation never ran (simulated crash)");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&mid, "reservedUsdMicros"),
+            500,
+            "openReservations[seq] is still present"
+        );
+        let tier2 = ReconcileOutcome::Tier2 {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            usd_micros: 200,
+        };
+        reconcile(e.ctx(), &b, r, tier2, WALL, 1, FOLD_AFTER)
+            .expect("reconcile, intercepted by r-2's upfront check");
+        let end = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&end, "spentUsdMicros"),
+            0,
+            "PR8: a released row is never billed"
+        );
+        assert_eq!(
+            json_dec0(&end, "reservedUsdMicros"),
+            500,
+            "totals are untouched by the no-op reconcile"
+        );
+    }
+
+    /// r-3: pin arm-2 entry consumption for reconcile with a NONZERO
+    /// correction (held=500, settled=200 — asymmetric, so a re-applied
+    /// correction is visible). White-box (direct `reconcile_totals` calls,
+    /// bypassing `update_row`/r-2's row-terminal precheck) because the
+    /// public `reconcile()` API's SECOND call would be intercepted by r-2's
+    /// own upfront check before ever reaching arm 3 — this test exists to
+    /// pin `reconcile_totals`'s OWN arm-2-then-arm-3 transition,
+    /// independent of that precheck. Mutation M2a (deleting
+    /// `reconcile_totals`'s `folded_map.remove()`) must make the second
+    /// call re-apply the correction and this test die.
+    #[test]
+    fn reconcile_totals_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let owner = owner_p("alice");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1, banks the 500 estimate");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 500);
+
+        // Arm 2: the real settled figure (200) corrects the placeholder (500) down.
+        reconcile_totals(
+            e.ctx(),
+            &b,
+            &owner,
+            &r,
+            200,
+            WALL,
+            FOLD_AFTER + 10,
+            FOLD_AFTER,
+        )
+        .expect("arm 2");
+        let after_first = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&after_first, "spentUsdMicros"),
+            200,
+            "arm 2 corrected 500 -> 200"
+        );
+        let folded_after_first = get_obj(&after_first, "foldedReservations");
+        assert!(
+            !folded_after_first.contains_key("1"),
+            "arm 2 must consume the entry"
+        );
+
+        // Arm 3: the SAME reconcile arriving again finds neither map — a no-op.
+        reconcile_totals(
+            e.ctx(),
+            &b,
+            &owner,
+            &r,
+            200,
+            WALL,
+            FOLD_AFTER + 20,
+            FOLD_AFTER,
+        )
+        .expect("arm 3");
+        let after_second = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            after_second, after_first,
+            "r-3: a second arrival must not re-apply the correction"
+        );
+    }
+
+    /// r-3: release's twin — pin arm-2 entry consumption with a NONZERO
+    /// correction (fold banks 500 as spent; release's arm-2 subtracts it
+    /// back out) via the PUBLIC `release()` API called twice. Unlike
+    /// reconcile, `release_reservation` carries no upfront row-terminal
+    /// precheck (only `release_row`'s own idempotency, which never touches
+    /// totals) — the second call's row half is a no-op, but its totals half
+    /// still exercises `release_reservation`'s own arm-2 -> arm-3
+    /// transition directly. Mutation M2b (deleting `release_reservation`'s
+    /// `folded_map.remove()`) must make the second call re-subtract 500 and
+    /// this test die.
+    #[test]
+    fn release_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        let r = reserve(e.ctx(), &b, req("bob", 1, 500), WALL, 0, FOLD_AFTER).expect("admitted");
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1, banks 500");
+        let mid = read_totals(&e, "ws/b", "alice");
+        assert_eq!(json_dec0(&mid, "spentUsdMicros"), 500);
+        let bob_mid = get_obj(&get_obj(&mid, "bySubject"), "bob");
+        assert_eq!(
+            json_dec0(&bob_mid, "calls"),
+            1,
+            "bob's own +1 from reserve is still held by the fold"
+        );
+
+        release(e.ctx(), &b, &r, WALL, FOLD_AFTER + 10, FOLD_AFTER).expect("first release, arm 2");
+        let after_first = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            json_dec0(&after_first, "spentUsdMicros"),
+            0,
+            "arm 2 reversed the banked 500"
+        );
+        let bob_after_first = get_obj(&get_obj(&after_first, "bySubject"), "bob");
+        assert_eq!(
+            json_dec0(&bob_after_first, "calls"),
+            0,
+            "r-5: release always decrements calls"
+        );
+
+        release(e.ctx(), &b, &r, WALL, FOLD_AFTER + 20, FOLD_AFTER).expect("second release, arm 3");
+        let after_second = read_totals(&e, "ws/b", "alice");
+        assert_eq!(
+            after_second, after_first,
+            "r-3: a second release must not re-subtract"
+        );
+    }
+
+    /// r-4 (+r-6): `prune_folded_reservations` must run inside EVERY
+    /// totals-CAS writer, not just `reserve`'s fold pass — otherwise the
+    /// bound is traffic-dependent on reserve() being called again. Three
+    /// folded entries age past the horizon; a `reconcile` of an UNRELATED,
+    /// still-open reservation is the only totals write that follows — and
+    /// it alone must empty `foldedReservations`. Mutation M3 (no-op the
+    /// prune call) must make this test die.
+    #[test]
+    fn prune_runs_inside_reconciles_own_totals_cas_not_only_reserves_r4() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 100), WALL, 0, FOLD_AFTER).expect("admitted seq 1");
+        reserve(e.ctx(), &b, req("bob", 1, 200), WALL, 0, FOLD_AFTER).expect("admitted seq 2");
+        reserve(e.ctx(), &b, req("bob", 1, 300), WALL, 0, FOLD_AFTER).expect("admitted seq 3");
+        // Folds all three at once (all past the horizon by the same now_ms).
+        reserve(
+            e.ctx(),
+            &b,
+            req("carol", 0, 0),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("folds seq 1-3, admits seq 4");
+        let mid = read_totals(&e, "ws/b", "alice");
+        let folded_mid = get_obj(&mid, "foldedReservations");
+        assert_eq!(folded_mid.len(), 3, "three folded entries, none pruned yet (still within the horizon of THIS reserve's now_ms)");
+
+        // A fifth, UNRELATED reservation past the horizon too, then a
+        // reconcile of THAT reservation only — never a fresh `reserve()` —
+        // is the only writer that follows, so this alone must prune 1-3.
+        let r5 = reserve(
+            e.ctx(),
+            &b,
+            req("dana", 1, 50),
+            WALL,
+            FOLD_AFTER,
+            FOLD_AFTER,
+        )
+        .expect("admitted seq 5");
+        reconcile(
+            e.ctx(),
+            &b,
+            r5,
+            ReconcileOutcome::Tier1,
+            WALL,
+            FOLD_AFTER * 3,
+            FOLD_AFTER,
+        )
+        .expect("reconciles seq 5, unrelated to 1-3");
+        let end = read_totals(&e, "ws/b", "alice");
+        let folded_end = get_obj(&end, "foldedReservations");
+        assert!(
+            folded_end.is_empty(),
+            "r-4: reconcile's own prune must empty the map, got {folded_end:?}"
+        );
+    }
+
+    // ---- STRUCTURAL: seeded sequence-property test -------------------------
+
+    /// A minimal, self-contained, deterministic PRNG (no external `rand`
+    /// dependency exists in this crate) — SplitMix64, good enough dispersion
+    /// for a bounded test driver, never used outside `#[cfg(test)]`.
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next_u64() % bound
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum RowState {
+        Alive,
+        Terminal(u128),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum SlotKind {
+        Reconcile,
+        Release,
+    }
+
+    /// The independent oracle for the STRUCTURAL sequence-property test
+    /// (T24b.72 fix round 4). A plain, hand-derived mirror of amendment §8's
+    /// rules — it never calls any function under test. Running aggregates
+    /// (`spent`, `reserved`, `calls`, per-subject) plus the two auxiliary
+    /// maps (`open`, `folded`) needed to decide which of the three arms
+    /// applies, plus a per-seq row state for r-2's precheck and fold's m-3
+    /// row consultation.
+    struct Model {
+        spent: u128,
+        reserved: u128,
+        calls: u128,
+        by_subject: BTreeMap<String, (u128, u128, u128)>, // (spent, reserved, calls)
+        open: BTreeMap<u128, (String, u128, u128)>, // seq -> (principal, estimate, reserved_at)
+        folded: BTreeMap<u128, (u128, u128)>,       // seq -> (banked, folded_at)
+        rows: BTreeMap<u128, RowState>,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self {
+                spent: 0,
+                reserved: 0,
+                calls: 0,
+                by_subject: BTreeMap::new(),
+                open: BTreeMap::new(),
+                folded: BTreeMap::new(),
+                rows: BTreeMap::new(),
+            }
+        }
+
+        fn subject(&mut self, p: &str) -> &mut (u128, u128, u128) {
+            self.by_subject.entry(p.to_string()).or_insert((0, 0, 0))
+        }
+
+        fn prune(&mut self, now_ms: u128, fold_after_ms: u128) {
+            self.folded
+                .retain(|_, (_, folded_at)| folded_at.saturating_add(fold_after_ms) > now_ms);
+        }
+
+        fn fold(&mut self, now_ms: u128, fold_after_ms: u128) {
+            let due: Vec<u128> = self
+                .open
+                .iter()
+                .filter(|(_, (_, _, at))| at.saturating_add(fold_after_ms) <= now_ms)
+                .map(|(seq, _)| *seq)
+                .collect();
+            for seq in due {
+                let (principal, estimate, _) = self.open.remove(&seq).expect("just filtered");
+                let banked = match self.rows.get(&seq) {
+                    Some(RowState::Terminal(settled)) => *settled,
+                    _ => estimate,
+                };
+                self.reserved = self.reserved.saturating_sub(estimate);
+                self.spent = self.spent.saturating_add(banked);
+                let s = self.subject(&principal);
+                s.1 = s.1.saturating_sub(estimate);
+                s.0 = s.0.saturating_add(banked);
+                self.folded.insert(seq, (banked, now_ms));
+            }
+        }
+
+        fn reserve(
+            &mut self,
+            seq: u128,
+            principal: &str,
+            estimate: u128,
+            now_ms: u128,
+            fold_after_ms: u128,
+        ) {
+            self.prune(now_ms, fold_after_ms);
+            self.fold(now_ms, fold_after_ms);
+            self.reserved = self.reserved.saturating_add(estimate);
+            self.calls = self.calls.saturating_add(1);
+            let s = self.subject(principal);
+            s.1 = s.1.saturating_add(estimate);
+            s.2 = s.2.saturating_add(1);
+            self.open
+                .insert(seq, (principal.to_string(), estimate, now_ms));
+            self.rows.insert(seq, RowState::Alive);
+        }
+
+        /// The totals-only half shared by a real `reconcile()` and a
+        /// simulated crash (`reconcile_totals` called directly, row
+        /// untouched).
+        fn reconcile_totals_arms(
+            &mut self,
+            seq: u128,
+            principal: &str,
+            estimate: u128,
+            actual: u128,
+            now_ms: u128,
+            fold_after_ms: u128,
+        ) {
+            self.prune(now_ms, fold_after_ms);
+            if self.open.remove(&seq).is_some() {
+                self.reserved = self.reserved.saturating_sub(estimate);
+                self.spent = self.spent.saturating_add(actual);
+                let s = self.subject(principal);
+                s.1 = s.1.saturating_sub(estimate);
+                s.0 = s.0.saturating_add(actual);
+            } else if let Some((banked, _)) = self.folded.remove(&seq) {
+                let corrected = if actual >= banked {
+                    self.spent.saturating_add(actual - banked)
+                } else {
+                    self.spent.saturating_sub(banked - actual)
+                };
+                self.spent = corrected;
+                let s = self.subject(principal);
+                let sub_corrected = if actual >= banked {
+                    s.0.saturating_add(actual - banked)
+                } else {
+                    s.0.saturating_sub(banked - actual)
+                };
+                s.0 = sub_corrected;
+            }
+            // else: arm 3, no totals change.
+        }
+
+        /// A full `reconcile()`: r-2's upfront row precheck, then the
+        /// totals arms (only if the row wasn't already terminal), then the
+        /// row is always (re)written terminal.
+        fn reconcile(
+            &mut self,
+            seq: u128,
+            principal: &str,
+            estimate: u128,
+            actual: u128,
+            now_ms: u128,
+            fold_after_ms: u128,
+        ) {
+            if let Some(RowState::Terminal(_)) = self.rows.get(&seq) {
+                return; // r-2: a pure no-op, no totals CAS at all.
+            }
+            self.reconcile_totals_arms(seq, principal, estimate, actual, now_ms, fold_after_ms);
+            self.rows.insert(seq, RowState::Terminal(actual));
+        }
+
+        /// A full `release()`: the row half (idempotent — a no-op if
+        /// already terminal), then `release_reservation`'s three arms (NO
+        /// row precheck — it decides from totals alone).
+        fn release(
+            &mut self,
+            seq: u128,
+            principal: &str,
+            estimate: u128,
+            now_ms: u128,
+            fold_after_ms: u128,
+        ) {
+            if !matches!(self.rows.get(&seq), Some(RowState::Terminal(_))) {
+                self.rows.insert(seq, RowState::Terminal(0));
+            }
+            self.prune(now_ms, fold_after_ms);
+            if self.open.remove(&seq).is_some() {
+                self.reserved = self.reserved.saturating_sub(estimate);
+                self.calls = self.calls.saturating_sub(1);
+                let s = self.subject(principal);
+                s.1 = s.1.saturating_sub(estimate);
+                s.2 = s.2.saturating_sub(1);
+            } else if let Some((banked, _)) = self.folded.remove(&seq) {
+                self.spent = self.spent.saturating_sub(banked);
+                self.calls = self.calls.saturating_sub(1);
+                let s = self.subject(principal);
+                s.0 = s.0.saturating_sub(banked);
+                s.2 = s.2.saturating_sub(1);
+            }
+            // else: arm 3, no totals change.
+        }
+
+        /// Simulated crash: `release_row` alone, totals untouched.
+        fn crash_release_row_only(&mut self, seq: u128) {
+            if !matches!(self.rows.get(&seq), Some(RowState::Terminal(_))) {
+                self.rows.insert(seq, RowState::Terminal(0));
+            }
+        }
+    }
+
+    fn assert_property_invariants(e: &WasmtimeExecutor, model: &Model, seed: u64, step: usize) {
+        let live = read_totals(e, "ws/p", "alice");
+        assert_eq!(
+            json_dec0(&live, "reservedUsdMicros"),
+            model.reserved,
+            "seed {seed} step {step}: reservedUsdMicros mismatch"
+        );
+        assert_eq!(
+            json_dec0(&live, "spentUsdMicros"),
+            model.spent,
+            "seed {seed} step {step}: spentUsdMicros mismatch"
+        );
+        assert_eq!(
+            json_dec0(&live, "calls"),
+            model.calls,
+            "seed {seed} step {step}: calls mismatch"
+        );
+        let live_by_subject = get_obj(&live, "bySubject");
+        for (p, (m_spent, m_reserved, m_calls)) in &model.by_subject {
+            let entry = get_obj(&live_by_subject, p);
+            assert_eq!(
+                json_dec0(&entry, "spentUsdMicros"),
+                *m_spent,
+                "seed {seed} step {step}: {p} spent mismatch"
+            );
+            assert_eq!(
+                json_dec0(&entry, "reservedUsdMicros"),
+                *m_reserved,
+                "seed {seed} step {step}: {p} reserved mismatch"
+            );
+            assert_eq!(
+                json_dec0(&entry, "calls"),
+                *m_calls,
+                "seed {seed} step {step}: {p} calls mismatch"
+            );
+        }
+    }
+
+    /// Runs one deterministic random sequence for `seed`: 1-6 reservations,
+    /// interleaved reserve / fold (via time past the horizon) / reconcile
+    /// (Tier0/1/2, held==usd and held!=usd) / release / crash-between-writes
+    /// (the same seams PR1/PR2/PR8 and the existing crash-retry tests use) /
+    /// retry-of-the-same-call / prune (via time past the horizon, exercised
+    /// inside every writer per r-4) — asserting the oracle after every step,
+    /// then driving every slot to a real terminal resolution and checking
+    /// the closing invariant.
+    fn run_one_property_sequence(seed: u64) {
+        let mut rng = SplitMix64::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D).wrapping_add(1));
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/p",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/p"), "alice").expect("resolves");
+        let owner = owner_p("alice");
+        let mut model = Model::new();
+        let n = 1 + rng.below(6) as usize; // 1..=6
+        let principals = ["bob", "carol", "dana", "erin", "frank", "grace"];
+
+        let mut reservations: Vec<Option<Reservation>> = vec![None; n];
+        let mut estimates: Vec<u128> = vec![0; n];
+        let mut principal_of: Vec<String> = vec![String::new(); n];
+        let mut kind: Vec<Option<SlotKind>> = vec![None; n];
+        let mut planned_outcome: Vec<Option<(u128, u8)>> = vec![None; n];
+
+        let mut now_ms: u128 = 0;
+        let mut reserved_count = 0usize;
+        let max_steps = 80;
+
+        for step in 0..max_steps {
+            now_ms += if rng.below(3) == 0 {
+                FOLD_AFTER + rng.below(FOLD_AFTER as u64) as u128
+            } else {
+                rng.below(500) as u128
+            };
+
+            let can_reserve = reserved_count < n;
+            let all_terminal = reserved_count == n && (0..n).all(|i| kind[i].is_some());
+            if all_terminal && !can_reserve {
+                break;
+            }
+
+            let candidates: Vec<usize> = (0..n).filter(|&i| reservations[i].is_some()).collect();
+            let pick_reserve = can_reserve && (candidates.is_empty() || rng.below(3) == 0);
+
+            if pick_reserve {
+                let slot = reserved_count;
+                let principal = principals[slot % principals.len()].to_string();
+                let estimate = 1 + rng.below(1000) as u128;
+                let r = reserve(
+                    e.ctx(),
+                    &b,
+                    req(&principal, 1, estimate),
+                    WALL,
+                    now_ms,
+                    FOLD_AFTER,
+                )
+                .expect("admitted");
+                model.reserve(r.seq, &principal, estimate, now_ms, FOLD_AFTER);
+                estimates[slot] = estimate;
+                principal_of[slot] = principal;
+                reservations[slot] = Some(r);
+                reserved_count += 1;
+                assert_property_invariants(&e, &model, seed, step);
+                continue;
+            }
+
+            let idx = candidates[rng.below(candidates.len() as u64) as usize];
+            let seq = reservations[idx].as_ref().expect("reserved").seq;
+            let estimate = estimates[idx];
+            let principal = principal_of[idx].clone();
+
+            let op = match kind[idx] {
+                None => rng.below(4), // 0=reconcile,1=release,2=crash-reconcile-totals-only,3=crash-release-row-only
+                Some(SlotKind::Reconcile) => {
+                    if rng.below(2) == 0 {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                Some(SlotKind::Release) => {
+                    if rng.below(2) == 0 {
+                        1
+                    } else {
+                        3
+                    }
+                }
+            };
+
+            match op {
+                0 | 2 => {
+                    let (actual, tag) =
+                        *planned_outcome[idx].get_or_insert_with(|| match rng.below(3) {
+                            0 => (0u128, 0u8),
+                            1 => (estimate, 1u8),
+                            _ => (rng.below((estimate * 2).max(1) as u64) as u128, 2u8),
+                        });
+                    if op == 0 {
+                        let outcome = match tag {
+                            0 => ReconcileOutcome::Tier0,
+                            1 => ReconcileOutcome::Tier1,
+                            _ => ReconcileOutcome::Tier2 {
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cache_read_tokens: 0,
+                                usd_micros: actual,
+                            },
+                        };
+                        let r = reservations[idx].clone().expect("reserved");
+                        reconcile(e.ctx(), &b, r, outcome, WALL, now_ms, FOLD_AFTER)
+                            .expect("reconcile");
+                    } else {
+                        let r = reservations[idx].clone().expect("reserved");
+                        reconcile_totals(e.ctx(), &b, &owner, &r, actual, WALL, now_ms, FOLD_AFTER)
+                            .expect("crash: totals only");
+                    }
+                    model.reconcile(seq, &principal, estimate, actual, now_ms, FOLD_AFTER);
+                    kind[idx] = Some(SlotKind::Reconcile);
+                }
+                1 => {
+                    let r = reservations[idx].clone().expect("reserved");
+                    release(e.ctx(), &b, &r, WALL, now_ms, FOLD_AFTER).expect("release");
+                    model.release(seq, &principal, estimate, now_ms, FOLD_AFTER);
+                    kind[idx] = Some(SlotKind::Release);
+                }
+                _ => {
+                    release_row(e.ctx(), &b, &owner, seq, now_ms, WALL).expect("crash: row only");
+                    model.crash_release_row_only(seq);
+                    kind[idx] = Some(SlotKind::Release);
+                }
+            }
+            assert_property_invariants(&e, &model, seed, step);
+        }
+
+        // Drive every remaining slot to a real terminal resolution so the
+        // closing invariant is meaningful.
+        for idx in 0..n {
+            if reservations[idx].is_none() {
+                continue;
+            }
+            let seq = reservations[idx].as_ref().unwrap().seq;
+            let estimate = estimates[idx];
+            let principal = principal_of[idx].clone();
+            now_ms += FOLD_AFTER;
+            match kind[idx] {
+                Some(SlotKind::Release) => {
+                    let r = reservations[idx].clone().unwrap();
+                    release(e.ctx(), &b, &r, WALL, now_ms, FOLD_AFTER).expect("final release");
+                    model.release(seq, &principal, estimate, now_ms, FOLD_AFTER);
+                }
+                _ => {
+                    let (actual, _tag) = *planned_outcome[idx].get_or_insert((estimate, 1));
+                    let outcome = ReconcileOutcome::Tier2 {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        usd_micros: actual,
+                    };
+                    let r = reservations[idx].clone().unwrap();
+                    reconcile(e.ctx(), &b, r, outcome, WALL, now_ms, FOLD_AFTER)
+                        .expect("final reconcile");
+                    model.reconcile(seq, &principal, estimate, actual, now_ms, FOLD_AFTER);
+                }
+            }
+        }
+        assert_property_invariants(&e, &model, seed, 999);
+
+        let end = read_totals(&e, "ws/p", "alice");
+        assert_eq!(
+            json_dec0(&end, "reservedUsdMicros"),
+            0,
+            "seed {seed}: reserved must be 0 once every call is terminal"
+        );
+        assert_eq!(
+            model.reserved, 0,
+            "seed {seed}: the oracle itself must also land at reserved 0"
+        );
+        let open_end = get_obj(&end, "openReservations");
+        assert!(
+            open_end.is_empty(),
+            "seed {seed}: openReservations must be empty, got {open_end:?}"
+        );
+        let by_subject_end = get_obj(&end, "bySubject");
+        for p in principal_of.iter().filter(|p| !p.is_empty()) {
+            let entry = get_obj(&by_subject_end, p);
+            assert_eq!(
+                json_dec0(&entry, "reservedUsdMicros"),
+                0,
+                "seed {seed}: {p}'s reserved must be 0"
+            );
+        }
+    }
+
+    /// STRUCTURAL (T24b.72 fix round 4): 320 deterministically seeded random
+    /// sequences (seeds `0..320`), each over 1-6 reservations, exercised
+    /// against the independent oracle above. Was RED on 243d32e — the
+    /// r-1 bug surfaces almost immediately; see task-t72-report.md's
+    /// "Fix round 4" for the first failing seed/step pasted verbatim.
+    #[test]
+    fn budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences() {
+        const SEEDS: u64 = 320;
+        for seed in 0..SEEDS {
+            run_one_property_sequence(seed);
+        }
     }
 }

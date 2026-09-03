@@ -240,6 +240,7 @@ pub(crate) fn complete(
             outcome_for_row,
             plane.wall_budget,
             budget::system_now_ms(),
+            plane.fold_after_ms,
         );
     }
     result
@@ -252,6 +253,11 @@ struct BudgetPlane {
     budget: budget::BudgetRef,
     reservation: budget::Reservation,
     wall_budget: Duration,
+    /// T24b.72 fix round 4 (r-4): threaded through to `budget::reconcile` so
+    /// its own `foldedReservations` prune (every totals-CAS writer prunes,
+    /// not just `reserve`'s fold pass) uses the SAME horizon `reserve`
+    /// itself used to open this reservation.
+    fold_after_ms: u128,
     meter_tier: u8,
     estimate_usd_micros: u128,
     pricing: Option<Pricing>,
@@ -570,7 +576,7 @@ fn dispatch(
         Err(e) => {
             // Best-effort: a release CAS failure must never mask the real
             // (secret-resolution) error the caller needs to see.
-            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms());
+            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms(), fold_after_ms);
             return Err(e);
         }
     };
@@ -581,7 +587,7 @@ fn dispatch(
     let credential_str = match values.get(parsed.secret_ref.as_str()).and_then(|v| v.expose_str()) {
         Some(s) => s,
         None => {
-            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms());
+            let _ = budget::release(ctx, &budget_ref, &reservation, wall_budget, budget::system_now_ms(), fold_after_ms);
             return Err(EgressError::new(
                 egress::SECRET_UNRESOLVABLE,
                 "the resolved credential was not present or not UTF-8 after resolve_secret_refs \
@@ -620,6 +626,7 @@ fn dispatch(
         budget: budget_ref,
         reservation,
         wall_budget,
+        fold_after_ms,
         meter_tier: parsed.meter_tier,
         estimate_usd_micros,
         pricing: parsed.pricing.clone(),
