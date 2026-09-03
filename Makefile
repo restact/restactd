@@ -207,6 +207,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 
 .PHONY: suites
 suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+	RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh

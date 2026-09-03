@@ -773,25 +773,104 @@ mod tests {
         assert!(!pe.remove("pe:op"));
     }
 
-    /// Locate the standalone `restact-host` binary to act as the worker. The
-    /// parent-side `run_in_worker`/`invoke` code we want to exercise lives in this
-    /// (instrumented) test binary, so the spawned worker only has to be a working
-    /// host — including the non-instrumented `target/debug/restact-host`, which
-    /// `cargo llvm-cov` does not rebuild under its own target dir. Checks, in
-    /// order: the test harness's sibling, then the plain debug/release builds.
-    /// `None` (skip) if none are built, so a fresh checkout never hangs.
+    /// Locate the standalone `restact-host` binary to act as the worker,
+    /// rebuilding it FIRST so it reflects the CURRENT source tree.
+    ///
+    /// The parent-side `run_in_worker`/`invoke` code we want to exercise
+    /// lives in this (instrumented) test binary, so the spawned worker only
+    /// has to be a working host — but `cargo test`/`cargo test --lib` does
+    /// NOT rebuild `target/debug/restact-host` as a side effect of building
+    /// the test binary (measured: its mtime held constant across rebuild
+    /// cycles while `target/debug/deps/restact_host-*` was rewritten each
+    /// time). Fix round 1 (I-3): an earlier revision of this function just
+    /// located whatever binary happened to be on disk, with no freshness
+    /// check — a mutation to `wasm_exec.rs`'s `llm_refusal` (the review's
+    /// M3) left the SOURCE broken while a stale compiled worker binary
+    /// stayed correct, and
+    /// `llm_complete_refuses_under_process_isolation_from_a_real_js_guest`
+    /// (below) passed anyway, proving nothing about the mutated code — the
+    /// `make client does not re-embed` failure mode, for a Rust binary
+    /// instead of an embedded client asset.
+    ///
+    /// `cargo build --bin restact-host` here is idempotent and cheap when
+    /// nothing changed (cargo's own staleness check no-ops) and rebuilds for
+    /// real when it did, so this is the single source of truth for "does the
+    /// on-disk worker binary match this source tree" — not a separate
+    /// freshness heuristic layered on top. Run at most ONCE per test-binary
+    /// invocation (`OnceLock`): every caller in this module wants the same
+    /// answer, and a `cargo build` per test would be needlessly slow.
+    /// Afterward, checks, in order: the test harness's sibling (the `cargo
+    /// llvm-cov` layout, which uses a different target dir this rebuild does
+    /// not populate), then the plain debug/release builds. `None` (skip) if
+    /// none are found/buildable, so a fresh checkout never hangs.
     fn host_binary() -> Option<std::path::PathBuf> {
+        static BUILT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        BUILT.get_or_init(build_and_locate_host_binary).clone()
+    }
+
+    /// [`host_binary`]'s once-per-process worker: see that function's doc
+    /// comment for why this rebuilds rather than just searching.
+    fn build_and_locate_host_binary() -> Option<std::path::PathBuf> {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .to_path_buf();
+        match std::process::Command::new(env!("CARGO"))
+            .args(["build", "--bin", "restact-host"])
+            .current_dir(&repo)
+            .status()
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!(
+                    "host_binary: `cargo build --bin restact-host` exited {s}; skipping subprocess tests"
+                );
+                return None;
+            }
+            Err(e) => {
+                eprintln!(
+                    "host_binary: could not spawn `cargo build --bin restact-host`: {e}; skipping subprocess tests"
+                );
+                return None;
+            }
+        }
+
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(Into::into)) {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent()?.parent().map(Into::into))
+        {
             let dir: std::path::PathBuf = dir;
             candidates.push(dir.join("restact-host"));
         }
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf());
-        if let Some(repo) = repo {
-            candidates.push(repo.join("target/debug/restact-host"));
-            candidates.push(repo.join("target/release/restact-host"));
+        candidates.push(repo.join("target/debug/restact-host"));
+        candidates.push(repo.join("target/release/restact-host"));
+        let found = candidates.into_iter().find(|p| p.exists())?;
+
+        // Freshness diagnostic (I-3, re-fixed T24b.73 re-review m-9): the
+        // `cargo build --bin restact-host` above is the real freshness
+        // guarantee (it rebuilds whenever the crate's own sources moved);
+        // this mtime comparison is a DIAGNOSTIC only, not a second
+        // guarantee, and must never `assert!`/panic. A dev-dependency-only
+        // change relinks THIS test binary (bumping `exe_mtime`) while cargo
+        // correctly no-ops the bin build (`bin_mtime` unchanged), which
+        // would make a hard assert here fail on a perfectly fresh binary —
+        // spuriously panicking every process-isolation test in this module
+        // with a message blaming staleness that is not the real cause.
+        if let (Ok(bin_meta), Ok(exe_meta)) = (
+            found.metadata(),
+            std::env::current_exe().and_then(|e| e.metadata()),
+        ) {
+            if let (Ok(bin_mtime), Ok(exe_mtime)) = (bin_meta.modified(), exe_meta.modified()) {
+                if bin_mtime < exe_mtime {
+                    eprintln!(
+                        "host_binary: note: {found:?} (mtime {bin_mtime:?}) is older than this \
+                         test binary (mtime {exe_mtime:?}) — expected after a dev-dependency-only \
+                         change (cargo correctly no-ops the bin rebuild); not treated as staleness"
+                    );
+                }
+            }
         }
-        candidates.into_iter().find(|p| p.exists())
+        Some(found)
     }
 
     fn process_executor_with_host() -> Option<(ProcessExecutor, tempfile::TempDir)> {
@@ -852,6 +931,214 @@ mod tests {
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    /// [`http_tests.rs`'s `require_js_or_skip`], duplicated here rather than
+    /// shared (sibling private test modules, no common exposed seam) — fix
+    /// round 1 (I-8): `RESTACT_REQUIRE_JS=1` turns a missing runner/host
+    /// binary in [`llm_complete_refuses_under_process_isolation_from_a_real_js_guest`]
+    /// from a silent skip into a hard failure, matching every other js-runner
+    /// "required" convention (`spike-smoke.sh`/`conformance-test.sh`).
+    fn require_llm_test_artifacts_or_skip(reason: &str) {
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {reason}");
+        }
+        eprintln!("  (skip) {reason}");
+    }
+
+    fn js_runner_bytes() -> Option<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        std::fs::read(p).ok()
+    }
+
+    /// A tiny loopback TCP listener that just counts connections — a canary
+    /// for "the stub sees zero connections" (ADR-0095 D7). Deliberately does
+    /// not even read/reply: if a connection ever lands here at all, the test
+    /// has already failed, so there is nothing to assert about the bytes.
+    struct Canary {
+        addr: std::net::SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicU32>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Canary {
+        fn start() -> Self {
+            use std::net::ToSocketAddrs as _;
+            let bind_to = "localhost:0".to_socket_addrs().expect("resolve").next().expect("addr");
+            let listener = std::net::TcpListener::bind(bind_to).expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let hits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hits_w, stop_w) = (hits.clone(), stop.clone());
+            let handle = std::thread::spawn(move || {
+                while !stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    if listener.accept().is_ok() {
+                        hits_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            Self { addr, hits, handle: Some(handle), stop }
+        }
+        fn port(&self) -> u16 {
+            self.addr.port()
+        }
+        fn hit_count(&self) -> u32 {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Drop for Canary {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn js_llm_opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "text/javascript".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: true,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// ADR-0095 D7, from a REAL guest under process isolation (T24b.73): the
+    /// gap T24b.71's own module doc named — "nothing yet proves
+    /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
+    /// wasm guest invocation" — closed here for the js-runner path AND the D7
+    /// isolation refusal specifically, through the REAL subprocess re-exec
+    /// (`RESTACT_WORKER=1`), not the pure `llm_refusal` predicate test
+    /// (`wasm_exec.rs`'s `llm_seam_tests`). The connector is real and points
+    /// at a live loopback listener — a canary.
+    ///
+    /// What actually proves the regression can be caught is the error-code
+    /// assertion below (`typed-call-unavailable-under-isolation`), now that
+    /// [`host_binary`] rebuilds the worker binary before every run (fix
+    /// round 1/I-3) — that is what the review's M3 mutation (disabling the
+    /// D7 arm in `wasm_exec.rs`) actually kills. The `canary.hit_count() ==
+    /// 0` assertion is honest DECORATION, not a second independent proof
+    /// (fix round 1/m-4): a `build_worker_executor`'d worker never has an
+    /// egress config or secrets backend wired AT ALL (that wiring happens
+    /// only in the parent's `serve()`), so nothing could reach this canary
+    /// even if the D7 check were bypassed entirely — confirmed by the same
+    /// M3 mutation, which left `hit_count()` at 0 while the primary
+    /// assertion above failed. Making this negative load-bearing would need
+    /// the worker to have a REAL egress config for the test's duration — a
+    /// structural capability the worker deliberately does not have in
+    /// production, not something to fake in for one test.
+    #[test]
+    fn llm_complete_refuses_under_process_isolation_from_a_real_js_guest() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let host = match host_binary() {
+            Some(h) => h,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        let canary = Canary::start();
+        let dir = tempfile::tempdir().unwrap();
+        let concrete = Arc::new(FsStore::open(dir.path()).unwrap());
+        let store: Arc<dyn crate::store::Store> = concrete.clone();
+
+        // A real, otherwise-usable `llm` connector (ADR-0095 D2) + the secret
+        // it names — seeded directly into the shared store, mirroring
+        // `llm.rs`'s own `llm_connector`/`secret_obj` test fixtures.
+        let mut connector = BTreeMap::new();
+        connector.insert("$owner".to_string(), "alice".to_string());
+        connector.insert(
+            "$policy".to_string(),
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        connector.insert("kind".to_string(), "llm".to_string());
+        connector.insert("provider".to_string(), "anthropic-messages/v1".to_string());
+        connector.insert(
+            "destination".to_string(),
+            format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port()),
+        );
+        connector.insert("secretRefs".to_string(), r#"["ws/1/secrets/key"]"#.to_string());
+        connector.insert(
+            "models".to_string(),
+            r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
+        );
+        // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c
+        // (rebased onto here) refuses a budget-less connector before it ever
+        // reaches D7's worker check — a `budget` member (and its paired
+        // `<budget>/state`, seeded below) is required so this test still
+        // exercises D7, not `budget-unconfigured`. Same shape as
+        // `http_tests.rs`'s `llm_connector_attrs`/`llm_budget_state_attrs`.
+        connector.insert("budget".to_string(), "ws/1/budget".to_string());
+        crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
+            .expect("seed connector");
+        let mut secret = BTreeMap::new();
+        secret.insert("$owner".to_string(), "alice".to_string());
+        secret.insert(
+            "$policy".to_string(),
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        secret.insert("connectors".to_string(), r#"["ws/1/connectors/anthropic"]"#.to_string());
+        crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
+        let mut budget = BTreeMap::new();
+        budget.insert("$owner".to_string(), "alice".to_string());
+        budget.insert(
+            "$policy".to_string(),
+            r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+        );
+        budget.insert(
+            "totals".to_string(),
+            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
+        );
+        crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
+            .expect("seed budget state");
+
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let src = r#"function invoke(i) {
+            return llm.complete({
+                connector: "ws/1/connectors/anthropic",
+                messages: [{role: "user", content: "hi"}]
+            });
+        }"#;
+        pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
+
+        let alice = Principal { subject: Some("alice".to_string()), ..Default::default() };
+        let err = pe
+            .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
+            .expect_err("a worker must refuse llm.complete");
+        assert!(
+            matches!(&err, InvokeError::Remote { code, .. } if code == "typed-call-unavailable-under-isolation"),
+            "got {err:?}"
+        );
+
+        // Give the canary a moment to have observed anything that WOULD have
+        // arrived (loopback + a subprocess round trip is well under this).
+        // Decoration, not the proof — see this test's own doc comment (I-3/m-4).
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
     }
 
     /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
