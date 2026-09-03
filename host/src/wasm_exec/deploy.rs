@@ -215,6 +215,33 @@ impl WasmtimeExecutor {
         if let Err(bad) = check_imports(&imports) {
             return Err(DeployError::DisallowedImport(bad));
         }
+        // D8 (ADR-0095), last sentence: "A component importing `llm` on a
+        // host without the token is refused at upload (`disallowed-import`,
+        // the registry's standing rule)." `check_imports` above is a static,
+        // host-state-free allow-list (`llm` is always in it — the host
+        // always LINKS the interface); THIS check is the host-state-aware
+        // half, reading the SAME predicate discovery's `llm-connector` token
+        // uses (`egress::llm_connector_available`) so an upload can never
+        // succeed for an import the discovery document says this host does
+        // not support, or vice versa. Wasm-COMPONENT verbs only — mirrors
+        // `validate_function_llm_purity` just below's own scope note:
+        // `deploy_source`'s declared imports are the shared script runner's
+        // world SUPERSET, not this verb's own, so applying an import-level
+        // refusal there would refuse EVERY script verb outright on a
+        // token-less host, not just ones that import `llm` (ADR-0095
+        // amendment item 9's precedent). Ahead of the D4 function-purity
+        // check below: on a token-less host EVERY kind is refused for this
+        // import, not just `function`.
+        if declares_llm(&imports)
+            && !crate::egress::llm_connector_available(self.ctx.egress_config())
+        {
+            let bad = imports
+                .iter()
+                .find(|i| i.starts_with("rest-act:plugin/llm"))
+                .cloned()
+                .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
+            return Err(DeployError::DisallowedImport(bad));
+        }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
         // `validate_function_call_edges` above (same purity-contradiction shape,
@@ -589,6 +616,26 @@ mod tests {
             .expect("a component with one bare func import must be valid WAT")
     }
 
+    /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
+    /// `llm-connector`) — used by every test below that deploys a component
+    /// importing `llm`, since T24b.74b's upload gate now refuses that import
+    /// on a token-less host. Mirrors `discovery.rs`'s own test fixture
+    /// (`decide_egress_boot` with the same arguments) rather than
+    /// hand-building an `EgressConfig` literal, so both stay in sync with
+    /// what a REAL boot-time config looks like.
+    fn configured_egress() -> Arc<crate::egress::EgressConfig> {
+        match crate::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
+            crate::egress::EgressBoot::On { config, .. } => config,
+            other => panic!("expected the feature to configure, got {other:?}"),
+        }
+    }
+
     #[test]
     fn validate_function_llm_purity_refuses_only_function_with_llm() {
         let with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
@@ -625,7 +672,11 @@ mod tests {
     #[test]
     fn deploy_refuses_a_function_component_that_imports_llm() {
         let store = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        // D4 is a KIND-level refusal, distinct from D8's HOST-level one this
+        // test isn't exercising — configure egress so a token-less host's D8
+        // refusal can't mask what this test is actually pinning.
+        exec.set_egress_config(configured_egress());
         let wasm = component_importing("rest-act:plugin/llm@0.1.0");
 
         // `DeployInfo` (the `Ok` payload) carries no `Debug` impl, so match
@@ -647,7 +698,11 @@ mod tests {
         // Grant persisted: deploy an action-kind verb that imports `llm` and
         // grants it, on a durable (shared) store.
         let store = Arc::new(MemStore::new());
-        let exec1 = WasmtimeExecutor::new(store.clone()).expect("build executor 1");
+        let mut exec1 = WasmtimeExecutor::new(store.clone()).expect("build executor 1");
+        // D8: a component declaring `llm` only deploys on a host that
+        // advertises `llm-connector` — unrelated to what THIS test pins
+        // (persistence across a restart), so configure it out of the way.
+        exec1.set_egress_config(configured_egress());
         let wasm = component_importing("rest-act:plugin/llm@0.1.0");
         exec1
             .deploy("restart:probe", &wasm, opts(VerbKind::Action, true))
@@ -664,6 +719,52 @@ mod tests {
         let after = exec2.verb_info("restart:probe").expect("reloaded from store");
         assert!(after.granted_llm, "the grant must survive a registry reload");
         assert_eq!(after.imports, before.imports);
+    }
+
+    // ---- T24b.74b: D8's upload gate — "a component importing `llm` on a --
+    // ---- host without the token is refused at upload" --------------------
+
+    #[test]
+    fn deploy_refuses_a_component_importing_llm_when_egress_is_unconfigured() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        // No `set_egress_config` — the default, token-less shape.
+        let wasm = component_importing("rest-act:plugin/llm@0.1.0");
+        match exec.deploy("d8:probe", &wasm, opts(VerbKind::Action, true)) {
+            Err(DeployError::DisallowedImport(bad)) => {
+                assert!(
+                    bad.starts_with("rest-act:plugin/llm"),
+                    "the refused import must be named, got {bad:?}"
+                );
+            }
+            Err(other) => panic!("expected DisallowedImport, got {other:?}"),
+            Ok(_) => panic!(
+                "a component importing llm must be refused at upload on a token-less host"
+            ),
+        }
+    }
+
+    #[test]
+    fn deploy_admits_a_component_importing_llm_once_egress_is_configured() {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_egress_config(configured_egress());
+        let wasm = component_importing("rest-act:plugin/llm@0.1.0");
+        exec.deploy("d8:probe", &wasm, opts(VerbKind::Action, true))
+            .expect("a component importing llm must deploy once the host advertises the token");
+    }
+
+    #[test]
+    fn deploy_never_refuses_an_import_free_component_on_a_token_less_host() {
+        // D8's gate is scoped to the `llm` import specifically — a
+        // token-less host must still admit any OTHER component exactly as
+        // before (the D8 predicate must never become an accidental blanket
+        // refusal).
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let wasm = component_importing("rest-act:plugin/event@0.1.0");
+        exec.deploy("d8:probe", &wasm, opts(VerbKind::Action, false))
+            .expect("a component that never imports llm must deploy on a token-less host");
     }
 
     // ---- T24b.71 review fix round ------------------------------------------
@@ -706,7 +807,12 @@ mod tests {
     #[test]
     fn rollback_into_a_function_with_llm_history_is_refused() {
         let store = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        // D8 is orthogonal to what this test pins (D4's kind-preserving
+        // rollback refusal) — configure egress so the initial action+llm
+        // deploy below (and the later rollback attempt, which re-runs the
+        // SAME bytes through `deploy`) never trips the D8 gate instead.
+        exec.set_egress_config(configured_egress());
         let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
         let plain = wat::parse_str("(component)").expect("empty component");
         let sha_llm = exec
