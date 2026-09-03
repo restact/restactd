@@ -68,6 +68,11 @@ pub use native::NativeCtx;
 #[allow(unused_imports)]
 pub use native::NativeVerbSpec;
 pub use types::*;
+// ADR-0095 amendment §8's budget plane (`budget.rs`, T24b.72) drives its two-writer
+// CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
+// an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
+// so it needs this precondition type; `data` is otherwise a private submodule.
+pub(crate) use data::WritePrecondition;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -259,6 +264,19 @@ impl ExecCtx {
             .get_attrs(object_path)
             .ok()
             .and_then(|attrs| attrs.get("$policy").cloned())
+    }
+
+    /// The object's owner (`$owner`), or `None` if unset / the object has no
+    /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
+    /// exactly (that method now delegates here) — added for ADR-0095
+    /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
+    /// reads a budget root's own `$owner` for D2 amendment item 1's owner-
+    /// equality check (B1), and only ever holds an `ExecCtx` (the same
+    /// `host::llm::complete` seam this accessor block exists for).
+    ///
+    /// [`resolve_budget`]: crate::budget::resolve_budget
+    pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
+        self.store.get_attrs(object_path).ok()?.get("$owner").cloned()
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -1775,7 +1793,13 @@ impl HostState {
             max_output_tokens: req.max_output_tokens,
             temperature: req.temperature,
         };
-        match crate::llm::complete(&self.ctx, &self.principal, converted) {
+        match crate::llm::complete(
+            &self.ctx,
+            &self.principal,
+            &self.invoker,
+            &self.verb,
+            converted,
+        ) {
             Ok(resp) => Ok(rest_act::plugin::llm::Completion {
                 text: resp.text,
                 stop_reason: resp.stop_reason,
@@ -2800,15 +2824,33 @@ mod llm_call_site_tests {
             "models".to_string(),
             r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string(),
         );
-        connector.insert("budget".to_string(), "ws/1/budgets/default".to_string());
+        let budget_path = "ws/1/budgets/default".to_string();
+        connector.insert("budget".to_string(), budget_path.clone());
         let mut secret = BTreeMap::new();
         secret.insert("$owner".to_string(), "alice".to_string());
         secret.insert("$policy".to_string(), OWNER_ONLY.to_string());
         secret.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
 
+        // T24b.74 merge (B into A): T24b.72's real `resolve_budget` reads
+        // PAST presence into the named root's own `<budget>/state` — this
+        // fixture predates that plane and only satisfied presence; seed a
+        // minimal, well-formed state object exactly like `llm.rs`'s own
+        // `budget_state()` helper, so a real admitted call actually reaches
+        // the stub instead of refusing `budget-unconfigured`.
+        let mut budget_state = BTreeMap::new();
+        budget_state.insert("$owner".to_string(), "alice".to_string());
+        budget_state.insert("$policy".to_string(), OWNER_ONLY.to_string());
+        budget_state.insert(
+            "totals".to_string(),
+            r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string(),
+        );
+
         let store = Arc::new(MemStore::new());
         store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret).expect("seed secret");
+        store
+            .put_attrs(&format!("{budget_path}/state"), &budget_state)
+            .expect("seed budget state");
         let mut exec = WasmtimeExecutor::new(store).expect("build executor");
         exec.set_egress_config(Arc::new(EgressConfig {
             allow: vec![AllowEntry {

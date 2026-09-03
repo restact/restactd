@@ -41,6 +41,11 @@ mod admin;
 mod app_state;
 mod auth;
 mod bootstrap;
+// ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
+// envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
+// discipline, the fold, and the grid-aligned rollover. Self-contained: wired
+// into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
+mod budget;
 mod checkpoint;
 mod coordinator;
 mod data_plane;

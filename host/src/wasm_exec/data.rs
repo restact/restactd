@@ -192,28 +192,44 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
 
+    /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
+    /// the `wasm_exec` module tree — a thin wrapper over
+    /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
+    /// has to `write_object_props_pre`. Added for ADR-0095 amendment §8's budget
+    /// plane (`budget.rs`, T24b.72): its concurrency tests drive the embedder's
+    /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
+    /// `totals` property) to prove it serializes against the host's own
+    /// `object_put`+`If-Match` writes under the SAME per-object write lock.
+    /// `#[cfg(test)]`-gated (mirrors [`Self::ctx`]'s own gating): `budget.rs`'s
+    /// own PRODUCTION functions call `ExecCtx::object_set_at_if` directly (they
+    /// hold `&ExecCtx`, never a `WasmtimeExecutor`) — this wrapper exists only
+    /// for test setup convenience, so it stays test-only rather than shipping
+    /// as unreachable production surface.
+    #[cfg(test)]
+    pub(crate) fn object_set_at_if(
+        &self,
+        path: &str,
+        name: &str,
+        value: String,
+        expected: Option<String>,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        self.ctx.object_set_at_if(path, name, value, expected, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
     /// host-internal and deliberately does NOT resolve an inherited policy.
     pub fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
-        self.ctx
-            .store
-            .get_attrs(object_path)
-            .ok()
-            .and_then(|attrs| attrs.get("$policy").cloned())
+        self.ctx.object_own_policy_raw(object_path)
     }
 
     /// The object's owner (`$owner`), or `None` if unset / the object has no data.
     /// Host-side ACL helper for `DELETE /v1/<obj>`, mirroring the ownership rule
     /// `object_put` enforces on undeclared writes (the first writer owns it).
     pub fn object_owner(&self, object_path: &str) -> Option<String> {
-        self.ctx
-            .store
-            .get_attrs(object_path)
-            .ok()?
-            .get("$owner")
-            .cloned()
+        self.ctx.object_owner(object_path)
     }
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) for
