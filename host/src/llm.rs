@@ -714,7 +714,7 @@ fn dispatch(
     } else {
         match outcome {
             Ok(mut r) => {
-                r.body = scrubber.scrub(&r.body);
+                r.body = scrubber.scrub_body(&r.body, r.truncated);
                 for (_, v) in r.headers.iter_mut() {
                     *v = scrubber.scrub_str(v);
                 }
