@@ -291,6 +291,19 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.egress.is_some() {
         features.push("mediated-egress");
     }
+    // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
+    // independent of `mediated-egress` — a host that links `llm` but
+    // registers no embedder route still advertises `llm-connector`, and a
+    // host that offers the embedder surface but links no `llm` interface
+    // would advertise `mediated-egress` alone (this host always links `llm`,
+    // so that second cell never arises here — see the predicate's own doc).
+    // Reads `state.egress` through the SAME shared predicate
+    // (`egress::llm_connector_available`) `wasm_exec::deploy`'s
+    // `disallowed-import` upload gate for a component declaring `llm` uses,
+    // so the token and the gate can never drift from each other (T24b.74b).
+    if crate::egress::llm_connector_available(state.egress.as_ref()) {
+        features.push("llm-connector");
+    }
     let mut accepted: Vec<String> = vec!["application/wasm".to_string()];
     accepted.extend(langs);
     let mut doc = serde_json::json!({
@@ -343,16 +356,27 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 }
 
 /// Render a verb's capability/resource envelope as an x-restact `capabilities`.
-// T24b.74: a verb granted `llm` (ADR-0095 D8) should report `networkAccess:
-// "outbound"` here instead of the unconditional "none" below — deliberately
-// NOT done in T24b.70 (see this task's scope note: the `llm-connector`
-// discovery token is T24b.74's, and the narrowing is stated as belonging to
-// the same task in the D8 descriptor text above).
+// D8's "Descriptor" paragraph (ADR-0095): a verb granted ANY typed-connector
+// interface — today just `llm` — reports `networkAccess: "outbound"` instead
+// of the unconditional "none" every other verb still gets; the schema's enum
+// description for that value already covers this (permanent name, narrowed
+// meaning). Derived from the SAME `interfaces` list the caller already
+// assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
+// this can never disagree with what the descriptor's own `interfaces` array
+// says was granted (T24b.74b — this narrowing is unconditional on the
+// `llm-connector` discovery token itself, which gates only whether a verb
+// could ever be GRANTED `llm` in the first place, per `wasm_exec::deploy`'s
+// upload gate).
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
+    let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
+        "outbound"
+    } else {
+        "none"
+    };
     serde_json::json!({
         "world": world,
         "interfaces": interfaces,
-        "networkAccess": "none",
+        "networkAccess": network_access,
         "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
         "maxComputeUnits": limits.fuel,
         "maxMemoryBytes": limits.memory_bytes,
@@ -391,9 +415,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             ifaces.push("rest-act:plugin/event".to_string());
         }
         // `llm` typed connector (ADR-0095), gated like compose/object/event —
-        // shown when granted. (The `llm-connector` discovery TOKEN and the
-        // `networkAccess: "outbound"` narrowing this capability should also
-        // drive are T24b.74's — see the seam below.)
+        // shown when granted. (T24b.74b: the `llm-connector` discovery TOKEN
+        // is `service_config_json`'s job, above; the `networkAccess:
+        // "outbound"` narrowing this capability drives is `capabilities_json`'s,
+        // just below `verb_descriptor_json_inner` — both now implemented.)
         if vi.granted_llm {
             ifaces.push("rest-act:plugin/llm".to_string());
         }
@@ -561,63 +586,96 @@ mod tests {
         );
     }
 
-    /// T24b.70/.71 scope pin: the `llm-connector` discovery token (ADR-0095
-    /// D8) is T24b.74's, deliberately not advertised by this task. Checked on
-    /// TWO states, per the T24b.70 review's I-1 finding: `fresh_state()`
-    /// alone only catches an UNCONDITIONAL push (mutation M4b) — a push
-    /// gated on some OTHER condition (e.g. `if state.mcp_enabled`, mutation
-    /// M4) survives it, because that condition is false on `fresh_state()`
-    /// too. The second state is egress-configured AND has a real verb
-    /// granted `llm` deployed on it — the plausible shape of whatever
-    /// condition T24b.74 actually gates on — so THIS pin stays meaningful
-    /// regardless of which condition .74 picks.
+    fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
+        crate::wasm_exec::DeployOptions {
+            kind: crate::wasm_exec::VerbKind::Action,
+            limits: crate::wasm_exec::Limits::default(),
+            allowed_calls: Default::default(),
+            source_media_type: "application/wasm".to_string(),
+            policy: crate::policy::Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: true,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// ADR-0095 D8 (T24b.74b — the gap T24b.70–.74 left, found live by the
+    /// downstream tabularasa bump T24b.75): the `llm-connector` discovery
+    /// token is advertised on its OWN condition. Reads `state.egress`
+    /// through the SAME shared predicate (`egress::llm_connector_available`)
+    /// the upload-time `disallowed-import` gate (`wasm_exec::deploy`, tested
+    /// below) uses, so the two can never drift.
+    ///
+    /// Checked on the SAME two states `mediated_egress_is_advertised_iff_the_feature_exists`
+    /// uses, for the T24b.70 review's I-1 finding this pin inherits:
+    /// `fresh_state()` alone only catches an UNCONDITIONAL push (mutation
+    /// M4b) — a push gated on some OTHER condition (e.g. `if
+    /// state.mcp_enabled`, mutation M4) survives it, since that condition is
+    /// false on `fresh_state()` too. The configured state deploys a REAL
+    /// verb granted `llm` (this itself now depends on the SAME token, per
+    /// the upload gate — a live cross-check that the two halves agree),
+    /// proving presence is independent of whether any SPECIFIC verb happens
+    /// to be deployed granted `llm`, not merely of egress being configured
+    /// (D8: "a host that links `llm` but registers no embedder route still
+    /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
-    fn llm_connector_token_not_yet_advertised() {
+    fn llm_connector_token_advertised_iff_the_feature_exists() {
+        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
+            .expect("valid minimal component");
+
+        // Unconfigured: no token, AND a component declaring `llm` is refused
+        // at upload (D8's last sentence) — the same predicate that withholds
+        // the token also withholds the grant.
         let state = fresh_state();
         assert!(
             !features(&state).contains(&"llm-connector".to_string()),
-            "the llm-connector discovery token is T24b.74's to add, not T24b.70's/.71's"
+            "an unconfigured host must advertise nothing, same as mediated-egress"
+        );
+        // `DeployInfo` (the `Ok` payload) carries no `Debug` impl, so match
+        // rather than `expect_err`/`unwrap_err` (both require `T: Debug`) —
+        // the same reason `wasm_exec/deploy.rs`'s own D4 test does this.
+        match state.exec.deploy("llmtoken:refused", &wasm, llm_deploy_opts()) {
+            Err(crate::wasm_exec::DeployError::DisallowedImport(bad)) => {
+                assert!(
+                    bad.starts_with("rest-act:plugin/llm"),
+                    "the refused import name must be the llm interface, got {bad:?}"
+                );
+            }
+            Err(other) => panic!(
+                "a component importing llm on a token-less host must be refused \
+                 disallowed-import at upload, got {other:?}"
+            ),
+            Ok(_) => panic!(
+                "a component importing llm on a token-less host must be refused \
+                 disallowed-import at upload, got Ok"
+            ),
+        }
+
+        // Configured (BOTH halves — AppState.egress discovery reads, and the
+        // underlying executor's ExecCtx.egress the upload gate reads;
+        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // the token appears with NO verb deployed yet.
+        let configured = crate::http_tests::fresh_state_egress_configured();
+        assert!(
+            features(&configured).contains(&"llm-connector".to_string()),
+            "a configured host must advertise the token even with no llm-granted verb deployed"
         );
 
-        let cfg = match super::super::egress::decide_egress_boot(
-            Some("api.example.com:443"),
-            Some("ws/{ws}/connectors"),
-            false,
-            true,
-            Default::default(),
-        ) {
-            crate::egress::EgressBoot::On { config, .. } => config,
-            other => panic!("expected the feature to configure, got {other:?}"),
-        };
-        let configured = crate::http_tests::with_egress(fresh_state(), cfg);
-        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
-            .expect("valid minimal component");
+        // And deploying a real granted-llm verb now succeeds (the same
+        // import the unconfigured cell above refused) and the token is
+        // still advertised afterward.
         configured
             .exec
-            .deploy(
-                "llmtoken:probe",
-                &wasm,
-                crate::wasm_exec::DeployOptions {
-                    kind: crate::wasm_exec::VerbKind::Action,
-                    limits: crate::wasm_exec::Limits::default(),
-                    allowed_calls: Default::default(),
-                    source_media_type: "application/wasm".to_string(),
-                    policy: crate::policy::Policy::default_for("anonymous"),
-                    grant_compose: false,
-                    grant_data: false,
-                    grant_event: false,
-                    grant_llm: true,
-                    produces: None,
-                    runs_as_owner: false,
-                    invoker_grant: false,
-                    deployed_by: None,
-                },
-            )
-            .expect("action + llm deploys");
+            .deploy("llmtoken:probe", &wasm, llm_deploy_opts())
+            .expect("action + llm deploys once the host advertises the token");
         assert!(
-            !features(&configured).contains(&"llm-connector".to_string()),
-            "egress-configured AND a real granted-llm verb deployed must still advertise \
-             nothing — the token is T24b.74's alone to add"
+            features(&configured).contains(&"llm-connector".to_string()),
+            "the token must still be advertised once a granted-llm verb exists too"
         );
     }
 

@@ -1215,6 +1215,27 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
     }
 }
 
+/// ADR-0095 D8: whether this host can advertise (and grant, on upload) the
+/// `llm` typed connector. D8's condition is a two-part AND — "the host
+/// implements the `llm` interface **and** can splice a mediated credential"
+/// — but the first half is a BUILD-TIME constant: every host built from this
+/// rev links `rest-act:plugin/llm` into its fixed wit world
+/// unconditionally (`ALLOWED_IMPORT_PREFIXES`, `wasm_exec/types.rs`), so
+/// there is no host in this codebase for which it is false. The only
+/// runtime-variable half is therefore whether a mediated credential CAN be
+/// spliced — the SAME boot-verified [`EgressConfig`] presence
+/// `mediated-egress`'s own discovery token
+/// (`discovery::service_config_json`) and [`crate::RouteContext::mediated_call`]
+/// already key on (`state.egress.is_some()`). Shared by
+/// `discovery::service_config_json` (the `llm-connector` token) and
+/// `wasm_exec::deploy` (the upload-time `disallowed-import` refusal for a
+/// component that declares the `llm` import, D8's last sentence) so neither
+/// can drift from the other — a change to what "available" means only ever
+/// needs to happen here.
+pub(crate) fn llm_connector_available(egress: Option<&Arc<EgressConfig>>) -> bool {
+    egress.is_some()
+}
+
 // ---------------------------------------------------------------------------
 // The surface itself.
 // ---------------------------------------------------------------------------

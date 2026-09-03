@@ -190,6 +190,36 @@ pub(crate) fn with_egress(
     Arc::new(st)
 }
 
+/// A fresh ephemeral state with mediated egress configured on BOTH halves a
+/// real caller can observe: the `AppState`-level `egress` field (discovery's
+/// `mediated-egress`/`llm-connector` tokens, `RouteContext::mediated_call`)
+/// AND the underlying `WasmtimeExecutor`'s own `ExecCtx.egress` (T24b.74b's
+/// `disallowed-import` upload gate for a component declaring `llm`,
+/// `wasm_exec::deploy`) — production wires the identical `Arc<EgressConfig>`
+/// into both at boot (`lib.rs`'s `serve()`, `set_egress_config` alongside the
+/// `AppState` construction), so a test state built any other way (e.g.
+/// `with_egress(fresh_state(), cfg)` alone, which only reaches the
+/// `AppState` half) can silently disagree with itself about whether `llm`
+/// deploys. `pub(crate)` alongside `with_egress`/`fresh_state`, for the same
+/// reason (`discovery`'s own unit tests use it, `mediated_egress_is_advertised_iff_the_feature_exists`'s
+/// sibling `llm_connector_token_advertised_iff_the_feature_exists`).
+pub(crate) fn fresh_state_egress_configured() -> Arc<AppState> {
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+    exec.set_egress_config(cfg.clone());
+    with_egress(mk_state(Arc::new(exec), None, Default::default()), cfg)
+}
+
 /// The same state with the MCP facet enabled (ADR-0093 tests). Call BEFORE any
 /// router/request holds a second `Arc` reference. `pub(crate)` so `mcp_facet`'s
 /// own unit tests (a sibling module) can reach it, matching `fresh_state`'s own
@@ -902,8 +932,12 @@ async fn deploy_refuses_function_importing_llm_six_cells() {
     // {action, function, view (a function tagged `produces` presentation)} ×
     // {imports llm, does not} — only function×llm and view×llm refuse; `view`
     // is a ROLE tag over the same `VerbKind::Function`, so this also pins that
-    // the role tag cannot bypass the VerbKind-based purity check.
-    let st = fresh_state();
+    // the role tag cannot bypass the VerbKind-based purity check. Egress
+    // CONFIGURED throughout — this test is pinning D4's kind-level refusal,
+    // not T24b.74b's own separate D8 host-level gate (`upload_refuses_llm_import_disallowed_when_unconfigured`
+    // below), so a token-less host can't intercept the "llm should deploy"
+    // cells with the wrong refusal reason first.
+    let st = fresh_state_egress_configured();
     let with_llm = component_importing("rest-act:plugin/llm@0.1.0");
     let without_llm = component_with_no_imports();
     let view_q = "&produces=application%2Fvnd.restact.ui%2Bjson";
@@ -949,6 +983,44 @@ async fn deploy_refuses_function_importing_llm_six_cells() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "view+no-llm should deploy: {body}");
+}
+
+/// T24b.74b — D8's own upload gate, at the HTTP layer: "a component importing
+/// `llm` on a host without the token is refused at upload (`disallowed-import`,
+/// the registry's standing rule)." Distinct from the six-cell test above
+/// (D4's KIND-level refusal, always active) — this is a HOST-level gate, off
+/// only when the host never configured mediated egress at all.
+#[tokio::test]
+async fn upload_refuses_llm_import_disallowed_when_egress_unconfigured() {
+    let st = fresh_state();
+    let with_llm = component_importing("rest-act:plugin/llm@0.1.0");
+
+    // Unconfigured host: even an action (D4 would admit it) is refused —
+    // 403 disallowed-import, the SAME code/status a `wasi:sockets` import
+    // gets from `check_imports` above.
+    let (s, body) =
+        upload(&st, "verb=d8/a:probe&kind=action", Some("application/wasm"), &with_llm).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("disallowed-import"), "{body}");
+
+    // A component that never imports llm is unaffected on the SAME
+    // token-less host — the gate is scoped to the `llm` import, not a
+    // blanket refusal.
+    let without_llm = component_with_no_imports();
+    let (s, body) =
+        upload(&st, "verb=d8/b:probe&kind=action", Some("application/wasm"), &without_llm).await;
+    assert_eq!(s, StatusCode::CREATED, "action+no-llm should deploy: {body}");
+
+    // Configured host: the SAME bytes now deploy.
+    let configured = fresh_state_egress_configured();
+    let (s, body) = upload(
+        &configured,
+        "verb=d8/c:probe&kind=action",
+        Some("application/wasm"),
+        &with_llm,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "action+llm should deploy once configured: {body}");
 }
 
 #[tokio::test]

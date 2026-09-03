@@ -1723,6 +1723,42 @@ mod tests {
         );
     }
 
+    // ---- (1b) T24b.74b: the RUNTIME posture on a token-less host -----------
+    //
+    // `deploy_source` never gates a JS-source verb's `llm` grant on egress
+    // availability (ADR-0095 amendment item 9 — the shared runner's world is
+    // a superset, not a per-verb fact, so there is no upload-time refusal for
+    // that verb class; that's `wasm_exec::deploy`'s (component-only) job,
+    // covered by `discovery.rs`'s `llm_connector_token_advertised_iff_the_feature_exists`
+    // and `deploy.rs`'s own D8 tests). So a JS verb CAN be granted `llm` and
+    // reach this call site on a host that never configured
+    // `RESTACT_EGRESS_ALLOW` — this pins that the result is `complete`'s own
+    // pre-existing, already-named, already-mapped `mediated-egress-unavailable`
+    // (404) refusal (`EgressError::UNAVAILABLE`, ADR-0094's own taxonomy),
+    // reached via the SAME `ctx.egress_config()` read the D8 predicate itself
+    // is defined over (`egress::llm_connector_available`) — never a
+    // script-error 500, and never a hang.
+    #[test]
+    fn complete_refuses_mediated_egress_unavailable_on_a_token_less_host() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        // Deliberately no `set_egress_config` — the exact shape a JS verb
+        // granted `llm` on a host with no `RESTACT_EGRESS_ALLOW` is in.
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+            .expect_err("no egress configured must refuse, never dispatch");
+        assert_eq!(
+            err.code,
+            EgressError::UNAVAILABLE,
+            "must be the named mediated-egress-unavailable code, not a generic/script-error \
+             refusal: {err}"
+        );
+        assert_eq!(
+            err.status(),
+            404,
+            "the caller sees a stable, non-500 problem+json status: {err}"
+        );
+    }
+
     // ---- (2) each D3 cap, at boundary and boundary+1 -----------------------
 
     #[test]
