@@ -846,22 +846,28 @@ mod tests {
         candidates.push(repo.join("target/release/restact-host"));
         let found = candidates.into_iter().find(|p| p.exists())?;
 
-        // Freshness proof (I-3): the binary handed to a subprocess test must
-        // be at least as new as THIS test binary — if it is older, the
-        // `cargo build` above somehow found/produced a binary that predates
-        // the very test code exercising it, which is exactly the silent
-        // staleness this fix exists to close.
+        // Freshness diagnostic (I-3, re-fixed T24b.73 re-review m-9): the
+        // `cargo build --bin restact-host` above is the real freshness
+        // guarantee (it rebuilds whenever the crate's own sources moved);
+        // this mtime comparison is a DIAGNOSTIC only, not a second
+        // guarantee, and must never `assert!`/panic. A dev-dependency-only
+        // change relinks THIS test binary (bumping `exe_mtime`) while cargo
+        // correctly no-ops the bin build (`bin_mtime` unchanged), which
+        // would make a hard assert here fail on a perfectly fresh binary —
+        // spuriously panicking every process-isolation test in this module
+        // with a message blaming staleness that is not the real cause.
         if let (Ok(bin_meta), Ok(exe_meta)) = (
             found.metadata(),
             std::env::current_exe().and_then(|e| e.metadata()),
         ) {
             if let (Ok(bin_mtime), Ok(exe_mtime)) = (bin_meta.modified(), exe_meta.modified()) {
-                assert!(
-                    bin_mtime >= exe_mtime,
-                    "host_binary: {found:?} (mtime {bin_mtime:?}) is OLDER than this test binary \
-                     (mtime {exe_mtime:?}) — a stale worker binary would silently defeat every \
-                     process-isolation test in this module"
-                );
+                if bin_mtime < exe_mtime {
+                    eprintln!(
+                        "host_binary: note: {found:?} (mtime {bin_mtime:?}) is older than this \
+                         test binary (mtime {exe_mtime:?}) — expected after a dev-dependency-only \
+                         change (cargo correctly no-ops the bin rebuild); not treated as staleness"
+                    );
+                }
             }
         }
         Some(found)

@@ -7743,6 +7743,51 @@ async fn js_action_verb_at_the_message_cap_is_admitted() {
     );
 }
 
+/// (T24b.74 re-review I-5b): a malformed `llm.complete` request from a REAL
+/// guest — `messages` entirely absent — is `invalid-input` at the wire
+/// (422), never reaches the stub, and the validation path
+/// (`read_completion_request`, `examples/js-runner/src/lib.rs:198-262`) is
+/// exercised end to end rather than only by unit-level narration. I-5b
+/// found this validation code real but entirely unpinned: every guest call
+/// site in the repo sent a well-formed request, so deleting the whole
+/// validation function would have killed nothing.
+#[tokio::test]
+async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
+    ));
+    let st = match js_llm_state(stub.port()) {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // `messages` is entirely absent — required per read_completion_request.
+    let src = r#"function invoke(i) {
+        return JSON.stringify(llm.complete({connector: "ws/1/connectors/anthropic"}));
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:malformed&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:malformed", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(
+        b.contains("`messages` is required"),
+        "the field-specific detail must reach the wire: {b}"
+    );
+    assert!(
+        stub.requests().is_empty(),
+        "a malformed request must be refused BEFORE any send: {:?}",
+        stub.requests()
+    );
+}
+
 /// (e) presence tracks the RUNNER a verb is bound to, never a per-script
 /// declaration — proven two ways after fix round 1 (I-7):
 ///
@@ -7784,60 +7829,48 @@ async fn a_verb_on_the_current_runner_has_the_llm_global() {
     );
 }
 
-/// (e), static half (fix round 1/I-7): the COMMITTED pre-bump world lacked
-/// the `llm` import — a fact about source history, checked with `git show`
-/// against a real, permanently-reachable rev, not a hand-snapshotted binary.
-/// `943490c` (`adr-0095-typed-connectors-impl`, the T24b.71 fix round this
-/// branch is rebased onto) predates T24b.73's world bump; at that rev
-/// `examples/js-runner/Cargo.toml` targets `plugin-object-compose-event`
-/// (no `llm`). This task's own bump — asserted here against the CURRENT
-/// file, not `git show`, since it is simply on disk — targets
-/// `plugin-object-compose-event-llm`. `wit/world.wit` itself never changed
-/// (the `-llm` world already existed for the wasm-component path); only the
-/// js-runner's OWN target selection did.
+/// (e), static half (fix round 1/I-7; re-fixed T24b.73 re-review I-7b):
+/// pins the llm import's PRESENCE in committed, on-disk source — no git
+/// history, no rev pinned to a branch commit that a squash-merge could
+/// erase from history and turn this into a permanent no-op everywhere.
 ///
-/// Skips (not fails) if `git show` cannot resolve `943490c` — a shallow CI
-/// checkout (`fetch-depth: 1`) would not have this rev's blob locally —
-/// mirroring the artifact-presence skips elsewhere in this section rather
-/// than turning a checkout-depth choice into a build failure.
+/// Fix round 1's version compared the current js-runner manifest against a
+/// `git show 943490c:...` of the pre-bump manifest; T24b.74 re-review
+/// I-7b found the CI checkout is shallow (`fetch-depth: 1`, the default),
+/// so `943490c` is unreachable there and the test's `Ok(o) if
+/// o.status.success()` skip path went silently green under
+/// `RESTACT_REQUIRE_JS=1` too, never consulting the require flag — the
+/// exact defect I-7 was filed to eliminate, relocated rather than closed.
+/// A squash-merge of this branch would additionally erase `943490c` from
+/// history everywhere, not just in shallow CI, making the skip permanent.
+///
+/// Replaced with a POSITIVE pin against files every checkout has, however
+/// shallow: the committed `wit/llm.wit` declares the world that imports
+/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets that
+/// exact world. [`a_verb_on_the_current_runner_has_the_llm_global`] above
+/// pins the DYNAMIC half (the built artifact actually exposes the
+/// global); this pins the STATIC half (the source declares the import) —
+/// together they cover presence tracking the runner, not the script,
+/// without any unreproducible artifact or unfetched rev.
 #[test]
-fn pre_bump_world_declaration_lacked_the_llm_import() {
-    const PRE_BUMP_REV: &str = "943490c";
+fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root");
-    let out = std::process::Command::new("git")
-        .args([
-            "show",
-            &format!("{PRE_BUMP_REV}:examples/js-runner/Cargo.toml"),
-        ])
-        .current_dir(root)
-        .output();
-    let pre_bump_manifest = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => {
-            eprintln!(
-                "  (skip) could not `git show {PRE_BUMP_REV}:examples/js-runner/Cargo.toml`                  (shallow clone, or the rev is unreachable here)"
-            );
-            return;
-        }
-    };
+
+    let llm_wit = std::fs::read_to_string(root.join("wit/llm.wit"))
+        .expect("read wit/llm.wit");
     assert!(
-        pre_bump_manifest.contains(r#"world = "plugin-object-compose-event""#),
-        "the pre-bump manifest at {PRE_BUMP_REV} was expected to target the pre-llm world; got:
-{pre_bump_manifest}"
-    );
-    assert!(
-        !pre_bump_manifest.contains("plugin-object-compose-event-llm"),
-        "the pre-bump manifest at {PRE_BUMP_REV} must NOT already declare the llm-importing world"
+        llm_wit.contains("world plugin-object-compose-event-llm")
+            && llm_wit.contains("import llm;"),
+        "wit/llm.wit must declare a world that imports llm; got:\n{llm_wit}"
     );
 
     let current_manifest = std::fs::read_to_string(root.join("examples/js-runner/Cargo.toml"))
         .expect("read the current js-runner Cargo.toml");
     assert!(
         current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
-        "the CURRENT manifest must declare the llm-importing world (this task's own bump); got:
-{current_manifest}"
+        "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
     );
 }
 
