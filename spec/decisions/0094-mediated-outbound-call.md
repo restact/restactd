@@ -557,8 +557,8 @@ and adopted [ADR-0095]'s companion amendment — that this ADR is adopted **with
 below**. They are clarifications, one withdrawn cross-reference, and one taken open question:
 **no D-section is rewritten and no decision changes direction**. Each item names the text it
 governs so an implementer reading a D-section reaches the binding reading from here. This ADR's
-own `Status` stays `proposed` until the implementing change lands (the [ADR-0093] sequencing:
-`accepted` is set by the PR that ships D7's fixture).
+own `Status` stayed `proposed` until the implementing change landed (the [ADR-0093] sequencing:
+`accepted` was set by the PR that shipped D7's fixture — PR #88, 2026-09-02).
 
 ### 1 — D2.1: `mediated_call` resolves the principal itself and takes no `Principal` parameter
 
