@@ -50,10 +50,21 @@
 //!   (`pathPrefixes[0]`, trimmed) ahead of the provider's fixed
 //!   `/v1/messages` — there is no caller-chosen path to validate against a
 //!   prefix list the way the untyped connector's `validate_record` does, so
-//!   `url_path_under`'s CONTAINMENT machinery does not apply. The one entry's
-//!   own SHAPE is still validated at deploy time with `egress::
-//!   request_path_ok` (M-9(a) fix round 1): not `/`-rooted, or carrying
-//!   `?`/`#`/a control byte/a `.`/`..` segment, refuses with
+//!   `url_path_under`'s CONTAINMENT machinery does not apply. The one
+//!   entry's own SHAPE is validated (T24b.71 re-review N-2 corrected this
+//!   paragraph, which had three false claims): at CALL time, inside
+//!   `validate_llm_record` (`dispatch`'s own caller), never at deploy — a
+//!   connector's `pathPrefixes` can change after deploy, so a deploy-time
+//!   check would not catch a later edit; with the LOCAL, narrower
+//!   `llm_path_prefix_ok` (M-9(a) fix round 1), deliberately never
+//!   `egress::request_path_ok` — see that function's own call-site comment
+//!   for why (`request_path_ok`'s segment rules are audited for two-sided
+//!   CONTAINMENT, never for splice-ahead-of-a-fixed-path safety); checking
+//!   only `/`-rooted, no `?`, no `#`, no control byte — **no `.`/`..`
+//!   segment rule at all**, so a prefix of `/x/../..` is accepted (not a
+//!   hole: the value is owner-authored, naming a path under the owner's own
+//!   declared `destination`, so it grants nothing the owner could not reach
+//!   by writing the prefix directly) — refusing with
 //!   `egress-connector-invalid`.
 //! - **Discovery** (the `llm-connector` token, `networkAccess: "outbound"`)
 //!   is T24b.74's, unchanged since T24b.70.
@@ -1862,6 +1873,43 @@ mod tests {
         assert!(
             listener.requests().is_empty(),
             "a budget-less llm connector must never reach the network"
+        );
+    }
+
+    /// N-3 (T24b.71 re-review): `record.contains_key("budget")` admits
+    /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
+    /// admission gate, which checks presence only. The fixture helper's
+    /// `extra` convention (`llm_connector`, an empty override value REMOVES
+    /// the key) cannot even express this case — the ABSENT case is
+    /// [`a_connector_with_no_budget_is_budget_unconfigured`] above, which
+    /// removes the key entirely. This test builds the connector directly so
+    /// `budget` is genuinely PRESENT with an EMPTY value, and proves the
+    /// call still refuses `budget-unconfigured` end to end — not because
+    /// llm.rs's own admission check catches it (it does not), but because
+    /// T24b.72's real `budget::resolve_budget` trims and filters an empty
+    /// root (`budget.rs:220-223`) before ever reading past it. Per the
+    /// T24b.74 merge ruling: the resolver is ground truth; nothing here
+    /// changes it.
+    #[test]
+    fn a_connector_with_an_empty_budget_value_is_budget_unconfigured() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store = Arc::new(MemStore::new());
+        let mut connector = llm_connector(listener.port(), &[]);
+        connector.insert("budget".to_string(), String::new());
+        store.put_attrs(CONN, &connector).expect("seed connector");
+        store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
+        let mut exec = WasmtimeExecutor::new(store).expect("build executor");
+        exec.set_egress_config(Arc::new(egress_config()));
+        exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
+        exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
+            key: SECRET.to_string(),
+            value: CREDENTIAL.as_bytes().to_vec(),
+        }));
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
+        assert_eq!(err.code, budget::BUDGET_UNCONFIGURED);
+        assert!(
+            listener.requests().is_empty(),
+            "an empty-string budget value must never reach the network"
         );
     }
 

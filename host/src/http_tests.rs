@@ -7788,6 +7788,85 @@ async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
     );
 }
 
+/// N-5 (T24b.71 re-review): the D3 per-tree call cap's SHARING across a real
+/// two-verb composition, not just its boundary (already pinned symbolically
+/// in `llm.rs` and, from a real single-verb guest, by the message-cap tests
+/// above). The caller makes exactly `MAX_CALLS_PER_TREE` (4) direct
+/// `llm.complete` calls — admitted, reaching the cap exactly — then
+/// `compose()`s into a SEPARATE deployed verb whose own `llm.complete`
+/// attempt is its first ever call. If `llm_calls` were per-`HostState`
+/// (reset at the composition boundary) rather than genuinely shared down
+/// the whole tree (the doc comment at `wasm_exec.rs`'s `complete_inner`
+/// claims cloning at every `HostState` construction site, incl.
+/// `compose_invoke_trampoline`), the callee's call would be admitted as its
+/// own "first" call and reach the stub a 5th time.
+#[tokio::test]
+async fn js_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller() {
+    assert_eq!(crate::llm::MAX_CALLS_PER_TREE, 4, "this test's own premise");
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
+    ));
+    let st = match js_llm_state(stub.port()) {
+        Some(s) => s,
+        None => return,
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // The callee: one llm.complete call of its own, and nothing else.
+    let callee_src = r#"function invoke(i) {
+        return JSON.stringify(llm.complete({
+            connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}]
+        }));
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:treeCallee&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        callee_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    // The caller: exactly the cap's worth of DIRECT calls, then composes
+    // into the callee above for one more.
+    let caller_src = r#"function invoke(i) {
+        for (let n = 0; n < 4; n++) {
+            llm.complete({
+                connector: "ws/1/connectors/anthropic",
+                messages: [{role: "user", content: "hi"}]
+            });
+        }
+        return compose("llm/js:treeCallee", "");
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:treeCaller&kind=action&calls=llm/js:treeCallee&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        caller_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    let (s, b) = post_as(&st, "/v1/llm/js:treeCaller", &alice, b"").await;
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the composed callee's own attempt must see the tree-wide cap already reached: {b}"
+    );
+    assert!(b.contains("llm-calls-exceeded"), "{b}");
+    assert_eq!(
+        stub.requests().len(),
+        4,
+        "exactly the caller's own 4 admitted calls must reach the stub — the composed callee's \
+         call must be refused before any send, proving the counter is shared, not reset, across \
+         the compose boundary: {:?}",
+        stub.requests()
+    );
+}
+
 /// (e) presence tracks the RUNNER a verb is bound to, never a per-script
 /// declaration — proven two ways after fix round 1 (I-7):
 ///

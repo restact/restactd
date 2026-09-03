@@ -2982,6 +2982,60 @@ mod tests {
         );
     }
 
+    /// s-1 (T24b.72 re-review 4, "Re-review 4 (d73a071)"): the prune call
+    /// INSIDE `fold_expired` itself (`budget.rs:765`, reached only through
+    /// `reserve`) had zero test surface — the other two writers' prune
+    /// calls (`reconcile_totals`, `release_reservation`) are pinned above
+    /// and by the property test, but a workload with NO reconcile/release
+    /// at all (every call abandoned, only ever `reserve`d) is the one shape
+    /// `MpruneFold` (deleting that one line) survives 838/838 against.
+    /// Every writer here is `reserve` — never `reconcile`/`release` — so a
+    /// died assertion can only be `fold_expired`'s own internal prune.
+    #[test]
+    fn fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            "alice",
+            BTreeMap::from([("totals".to_string(), totals_str(&base_totals(0)))]),
+        );
+        let b = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect("resolves");
+        reserve(e.ctx(), &b, req("bob", 1, 100), WALL, 0, FOLD_AFTER).expect("admitted seq 1");
+        reserve(e.ctx(), &b, req("carol", 1, 100), WALL, 1, FOLD_AFTER).expect("admitted seq 2");
+        // Folds seq 1 (0 + FOLD_AFTER <= FOLD_AFTER) but NOT seq 2 (1 +
+        // FOLD_AFTER > FOLD_AFTER) — the prune at the TOP of this call sees
+        // an empty `foldedReservations` (nothing folded yet), so it is a
+        // no-op here; this call's OWN fold is what populates the map.
+        reserve(e.ctx(), &b, req("dana", 1, 100), WALL, FOLD_AFTER, FOLD_AFTER)
+            .expect("admitted seq 3, folds seq 1");
+        let mid = read_totals(&e, "ws/b", "alice");
+        let folded_mid = get_obj(&mid, "foldedReservations");
+        assert_eq!(folded_mid.len(), 1, "only seq 1 folded so far: {folded_mid:?}");
+
+        // A fourth `reserve`, and ONLY a reserve — no reconcile, no release
+        // anywhere in this test — at 2×FOLD_AFTER: seq 1's foldedAt
+        // (FOLD_AFTER) + FOLD_AFTER == now_ms, past its own horizon, so
+        // THIS call's prune (at the top of `fold_expired`, before its own
+        // fold-open-entries pass) must remove it. Seq 2 ages into fold in
+        // this SAME pass (never immediately pruned, per this function's own
+        // doc comment) and is expected to remain.
+        reserve(e.ctx(), &b, req("eve", 1, 100), WALL, FOLD_AFTER * 2, FOLD_AFTER)
+            .expect("admitted seq 4, prunes seq 1, folds seq 2");
+        let end = read_totals(&e, "ws/b", "alice");
+        let folded_end = get_obj(&end, "foldedReservations");
+        assert!(
+            !folded_end.contains_key("1"),
+            "s-1: fold_expired's own prune must remove seq 1 with no reconcile/release ever \
+             called, got {folded_end:?}"
+        );
+        assert!(
+            folded_end.contains_key("2"),
+            "seq 2 folded in the SAME pass must survive it (never immediately pruned): \
+             {folded_end:?}"
+        );
+    }
+
     // ---- STRUCTURAL: seeded sequence-property test -------------------------
 
     /// A minimal, self-contained, deterministic PRNG (no external `rand`
@@ -3310,23 +3364,19 @@ mod tests {
             let estimate = estimates[idx];
             let principal = principal_of[idx].clone();
 
-            let op = match kind[idx] {
-                None => rng.below(4), // 0=reconcile,1=release,2=crash-reconcile-totals-only,3=crash-release-row-only
-                Some(SlotKind::Reconcile) => {
-                    if rng.below(2) == 0 {
-                        0
-                    } else {
-                        2
-                    }
-                }
-                Some(SlotKind::Release) => {
-                    if rng.below(2) == 0 {
-                        1
-                    } else {
-                        3
-                    }
-                }
-            };
+            // s-2 (T24b.72 re-review 4): UNCONDITIONAL — the original
+            // same-kind restriction (reconcile-kind slots could only ever
+            // draw 0/2 again, release-kind only 1/3) meant a slot could
+            // never see BOTH a reconcile and a release, so r-2's own
+            // precheck (a reconcile arriving at an already-terminal,
+            // released row) had no way to fire from this driver. Any op is
+            // now legal on any slot at any time, including a real
+            // reconcile()/release() arriving at an already-terminal row —
+            // both the SUT (r-2's precheck; `release_reservation`'s
+            // consult-totals-not-row decision) and the model (`reconcile`'s
+            // own terminal-row precheck; `release`'s already-terminal
+            // no-overwrite) handle that idempotently by construction.
+            let op = rng.below(4); // 0=reconcile,1=release,2=crash-reconcile-totals-only,3=crash-release-row-only
 
             match op {
                 0 | 2 => {
@@ -3355,7 +3405,24 @@ mod tests {
                         reconcile_totals(e.ctx(), &b, &owner, &r, actual, WALL, now_ms, FOLD_AFTER)
                             .expect("crash: totals only");
                     }
-                    model.reconcile(seq, &principal, estimate, actual, now_ms, FOLD_AFTER);
+                    // s-2: op==2 is the crash-reconcile-totals-only path —
+                    // the SUT's `reconcile_totals()` leaves the row
+                    // untouched (Alive), so the oracle must call the
+                    // totals-only arm, never the full `reconcile()` (which
+                    // also marks the row Terminal). Using the wrong oracle
+                    // call here previously made the model diverge from the
+                    // SUT on any row that later saw a real `reconcile()`
+                    // or `release()` after this crash: the model believed
+                    // the row was already terminal and took the
+                    // already-terminal branch, while the real row was
+                    // still Alive and took the opposite one.
+                    if op == 0 {
+                        model.reconcile(seq, &principal, estimate, actual, now_ms, FOLD_AFTER);
+                    } else {
+                        model.reconcile_totals_arms(
+                            seq, &principal, estimate, actual, now_ms, FOLD_AFTER,
+                        );
+                    }
                     kind[idx] = Some(SlotKind::Reconcile);
                 }
                 1 => {
@@ -3403,6 +3470,20 @@ mod tests {
                     model.reconcile(seq, &principal, estimate, actual, now_ms, FOLD_AFTER);
                 }
             }
+            // s-2: cross-kind interleaving (the now-unconditional op draw
+            // above) can leave a slot's ROW permanently terminal via
+            // op==3's crash_release_row_only while a LATER op==0 landed on
+            // that already-terminal row and was r-2's pure no-op — such a
+            // call can never touch totals, so a stray `openReservations`/
+            // `foldedReservations` entry for this seq can survive every
+            // `kind[idx]`-dispatched call above. Only `release()`'s totals
+            // arm (decided from open/folded presence alone, never from the
+            // row — see `release_reservation`'s doc comment) can still
+            // sweep it, so always finish with one: a genuine no-op on both
+            // the SUT and the model once the row and totals already agree.
+            let r = reservations[idx].clone().unwrap();
+            release(e.ctx(), &b, &r, WALL, now_ms, FOLD_AFTER).expect("final sweep release");
+            model.release(seq, &principal, estimate, now_ms, FOLD_AFTER);
         }
         assert_property_invariants(&e, &model, seed, 999);
 

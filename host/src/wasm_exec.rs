@@ -1764,6 +1764,21 @@ impl rest_act::plugin::llm::Host for HostState {
         // (I-2), so D7's ordering is unit-testable without mutating
         // `RESTACT_WORKER` globally (which would race every other test under
         // `cargo test`'s default parallelism).
+        //
+        // T24b.71 re-review N-1: this ONE line — the env read itself, not
+        // `llm_refusal`'s pure `in_worker` predicate — was unpinned; a
+        // mutation hardcoding `false` here left the in-process suite green
+        // (the call-site tests all call `complete_inner` directly). Closed
+        // by T24b.73's real subprocess test,
+        // `process_exec::tests::llm_complete_refuses_under_process_isolation_from_a_real_js_guest`,
+        // which spawns a REAL worker with `RESTACT_WORKER` genuinely set —
+        // verified by mutation at the T24b.74 merge: the same X3 mutation
+        // (hardcode `false`) now fails that test with
+        // `mediated-egress-unavailable` instead of the expected
+        // `typed-call-unavailable-under-isolation`, because a real worker
+        // process never configures the mediated-egress feature at all.
+        // `egress::mediated_call`'s identical wrapper (`egress.rs:1241`)
+        // remains its own, separate seam — not pinned by this test.
         self.complete_inner(std::env::var("RESTACT_WORKER").is_ok(), req)
     }
 }
@@ -2957,13 +2972,17 @@ mod llm_call_site_tests {
 
     /// (a) I-2's fix note item (a): a worker frame — granted, `action` kind,
     /// against a LIVE stub — must refuse `typed-call-unavailable-under-
-    /// isolation` with ZERO connections, and must never spend a policy read
-    /// or a budget-ledger debit past that refusal (checked via the same
+    /// isolation` with ZERO connections, and must never debit the
+    /// egress/budget ledger past that refusal (checked via the same
     /// egress-quota test seam `egress.rs`'s own suite uses:
     /// `Quotas::egress_usage`, debited only by `crate::llm`'s own `meter()`,
     /// which `dispatch` never reaches once `complete_inner` refuses first).
+    /// N-4 (T24b.71 re-review): renamed from `..._before_any_READ_budget_
+    /// or_send` — the harness has no object/policy read counter, so no
+    /// assertion here ever observed a "read"; only the ledger debit and the
+    /// connection count are checked.
     #[test]
-    fn a_worker_frame_refuses_before_any_read_budget_or_send() {
+    fn a_worker_frame_refuses_before_any_budget_debit_or_send() {
         let listener = CountingListener::start();
         let exec = executor_with(listener.port());
         let mut state = frame(&exec, VerbKind::Action, true);
