@@ -32,7 +32,7 @@
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, event, identity, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
@@ -156,6 +156,112 @@ impl<'js> IntoJs<'js> for JsQueryPage {
         }
         Ok(page.into_value())
     }
+}
+
+/// One completion (ADR-0095 D3) crossing into JS as
+/// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
+/// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
+/// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
+/// `undefined`, when the connector's meter tier reports none (T24b.71/.72:
+/// tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// absent property" reasoning as `page.cursor` and `obj.path()` above.
+struct JsCompletion(llm::Completion);
+
+impl<'js> IntoJs<'js> for JsCompletion {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        let usage = Object::new(ctx.clone())?;
+        usage.set("inputTokens", self.0.usage.input_tokens)?;
+        usage.set("outputTokens", self.0.usage.output_tokens)?;
+        usage.set("cacheReadTokens", self.0.usage.cache_read_tokens)?;
+        match self.0.usage.estimated_usd_micros {
+            Some(v) => usage.set("estimatedUsdMicros", v)?,
+            None => usage.set("estimatedUsdMicros", Value::new_null(ctx.clone()))?,
+        }
+        usage.set("meterTier", self.0.usage.meter_tier)?;
+        let o = Object::new(ctx.clone())?;
+        o.set("text", self.0.text)?;
+        o.set("stopReason", self.0.stop_reason)?;
+        o.set("model", self.0.model)?;
+        o.set("usage", usage)?;
+        Ok(o.into_value())
+    }
+}
+
+/// Read `llm.complete`'s one JS argument into the WIT `completion-request`
+/// (ADR-0095 D3's illustrative js-runner binding: `{connector, system,
+/// messages, model, maxOutputTokens, temperature}`). `connector` and
+/// `messages` (a non-empty array) are required; every other field is
+/// optional and absent maps to `None`. Unlike `query_opts` above — whose
+/// sole argument is itself optional, `Opt<Object<'_>>`, because every one of
+/// ITS fields defaults — `complete`'s request argument is REQUIRED:
+/// `connector` is mandatory, so an empty-defaults reading would not make
+/// sense. Calling `llm.complete()` with zero arguments is therefore an
+/// untagged rquickjs arity error, not `invalid-input` (m-2, fix round 1: an
+/// earlier revision of this comment claimed the shape was "exactly like
+/// `query_opts`", which was never true of the top-level argument).
+///
+/// A malformed `messages` entry (not an object, or missing/mistyped
+/// `role`/`content`), a missing/mistyped `connector`, or a mistyped optional
+/// field genuinely IS `invalid-input` as of fix round 1 (I-5) — each field
+/// is validated below, before ever constructing a `CompletionRequest`, and
+/// thrown with the SAME `HOST_ERR_TAG`-tagged shape every other host-capability
+/// refusal in this file uses. Before this fix the doc comment claimed this
+/// but the code did not: a malformed request surfaced as a raw, untagged
+/// rquickjs conversion error (`Error converting from js 'X' into type 'Y'`)
+/// instead.
+fn read_completion_request<'js>(
+    ctx: &Ctx<'js>,
+    req: &Object<'js>,
+) -> rquickjs::Result<llm::CompletionRequest> {
+    let invalid = |detail: String| throw(ctx, "invalid-input", &detail);
+
+    let connector: String = req
+        .get::<_, Option<String>>("connector")
+        .map_err(|_| invalid("`connector` must be a string".to_string()))?
+        .ok_or_else(|| invalid("`connector` is required".to_string()))?;
+    let system: Option<String> = req
+        .get::<_, Option<String>>("system")
+        .map_err(|_| invalid("`system` must be a string when present".to_string()))?;
+    let model: Option<String> = req
+        .get::<_, Option<String>>("model")
+        .map_err(|_| invalid("`model` must be a string when present".to_string()))?;
+    let max_output_tokens: Option<u32> =
+        req.get::<_, Option<u32>>("maxOutputTokens").map_err(|_| {
+            invalid("`maxOutputTokens` must be a non-negative integer when present".to_string())
+        })?;
+    let temperature: Option<f32> = req
+        .get::<_, Option<f32>>("temperature")
+        .map_err(|_| invalid("`temperature` must be a number when present".to_string()))?;
+    let raw_messages: Array = req
+        .get::<_, Option<Array>>("messages")
+        .map_err(|_| invalid("`messages` must be an array".to_string()))?
+        .ok_or_else(|| invalid("`messages` is required".to_string()))?;
+    let mut messages = Vec::with_capacity(raw_messages.len());
+    for (i, item) in raw_messages.iter::<Object>().enumerate() {
+        let m = item.map_err(|_| invalid(format!("`messages[{i}]` must be an object")))?;
+        let role: String = m
+            .get::<_, Option<String>>("role")
+            .map_err(|_| invalid(format!("`messages[{i}].role` must be a string")))?
+            .ok_or_else(|| invalid(format!("`messages[{i}].role` is required")))?;
+        let content: String = m
+            .get::<_, Option<String>>("content")
+            .map_err(|_| invalid(format!("`messages[{i}].content` must be a string")))?
+            .ok_or_else(|| invalid(format!("`messages[{i}].content` is required")))?;
+        messages.push(llm::Message { role, content });
+    }
+    if messages.is_empty() {
+        return Err(invalid(
+            "`messages` must contain at least one entry".to_string(),
+        ));
+    }
+    Ok(llm::CompletionRequest {
+        connector,
+        system,
+        messages,
+        model,
+        max_output_tokens,
+        temperature,
+    })
 }
 
 /// The WIT argument tuple `obj.query(opts)` builds from its options object.
@@ -364,6 +470,39 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |path: String| JsShape(object::shape_at(&path)))?,
     )?;
     g.set("obj", obj)?;
+
+    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3,
+    // T24b.73): ONE bounded, synchronous, text-only model completion through a
+    // governed connector object, named by `req.connector`. Present in every
+    // runner build from T24b.73 on (the runner's world is the SUPERSET
+    // `plugin-object-compose-event-llm`), exactly like `publish`/`obj.*` — a
+    // script on an OLDER runner build (bound to a verb deployed before this
+    // change) sees no `llm` global at all, since that runner's own compiled
+    // code never installs one; presence tracks the RUNNER a verb is bound to,
+    // not a per-script declaration. Actual authority is still the host's:
+    // `llm::Host::complete` (host/src/wasm_exec.rs) additionally refuses an
+    // ungranted verb (`forbidden`), a `function` frame (`forbidden-side-
+    // effect`, D4), and a process-isolation worker (`typed-call-unavailable-
+    // under-isolation`, D7) before ever reaching the connector. Every refusal
+    // throws with the SAME `HOST_ERR_TAG`-tagged code+detail shape every other
+    // host-capability error here does (D3's own js-runner-binding note: "a
+    // refusal throws with `.message` carrying the stable code prefix exactly
+    // as `obj.setAtIf`'s `precondition-failed` does").
+    let llm_obj = Object::new(ctx.clone())?;
+    llm_obj.set(
+        "complete",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
+                let request = read_completion_request(&ctx, &req)?;
+                match llm::complete(&request) {
+                    Ok(resp) => Ok(JsCompletion(resp)),
+                    Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+                }
+            },
+        )?,
+    )?;
+    g.set("llm", llm_obj)?;
 
     // caller.* → the ambient, read-only caller identity (ADR-0027). No grant, no
     // attenuation — it reveals no authority the verb does not already hold (it

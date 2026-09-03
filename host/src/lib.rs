@@ -41,6 +41,11 @@ mod admin;
 mod app_state;
 mod auth;
 mod bootstrap;
+// ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
+// envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
+// discipline, the fold, and the grid-aligned rollover. Self-contained: wired
+// into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
+mod budget;
 mod checkpoint;
 mod coordinator;
 mod data_plane;
@@ -52,6 +57,11 @@ mod events;
 mod executors;
 mod http_util;
 mod invoke;
+// ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
+// resolves + validates the D2 connector record, builds the
+// `anthropic-messages/v1` wire request, and sends it through `egress`'s own
+// D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
+mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
@@ -951,6 +961,28 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if let Some(backend) = secrets_backend.clone() {
         wexec.set_secrets_backend(backend);
     }
+    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
+    // from its original later position (T24b.71) so the boot-verified config can
+    // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
+    // just above) BEFORE the executor is moved into the `Executor` arc below —
+    // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
+    // reach. `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
+    // host is byte-identical to one built before the ADR; set WITHOUT the
+    // ADR-0087 secrets mount in service (or without a declared connector
+    // prefix) → refuses to start; set with both → the surface exists and
+    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
+    // the SAME boot-verified source discovery's `secrets-management` token
+    // reads, so the two halves cannot disagree. Parent-only, like every other
+    // fatal check in `serve` (a worker returns through `run_worker` first).
+    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // ADR-0095 (T24b.71): wire the SAME `EgressConfig` into the engine so
+    // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
+    // verb invocation — a worker's own executor never gets this (mirrors
+    // `set_secrets_backend`'s own comment: unreachable there, since `llm.complete`
+    // refuses under a worker before this would ever be read, ADR-0095 D7).
+    if let Some(cfg) = egress.clone() {
+        wexec.set_egress_config(cfg);
+    }
     // Register host extensions (native verbs; ADR-0052) before the executor is moved
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
@@ -1152,17 +1184,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         }
         None => None,
     };
-    // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE so a
-    // misconfiguration is fatal at boot rather than discovered on the first
-    // call: `RESTACT_EGRESS_ALLOW` unset → the feature does not exist and this
-    // host is byte-identical to one built before the ADR; set WITHOUT the
-    // ADR-0087 secrets mount in service (or without a declared connector
-    // prefix) → refuses to start; set with both → the surface exists and
-    // discovery advertises `mediated-egress`. `secrets_backend.is_some()` is
-    // the SAME boot-verified source discovery's `secrets-management` token
-    // reads, so the two halves cannot disagree. Parent-only, like every other
-    // fatal check in `serve` (a worker returns through `run_worker` first).
-    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // `egress` was computed earlier (T24b.71 moved it up, see the comment there)
+    // so it could be wired into `wexec` before the executor moved into the
+    // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {

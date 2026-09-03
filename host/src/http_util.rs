@@ -161,6 +161,41 @@ fn restact_status(code: &str) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
         "mediated-egress-unavailable" => StatusCode::NOT_FOUND,        // 404
+        // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
+        // typed-connector interface — same status as ADR-0094's own
+        // `egress-unavailable-in-worker` (an isolation worker never resolves a
+        // secret value; T24b.70's linker-level seam).
+        "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
+        // D2/D6: the connector carries no `budget` member at all — an
+        // admission check (T24b.71, fix round 1, I-4) AND, past presence,
+        // ADR-0095 D8's error taxonomy for the budget plane itself
+        // (amendment §8; `budget.rs`, T24b.72: an unusable/legacy-shaped
+        // envelope, or the budget's own owner not matching the connector's
+        // own owner, D2 amendment item 1/B1) — same code, same status,
+        // both arms of one refusal reused by construction (T24b.74 merge:
+        // A and B each added this arm; kept the one, folded the comment).
+        "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422
+        // D8: the connector's `provider` is not a registered/implemented row.
+        "llm-provider-unsupported" => StatusCode::UNPROCESSABLE_ENTITY, // 422
+        // D8: a call through `llm` named a connector of another kind.
+        "connector-kind-mismatch" => StatusCode::UNPROCESSABLE_ENTITY, // 422
+        // D8: the requested model is not in `models.allowed`, or none could be
+        // resolved at all (no request model and no connector default).
+        "llm-model-not-allowed" => StatusCode::FORBIDDEN,              // 403
+        // D8: a D3 cap (message count or total request bytes) was exceeded.
+        "llm-request-too-large" => StatusCode::PAYLOAD_TOO_LARGE,      // 413
+        // D8: the per-invocation-tree call cap (D3) was exceeded.
+        "llm-calls-exceeded" => StatusCode::TOO_MANY_REQUESTS,         // 429
+        // D8: the provider responded with an error status (a bounded, scrubbed
+        // excerpt — never the raw body).
+        "llm-upstream-error" => StatusCode::BAD_GATEWAY,               // 502
+        // `<b>/state` is writable by someone other than its own owner — the
+        // budget is not governed the way D6's write-authority rule requires.
+        "budget-ungoverned" => StatusCode::FORBIDDEN,                  // 403
+        // Transient: the period's root or subject usd/call ceiling would be
+        // exceeded. Never retried by the host; the detail names which ceiling
+        // bound.
+        "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
         "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
@@ -283,6 +318,45 @@ mod tests {
         // 2026-08-08) — same family as `unsupported-feature`.
         assert_eq!(restact_status("unsupported-feature"), StatusCode::NOT_IMPLEMENTED);
         assert_eq!(restact_status("unsupported-consistency"), StatusCode::NOT_IMPLEMENTED);
+        // ADR-0095 D7: the `llm` typed-connector's ONE-execution-locus refusal
+        // — same status family as ADR-0094's `egress-unavailable-in-worker`.
+        assert_eq!(
+            restact_status("typed-call-unavailable-under-isolation"),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // D8's own `llm` typed-connector codes (T24b.71).
+        assert_eq!(
+            restact_status("budget-unconfigured"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            restact_status("llm-provider-unsupported"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            restact_status("connector-kind-mismatch"),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            restact_status("llm-model-not-allowed"),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            restact_status("llm-request-too-large"),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            restact_status("llm-calls-exceeded"),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            restact_status("llm-upstream-error"),
+            StatusCode::BAD_GATEWAY
+        );
+        // ADR-0095 D8's budget-plane taxonomy (amendment §8, T24b.72).
+        assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
+        assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);
         // Host-fault codes are 500, not client errors (ADR-0024).
         assert_eq!(restact_status("trap"), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(restact_status("script-runtime"), StatusCode::INTERNAL_SERVER_ERROR);

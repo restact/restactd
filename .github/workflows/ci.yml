@@ -114,6 +114,16 @@ jobs:
       # would otherwise surface it as a test failure).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
+      # ADR-0095 part 4 (T24b.73, fix round 1/I-8): the js-runner llm.complete
+      # conformance tests (host/src/http_tests.rs, host/src/process_exec.rs)
+      # skip silently everywhere the js-runner artifact is not built — which,
+      # before this step, was EVERY hosted CI job (lint-test's `cargo test
+      # --workspace` runs before any runner build; the postgres job's `cargo
+      # test -p restact-host --features postgres` likewise). Runs here, right
+      # after the required js-runner build above, with RESTACT_REQUIRE_JS=1 so
+      # a missing/broken artifact is a hard failure, not a false green.
+      - name: ADR-0095 llm conformance (JS + process-isolation) — required
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required

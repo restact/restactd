@@ -332,7 +332,7 @@ pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
 impl SecretValue {
     /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
     /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    fn expose_bytes(&self) -> &[u8] {
+    pub(crate) fn expose_bytes(&self) -> &[u8] {
         &self.0
     }
 
@@ -341,8 +341,12 @@ impl SecretValue {
     /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
     /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
     /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it.
-    fn expose_str(&self) -> Option<&str> {
+    /// non-zeroized copy of the material to do it. Two callers (T24b.71): the
+    /// untyped connector's template substitutor (`substitute`, below) and
+    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
+    /// ONE fixed credential header slot directly (no template — D2 forbids a
+    /// typed connector from carrying `splice` at all).
+    pub(crate) fn expose_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.0).ok()
     }
 }
@@ -809,7 +813,7 @@ pub(crate) struct EgressConfig {
     pub(crate) ceilings: EgressCeilings,
     /// D6's process-wide in-flight bound. Acquired before the send seam;
     /// exhaustion refuses (`egress-busy`) rather than queueing.
-    inflight: tokio::sync::Semaphore,
+    pub(crate) inflight: tokio::sync::Semaphore,
     /// TEST-ONLY seam. D5.5 binds two things together — an acknowledged
     /// loopback entry is both exempted from the blocked ranges AND served over
     /// plain `http` — which is right in production (the only reason to reach
@@ -1080,7 +1084,7 @@ fn parse_allow_entry(entry: &str) -> Result<AllowEntry, String> {
 /// and all three are syntactically valid label sequences. The two structural
 /// tells are taken from the naming rules themselves: a top-level label is never
 /// all-digits (RFC 1123 §2.1 / RFC 3696 §2), and a hex literal begins `0x`.
-fn is_address_spelling(h: &str) -> bool {
+pub(crate) fn is_address_spelling(h: &str) -> bool {
     if h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') || h.contains(':') {
         return true; // dotted-quad, bare or bracketed IPv6, IPv4-mapped IPv6
     }
@@ -1098,7 +1102,7 @@ fn is_address_spelling(h: &str) -> bool {
 /// Is `h` a syntactically valid DNS name — one or more labels of
 /// `[a-z0-9-]`, each non-empty, neither starting nor ending with `-`, and no
 /// empty label (so no `..`, no leading/trailing dot)?
-fn is_dns_name(h: &str) -> bool {
+pub(crate) fn is_dns_name(h: &str) -> bool {
     if h.is_empty() || h.len() > 253 {
         return false;
     }
@@ -1480,7 +1484,7 @@ fn audit(
 /// C0 control byte become a `\xNN` escape; everything else passes through
 /// unchanged. Applied at the ONE place [`audit_line`] is built, so every
 /// call site (every gate `dispatch` audits from) gets it for free.
-fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
     if s.bytes().all(|b| !b.is_ascii_control() || b == b'\t') {
         return std::borrow::Cow::Borrowed(s);
     }
@@ -1589,6 +1593,160 @@ fn splice_request(
     (result, scrubber)
 }
 
+/// D4.1-D4.3, D4.6, D7.1: resolve every declared `secretRefs` reference for a
+/// connector — the two-sided binding + mount residency + read gate per
+/// reference (declaration order, all-or-nothing: every check that can refuse
+/// runs for EVERY reference before any value is resolved), then every value
+/// through `SecretsBackend::resolve()`, the D7.1 minimum-length and UTF-8
+/// gates, and `scrubber.learn()` on each as it resolves (so a refusal AFTER
+/// this point still leaves it protected — C1, fix round 2).
+///
+/// Extracted (T24b.71) so the untyped connector's own template splice
+/// ([`splice_request_inner`]) and ADR-0095's typed `llm` splice
+/// (`host::llm::complete`) share the IDENTICAL implementation — the ONE
+/// place a mediated credential is EVER resolved, so both inherit the same
+/// refusal order and the same scrub timing by construction, not by two
+/// authors independently matching each other. Parametrized over
+/// `secrets_mount`/`secrets_backend`/`object_read` rather than
+/// `state: &AppState`: the untyped path passes `state`'s own fields; the
+/// typed path (which runs inside a wasm invocation, holding an `ExecCtx`
+/// rather than an `AppState`) passes ITS equivalents
+/// (`ExecCtx::secrets_mount_pattern`/`secrets_backend`/`read_object`).
+pub(crate) fn resolve_secret_refs<'a>(
+    secrets_mount: Option<&str>,
+    secrets_backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+    object_read: impl Fn(&str, &Principal) -> Option<std::collections::BTreeMap<String, String>>,
+    connector: &str,
+    secret_refs: &'a [String],
+    principal: &Principal,
+    scrubber: &mut Scrubber,
+) -> Result<std::collections::BTreeMap<&'a str, SecretValue>, EgressError> {
+    for reference in secret_refs {
+        // D4.2: mount-resident only. A placeholder naming an ordinary object is
+        // refused — its members are already readable through the data plane, and
+        // the splice must never become a second way to read one.
+        let on_mount = secrets_mount
+            .map(|pattern| crate::secrets::mount_matches(pattern, reference))
+            .unwrap_or(false);
+        if !on_mount {
+            return Err(EgressError::new(
+                SECRET_NOT_MOUNT,
+                format!(
+                    "{reference:?} is not under the configured secrets mount; rule \
+                     secret-not-mount"
+                ),
+            ));
+        }
+        // D4.3: `read` on the reference, under the CALLING principal, through the
+        // host's ordinary object read path — the use-grant's second half (D3).
+        // Absent and denied are one refusal, as everywhere else.
+        let record = object_read(reference, principal).ok_or_else(|| {
+            EgressError::new(
+                SECRET_DENIED,
+                format!(
+                    "no secret reference readable at {reference:?} for this principal; rule \
+                     secret-denied"
+                ),
+            )
+        })?;
+        // D4.1: the secret's own side of the binding. The reference lists the
+        // connectors it may ride; a grantee who creates their own connector and
+        // names this reference gets nothing, because the reference does not name
+        // theirs. Byte-for-byte, with no normalization on either side.
+        let bound = record
+            .get("connectors")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.as_array()
+                    .map(|a| a.iter().any(|c| c.as_str() == Some(connector)))
+            })
+            .unwrap_or(false);
+        if !bound {
+            return Err(EgressError::new(
+                SECRET_NOT_BOUND,
+                format!(
+                    "the secret reference {reference:?} does not list connector {connector:?} \
+                     in its `connectors` member — a secret travels only where BOTH its owners \
+                     point; rule secret-not-bound"
+                ),
+            ));
+        }
+    }
+    // D4.6: resolve every declared reference, or send nothing. The first and only
+    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    let backend = secrets_backend.ok_or_else(|| {
+        EgressError::new(
+            SECRET_UNRESOLVABLE,
+            "no secrets backend is in service on this host; rule secret-unresolvable".to_string(),
+        )
+    })?;
+    let mut values: std::collections::BTreeMap<&str, SecretValue> =
+        std::collections::BTreeMap::new();
+    for reference in secret_refs {
+        // The backend key is the reference's own concrete path (ADR-0087 R7) —
+        // the same derivation `secret_mount_put` writes under.
+        match backend.resolve(reference) {
+            Ok(Some(bytes)) => {
+                let value = SecretValue(bytes);
+                // C1 (fix round 2): a value under the scrub floor can never be
+                // protected by D7.1's backstop — redacting a run that short
+                // would also redact ordinary text of the same length. Checked
+                // BEFORE the UTF-8 gate: a too-short value is refused for its
+                // length regardless of whether it happens to be spellable.
+                if value.expose_bytes().len() < MIN_SECRET_LEN {
+                    return Err(EgressError::new(
+                        SECRET_TOO_SHORT,
+                        format!(
+                            "the secret reference {reference:?} resolved to a value shorter \
+                             than {MIN_SECRET_LEN} bytes, which D7.1's scrub cannot redact from \
+                             a response without also redacting ordinary text of the same \
+                             length; the call is refused rather than sent unspliceable; rule \
+                             secret-too-short"
+                        ),
+                    ));
+                }
+                // D7.1: learned as soon as the value exists, not after the
+                // whole loop completes — so a LATER reference's refusal (the
+                // UTF-8 check right below, or a substitution failure further
+                // down) still leaves this value's forms in `scrubber` for
+                // the caller's tail to redact from whatever error message
+                // results (C1, fix round 2).
+                scrubber.learn(value.expose_bytes());
+                // D4.5's precondition, checked for EVERY reference before any
+                // substitution runs, so this refusal is all-or-nothing like the
+                // resolve itself. The detail names the reference PATH and
+                // nothing else — never the bytes, never their length.
+                if value.expose_str().is_none() {
+                    return Err(EgressError::new(
+                        SECRET_NOT_UTF8,
+                        format!(
+                            "the secret reference {reference:?} resolved to bytes that are not \
+                             valid UTF-8, so they cannot be spliced verbatim into a header value \
+                             or a JSON string; the call is refused rather than sent with a \
+                             mangled credential; rule secret-not-utf8"
+                        ),
+                    ));
+                }
+                values.insert(reference.as_str(), value);
+            }
+            // Absent key or backend failure: the WHOLE call refuses. There is
+            // never a partial send with an empty credential. The detail names
+            // the reference PATH and nothing else — never the error's own text,
+            // which a backend could echo material into.
+            Ok(None) | Err(_) => {
+                return Err(EgressError::new(
+                    SECRET_UNRESOLVABLE,
+                    format!(
+                        "the secret reference {reference:?} did not resolve; the call is refused \
+                         rather than sent without it; rule secret-unresolvable"
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(values)
+}
+
 fn splice_request_inner(
     state: &AppState,
     prepared: &Prepared,
@@ -1608,12 +1766,7 @@ fn splice_request_inner(
         headers: req
             .headers
             .iter()
-            .map(|(n, v)| {
-                (
-                    n.to_ascii_lowercase(),
-                    zeroize::Zeroizing::new(v.clone()),
-                )
-            })
+            .map(|(n, v)| (n.to_ascii_lowercase(), zeroize::Zeroizing::new(v.clone())))
             .collect(),
         body: zeroize::Zeroizing::new(req.body.clone()),
     };
@@ -1658,11 +1811,7 @@ fn splice_request_inner(
             )
         })?;
         for (pointer, _) in &prepared.splice.body {
-            if doc
-                .pointer(pointer)
-                .map(|v| !v.is_null())
-                .unwrap_or(false)
-            {
+            if doc.pointer(pointer).map(|v| !v.is_null()).unwrap_or(false) {
                 return Err(EgressError::new(
                     SPLICE_SLOT_CONFLICT,
                     format!(
@@ -1675,140 +1824,19 @@ fn splice_request_inner(
         }
         body_doc = Some(doc);
     }
-    // D4.1-D4.3, per declared reference. Every check that can refuse runs for
-    // EVERY reference before any value is resolved (D4.6's all-or-nothing).
+    // D4.1-D4.3 + D4.6 + D7.1: resolve every declared `secretRefs` reference —
+    // extracted to [`resolve_secret_refs`] so ADR-0095's typed `llm` splice
+    // (`host::llm::complete`) shares the IDENTICAL logic (T24b.71).
     let principal = &prepared.principal;
-    for reference in &prepared.secret_refs {
-        // D4.2: mount-resident only. A placeholder naming an ordinary object is
-        // refused — its members are already readable through the data plane, and
-        // the splice must never become a second way to read one.
-        let on_mount = state
-            .secrets_mount
-            .as_deref()
-            .map(|pattern| crate::secrets::mount_matches(pattern, reference))
-            .unwrap_or(false);
-        if !on_mount {
-            return Err(EgressError::new(
-                SECRET_NOT_MOUNT,
-                format!(
-                    "{reference:?} is not under the configured secrets mount; rule \
-                     secret-not-mount"
-                ),
-            ));
-        }
-        // D4.3: `read` on the reference, under the CALLING principal, through the
-        // host's ordinary object read path — the use-grant's second half (D3).
-        // Absent and denied are one refusal, as everywhere else.
-        let record = state
-            .exec
-            .object_get(reference, principal)
-            .ok_or_else(|| {
-                EgressError::new(
-                    SECRET_DENIED,
-                    format!(
-                        "no secret reference readable at {reference:?} for this principal; rule \
-                         secret-denied"
-                    ),
-                )
-            })?;
-        // D4.1: the secret's own side of the binding. The reference lists the
-        // connectors it may ride; a grantee who creates their own connector and
-        // names this reference gets nothing, because the reference does not name
-        // theirs. Byte-for-byte, with no normalization on either side.
-        let bound = record
-            .get("connectors")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| {
-                v.as_array().map(|a| {
-                    a.iter()
-                        .any(|c| c.as_str() == Some(prepared.connector.as_str()))
-                })
-            })
-            .unwrap_or(false);
-        if !bound {
-            return Err(EgressError::new(
-                SECRET_NOT_BOUND,
-                format!(
-                    "the secret reference {reference:?} does not list connector {:?} in its \
-                     `connectors` member — a secret travels only where BOTH its owners point; \
-                     rule secret-not-bound",
-                    prepared.connector
-                ),
-            ));
-        }
-    }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
-    let backend = state.secrets_backend.as_ref().ok_or_else(|| {
-        EgressError::new(
-            SECRET_UNRESOLVABLE,
-            "no secrets backend is in service on this host; rule secret-unresolvable".to_string(),
-        )
-    })?;
-    let mut values: std::collections::BTreeMap<&str, SecretValue> =
-        std::collections::BTreeMap::new();
-    for reference in &prepared.secret_refs {
-        // The backend key is the reference's own concrete path (ADR-0087 R7) —
-        // the same derivation `secret_mount_put` writes under.
-        match backend.resolve(reference) {
-            Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
-                // C1 (fix round 2): a value under the scrub floor can never be
-                // protected by D7.1's backstop — redacting a run that short
-                // would also redact ordinary text of the same length. Checked
-                // BEFORE the UTF-8 gate: a too-short value is refused for its
-                // length regardless of whether it happens to be spellable.
-                if value.expose_bytes().len() < MIN_SECRET_LEN {
-                    return Err(EgressError::new(
-                        SECRET_TOO_SHORT,
-                        format!(
-                            "the secret reference {reference:?} resolved to a value shorter \
-                             than {MIN_SECRET_LEN} bytes, which D7.1's scrub cannot redact from \
-                             a response without also redacting ordinary text of the same \
-                             length; the call is refused rather than sent unspliceable; rule \
-                             secret-too-short"
-                        ),
-                    ));
-                }
-                // D7.1: learned as soon as the value exists, not after the
-                // whole loop completes — so a LATER reference's refusal (the
-                // UTF-8 check right below, or a substitution failure further
-                // down) still leaves this value's forms in `scrubber` for
-                // `dispatch`'s tail to redact from whatever error message
-                // results (C1, fix round 2).
-                scrubber.learn(value.expose_bytes());
-                // D4.5's precondition, checked for EVERY reference before any
-                // substitution runs, so this refusal is all-or-nothing like the
-                // resolve itself. The detail names the reference PATH and
-                // nothing else — never the bytes, never their length.
-                if value.expose_str().is_none() {
-                    return Err(EgressError::new(
-                        SECRET_NOT_UTF8,
-                        format!(
-                            "the secret reference {reference:?} resolved to bytes that are not \
-                             valid UTF-8, so they cannot be spliced verbatim into a header value \
-                             or a JSON string; the call is refused rather than sent with a \
-                             mangled credential; rule secret-not-utf8"
-                        ),
-                    ));
-                }
-                values.insert(reference.as_str(), value);
-            }
-            // Absent key or backend failure: the WHOLE call refuses. There is
-            // never a partial send with an empty credential. The detail names
-            // the reference PATH and nothing else — never the error's own text,
-            // which a backend could echo material into.
-            Ok(None) | Err(_) => {
-                return Err(EgressError::new(
-                    SECRET_UNRESOLVABLE,
-                    format!(
-                        "the secret reference {reference:?} did not resolve; the call is refused \
-                         rather than sent without it; rule secret-unresolvable"
-                    ),
-                ))
-            }
-        }
-    }
+    let values = resolve_secret_refs(
+        state.secrets_mount.as_deref(),
+        state.secrets_backend.as_ref(),
+        |path, princ| state.exec.object_get(path, princ),
+        &prepared.connector,
+        &prepared.secret_refs,
+        principal,
+        scrubber,
+    )?;
     // D4.5: whole-value substitution inside the OWNER's templates, byte for byte.
     // No encoding, no templating, no escaping — except the JSON string escaping
     // `serde_json` applies when a body slot is serialized.
@@ -2041,7 +2069,10 @@ fn validate(
             )
         })?;
     // D1 rules 1 + 3, as amended by A3.
-    let policy = connector_policy(state, &req.connector)?;
+    let policy = connector_policy(
+        state.exec.object_own_policy_raw(&req.connector),
+        &req.connector,
+    )?;
     // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
     // omitted dimension resolves to the host default (public read) — not a list
     // anyone wrote — and a capability is never granted by a default.
@@ -2077,25 +2108,28 @@ fn validate(
 /// `ObjectPolicyRecord` has no string-or-vec shim, so a bare string fails the
 /// whole record's parse and the stored policy degrades to the public-read
 /// default. Accepting it would admit an ungoverned connector.
-fn connector_policy(state: &AppState, connector: &str) -> Result<ObjectPolicyRecord, EgressError> {
+pub(crate) fn connector_policy(
+    raw: Option<String>,
+    connector: &str,
+) -> Result<ObjectPolicyRecord, EgressError> {
     let ungoverned = |rule: &str, why: String| {
-        EgressError::new(
-            EGRESS_CONNECTOR_UNGOVERNED,
-            format!("{why}; rule {rule}"),
-        )
+        EgressError::new(EGRESS_CONNECTOR_UNGOVERNED, format!("{why}; rule {rule}"))
     };
-    let raw = state
-        .exec
-        .object_own_policy_raw(connector)
-        .ok_or_else(|| {
-            ungoverned(
-                "own-policy",
-                format!(
-                    "the connector at {connector:?} carries no `$policy` of its own — a \
-                     capability is never inherited by accident (ADR-0094 D1 rule 1)"
-                ),
-            )
-        })?;
+    // T24b.71: takes the ALREADY-FETCHED raw `$policy` string rather than
+    // `state: &AppState` + a fetch inline — `validate` below fetches it via
+    // `state.exec.object_own_policy_raw`; ADR-0095's `host::llm::complete`
+    // (which runs inside a wasm invocation, holding an `ExecCtx` rather than
+    // an `AppState`) fetches the SAME way via `ExecCtx::object_own_policy_raw`
+    // — one policy-shape check, two substrates.
+    let raw = raw.ok_or_else(|| {
+        ungoverned(
+            "own-policy",
+            format!(
+                "the connector at {connector:?} carries no `$policy` of its own — a \
+                 capability is never inherited by accident (ADR-0094 D1 rule 1)"
+            ),
+        )
+    })?;
     let rec: ObjectPolicyRecord = serde_json::from_str(&raw).map_err(|_| {
         ungoverned(
             "own-policy",
@@ -2146,49 +2180,10 @@ fn validate_record(
         }
     }
     // `destination`: a DNS name, a port, and `tls: "required"` — everywhere,
-    // with no connector-side exception.
-    let raw = record
-        .get("destination")
-        .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
-    let dest: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
-    let member = |name: &str| dest.get(name).and_then(|v| v.as_str()).map(str::to_string);
-    let host = member("host")
-        .ok_or_else(|| invalid("destination", "`destination.host` is absent or not a string".into()))?;
-    let port_s = member("port")
-        .ok_or_else(|| invalid("destination", "`destination.port` is absent or not a string".into()))?;
-    let tls = member("tls")
-        .ok_or_else(|| invalid("destination", "`destination.tls` is absent or not a string".into()))?;
-    if tls != "required" {
-        return Err(invalid(
-            "destination-tls",
-            format!("`destination.tls` is {tls:?}, and MUST be \"required\" — everywhere, with \
-                     no connector-side exception"),
-        ));
-    }
-    if port_s.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
-        return Err(invalid(
-            "destination-port",
-            format!("`destination.port` {port_s:?} is not a decimal string in 1-65535"),
-        ));
-    }
-    let host_l = host.to_ascii_lowercase();
-    if is_address_spelling(&host_l) {
-        return Err(invalid(
-            "destination-ip-literal",
-            format!(
-                "`destination.host` {host:?} is an address literal; v1 admits a DNS name only \
-                 — the operator allowlist is the one place an address may be spelled"
-            ),
-        ));
-    }
-    if !is_dns_name(&host_l) {
-        return Err(invalid(
-            "destination-host",
-            format!("`destination.host` {host:?} is not a DNS name (a scheme, path, port, or \
-                     empty label is refused)"),
-        ));
-    }
+    // with no connector-side exception. Extracted (T24b.71) so ADR-0095's typed
+    // `llm` connector record — D2 reuses ADR-0094 D1's `destination` member
+    // VERBATIM — validates it through the identical logic.
+    let dest = parse_destination(connector, record)?;
     // `secretRefs` + `splice`: present iff the other is, on an untyped
     // connector. The splice templates are the ONLY places a placeholder is
     // honored; the substitution itself is T24b.21's.
@@ -2357,14 +2352,90 @@ fn validate_record(
         }
     }
     Ok(ConnectorRecord {
-        destination: Destination {
-            host: host_l,
-            // Checked above; the parse cannot fail here.
-            port: port_s.parse::<u16>().unwrap_or_default(),
-        },
+        destination: dest,
         limits,
         secret_refs,
         splice,
+    })
+}
+
+/// Validate + parse a connector's `destination` member (ADR-0094 D1, reused
+/// verbatim by ADR-0095 D2's typed connector record): a DNS name, a port, and
+/// `tls: "required"` — everywhere, with no connector-side exception. Shared
+/// (T24b.71) by the untyped connector's [`validate_record`] and ADR-0095's
+/// typed `llm` connector validation (`host::llm`).
+pub(crate) fn parse_destination(
+    connector: &str,
+    record: &std::collections::BTreeMap<String, String>,
+) -> Result<Destination, EgressError> {
+    let invalid = |rule: &str, why: String| {
+        EgressError::new(
+            EGRESS_CONNECTOR_INVALID,
+            format!("connector {connector:?}: {why}; rule {rule}"),
+        )
+    };
+    let raw = record
+        .get("destination")
+        .ok_or_else(|| invalid("destination", "no `destination` member".into()))?;
+    let dest: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| invalid("destination", "`destination` is not JSON".into()))?;
+    let member = |name: &str| dest.get(name).and_then(|v| v.as_str()).map(str::to_string);
+    let host = member("host").ok_or_else(|| {
+        invalid(
+            "destination",
+            "`destination.host` is absent or not a string".into(),
+        )
+    })?;
+    let port_s = member("port").ok_or_else(|| {
+        invalid(
+            "destination",
+            "`destination.port` is absent or not a string".into(),
+        )
+    })?;
+    let tls = member("tls").ok_or_else(|| {
+        invalid(
+            "destination",
+            "`destination.tls` is absent or not a string".into(),
+        )
+    })?;
+    if tls != "required" {
+        return Err(invalid(
+            "destination-tls",
+            format!(
+                "`destination.tls` is {tls:?}, and MUST be \"required\" — everywhere, with \
+                     no connector-side exception"
+            ),
+        ));
+    }
+    if port_s.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+        return Err(invalid(
+            "destination-port",
+            format!("`destination.port` {port_s:?} is not a decimal string in 1-65535"),
+        ));
+    }
+    let host_l = host.to_ascii_lowercase();
+    if is_address_spelling(&host_l) {
+        return Err(invalid(
+            "destination-ip-literal",
+            format!(
+                "`destination.host` {host:?} is an address literal; v1 admits a DNS name only \
+                 — the operator allowlist is the one place an address may be spelled"
+            ),
+        ));
+    }
+    if !is_dns_name(&host_l) {
+        return Err(invalid(
+            "destination-host",
+            format!(
+                "`destination.host` {host:?} is not a DNS name (a scheme, path, port, or \
+                     empty label is refused)"
+            ),
+        ));
+    }
+    Ok(Destination {
+        host: host_l,
+        // Checked above; the parse cannot fail here.
+        port: port_s.parse::<u16>().unwrap_or_default(),
     })
 }
 
@@ -2487,7 +2558,7 @@ fn caller_data_placeholder(req: &MediatedRequest) -> Option<&'static str> {
 /// every segment non-empty and neither `.` nor `..`, and free of the characters
 /// that would make it something other than one object path (a verb separator, a
 /// query/fragment, a percent-escape, a backslash, or any control character)?
-fn valid_object_path(p: &str) -> bool {
+pub(crate) fn valid_object_path(p: &str) -> bool {
     if p.is_empty() || p.starts_with('/') || p.ends_with('/') {
         return false;
     }
@@ -2694,7 +2765,7 @@ fn is_owner_only(list: &[String]) -> bool {
 /// non-sub-token, the connector is governed and readable, its record is valid,
 /// the caller's data carries no placeholder, and every declared secret is
 /// resolved and spliced.
-fn send(
+pub(crate) fn send(
     cfg: &EgressConfig,
     prepared: &Prepared,
     spliced: &SplicedRequest,
@@ -3143,26 +3214,29 @@ fn blocked_range(ip: &std::net::IpAddr, loopback_ok: bool) -> Option<&'static st
 
 /// A validated, authorized call, ready for the outbound seam.
 #[derive(Debug)]
-struct Prepared {
+pub(crate) struct Prepared {
     /// The connector's object path, for the audit record (D9) and for D4.1's
     /// two-sided check (the reference must name THIS connector back).
-    connector: String,
+    pub(crate) connector: String,
     /// Where the owner declared this connector points (D1). The one name SNI,
     /// the `Host` header, and the certificate are all checked against (D5.3).
-    destination: Destination,
+    pub(crate) destination: Destination,
     /// The bounds this call runs under (D6), already clamped to the host
     /// ceilings.
-    limits: EffectiveLimits,
+    pub(crate) limits: EffectiveLimits,
     /// The connector's declared secret set (D1), with its wiring already
     /// validated: every entry is referenced by at least one template, and every
     /// template's placeholders name an entry.
-    secret_refs: Vec<String>,
+    pub(crate) secret_refs: Vec<String>,
     /// The owner-written splice templates: the only two substitution sites.
-    splice: Splice,
+    /// ADR-0095's typed `llm` connector carries NO `splice` at all (D2) — its
+    /// `Prepared` sets this to [`Splice::default`], which `send()` never reads
+    /// anyway (only `splice_request_inner`'s template substitution does).
+    pub(crate) splice: Splice,
     /// The principal the call runs as — carried so D4.3's `read` check on each
     /// secret reference is made against the SAME principal every gate above
     /// used, never re-derived.
-    principal: Principal,
+    pub(crate) principal: Principal,
 }
 
 #[cfg(test)]

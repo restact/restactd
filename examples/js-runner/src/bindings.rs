@@ -75,7 +75,7 @@ pub trait Guest {
     fn invoke(input: Payload) -> Result<Payload, InvocationError>;
 }
 #[doc(hidden)]
-macro_rules! __export_world_plugin_object_compose_event_cabi {
+macro_rules! __export_world_plugin_object_compose_event_llm_cabi {
     ($ty:ident with_types_in $($path_to_types:tt)*) => {
         const _ : () = { #[unsafe (export_name = "invoke")] unsafe extern "C" fn
         export_invoke(arg0 : * mut u8, arg1 : usize,) -> * mut u8 { unsafe {
@@ -86,7 +86,7 @@ macro_rules! __export_world_plugin_object_compose_event_cabi {
     };
 }
 #[doc(hidden)]
-pub(crate) use __export_world_plugin_object_compose_event_cabi;
+pub(crate) use __export_world_plugin_object_compose_event_llm_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea([::core::mem::MaybeUninit<u8>; 5 * ::core::mem::size_of::<*const u8>()]);
@@ -176,6 +176,435 @@ pub mod rest_act {
             /// Opaque request/response payloads. Encoding (JSON by default, or a
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
+        }
+        /// REST/ACT `llm` typed-connector capability (ADR-0095, part 1 of the
+        /// typed-connector framework ADR-0095 D1 re-dispositions `rest-act:plugin/egress`
+        /// into: one bounded, synchronous, TEXT-ONLY model completion per call, executed
+        /// BY THE HOST through a governed connector object the caller names by path
+        /// (ADR-0094's connector record, D2). The guest never sees a socket, a raw
+        /// request, or a raw response, and never names or sees the model credential
+        /// (host-spliced, ADR-0094 D7).
+        ///
+        /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+        /// package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the frozen
+        /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
+        /// world.wit are byte-unchanged, so already-compiled components keep linking.
+        /// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
+        /// reach it.
+        ///
+        /// D4 (purity): `llm.complete` is EFFECTFUL BY CONSTRUCTION — it spends money, is
+        /// non-deterministic, and leaves the prompt with a counterparty. A `function`
+        /// frame that calls it receives `forbidden-side-effect`; deploy REJECTS (400) a
+        /// `function` whose world imports `llm` — the connector's own `purity` member
+        /// (ADR-0095 D2) can never make this operation safe. See host/src/wasm_exec.rs's
+        /// `llm::Host::complete` and host/src/wasm_exec/deploy.rs's
+        /// `validate_function_llm_purity` (T24b.70).
+        ///
+        /// D7 (execution locus): a credentialed call has ONE execution locus, the server
+        /// process (mirroring ADR-0094 D2.2) — an isolation worker (`RESTACT_ISOLATION=
+        /// process`) never resolves a secret value, so `complete` refuses
+        /// `typed-call-unavailable-under-isolation` under a worker rather than running
+        /// there.
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod llm {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
+            pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            /// One turn of the completion's message list. `role` is `"user"` or
+            /// `"assistant"` (ADR-0095 D3) — the host does not further constrain the
+            /// string here; an unrecognized role is a provider-adapter concern
+            /// (T24b.71).
+            #[derive(Clone)]
+            pub struct Message {
+                pub role: _rt::String,
+                pub content: _rt::String,
+            }
+            impl ::core::fmt::Debug for Message {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("Message")
+                        .field("role", &self.role)
+                        .field("content", &self.content)
+                        .finish()
+                }
+            }
+            /// One bounded completion request (ADR-0095 D3). `connector` is the object
+            /// path of a connector of kind `"llm"` (ADR-0095 D2); the caller's `read` in
+            /// that connector's OWN explicit `$policy` is the use-grant (D1 rule 3) — the
+            /// connector is never a grant band or a provider namespace. `model`, when
+            /// present, must be in the connector's `models.allowed` (D2) if that member
+            /// is set; `max-output-tokens` is clamped to the host ceiling, never raised
+            /// past it (D3's normative limits).
+            #[derive(Clone)]
+            pub struct CompletionRequest {
+                pub connector: _rt::String,
+                pub system: Option<_rt::String>,
+                pub messages: _rt::Vec<Message>,
+                pub model: Option<_rt::String>,
+                pub max_output_tokens: Option<u32>,
+                pub temperature: Option<f32>,
+            }
+            impl ::core::fmt::Debug for CompletionRequest {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("CompletionRequest")
+                        .field("connector", &self.connector)
+                        .field("system", &self.system)
+                        .field("messages", &self.messages)
+                        .field("model", &self.model)
+                        .field("max-output-tokens", &self.max_output_tokens)
+                        .field("temperature", &self.temperature)
+                        .finish()
+                }
+            }
+            /// Token accounting for one completion (ADR-0095 D3/D5). `estimated-usd-
+            /// micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
+            /// host never knows true billing (D5/D6) — and is `none` at meter tier 0/1
+            /// or when the connector carries no `pricing`. `meter-tier` names which rung
+            /// of the D5 metering ladder produced the usd figure: `0` (host-observed
+            /// bounds only, never a usd figure), `1` (the connector's own
+            /// `estimateUsdMicrosPerCall` reservation), or `2` (the counterparty's own
+            /// reported usage reconciled against `pricing`).
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            pub struct Usage {
+                pub input_tokens: u64,
+                pub output_tokens: u64,
+                pub cache_read_tokens: u64,
+                pub estimated_usd_micros: Option<u64>,
+                pub meter_tier: u8,
+            }
+            impl ::core::fmt::Debug for Usage {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("Usage")
+                        .field("input-tokens", &self.input_tokens)
+                        .field("output-tokens", &self.output_tokens)
+                        .field("cache-read-tokens", &self.cache_read_tokens)
+                        .field("estimated-usd-micros", &self.estimated_usd_micros)
+                        .field("meter-tier", &self.meter_tier)
+                        .finish()
+                }
+            }
+            /// The result of one completion (ADR-0095 D3). `text` is the assistant
+            /// turn's TEXT CONTENT ONLY — opaque untrusted data to the verb and to
+            /// everything downstream; the host never interprets, parses, or executes it,
+            /// and a verb that renders it does so under the same presentation-catalog
+            /// rules as any other string (D3, and its 2026-09-02 amendment item 5: the
+            /// host stamps no provenance/taint marking on it). `stop-reason` is
+            /// protocol-normalized (`"end"` | `"max-tokens"` | `"stop-sequence"` |
+            /// `"other"`) by the provider adapter (T24b.71) — normalization loses
+            /// counterparty nuance by design (D3's "Consequences if accepted", residual
+            /// iv). `model` is the model the counterparty reports having actually used.
+            #[derive(Clone)]
+            pub struct Completion {
+                pub text: _rt::String,
+                pub stop_reason: _rt::String,
+                pub model: _rt::String,
+                pub usage: Usage,
+            }
+            impl ::core::fmt::Debug for Completion {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    f.debug_struct("Completion")
+                        .field("text", &self.text)
+                        .field("stop-reason", &self.stop_reason)
+                        .field("model", &self.model)
+                        .field("usage", &self.usage)
+                        .finish()
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Perform ONE bounded, synchronous, text-only completion (ADR-0095 D3).
+            /// GATED — linked and granted only for a verb whose world imports `llm`,
+            /// attenuated down a composition tree like `compose`/`object`/`event` (D1
+            /// rule 2), and additionally refused for a `function` frame (D4) and under
+            /// process isolation (D7). Every refusal is a structured `invocation-error`
+            /// carrying a stable code (D8) — NEVER a trap — so a verb can degrade.
+            pub fn complete(
+                req: &CompletionRequest,
+            ) -> Result<Completion, InvocationError> {
+                unsafe {
+                    #[repr(align(8))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 56 + 6 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 56
+                            + 6 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let CompletionRequest {
+                        connector: connector0,
+                        system: system0,
+                        messages: messages0,
+                        model: model0,
+                        max_output_tokens: max_output_tokens0,
+                        temperature: temperature0,
+                    } = req;
+                    let vec1 = connector0;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let (result3_0, result3_1, result3_2) = match system0 {
+                        Some(e) => {
+                            let vec2 = e;
+                            let ptr2 = vec2.as_ptr().cast::<u8>();
+                            let len2 = vec2.len();
+                            (1i32, ptr2.cast_mut(), len2)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let vec7 = messages0;
+                    let len7 = vec7.len();
+                    let layout7 = _rt::alloc::Layout::from_size_align_unchecked(
+                        vec7.len() * (4 * ::core::mem::size_of::<*const u8>()),
+                        ::core::mem::size_of::<*const u8>(),
+                    );
+                    let result7 = if layout7.size() != 0 {
+                        let ptr = _rt::alloc::alloc(layout7).cast::<u8>();
+                        if ptr.is_null() {
+                            _rt::alloc::handle_alloc_error(layout7);
+                        }
+                        ptr
+                    } else {
+                        ::core::ptr::null_mut()
+                    };
+                    for (i, e) in vec7.into_iter().enumerate() {
+                        let base = result7
+                            .add(i * (4 * ::core::mem::size_of::<*const u8>()));
+                        {
+                            let Message { role: role4, content: content4 } = e;
+                            let vec5 = role4;
+                            let ptr5 = vec5.as_ptr().cast::<u8>();
+                            let len5 = vec5.len();
+                            *base
+                                .add(::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len5;
+                            *base.add(0).cast::<*mut u8>() = ptr5.cast_mut();
+                            let vec6 = content4;
+                            let ptr6 = vec6.as_ptr().cast::<u8>();
+                            let len6 = vec6.len();
+                            *base
+                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                .cast::<usize>() = len6;
+                            *base
+                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                .cast::<*mut u8>() = ptr6.cast_mut();
+                        }
+                    }
+                    let (result9_0, result9_1, result9_2) = match model0 {
+                        Some(e) => {
+                            let vec8 = e;
+                            let ptr8 = vec8.as_ptr().cast::<u8>();
+                            let len8 = vec8.len();
+                            (1i32, ptr8.cast_mut(), len8)
+                        }
+                        None => (0i32, ::core::ptr::null_mut(), 0usize),
+                    };
+                    let (result10_0, result10_1) = match max_output_tokens0 {
+                        Some(e) => (1i32, _rt::as_i32(e)),
+                        None => (0i32, 0i32),
+                    };
+                    let (result11_0, result11_1) = match temperature0 {
+                        Some(e) => (1i32, _rt::as_f32(e)),
+                        None => (0i32, 0.0f32),
+                    };
+                    let ptr12 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/llm@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "complete"]
+                        fn wit_import13(
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: *mut u8,
+                            _: usize,
+                            _: i32,
+                            _: i32,
+                            _: i32,
+                            _: f32,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import13(
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: *mut u8,
+                        _: usize,
+                        _: i32,
+                        _: i32,
+                        _: i32,
+                        _: f32,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import13(
+                            ptr1.cast_mut(),
+                            len1,
+                            result3_0,
+                            result3_1,
+                            result3_2,
+                            result7,
+                            len7,
+                            result9_0,
+                            result9_1,
+                            result9_2,
+                            result10_0,
+                            result10_1,
+                            result11_0,
+                            result11_1,
+                            ptr12,
+                        )
+                    };
+                    let l14 = i32::from(*ptr12.add(0).cast::<u8>());
+                    let result36 = match l14 {
+                        0 => {
+                            let e = {
+                                let l15 = *ptr12.add(8).cast::<*mut u8>();
+                                let l16 = *ptr12
+                                    .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len17 = l16;
+                                let bytes17 = _rt::Vec::from_raw_parts(
+                                    l15.cast(),
+                                    len17,
+                                    len17,
+                                );
+                                let l18 = *ptr12
+                                    .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l19 = *ptr12
+                                    .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len20 = l19;
+                                let bytes20 = _rt::Vec::from_raw_parts(
+                                    l18.cast(),
+                                    len20,
+                                    len20,
+                                );
+                                let l21 = *ptr12
+                                    .add(8 + 4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l22 = *ptr12
+                                    .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len23 = l22;
+                                let bytes23 = _rt::Vec::from_raw_parts(
+                                    l21.cast(),
+                                    len23,
+                                    len23,
+                                );
+                                let l24 = *ptr12
+                                    .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<i64>();
+                                let l25 = *ptr12
+                                    .add(16 + 6 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<i64>();
+                                let l26 = *ptr12
+                                    .add(24 + 6 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<i64>();
+                                let l27 = i32::from(
+                                    *ptr12
+                                        .add(32 + 6 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>(),
+                                );
+                                let l29 = i32::from(
+                                    *ptr12
+                                        .add(48 + 6 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<u8>(),
+                                );
+                                Completion {
+                                    text: _rt::string_lift(bytes17),
+                                    stop_reason: _rt::string_lift(bytes20),
+                                    model: _rt::string_lift(bytes23),
+                                    usage: Usage {
+                                        input_tokens: l24 as u64,
+                                        output_tokens: l25 as u64,
+                                        cache_read_tokens: l26 as u64,
+                                        estimated_usd_micros: match l27 {
+                                            0 => None,
+                                            1 => {
+                                                let e = {
+                                                    let l28 = *ptr12
+                                                        .add(40 + 6 * ::core::mem::size_of::<*const u8>())
+                                                        .cast::<i64>();
+                                                    l28 as u64
+                                                };
+                                                Some(e)
+                                            }
+                                            _ => _rt::invalid_enum_discriminant(),
+                                        },
+                                        meter_tier: l29 as u8,
+                                    },
+                                }
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l30 = *ptr12.add(8).cast::<*mut u8>();
+                                let l31 = *ptr12
+                                    .add(8 + 1 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len32 = l31;
+                                let bytes32 = _rt::Vec::from_raw_parts(
+                                    l30.cast(),
+                                    len32,
+                                    len32,
+                                );
+                                let l33 = *ptr12
+                                    .add(8 + 2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l34 = *ptr12
+                                    .add(8 + 3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len35 = l34;
+                                let bytes35 = _rt::Vec::from_raw_parts(
+                                    l33.cast(),
+                                    len35,
+                                    len35,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes32),
+                                    message: _rt::string_lift(bytes35),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    if layout7.size() != 0 {
+                        _rt::alloc::dealloc(result7.cast(), layout7);
+                    }
+                    result36
+                }
+            }
         }
         /// REST/ACT event-publish capability (ADR-0039, implementing ADR-0014).
         ///
@@ -2267,27 +2696,7 @@ mod _rt {
     #![allow(dead_code, clippy::all)]
     pub use alloc_crate::string::String;
     pub use alloc_crate::vec::Vec;
-    pub unsafe fn string_lift(bytes: Vec<u8>) -> String {
-        if cfg!(debug_assertions) {
-            String::from_utf8(bytes).unwrap()
-        } else {
-            String::from_utf8_unchecked(bytes)
-        }
-    }
-    pub unsafe fn invalid_enum_discriminant<T>() -> T {
-        if cfg!(debug_assertions) {
-            panic!("invalid enum discriminant")
-        } else {
-            unsafe { core::hint::unreachable_unchecked() }
-        }
-    }
-    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
-        if size == 0 {
-            return;
-        }
-        let layout = alloc::Layout::from_size_align_unchecked(size, align);
-        alloc::dealloc(ptr, layout);
-    }
+    pub use alloc_crate::alloc;
     pub fn as_i32<T: AsI32>(t: T) -> i32 {
         t.as_i32()
     }
@@ -2347,6 +2756,44 @@ mod _rt {
             self as i32
         }
     }
+    pub fn as_f32<T: AsF32>(t: T) -> f32 {
+        t.as_f32()
+    }
+    pub trait AsF32 {
+        fn as_f32(self) -> f32;
+    }
+    impl<'a, T: Copy + AsF32> AsF32 for &'a T {
+        fn as_f32(self) -> f32 {
+            (*self).as_f32()
+        }
+    }
+    impl AsF32 for f32 {
+        #[inline]
+        fn as_f32(self) -> f32 {
+            self as f32
+        }
+    }
+    pub unsafe fn string_lift(bytes: Vec<u8>) -> String {
+        if cfg!(debug_assertions) {
+            String::from_utf8(bytes).unwrap()
+        } else {
+            String::from_utf8_unchecked(bytes)
+        }
+    }
+    pub unsafe fn invalid_enum_discriminant<T>() -> T {
+        if cfg!(debug_assertions) {
+            panic!("invalid enum discriminant")
+        } else {
+            unsafe { core::hint::unreachable_unchecked() }
+        }
+    }
+    pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
+        if size == 0 {
+            return;
+        }
+        let layout = alloc::Layout::from_size_align_unchecked(size, align);
+        alloc::dealloc(ptr, layout);
+    }
     pub unsafe fn bool_lift(val: u8) -> bool {
         if cfg!(debug_assertions) {
             match val {
@@ -2363,7 +2810,6 @@ mod _rt {
         wit_bindgen_rt::run_ctors_once();
     }
     extern crate alloc as alloc_crate;
-    pub use alloc_crate::alloc;
 }
 /// Generates `#[unsafe(no_mangle)]` functions to export the specified type as
 /// the root implementation of all generated traits.
@@ -2383,31 +2829,40 @@ mod _rt {
 /// ```
 #[allow(unused_macros)]
 #[doc(hidden)]
-macro_rules! __export_plugin_object_compose_event_impl {
+macro_rules! __export_plugin_object_compose_event_llm_impl {
     ($ty:ident) => {
         self::export!($ty with_types_in self);
     };
     ($ty:ident with_types_in $($path_to_types_root:tt)*) => {
-        $($path_to_types_root)*:: __export_world_plugin_object_compose_event_cabi!($ty
-        with_types_in $($path_to_types_root)*);
+        $($path_to_types_root)*::
+        __export_world_plugin_object_compose_event_llm_cabi!($ty with_types_in
+        $($path_to_types_root)*);
     };
 }
 #[doc(inline)]
-pub(crate) use __export_plugin_object_compose_event_impl as export;
+pub(crate) use __export_plugin_object_compose_event_llm_impl as export;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(
-    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose-event:encoded world"
+    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose-event-llm:encoded world"
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1517] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xdb\x0a\x01A\x02\x01\
-A\x14\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1903] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xd9\x0d\x01A\x02\x01\
+A\x16\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
-\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x02\x01B+\x02\x03\x02\x01\x01\x04\0\
+\0\0\x10invocation-error\x01B\x12\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x01r\x02\x04roles\x07contents\x04\0\x07message\x03\0\x02\x01ks\x01p\x03\x01\
+ky\x01kv\x01r\x06\x09connectors\x06system\x04\x08messages\x05\x05model\x04\x11ma\
+x-output-tokens\x06\x0btemperature\x07\x04\0\x12completion-request\x03\0\x08\x01\
+kw\x01r\x05\x0cinput-tokensw\x0doutput-tokensw\x11cache-read-tokensw\x14estimate\
+d-usd-micros\x0a\x0ameter-tier}\x04\0\x05usage\x03\0\x0b\x01r\x04\x04texts\x0bst\
+op-reasons\x05models\x05usage\x0c\x04\0\x0acompletion\x03\0\x0d\x01j\x01\x0e\x01\
+\x01\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\x10\x03\0\x19rest-act:plugi\
+n/llm@0.1.0\x05\x02\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\
+\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
+\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x03\x01B+\x02\x03\x02\x01\x01\x04\0\
 \x10invocation-error\x03\0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05\
 verbs\x02\x04\0\x0cobject-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\
 \x0cquery-cursor\x03\0\x05\x01o\x02ss\x01p\x07\x01r\x03\x04paths\x0aproperties\x08\
@@ -2421,21 +2876,21 @@ if\x01\x16\x01@\0\0\x04\x04\0\x05shape\x01\x17\x01@\x01\x04paths\0\x04\x04\0\x08
 shape-at\x01\x18\x01p}\x01o\x02s\x19\x01k\x1a\x01@\0\0\x1b\x04\0\x09get-bytes\x01\
 \x1c\x01@\x01\x04paths\0\x1b\x04\0\x0cget-bytes-at\x01\x1d\x01k\x07\x01@\x06\x06\
 prefixs\x08order-by\x0f\x0adescending\x7f\x09predicate\x1e\x05limity\x06cursor\x0c\
-\0\x0e\x04\0\x05query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x03\x01B\
+\0\x0e\x04\0\x05query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x04\x01B\
 \x0d\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymou\
 s\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\
 \x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07invoker\
-\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x04\x02\x03\0\0\x07payload\x01\
-B\x07\x02\x03\x02\x01\x05\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10\
+\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x05\x02\x03\0\0\x07payload\x01\
+B\x07\x02\x03\x02\x01\x06\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10\
 invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\
-\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x06\x03\0\
-\x07payload\x03\0\x05\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-lev\
-el\x01B\x04\x02\x03\x02\x01\x09\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\
-\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0a\
-\x01j\x01\x07\x01\x08\x01@\x01\x05input\x07\0\x0b\x04\0\x06invoke\x01\x0c\x04\01\
-rest-act:plugin/plugin-object-compose-event@0.1.0\x04\0\x0b!\x01\0\x1bplugin-obj\
-ect-compose-event\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-compone\
-nt\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x07\x03\0\
+\x07payload\x03\0\x06\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-lev\
+el\x01B\x04\x02\x03\x02\x01\x0a\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\
+\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0b\
+\x01j\x01\x08\x01\x09\x01@\x01\x05input\x08\0\x0c\x04\0\x06invoke\x01\x0d\x04\05\
+rest-act:plugin/plugin-object-compose-event-llm@0.1.0\x04\0\x0b%\x01\0\x1fplugin\
+-object-compose-event-llm\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit\
+-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

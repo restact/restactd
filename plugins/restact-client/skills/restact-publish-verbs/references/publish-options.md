@@ -17,7 +17,7 @@ Content-Type: application/wasm | text/javascript | text/x-python
 | `mem_mb` | integer MiB | requested memory; clamped; an overflowing value is `400` |
 | `wall_ms` | integer ms | requested wall-clock; clamped (this is the real CPU-time bound) |
 | `runs_as` | `caller` (default) \| `owner` | `owner` = setuid-style (feature `runs-as-owner`): executes with the owner's subject-only authority; execute policy still checked against the real caller; billing stays the caller's |
-| `object` / `compose` / `event` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add |
+| `object` / `compose` / `event` / `llm` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way |
 
 Success is `201 Created`. Deploying over an existing route you own replaces it.
 

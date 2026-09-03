@@ -343,6 +343,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 }
 
 /// Render a verb's capability/resource envelope as an x-restact `capabilities`.
+// T24b.74: a verb granted `llm` (ADR-0095 D8) should report `networkAccess:
+// "outbound"` here instead of the unconditional "none" below — deliberately
+// NOT done in T24b.70 (see this task's scope note: the `llm-connector`
+// discovery token is T24b.74's, and the narrowing is stated as belonging to
+// the same task in the D8 descriptor text above).
 fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
     serde_json::json!({
         "world": world,
@@ -384,6 +389,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
         // Event publish (ADR-0039), gated like object/compose — shown when granted.
         if vi.granted_event {
             ifaces.push("rest-act:plugin/event".to_string());
+        }
+        // `llm` typed connector (ADR-0095), gated like compose/object/event —
+        // shown when granted. (The `llm-connector` discovery TOKEN and the
+        // `networkAccess: "outbound"` narrowing this capability should also
+        // drive are T24b.74's — see the seam below.)
+        if vi.granted_llm {
+            ifaces.push("rest-act:plugin/llm".to_string());
         }
         // `identity` is ambient (ADR-0027): every script can read its caller, so
         // it is always part of a source-language verb's effective manifest.
@@ -546,6 +558,120 @@ mod tests {
         assert!(
             features(&state).contains(&"mediated-egress".to_string()),
             "a configured host must advertise the token"
+        );
+    }
+
+    /// T24b.70/.71 scope pin: the `llm-connector` discovery token (ADR-0095
+    /// D8) is T24b.74's, deliberately not advertised by this task. Checked on
+    /// TWO states, per the T24b.70 review's I-1 finding: `fresh_state()`
+    /// alone only catches an UNCONDITIONAL push (mutation M4b) — a push
+    /// gated on some OTHER condition (e.g. `if state.mcp_enabled`, mutation
+    /// M4) survives it, because that condition is false on `fresh_state()`
+    /// too. The second state is egress-configured AND has a real verb
+    /// granted `llm` deployed on it — the plausible shape of whatever
+    /// condition T24b.74 actually gates on — so THIS pin stays meaningful
+    /// regardless of which condition .74 picks.
+    #[test]
+    fn llm_connector_token_not_yet_advertised() {
+        let state = fresh_state();
+        assert!(
+            !features(&state).contains(&"llm-connector".to_string()),
+            "the llm-connector discovery token is T24b.74's to add, not T24b.70's/.71's"
+        );
+
+        let cfg = match super::super::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
+            crate::egress::EgressBoot::On { config, .. } => config,
+            other => panic!("expected the feature to configure, got {other:?}"),
+        };
+        let configured = crate::http_tests::with_egress(fresh_state(), cfg);
+        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
+            .expect("valid minimal component");
+        configured
+            .exec
+            .deploy(
+                "llmtoken:probe",
+                &wasm,
+                crate::wasm_exec::DeployOptions {
+                    kind: crate::wasm_exec::VerbKind::Action,
+                    limits: crate::wasm_exec::Limits::default(),
+                    allowed_calls: Default::default(),
+                    source_media_type: "application/wasm".to_string(),
+                    policy: crate::policy::Policy::default_for("anonymous"),
+                    grant_compose: false,
+                    grant_data: false,
+                    grant_event: false,
+                    grant_llm: true,
+                    produces: None,
+                    runs_as_owner: false,
+                    invoker_grant: false,
+                    deployed_by: None,
+                },
+            )
+            .expect("action + llm deploys");
+        assert!(
+            !features(&configured).contains(&"llm-connector".to_string()),
+            "egress-configured AND a real granted-llm verb deployed must still advertise \
+             nothing — the token is T24b.74's alone to add"
+        );
+    }
+
+    /// A synthetic source-language `VerbInfo`, for exercising
+    /// `verb_descriptor_json_inner`'s capability-manifest branch directly
+    /// without a real deploy — mirrors `crate::registry`'s own `dv()` test
+    /// fixture, one level up (a discovery-facing view rather than the stored
+    /// record).
+    fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
+        crate::registry::VerbInfo {
+            route: "ws:summarize".to_string(),
+            name: "summarize".to_string(),
+            kind: crate::wasm_exec::VerbKind::Action,
+            binding: crate::registry::Binding::Unbound,
+            imports: vec![],
+            allowed_calls: vec![],
+            limits: crate::wasm_exec::Limits::default(),
+            source_media_type: "text/javascript".to_string(),
+            granted_compose: false,
+            granted_data: false,
+            granted_event: false,
+            granted_llm,
+            produces: None,
+            data_properties: vec![],
+            runs_as_owner: false,
+            invoker_grant: false,
+        }
+    }
+
+    #[test]
+    fn descriptor_lists_llm_only_when_granted() {
+        let state = fresh_state();
+        let granted = super::verb_descriptor_json(&state, &source_verb_info(true));
+        let ifaces: Vec<&str> = granted["capabilities"]["interfaces"]
+            .as_array()
+            .expect("interfaces array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            ifaces.contains(&"rest-act:plugin/llm"),
+            "a granted_llm verb must list rest-act:plugin/llm, got {ifaces:?}"
+        );
+
+        let not_granted = super::verb_descriptor_json(&state, &source_verb_info(false));
+        let ifaces: Vec<&str> = not_granted["capabilities"]["interfaces"]
+            .as_array()
+            .expect("interfaces array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            !ifaces.contains(&"rest-act:plugin/llm"),
+            "an ungranted verb must not list rest-act:plugin/llm, got {ifaces:?}"
         );
     }
 

@@ -177,6 +177,10 @@ impl WasmtimeExecutor {
             secrets_mount_pattern: crate::secrets::secrets_mount_pattern_from_env(),
             egress_connector_prefix: crate::egress::connector_prefix_from_env(),
             secrets_backend: None,
+            // ADR-0095 (T24b.71): not set here — mirrors `secrets_backend`
+            // immediately above; wired in by `set_egress_config` once
+            // `serve()`'s boot interlock has produced it.
+            egress: None,
         };
         let exec = Self { ctx, store };
         exec.load_from_store();
@@ -345,6 +349,7 @@ impl WasmtimeExecutor {
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
         let granted_event = rec.granted_event && declares_event(&imports);
+        let granted_llm = rec.granted_llm && declares_llm(&imports);
         let data_properties: Vec<PropertyDef> =
             rec.data_properties.iter().map(|p| p.to_def()).collect();
         let (object_path, verb) = split_route(&rec.route);
@@ -361,6 +366,7 @@ impl WasmtimeExecutor {
                 granted_compose,
                 granted_data,
                 granted_event,
+                granted_llm,
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
