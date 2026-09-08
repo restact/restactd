@@ -683,8 +683,8 @@ the `set-at-if`/`query` material and before the closing "Access is evaluated aga
 >   creation rule, its not-found/forbidden split unchanged); and the anchor admits `subject` for
 >   at least one grant (a `subject` of none, or the principal's own subject, yields the owner-only
 >   record). `subject`, when present, MUST be a bare subject identifier — non-empty, with no
->   leading or trailing whitespace and no control characters — and a server MUST refuse anything
->   else with `invalid-input`, writing nothing; the server itself prefixes `sub:` when forming
+>   leading or trailing whitespace, no control characters, and within the host's existing subject
+>   length cap — and a server MUST refuse anything else with `invalid-input`, writing nothing; the server itself prefixes `sub:` when forming
 >   the matcher, so no other matcher kind is expressible. The authorizing identity MUST be the
 >   runs-as-caller principal alone — never the real caller of a runs-as-owner invocation; the
 >   `path` and `subject` arguments select the target and the named grant and MUST confer no
