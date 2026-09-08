@@ -368,6 +368,12 @@ anchor governs the path (`authorize_governed_policy_write` → `Ok(false)`) **be
 `check_creation_gate` runs, so it never reaches branch 2. The five call sites enumerated in D3 keep
 their `incoming_has_policy` values: the function is a sixth caller of the shared write core that
 passes a host-built record, exactly as `budget::birth_row` does today — not a sixth site where a
-*verb-authored* `$policy` could be `true`. The D2 boot interlock's reasoning (with inheritance
+*verb-authored* `$policy` could be `true`. Site 1's rationale — *"the ONLY site where this can
+ever be `true`, since this is the one call site a real client PUT reaches directly"* — is refreshed
+accordingly: it is the only site where a **client-authored** `$policy` can make the flag `true`;
+the host's own templated writers (`budget::birth_row` since ADR-0095, `create-private` under
+ADR-0099) also reach site 1 with a host-built record, so a `true` there no longer implies a client
+PUT — it implies a client PUT *or* a host template, and never a verb-authored string. The D2 boot
+interlock's reasoning (with inheritance
 off, every verb-driven create refuses) is untouched: on such a host the new function is not
 advertised and refuses `unsupported-feature`.

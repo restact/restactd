@@ -81,11 +81,15 @@ identical at every site, so the entry identifies the site):
 | `obj.set` (bound) | `wasm_exec/data.rs:1555`, `ExecCtx::buffered_prop_write_check` — the same check |
 | the predicate | `wasm_exec/props.rs:29`, `is_reserved_property(name) = name.starts_with('$')` |
 
-The one place a `$policy` **is** admitted, `check_object_write` (`data.rs:2151`, `if
-is_reserved_property(name) && name != "$policy"`), is reached only by the data plane and by two
-host-internal templated writers — `budget::birth_row` (`budget.rs:899`, the ADR-0095 ledger row,
-`inherit: false`) and the secrets mount's `birth_policy_json()` (`secrets.rs:605`, owner-only,
-unmarked; ADR-0087 D6/R4) — never by a verb-API entry. Those two writers are the **host-authored
+The one place a `$policy` **is** admitted is `check_object_write`'s `$policy` arm
+(`data.rs:2151`, `if is_reserved_property(name) && name != "$policy"`). The function itself is
+verb-reachable — the buffered bound-`set` commit and the atomic commit both call it
+(`wasm_exec.rs:898`, `:1211`, with `policy_write_authorized: false`) — but that arm runs only for
+a `$policy` key in `incoming`, which every verb-API entry has already refused before the core runs;
+the keys that reach it come from the data plane and from two host-internal templated writers —
+`budget::birth_row` (`budget.rs:899`, the ADR-0095 ledger row, `inherit: false`) and the secrets
+mount's `birth_policy_json()` (`secrets.rs:605`, owner-only, unmarked; ADR-0087 D6/R4). Only the
+`$policy`-admitting arm is verb-unreachable, not the function. Those two writers are the **host-authored
 idiom** this ADR generalizes into one guest-callable function: the host writes the record, the
 guest supplies no policy text.
 
@@ -137,8 +141,10 @@ The proposed normative WIT text (the interface, not an implementation):
     /// `invalid-input` on a malformed subject. `unsupported-feature` on a host
     /// that does not advertise the token; `unsupported-consistency` inside an
     /// `atomic-invocation` frame. Effectful: `function` verbs may not call it
-    /// (`forbidden-side-effect`). The gate consults the frame's principal and
-    /// nothing else — never the real caller, never the input.
+    /// (`forbidden-side-effect`). The authorizing identity is the runs-as-caller
+    /// principal alone — never the real caller of a runs-as-owner invocation;
+    /// `path` and `subject` select the target and the named grant, and confer
+    /// no authority that principal lacks.
     create-private: func(path: string, subject: option<string>)
         -> result<_, invocation-error>;
 ```
@@ -155,7 +161,7 @@ rather than how (`create-governed`, `create-anchored` describe every governed cr
 scope vocabulary the policy grammar already uses). Recorded as a settled choice, not an open
 question.
 
-### D2 — Who may call it: the frame's principal must own the governing anchor, and nothing else is consulted
+### D2 — Who may call it: the authorizing identity is the frame's principal, which must own the governing anchor
 
 Admission is the **existing manage-authority decision**, made necessary (conjunct (d)):
 `ExecCtx::authorize_governed_policy_write(path, principal)` (`data.rs:1951`) must return
@@ -190,8 +196,12 @@ which is precisely the product failure the elevated frame exists to route around
 *useful* in a `runs_as=owner` frame and *harmless* outside one; a frame-kind test would add a
 concept the object interface does not otherwise have (ADR-0080 deliberately made `path`
 frame-kind-blind) for no authority gain. Conjunct (e) is met as stated: in a switched frame the
-real caller's identity, roles, groups, claims and input never enter the decision — the measured
-control (alice owns what bob triggered) is exactly this.
+real caller's identity, roles, groups and claims never enter the decision — the measured control
+(alice owns what bob triggered) is exactly this. The absolute is scoped to **identity**: the
+`path` and `subject` arguments are input, caller-influenced or not, and they do decide the
+*outcome* — which target is tested, which grant is named — but they confer no authority the
+frame's principal lacks; every test they select is evaluated against that principal and the
+anchor's stored policy alone.
 
 ### D3 — Existence: two tests, decided under the target's write lock (conjunct (a), tightened)
 
@@ -290,8 +300,10 @@ principal's own subject yields the same owner-only record rather than a redundan
 grant. This matters in practice because an elevated verb that names `caller.invoker()` is
 sometimes triggered by the owner.
 
-**Subject grammar.** `S` is a bare subject id: non-empty, equal to its own trimmed form (the
-matcher parser trims tokens, so surrounding whitespace would store a `sub:` that never matches),
+**Subject grammar.** `S` is a bare subject id: non-empty, with no leading or trailing whitespace
+(the matcher parser trims the whole token *before* splitting off `sub:`, so a trailing space is
+silently normalized away while a leading space survives inside the id — `sub: alice` stores a
+subject that never matches; in both cases the stored bytes would not say what the caller passed),
 free of ASCII control characters, and within the host's existing subject length cap — the same
 class of check the data plane applies to a new `$owner` (`data_plane.rs:383`, *"must be a
 non-empty subject string"*). Anything else is `invalid-input`. A `sub:` matcher never matches the
@@ -451,6 +463,15 @@ it — a host cannot know a consumer's seed discipline, and should not try.
 - **Prefix capture** (D5 cost (ii)) and **no bulk revocation** (D5 cost (iii)).
 - **Two point-in-time reads** (D3's prefix scan, D5's anchor read) — both pre-existing window
   classes, neither widened, neither closed.
+- **An existence oracle to the real caller of a switched frame.** D3's `already exists` and
+  `has descendants` refusals are `forbidden` with a message naming the reason, and they reach the
+  verb — and, if the verb relays them, the real caller, who may not be able to read the path. A
+  caller-influenced `path` therefore lets an execute-admitted caller learn whether a path under
+  the owner's anchor holds data or children — a channel the anchor's read policy closes on the
+  data plane (rule 5's not-found arm exists for exactly this). The host cannot close it without a
+  not-found arm keyed on the *real* caller, whom D2 and D8 deliberately never consult; it is a
+  cost of the elevated frame, bounded by the `execute` list and by the verb's own error handling,
+  and it is why D10's lint requires an `execute` narrower than `public`.
 - **On an anonymous-open host** the anchor owner is `anonymous`, `Subject::Owner` matches the
   anonymous principal, and a `sub:` matcher matches no one — so an anonymous verb can plant
   owner-only marked records under anonymous-owned anchors. Every caller on such a host is already
@@ -617,9 +638,12 @@ cannot assume a scripting tier (the ADR-0061/0071/0080 reasoning).
    preferred, D5 shrinks to one sentence and the `public`-anchor cliff is accepted knowingly.
 2. **`atomic-invocation` disposition (D6)** — refuse-and-withdraw (this draft, the `object-cas`
    precedent) vs. buffer-and-revalidate now.
-3. **Token placement** — filed in the Registered table as `provisional` at proposal time, the
-   ADR-0087/0092/0093/0094/0095 precedent; the maintainer may prefer the Reserved table until
-   implementation.
+3. **Token placement** — deferred to the implementing change: this record is docs-only, so the
+   `object-create-private` registry row (A.4), the OpenAPI enum entry (A.6) and its two vendored
+   copies land with the host PR rather than here, where a row for a function no host links would
+   contradict the registry's own "in service" definition. When they land, this draft expects the
+   Registered table as `provisional` (the ADR-0087/0092/0093/0094/0095 precedent); the maintainer
+   may prefer the Reserved table until the host advertises it.
 4. **The prefix-existence primitive** — a new store-trait method (this draft's recommendation) vs.
    a filtered `list_objects()` accepted as O(store) for v1.
 
@@ -658,16 +682,23 @@ the `set-at-if`/`query` material and before the closing "Access is evaluated aga
 >   stored object exists beneath `path`; the anchor's `write` policy admits the create (the
 >   creation rule, its not-found/forbidden split unchanged); and the anchor admits `subject` for
 >   at least one grant (a `subject` of none, or the principal's own subject, yields the owner-only
->   record). The authorization decision MUST consult the runs-as-caller principal and nothing
->   else — never the real caller of a runs-as-owner invocation, never the input. The call is an
+>   record). `subject`, when present, MUST be a bare subject identifier — non-empty, with no
+>   leading or trailing whitespace and no control characters — and a server MUST refuse anything
+>   else with `invalid-input`, writing nothing; the server itself prefixes `sub:` when forming
+>   the matcher, so no other matcher kind is expressible. The authorizing identity MUST be the
+>   runs-as-caller principal alone — never the real caller of a runs-as-owner invocation; the
+>   `path` and `subject` arguments select the target and the named grant and MUST confer no
+>   authority that principal lacks. The call is an
 >   effect (a `function` verb MUST NOT make it), MUST be refused with `unsupported-consistency`
 >   inside an `atomic-invocation` frame (the token withdrawn at that level), and MUST be refused
 >   with `unsupported-feature` where the token is not advertised. It never modifies an existing
 >   object or an existing `$policy`; `set`/`set-at`/`set-at-if` continue to refuse the reserved
 >   namespaces unchanged.
 
-**A.2 same draft, §Prefix-inherited object policy** — one clarifying sentence appended to the
-paragraph ending "…`$owner` transfer (current-owner-only), are unchanged by inheritance.":
+**A.2 same draft, §Prefix-inherited object policy** — one clarifying sentence appended at the
+end of the paragraph that begins "Under a governing anchor the effective policy governs
+descendants **absolutely**" (after its closing "…including an `inherit` marker if present)."),
+so the paragraph boundary is preserved:
 
 > A server offering `create-private` ({{object-data}}) applies the same manage rule to it — the
 > function is admitted only to the anchor's owner — so a verb-initiated templated creation is an
