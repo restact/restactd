@@ -24,8 +24,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0086](../decisions/0086-ui-catalog-v011-node-identity.md),
 [ADR-0088](../decisions/0088-ui-catalog-v012-diff-view.md),
 [ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md),
-[ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md), and
-[ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md).
+[ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md),
+[ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md), and
+[ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -61,6 +62,13 @@ These rules apply to every node type; per-node entries reference them rather tha
   placeholder that names the unsupported type. It MUST NOT be skipped-and-interpreted, and its
   content MUST NOT be treated as markup. The placeholder's exact copy is non-normative.
 - **Unknown-field rule.** Unrecognized fields on a known node type are ignored.
+- **Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types named
+  here — `card.actions` and `gridColumn.menu` and `boardColumn.add` (`action` only), and
+  `callout.actions` (`action` or `link`): an entry whose `type` is not exactly one of those renders
+  as the **inert unknown-type placeholder in its position** — never re-interpreted as the node it
+  names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
+  generalized). The rule is carried in each row's prose; a pre-existing row's Type column is
+  unchanged by it (additive-only), and every other `node`[] field admits every registered node.
 - **Identity rule (Since v0.11).** Any node MAY carry an optional `id`: a **string** chosen by
   the emitting verb, opaque to the client. It is a *rendering-stability key*: a client MAY use
   it solely to decide whether a node in one document is "the same" node as one in a
@@ -410,6 +418,49 @@ re-invoked view.
 Old-client degradation: ignored fields → no reorder/delete UI (and, for `pageTree`, the whole
 node is an inert placeholder on a pre-v0.6 client).
 
+## Format hints
+
+Since v0.16 four value slots — `field.format`, `fieldList.fields[].format`, `stat.format`, and
+`table.columnFormats` (an array parallel to `columns`) — MAY carry a **format hint**: a member of
+one closed set that asks the client to render a value in the viewer's own locale instead of
+verbatim. It is the catalog's one bounded interpreter of a verb-supplied string, and it is bounded
+by construction: each member admits exactly one closed input shape, matched by a client-fixed
+anchored regex against the value (stringified per the malformed-input rule, then trimmed of ASCII
+whitespace) — matched against the **entire** trimmed value, never a line within it — an
+implementation whose `^`/`$` are line anchors MUST use whole-string anchors, so a value with an
+interior line break fails every shape — and hands only a matched value to the client's own
+date/number machinery — never a free-form string, never an author-supplied pattern (the
+advisory-validation rule's "no author regex anywhere in the catalog" holds).
+
+| Member | Consumed iff the value matches | Rendering when consumed |
+|---|---|---|
+| `datetime` | an RFC 3339 date-time **with an explicit zone**: `^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]\|[+-]\d{2}:\d{2})$` | the instant, in the viewer's own time zone and locale, as a date and time. |
+| `date` | a calendar date `^\d{4}-\d{2}-\d{2}$` | the calendar date in the viewer's locale. A date-only value is a **civil** date: the client MUST NOT shift it by the viewer's time zone. |
+| `time` | a clock time `^\d{2}:\d{2}(:\d{2})?$` | the time of day in the viewer's locale, unshifted. |
+| `relative` | the `datetime` shape | the distance between the instant and the client's current time ("3 minutes ago", "in 2 days" — copy and granularity non-normative). A client MAY re-render it on its own clock; it MUST NOT issue any request on its account. |
+| `number` | `^-?\d+(\.\d+)?$` **with at most 15 digits, counting neither the sign, the decimal point, nor leading zeros** (an integer part's leading zeros and the zeros between the decimal point and the first non-zero fractional digit; trailing zeros count, they are digits to preserve); a longer value fails the gate and renders verbatim — the bound is what makes the next obligation implementable on an IEEE-754 double | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
+
+**Obligations (normative).** `format` is a strict whitelist: absent, non-string, or unrecognized →
+no hint, and the raw value MUST never reach a class name or attribute (text rule). When a hint is
+consumed and the value **passes** its gate, the client renders **its own** localized text, generated
+from the parsed value; the raw value does not render as the slot's text (a client MAY additionally
+show it, as text). When the value **fails** the gate, the raw value renders **verbatim as text** —
+never empty, never an "invalid" placeholder, never a guessed interpretation (a zone-less date-time
+renders verbatim precisely because its instant is ambiguous, and the ambiguity MUST NOT be silently
+resolved). A value that satisfies a member's shape but is not a valid date, time, or instant (month
+13, day 30 in February, hour 25, minute 61, a zone offset outside `-23:59`..`+23:59`, and — ruled
+for determinism, since clients' calendar machinery disagrees about it — a seconds field of `60`, the
+leap second) MUST render **verbatim**, exactly as a gate failure — the shape gate is necessary, not
+sufficient. A format hint changes **nothing but the displayed text**: it MUST NOT affect the `table`
+comparison rule (sorting operates on the raw cell, where ISO dates and plain numbers already order
+correctly), MUST NOT change any submit payload, MUST NOT change an `edit` facet's seed text (a
+formatted `stat` displays the localized text while its editor opens on the raw value — the seam is
+accepted, and it is why `gridColumn` is excluded), and no value it touches reaches a route, a path,
+a class name, or an attribute. Locale and time zone are the viewer's environment and non-normative;
+two conforming clients in different locales legitimately render different text. `gridColumn` carries
+no format hint in this version — a formatted display over an editable cell is a second contract this
+registry has not needed.
+
 ## Registered node types
 
 | Node | Since | Status |
@@ -523,15 +574,17 @@ A summary tile; if `link` is present the whole card activates it.
 |---|---|---|---|
 | `title` | string | no | Rendered as the card heading, as text; heading omitted when absent (presence rule). |
 | `subtitle` | string | no | Rendered under the title, as text; omitted entirely when absent (presence rule). |
-| `badges` | string[] | no | Each entry rendered as a chip, as text; a nullish entry renders as an empty chip, never the literal `"null"`; non-array → no badges (malformed-input rule). |
+| `badges` | (string \| `{label, tone?}`)[] | no | Each entry rendered as a chip. A **string** entry (v0) is the chip's text, as text, in the **untoned treatment** (the `badge` node's "The untoned treatment" paragraph, by reference — a bare string is the author saying nothing about meaning, *not* `tone: "neutral"`). An **object** entry (Since v0.16): `label` is the chip's text, as text — nullish or non-string → an empty chip, never the literal `"null"` or `"[object Object]"`; `tone` carries **exactly the `badge.tone` contract by reference** — the same four members, the same strict-whitelist fallback to the untoned treatment, the same text rule, and the same load-bearing sentence: a treatment derived from the label MUST NOT be applied when `tone` is consumed. A consumed `tone` here and a consumed `tone` on a `badge` node MUST select the same treatment in the same client, so a card's chip row and a `badge` in its `fields` can never disagree about one status **when both carry a consumed `tone`**; and a client SHOULD apply the same untoned treatment to a string entry here as to an untoned `badge` node, so the two carriers agree in the untoned state too (a client that hashes one and not the other has reintroduced the finding). Unrecognized keys on the object (including a `type` key) are ignored — the entry is a chip descriptor, not a node. A nullish entry renders an empty chip, never the literal `"null"`; any other non-string, non-object entry renders an empty chip; non-array → no badges (malformed-input rule). *Old-client note:* a pre-v0.16 client stringifies an object entry (`[object Object]`) — authors targeting mixed-version clients emit strings. |
 | `fields` | `node`[] | no | Rendered in order within the card. An entry that is an object bearing a string `type` renders per the node-position rule (an ordinary node under the standing rules — the `boardCard.fields` posture); any other entry — a **type-less `{label, value}` object (the v0 form)**, or a nullish or malformed entry — renders as a label/value pair, empty where members are missing (the v0 disposition, preserved verbatim: every pre-v0.10 emission renders unchanged). Non-array → omitted (malformed-input rule). |
-| `link` | `{view: string}` | no | The card becomes the activation target **iff** `link.view` passes the route rule, and only then: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, and activation MUST work by pointer **and** by keyboard (Enter/Space). An absent, non-string, or invalid `link.view` renders a plain, non-interactive card with none of the above. The route is validated before any fetch (route rule). |
-| `actions` | `action`[] | no | Each rendered as a button within the card; omitted when empty or non-array (malformed-input rule). Activating an inline action MUST NOT also activate the card's `link` (the action's events do not propagate to the card). |
+| `link` | `{view: string, label?: string}` | no | The card becomes the activation target **iff** `link.view` passes the route rule, and only then: the clickable affordance (styling, `role="button"`, focusability) and the activation handlers are applied together, and activation MUST work by pointer **and** by keyboard (Enter/Space). An absent, non-string, or invalid `link.view` renders a plain, non-interactive card with none of the above. The route is validated before any fetch (route rule). |
+| `link.label` | string | no | Since v0.16. Consumed **iff** the card is linked (above) **and** `label` is present as a string: not consumed when `label` is missing (nullish), non-string, empty, or whitespace-only. When consumed, rendered as the link's visible text, **after every other element of the card** (the card's foot), as text (text rule). **Display only:** the card remains the single activation target; the label carries no handler, role, or focusability of its own, and an activation that begins on the label is the card's own activation, exactly once — a client MUST NOT make the label a second navigation. When not consumed the card renders **exactly as it does without the field** — a client MUST NOT synthesize link text (no "Open", no route text); the card's title stays the activation target's accessible name. A label on a card whose `link.view` is absent or fails the route rule renders nothing and revives nothing: the card stays plain and inert. Whitespace-only is "not consumed" by design — a stated deviation from the presence rule — because an element present in the DOM and empty on screen is indistinguishable from a dropped node (the `link` node's "empty after stringification is malformed" posture). Minted on `card.link` only; `image.link` stays `{view}`. |
+| `actions` | `action`[] | no | Each rendered as a button within the card; omitted when empty or non-array (malformed-input rule). An entry whose `type` is not exactly `action` renders as the inert unknown-type placeholder in its position (typed-entry rule, Since v0.16 — a `link` belongs in `fields`, which admits any node). Activating an inline action MUST NOT also activate the card's `link` (the action's events do not propagate to the card). |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `fields` widened to `node`[]:
-v0.10). Status: provisional.
+v0.10; `badges` widened to admit `{label, tone}` entries, `link.label`, and the `actions`
+typed-entry sentence: v0.16). Status: provisional.
 
 ### `field`
 
@@ -541,8 +594,9 @@ A single labeled value (one label/value pair).
 |---|---|---|---|
 | `label` | string | no | Rendered as the pair's label, as text; nullish → empty text (malformed-input rule). |
 | `value` | string | no | Rendered as the pair's value, as text; nullish → empty text (malformed-input rule). |
+| `format` | format hint | no | Since v0.16. Per **Format hints**: consumed iff a member and `value` passes that member's gate; then the value renders as the client's own localized text; otherwise verbatim. |
 
-Since: v0. Status: provisional.
+Since: v0 (`format`: v0.16). Status: provisional.
 
 ### `fieldList`
 
@@ -550,11 +604,13 @@ A definition list of label/value pairs — the usual detail body.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `fields` | `{label, value}`[] | no | One label/value pair per entry, in input order; a nullish or malformed entry renders as an empty pair; a nullish `label`/`value` renders as empty text. Any non-array value — **including array-likes such as strings** — is treated as `[]`, with no per-character or per-element coercion (malformed-input rule). |
+| `fields` | `{label, value, format?}`[] | no | One label/value pair per entry, in input order; a nullish or malformed entry renders as an empty pair; a nullish `label`/`value` renders as empty text. Any non-array value — **including array-likes such as strings** — is treated as `[]`, with no per-character or per-element coercion (malformed-input rule). |
+| `fields[].format` | format hint | no | Since v0.16. Per **Format hints**, applied to that entry's `value`: consumed iff a member and the value passes that member's gate; otherwise verbatim. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `fields[].format`: v0.16). Status:
+provisional.
 
 ### `table`
 
@@ -566,6 +622,7 @@ A data table (an alternate layout of a collection).
 | `rows` | string[][] | no | One row per entry, one cell per row entry, as text; a nullish cell renders as empty text; a non-array row entry renders as an empty row; non-array → no rows (malformed-input rule). |
 | `sortable` | boolean | no | Consumed iff exactly `true`: column headers become sort controls, operable by pointer **and** by keyboard. Sorting is purely client-side over the delivered rows; it MUST NOT issue any request. The first activation of a header sorts ascending by that column; activating the same header again reverses; a different header restarts ascending. Initial render is document order. Every sort is computed from document order — stability is relative to document order, not to the currently displayed order — so the ascending sort MUST be stable (equal cells keep their document order) and MUST use the comparison rule below; descending is the stable sort under the mirrored comparator. |
 | `pageSize` | integer | no | Consumed iff a finite integer ≥ 1: rows render in client-side pages of `pageSize` with previous/next controls and a position indicator; else ignored (all rows shown). When both apply, sorting applies to the full row set **before** pagination, and activating a sort resets the view to the first page. Paging MUST NOT issue any request. |
+| `columnFormats` | (string \| null)[] | no | Since v0.16. Parallel to `columns` by index (the `rowLinks` idiom): an entry is consumed iff it is a **Format hints** member, and then applies to every cell of that column — each cell renders per that member (localized text when the cell passes the gate, verbatim otherwise). `null`, missing, non-string, or unrecognized entries format nothing; entries beyond `columns.length` are ignored; non-array → no hints (malformed-input rule). Display only: the comparison rule below operates on the **raw** cell, unchanged. |
 | `rowLinks` | (string \| null)[] | no | Parallel to `rows` by original index; the pairing is established once at render and survives sorting and pagination. An entry is consumed iff it passes the route rule; then the whole row becomes the activation target with pointer **and** keyboard activation and link affordance, exactly as `card.link`. A `null`, missing, non-string, or invalid entry renders a plain row. `rowLinks` entries with no corresponding row (an array longer than `rows`) are ignored. Non-array → no row links (malformed-input rule). Routes are validated before any fetch (route rule). |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
@@ -584,7 +641,7 @@ numbers order numerically; other currency symbols order as text (authors format 
 accordingly).
 
 Since: v0 (`sortable`, `pageSize`, `rowLinks`: v0.2; `edit`, `move`, `remove`: v0.8 amendment,
-2026-07-30). Status: provisional.
+2026-07-30; `columnFormats`: v0.16). Status: provisional.
 
 ### `text`
 
@@ -593,7 +650,7 @@ A block of body text.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `value` | string | no | Rendered as text; nullish → empty text (malformed-input rule). |
-| `style` | `"body"` \| `"muted"` \| `"heading"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). Unchanged in v0.4: `heading` remains a presentation style; document headings are the dedicated `heading` node. |
+| `style` | `"body"` \| `"muted"` \| `"heading"` \| `"pre"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). Unchanged in v0.4: `heading` remains a presentation style; document headings are the dedicated `heading` node. `pre` (Since v0.16) is pre-formatted **prose**: a client that consumes it MUST preserve every line break and every run of whitespace in the displayed text as rendered whitespace (whitespace-only lines are content and MUST NOT be collapsed), MUST wrap a line that overflows its container — never a horizontal scroll, never an overflow that widens the page — **including a single unbroken run of non-whitespace characters longer than the container, which MUST also wrap** (a client that preserves whitespace without also breaking long unbroken runs — a 400-character URL, a base64 blob — has not satisfied this obligation; T3-F6's 1,659 px line was exactly that), and renders in the body register, the same face and size as `body`, **not** monospace (a verbatim monospace block is `code`). The style applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in it is ever parsed as markup. A pre-v0.16 client falls back to `body` by this same row: the words render, the line structure collapses — lost layout, never lost content. |
 | `runs` | entry[] | no | Inline rich text. Each entry is `{text, marks?, view?}`. Present and non-empty **after per-entry validation** → `runs` supersedes `value` for display; otherwise the node renders `value` as above. Per entry: `text` — the run's content, as text (text rule; a nullish `text` drops the entry); `marks` — array of mark tokens from the closed set `"b"` \| `"i"` \| `"code"` \| `"link"`, each consumed iff exactly a member (strict whitelist; unknown or non-string tokens are ignored individually and MUST never reach a class name, attribute, or markup; non-array → no marks); `view` — consumed iff the entry's marks include `link` **and** it passes the route rule, making the run an activation target exactly like a `link` node (pointer + keyboard activation, validated before any fetch); a `link` mark without a valid `view` renders the run as plain text (inert). Marks compose (a run may be bold **and** code). **Nothing in a run is ever parsed as markup** — a run's `text` containing `**` or `<b>` renders those characters literally. Non-array `runs` → absent (malformed-input rule). |
 | `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
@@ -602,7 +659,7 @@ Authoring guidance: a verb emitting `runs` SHOULD also emit `value` as the plain
 pre-v0.4 clients ignore `runs` and render `value`, so the words never disappear; a v0.4 client
 ignores `value` when `runs` is consumed.
 
-Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4). Status: provisional.
+Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4; `style: "pre"`: v0.16). Status: provisional.
 
 ### `badge`
 
@@ -688,7 +745,7 @@ A form; submit invokes an action verb with the field values as input.
 | `fields[].placeholder` | string | no | The input's placeholder; nullish → empty (presence rule: falsy non-null values render stringified). |
 | `fields[].value` | string | no | The input's initial value; nullish → empty (presence rule: falsy non-null values render stringified). For `type` `checkbox` and `select`, see the encoding pins below. |
 | `fields[].type` | `"text"` \| `"textarea"` \| `"select"` \| `"checkbox"` \| `"number"` \| `"date"` \| `"time"` \| `"email"` \| `"tel"` | no (default `text`) | Strict whitelist: absent, non-string, or unrecognized → `text`; the raw value MUST never reach a class name, attribute, or markup (text rule). Each value maps to the corresponding native input control (a `textarea` element for `textarea`; a `select` for `select`). |
-| `fields[].options` | string[] | no | Consumed only when `type` is `select`: one option per entry, rendered as text, submitted verbatim (value = label). A nullish entry is skipped. When `type` is `select` and `options` is absent, non-array, or empty after skipping, the field degrades to a `text` input. When `value` (prefill) equals an option string, that option is preselected; otherwise the first option is. Ignored for other types. |
+| `fields[].options` | (string \| `{label?, value}`)[] | no | Consumed only when `type` is `select`: one option per entry. A **string** entry is rendered as text and submitted verbatim (value = label). An **object** entry (Since v0.16): `value` is the string **submitted** when the option is selected — nullish or non-string → the entry is skipped (an option that cannot be submitted is not an option); `label` is the text **rendered**, nullish → falls back to `value`; rendered as text. **A client MUST submit `value` and only `value`** — never the label, never a concatenation, never a string derived from the label: the split exists so the visible text can be a name while the submitted string is an identifier. Unrecognized keys are ignored. A nullish entry is skipped; any other non-string, non-object entry is skipped. When `type` is `select` and `options` is absent, non-array, or empty after skipping, the field degrades to a `text` input. When `value` (prefill) equals an option's submitted string (a string entry itself, or an object entry's `value`), that option is preselected; otherwise the first option is. Ignored for other types. *Old-client note:* a pre-v0.16 client stringifies an object entry and submits `[object Object]` — the server's own validation is the backstop (advisory-validation rule); authors targeting mixed-version clients emit strings. |
 | `fields[].suggestions` | string[] | no | For the free-text types (`text`, `email`, `tel`): rendered as a datalist of autocomplete hints, as text; nullish entries skipped; non-array → ignored. Ignored for other types. Suggestions never constrain the submitted value. |
 | `fields[].required` | boolean | no | Advisory (advisory-validation rule). Consumed iff exactly `true`; any other value ignored. Marks the input required for native constraint validation and visible affordance. |
 | `fields[].min` / `fields[].max` | number \| string | no | Advisory (advisory-validation rule). For `type` `number`: consumed iff a finite number. For `type` `date`: consumed iff a string matching the `YYYY-MM-DD` **shape** (`^\d{4}-\d{2}-\d{2}$`); calendar validity (e.g. rejecting `2026-02-31`) is the native date input's concern, not this shape check. For `type` `time`: consumed iff a string matching the `HH:MM` shape (`^\d{2}:\d{2}$`), 24-hour validity likewise deferred to the native input. Otherwise ignored. Applied via the native input's min/max. |
@@ -716,8 +773,8 @@ notification is surfaced (notification rule; copy non-normative). Post-success n
 app-level and non-normative.
 
 Since: v0 (`fields[].type`/`options`/`suggestions`/`required`/`min`/`max`/`step`/`minLength`/
-`maxLength` and `submit.confirm`: v0.2; `edit`, `move`, `remove`: v0.8 amendment, 2026-07-30).
-Status: provisional.
+`maxLength` and `submit.confirm`: v0.2; `edit`, `move`, `remove`: v0.8 amendment, 2026-07-30;
+`fields[].options` widened to admit `{label, value}` entries: v0.16). Status: provisional.
 
 ### `stat`
 
@@ -728,10 +785,11 @@ A single metric tile.
 | `value` | string \| number | no | Rendered as the metric, as text; nullish → an em dash (`—`) placeholder; an empty string stays empty. |
 | `label` | string | no | Always rendered under the value, as text; nullish → empty text (malformed-input rule). |
 | `hint` | string | no | Rendered as a hint line; omitted when absent (presence rule). |
+| `format` | format hint | no | Since v0.16. Per **Format hints**, applied to `value` (a number is stringified first): consumed iff a member and the value passes that member's gate; then the metric renders as the client's own localized text; otherwise verbatim. The em-dash placeholder for a nullish `value` is unchanged. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
+Since: v0.1 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `format`: v0.16). Status: provisional.
 
 ### `barChart`
 
@@ -784,11 +842,13 @@ An accented note; `hero` carries a page thesis.
 | `style` | `"info"` \| `"hero"` \| `"ok"` \| `"warn"` \| `"danger"` | no (default `info`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `info`, and the raw value MUST never reach a class name or attribute (text rule). `danger` (Since v0.15) carries a refusal or a destructive outcome — a request the server declined, or something the reader has lost — and a client that consumes it renders the note in its own danger treatment, distinct from `warn`'s caution treatment (palette, contrast, and any non-color cue non-normative). Presentational only: it changes no other client obligation on this node, and a pre-v0.15 client falls back to `info` by this same row. |
 | `title` | string | no | Rendered as the callout's title, as text; omitted when absent (presence rule). |
 | `value` | string | no | The callout's body, always rendered, as text; nullish → empty text (malformed-input rule). |
+| `actions` | (`action` \| `link`)[] | no | Since v0.16. Rendered as the note's control row, in order, each entry per its own contract, validated independently (route rule before wiring). An entry whose `type` is not exactly `action` or `link` renders as the inert unknown-type placeholder in its position (typed-entry rule); nullish entries render nothing; non-array → no control row (malformed-input rule). A callout adds no behavior of its own: activating an entry does what that entry does and **MUST NOT dismiss the note on its account** (the `toolbar` posture — every entry keeps its own contract). |
+| `dismiss` | boolean | no | Since v0.16. Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard; activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content", no more): a change to the note's rendered content — for example its `style`, `title`, `value`, or `actions` — MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**, governing the body. Unlike the component carriers, this node has a canonical display string: `value` defaults to this node's `value` (see the `edit` facet's `value` row). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
-Since: v0.1 (`move`, `remove`: v0.4; `edit`: v0.8 amendment, 2026-07-30; `style: "danger"`: v0.15).
-Status: provisional.
+Since: v0.1 (`move`, `remove`: v0.4; `edit`: v0.8 amendment, 2026-07-30; `style: "danger"`: v0.15;
+`actions`, `dismiss`: v0.16). Status: provisional.
 
 ### `tabs`
 
@@ -873,7 +933,8 @@ Since: v0.2 (`move`, `remove`: v0.4). Status: provisional.
 
 ### `upload`
 
-Single-file binary upload to the data plane, followed by a registering verb invocation.
+Binary upload of one or more files to the data plane, each followed by a registering verb
+invocation (one file per activation unless `multiple` is consumed).
 **Discovery-gated**: when `service.features` lacks `binary-values`, the node renders **inert with
 a visible notice** (copy non-normative) — not an unknown-type placeholder; the node is known but
 the capability is absent.
@@ -883,18 +944,30 @@ the capability is absent.
 | `label` | string | yes | The control's visible label, as text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (as `action.label`). |
 | `pathPrefix` | string (object path) | yes | MUST pass the **path rule** (note: no trailing slash). The client forms the destination path as `pathPrefix + "/" + segment`, where `segment` is a client-generated unique token matching `[A-Za-z0-9_-]+`; the full path MUST itself satisfy the path rule — including its ≤ 1024-character limit, so a `pathPrefix` long enough that the generated path exceeds 1024 characters renders the control inert. Missing or invalid → the control renders inert. |
 | `accept` | string | no | Split on `,`, trimmed; an entry is consumed iff it matches `^(image\|audio\|video\|text\|application)/([A-Za-z0-9.+\-]+\|\*)$` or `^\.[A-Za-z0-9]+$`; other entries are dropped. Surviving entries feed the file picker's filter; none surviving or absent → no filter. Advisory only — the picker filter is UX, not a control. |
-| `then` | `{verb, label?}` | yes | `then.verb` MUST pass the route rule **at render time**; missing or invalid → the whole control renders inert. `then.label`: the submit affordance's text; nullish → a default label (copy non-normative). |
+| `then` | `{verb, label?, emphasis?}` | yes | `then.verb` MUST pass the route rule **at render time**; missing or invalid → the whole control renders inert. `then.label`: the submit affordance's text; nullish → a default label (copy non-normative). `then.emphasis` (Since v0.16): **exactly the `action.emphasis` contract by reference** — `"primary"` \| `"default"`, default `default`, strict whitelist, text rule, at most the visual weight the client gives a `form` submit, and no change to behavior on its account (same `PUT`, same `then.verb`, same input, same notification). |
+| `multiple` | boolean | no | Since v0.16. Consumed **iff** exactly `true` (any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (the Behavior paragraph) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative; SHOULD name the failing file's generated `path`), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a **stored object with no registration** — the same orphan the single-file path can leave today; a sequence makes it likelier, and the `path` that same `err` names is what the author's verb or an operator reconciles. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence; activation with no file selected stays a no-op. |
 
 Behavior: activation with no file selected is a no-op (no `PUT`, no notification, control stays
 enabled). On activation with a file selected, the client `PUT`s the raw bytes to `/v1/{path}`
 (same-origin) with `Content-Type` = the file's reported MIME type when it is a well-formed media
 type matching `^(image|audio|video|text|application)/[A-Za-z0-9.+\-]+$`, else
-`application/octet-stream`; on 2xx it invokes `then.verb` with input `{path}` (the string path,
-no leading `/v1/`), then follows the notification rule (`ok` + re-render / `err` + re-enable). A
-non-2xx `PUT` (including the host's size-cap 413) surfaces `err` and re-enables. In flight, the
-control is disabled. Exactly one file per activation.
+`application/octet-stream`; on 2xx it invokes `then.verb` with input `{path, contentType, bytes}`
+(Since v0.16; `{path}` before it): `path` is the string path, no leading `/v1/`; `contentType` is
+**the exact `Content-Type` string the client sent on that `PUT`**, after the gate above (so
+`application/octet-stream` when the file's reported type failed it), never the picker's unfiltered
+report; `bytes` is the number of bytes the client transferred in that `PUT`'s body, as a JSON
+number. Both are what the client *did*, not what the file *is* — the server's stored
+`Content-Type` and length are the facts of record, and a registering verb that must be certain
+reads the object. They are additive input keys (a verb reading only `path` is unaffected), and the reverse holds:
+a `then` verb invoked by a **pre**-v0.16 client receives `{path}` only and MUST tolerate their
+absence. Like every declared affordance they are, **advisory, never a security control** (advisory-validation rule): a
+verb MUST NOT treat `contentType` as proof of content. The client then follows the notification
+rule (`ok` + re-render / `err` + re-enable). A non-2xx `PUT` (including the host's size-cap 413)
+surfaces `err` and re-enables. In flight, the control is disabled. Exactly one file per activation
+unless `multiple` is consumed (above).
 
-Since: v0.2. Status: provisional.
+Since: v0.2 (`then.emphasis`, `multiple`, and the `contentType`/`bytes` input keys: v0.16). Status:
+provisional.
 
 ### `slideshow`
 
@@ -972,12 +1045,13 @@ outside the contract; a conforming client renders the value as plain monospace t
 |---|---|---|---|
 | `value` | string | yes | The code, as text — rendered whitespace-preserving and monospace; nullish → empty text (malformed-input rule). Never parsed, tokenized, or executed. |
 | `language` | string | no | Rendered as a small text label on the block (presence rule); it MUST never reach a class name or attribute (text rule — the `class="language-x"` idiom is exactly what this forbids). |
+| `style` | `"default"` \| `"muted"` | no (default `default`) | Since v0.16. Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `default`, and the raw value MUST never reach a class name or attribute (text rule). `muted` de-emphasizes the block in the client's own muted treatment (the `text.style: "muted"` treatment's monospace counterpart; palette and contrast non-normative) — for output that is stale, secondary, or superseded and should stay legible without competing. Presentational only: it MUST NOT change the text, the whitespace preservation, the monospace face, or the `language` label, and MUST NOT hide the block. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; `kind` is expected to be `"multiline"`. No shorthand exists for code — `edit.value` defaults to this node's `value`. |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Old-client degradation: inert placeholder.
 
-Since: v0.4. Status: provisional.
+Since: v0.4 (`style`: v0.16). Status: provisional.
 
 ### `dataGrid`
 
@@ -1008,7 +1082,7 @@ verb emits elsewhere in the page, writing server-held view config.
 | `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` \| `"relation"` \| `"rollup"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist (`relation`/`rollup` added Since v0.7): any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value passes the external-href gate, else inert text); `relation` (Since v0.7) renders each cell's `value` — the verb-emitted display string — as text, with editing via the `relation` edit kind fed by the column's `choices`; `rollup` (Since v0.7) is a display hint only — right-aligned, read-only posture (rollup cells carry no `edit` facet by construction). |
 | `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it; sorting is driven by `menu` `action` nodes that write view config server-side (unlike `table.sortable`'s client-side sort). |
 | `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. |
-| `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column); non-array → no menu (malformed-input rule). |
+| `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid route renders that entry inert, never failing the column). Since v0.16 the disposition of a non-`action` entry is stated: it renders as the inert unknown-type placeholder in its position (typed-entry rule — the prose resolves the v0.5 "degrades under the route/node-position/unknown-type rules" sentence; the Type column is unchanged); non-array → no menu (malformed-input rule). |
 | `choices` | `relationChoice`[] | no | Since v0.7. Consumed **only** when `type` is `"relation"`: the relation editor's candidate list, threaded by the client into this column's cells' `relation` edit controls — emitted **once per column, never per cell** (the payload rule this field exists for); each entry per the **`relationChoice` shape** below, entries failing that shape dropped individually; non-array → no candidates (the picker renders empty; chips still render and remove). Present on a non-`relation` column → present-but-unconsumed, ignored (the standing rule, the `edit.options` posture). |
 
 **`gridRow` shape** — one data row:
@@ -1077,7 +1151,7 @@ pager affordances — the same valve again; the document stays fully rendered.
 
 Since: v0.5 (`gridColumn.choices`, the `relationChoice` shape, and the `relation`/`rollup`
 column types: v0.7; `pager`, the `pager`/`pagerNav` shapes, and the Windowed emission contract:
-v0.8). Status: provisional.
+v0.8; `gridColumn.menu`'s typed-entry sentence: v0.16). Status: provisional.
 
 ### `pageTree`
 
@@ -1147,7 +1221,7 @@ failure); an impossible or rejected move is the server's to reject — placement
 | `label` | string | yes | The column's header text, as text; nullish → empty text (malformed-input rule). |
 | `value` | string | yes | The column's group-field value — the string a move to this column commits as the move's `value`. An **opaque token, never interpreted** by the client: it is data, sent verbatim as commit input, and MUST never reach a class name, attribute, or markup. The **empty string `""` is valid** — the ungrouped column. Consumed iff a string; a non-string `value` → the column renders (label + cards) but is not offered as a move destination. |
 | `cards` | `boardCard`[] | no | The column's cards, in order; each entry per the **`boardCard` shape** below; non-object entries dropped individually; non-array → no cards (an empty column still renders — it remains a valid move destination). |
-| `add` | node[] | no | The per-column add-card affordance; entries are expected to be `action` nodes and each is validated independently (an invalid or non-`action` entry degrades under the route/node-position/unknown-type rules, never failing the column — the `gridColumn.menu` precedent); non-array → no add affordance (malformed-input rule). |
+| `add` | node[] | no | The per-column add-card affordance; entries are expected to be `action` nodes and each is validated independently (an invalid route renders that entry inert, never failing the column). Since v0.16 the disposition of a non-`action` entry is stated: it renders as the inert unknown-type placeholder in its position (typed-entry rule — the prose resolves the v0.7 "degrades under the route/node-position/unknown-type rules" sentence, the `gridColumn.menu` precedent; the Type column is unchanged); non-array → no add affordance (malformed-input rule). |
 
 **`boardCard` shape** — one card:
 
@@ -1162,7 +1236,7 @@ Old-client degradation: a pre-v0.7 client renders the whole node as an inert pla
 the unknown type — additive growth by construction; the registering consumer ships client and
 server in lockstep, where the degradation carries no weight.
 
-Since: v0.7. Status: provisional.
+Since: v0.7 (`boardColumn.add`'s typed-entry sentence: v0.16). Status: provisional.
 
 ### `calendar`
 
@@ -1202,7 +1276,7 @@ An inline live embed of another view's document — a database view inside a doc
 |---|---|---|---|
 | `view` | string (verb route) | yes | MUST pass the **full route gate** — the route rule's grammar **plus discovery resolvability** — before any fetch is issued; missing or invalid → the node renders **inert** (no fetch, no subscription). |
 | `label` | string | no | Rendered as the embed's caption, as text; omitted when absent (presence rule). |
-| `chrome` | `"none"` | no | Strict whitelist; `"none"` is the only registered value in this version. Absent, non-string, or unrecognized → **the field is ignored** and the embed renders with full chrome — deliberately not a fallback to another value, and the forward-compatibility mechanism by which a later version registers further values without breaking older clients (the `editFacet.kind` ignore-on-unknown posture). The raw value MUST never reach a class name or attribute (text rule). When `"none"` is consumed, see **Embedded chrome** below. |
+| `chrome` | `"none"` \| `"readonly"` | no | Strict whitelist; `"none"` (v0.10) and `"readonly"` (Since v0.16) are the registered values in this version. Absent, non-string, or unrecognized → **the field is ignored** and the embed renders with full chrome — deliberately not a fallback to another value, and the forward-compatibility mechanism by which a later version registers further values without breaking older clients (the `editFacet.kind` ignore-on-unknown posture; `readonly` is the first value registered through it). The raw value MUST never reach a class name or attribute (text rule). When `"none"` is consumed, see **Embedded chrome** below; when `"readonly"` is consumed, see **Read-only embeds** below it. |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts** — the embed block itself reorders/deletes in its page's block order exactly as any sibling block; the facets govern the block, never the embedded document. |
 
 **Behavior.** With `view` consumed, the client fetches the route's catalog document and renders
@@ -1231,14 +1305,34 @@ degrades to a validated `link` (the never-nest-further rule above) ignores `chro
 *Non-normative:* a suppressed top-level `toolbar` may contain `badge` entries, so an author
 targeting embeds should not place load-bearing status in the top-level control tier.
 
+**Read-only embeds (`chrome: "readonly"`, Since v0.16).** A **superset of `none`**: the client
+suppresses everything `none` suppresses **and, on that nested surface, wires no facet** — every
+affordance the **Facet contracts** section defines (`edit`, `compose`, `move`, `remove`), under
+whatever field name a node carries it (`edit`, `titleEdit`, `compose`, `addColumn`, `add`, `move`,
+`remove`, `board.move`, `gridRow.remove`, `gridCell.edit`, and the rest), renders exactly as it
+would with the facet absent. A consuming client **MUST NOT wire any facet commit on that
+surface**, and the suppression **MUST NOT cross the surface boundary**: the embedding surface and
+every other surface render their facets as always, and the flag dies where `none`'s does.
+Invoking nodes (`action`, `form`, `upload`) and navigation (`link`, `externalLink`, `pageTree`'s
+navigation) are **content, not chrome**, and render unchanged — an author who wants them out of an
+embed omits them from the view; `sandboxIframe` renders unchanged. `readonly` is **presentational
+only and never an authorization control**: the server's policy governs every write regardless
+(advisory-validation rule) — an embed with full chrome shown to a reader who lacks write rights is
+exactly as safe as one with `readonly`, which merely stops showing affordances a dashboard does
+not want. The orthogonal cell — title kept, facets dropped — is not expressible in this version.
+
 Old-client degradation: a pre-v0.7 client renders the whole node as an inert placeholder naming
 the unknown type — additive growth by construction; the registering consumer ships client and
 server in lockstep, where the degradation carries no weight. A client that knows `viewEmbed` but
 not `chrome` ignores the field under the unknown-field rule and renders the embed with full
 chrome — today's rendering, a cosmetic redundancy and never an incorrect or unreachable one.
+One cost is not cosmetic: an author who upgrades an existing `chrome: "none"` embed to
+`"readonly"` **loses the title/toolbar suppression on a pre-v0.16 client**, since that client
+ignores the unrecognized value — an author targeting mixed-version clients keeps `none`, because
+`readonly` is not a superset there.
 
 Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24; `chrome`: v0.10 amendment,
-2026-08-04). Status: provisional.
+2026-08-04; `chrome: "readonly"`: v0.16). Status: provisional.
 
 ### `toolbar`
 
