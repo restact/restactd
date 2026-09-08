@@ -90,8 +90,12 @@ route, a path, a fetch, or a payload key other than the two D4 names the client 
 
 The obligation with teeth is the cross-carrier one: **a consumed `tone` on a `card.badges` entry
 and a consumed `tone` on a `badge` node MUST select the same treatment in the same client.** A
-card's chip row and a `badge` in its `fields` can then never disagree about one status, which is
-the whole finding.
+card's chip row and a `badge` in its `fields` can then never disagree about one status **when both
+carry a consumed `tone`** — the state an author reaches by migrating to object entries. The untoned
+pair is the state every existing document is in, and the MUST does not reach it (a bare `"AAPL"`
+beside a `tone: "ok"` badge still disagrees on a client that hashes the untoned chip), so the row
+adds the one SHOULD that closes it without constraining the untoned treatment itself: a client
+SHOULD apply the same untoned treatment to a string entry as to an untoned `badge` node.
 
 **Old-client degradation (stated honestly).** A pre-v0.16 client renders an object entry per the
 malformed-input rule's "any other value is stringified" — visibly, as `[object Object]`. That is
@@ -106,7 +110,7 @@ would have degraded cleanly, and why it lost.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `link.label` | string | no | Consumed **iff** the card is linked (`link.view` passes the route rule) **and** `label` is a string with non-whitespace content after stringification. When consumed, it is rendered as the link's visible text, **after every other element of the card** (the card's foot), as text (text rule). It is **display only**: the card remains the single activation target; the label carries no handler, role, or focusability of its own, and an activation that begins on the label is the card's own activation, exactly once — a client MUST NOT make the label a second navigation. When not consumed the card renders **exactly as it does without the field** — a client MUST NOT synthesize link text (no "Open", no route text): the card's title stays the activation target's accessible name, as today. A label on a card whose `link.view` is absent or fails the route rule renders nothing and revives nothing — the card stays plain and inert (the `link` node's "MUST NOT substitute the route text" posture, applied to the card). |
+| `link.label` | string | no | Consumed **iff** the card is linked (`link.view` passes the route rule) **and** `label` is present as a string: not consumed when `label` is missing (nullish), non-string, empty, or whitespace-only. When consumed, it is rendered as the link's visible text, **after every other element of the card** (the card's foot), as text (text rule). It is **display only**: the card remains the single activation target; the label carries no handler, role, or focusability of its own, and an activation that begins on the label is the card's own activation, exactly once — a client MUST NOT make the label a second navigation. When not consumed the card renders **exactly as it does without the field** — a client MUST NOT synthesize link text (no "Open", no route text): the card's title stays the activation target's accessible name, as today. A label on a card whose `link.view` is absent or fails the route rule renders nothing and revives nothing — the card stays plain and inert (the `link` node's "MUST NOT substitute the route text" posture, applied to the card). |
 
 Whitespace-only is folded into "not consumed" deliberately, a stated deviation from the presence
 rule's "a present-but-falsy value still renders its element": an element that exists in the DOM
@@ -127,8 +131,11 @@ strict-whitelist row.
 
 `pre` is pre-formatted **prose**: a client that consumes it MUST preserve every line break and
 every run of whitespace in the displayed text as rendered whitespace, MUST wrap a line that
-overflows its container (never a horizontal scroll, and never an overflow that widens the page),
-and renders in the body register — the same face and size as `body`, **not** monospace. The style
+overflows its container (never a horizontal scroll, and never an overflow that widens the page) —
+**including a single unbroken run of non-whitespace characters longer than the container, which
+MUST also wrap**: a client that preserves whitespace without also breaking long unbroken runs (a
+400-character URL, a base64 blob, a stack frame) has not satisfied this obligation, and T3-F6's
+1,659 px line was exactly that — and renders in the body register — the same face and size as `body`, **not** monospace. The style
 applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in it
 is ever parsed as markup. Whitespace-only lines are content and MUST NOT be collapsed. A
 pre-v0.16 client falls back to `body` by its own row: the words render, the line structure
@@ -144,7 +151,7 @@ monospace block — and gains one unrelated style member in D8.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `then.emphasis` | `"primary"` \| `"default"` | no (default `default`) | **Exactly the `action.emphasis` contract by reference** — strict whitelist, text rule, at most the visual weight the client gives a `form` submit, and no change to behavior on its account (same `PUT`, same `then.verb`, same payload, same notification). |
-| `multiple` | boolean | no | Consumed **iff** exactly `true` (the `table.sortable` idiom; any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix + "/" + segment` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (below) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative, SHOULD name the file), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (there is no rollback — the server owns what it accepted). The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence. Activation with no file selected stays a no-op. |
+| `multiple` | boolean | no | Consumed **iff** exactly `true` (the `table.sortable` idiom; any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix + "/" + segment` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (below) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative, SHOULD name the file), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (there is no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a stored object with no registration — the orphan the single-file path can already leave; a sequence makes it likelier, and the `err` SHOULD name that file's `path` so it can be reconciled. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence. Activation with no file selected stays a no-op. |
 
 **The `then` input (normative, Since v0.16).** On a `PUT`'s 2xx the client invokes `then.verb`
 with input `{path, contentType, bytes}`: `path` unchanged (the string path, no leading `/v1/`);
@@ -154,8 +161,9 @@ reported type failed it), never the picker's unfiltered report; `bytes` — the 
 client transferred in that `PUT`'s body, as a JSON number. Both are what the client *did*, not
 what the file *is*: the server's stored `Content-Type` and length are the facts of record, and a
 registering verb that must be certain reads the object. They are additive input keys — a verb
-reading only `path` is unaffected — and, like every declared affordance, **advisory, never a
-security control** (advisory-validation rule): a verb MUST NOT treat `contentType` as proof of
+reading only `path` is unaffected, and the reverse holds: a `then` verb invoked by a **pre**-v0.16
+client receives `{path}` only and MUST tolerate their absence — and, like every declared
+affordance, **advisory, never a security control** (advisory-validation rule): a verb MUST NOT treat `contentType` as proof of
 content.
 
 ### D5 — `callout` gains `actions` and `dismiss` (finding F26)
@@ -163,7 +171,7 @@ content.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `actions` | (`action` \| `link`)[] | no | Rendered as the note's control row, in order, each entry per its own contract, validated independently (route rule before wiring). An entry whose `type` is not exactly `action` or `link` renders as the inert unknown-type placeholder in its position (the **typed-entry rule**, D10); nullish entries render nothing; non-array → no control row (malformed-input rule). A callout adds no behavior of its own: activating an entry does what that entry does and **MUST NOT dismiss the note on its account** (the `toolbar` posture — every entry keeps its own contract). |
-| `dismiss` | boolean | no | Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard. Activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` (the Identity rule's "preserve transient UI state across a refresh" — exactly what that key is for); without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
+| `dismiss` | boolean | no | Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard. Activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content" — its qualifier is load-bearing here): a change to the note's content (`style`, `title`, `value`, `actions`) MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
 
 `dismiss` is a boolean, not an enum, on the `sortable`/`required` precedent: it has one
 consumable state and no plausible second member (a "dismiss for a day" would be server-held
@@ -181,7 +189,7 @@ parallel to `columns`).
 | `date` | a calendar date `^\d{4}-\d{2}-\d{2}$` | the calendar date in the viewer's locale. A date-only value is a **civil** date: the client MUST NOT shift it by the viewer's time zone (the "midnight UTC becomes yesterday" defect this row exists to forbid). |
 | `time` | a clock time `^\d{2}:\d{2}(:\d{2})?$` | the time of day in the viewer's locale, unshifted. |
 | `relative` | the `datetime` shape | the distance between the instant and the client's current time ("3 minutes ago", "in 2 days" — copy and granularity non-normative). A client MAY re-render it on its own clock; it MUST NOT issue any request on its account. |
-| `number` | `^-?\d+(\.\d+)?$` | the number with the viewer's locale's digit grouping and decimal separator, **preserving the fractional digits as given** — no rounding, no padding. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
+| `number` | `^-?\d+(\.\d+)?$` **with at most 15 significant digits** (leading zeros of the integer part excluded; longer → verbatim) | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
 
 **The rule with teeth.** When `format` is consumed and the value passes its gate, the client
 renders **its own** localized text, generated by the client from the parsed value; the raw value
@@ -189,11 +197,15 @@ does not render as the slot's text (a client MAY additionally show it, as text).
 **fails** the gate, the raw value renders **verbatim as text** — never empty, never the client's
 "invalid" placeholder, never a guessed interpretation (a zone-less date-time renders verbatim
 precisely because its instant is ambiguous and the ambiguity MUST NOT be silently resolved). A
-format hint changes **nothing but the displayed text**: it MUST NOT affect the `table` comparison
-rule (sorting operates on the raw cell, where ISO dates and plain numbers already order
-correctly — which is why display formatting cannot disturb the sort), MUST NOT change any submit
-payload, and no value it touches reaches a route, a path, a class name, or an attribute (text
-rule). `format` is a strict whitelist: absent, non-string, or unrecognized → no hint, verbatim
+value that satisfies a member's shape but is not a valid date, time, or instant (month 13, day 30
+in February, hour 25, minute 61) MUST render **verbatim**, exactly as a gate failure — the shape
+gate is necessary, not sufficient, and "Invalid Date" is the forbidden placeholder. A format hint
+changes **nothing but the displayed text**: it MUST NOT affect the `table` comparison rule
+(sorting operates on the raw cell, where ISO dates and plain numbers already order correctly —
+which is why display formatting cannot disturb the sort), MUST NOT change any submit payload, MUST
+NOT change an `edit` facet's seed text (a formatted `stat` shows the localized text while its
+editor opens on the raw value — an accepted seam, and the reason `gridColumn` is excluded), and no
+value it touches reaches a route, a path, a class name, or an attribute (text rule). `format` is a strict whitelist: absent, non-string, or unrecognized → no hint, verbatim
 text. Locale and time zone are the viewer's environment and non-normative; two conforming
 clients in different locales legitimately render different text, so a test that must be
 reproducible pins its locale.
@@ -205,7 +217,10 @@ idiom): an entry is consumed iff it is a member and applies to every cell of tha
 
 The gate is the trust argument. A format hint is the first place a verb-supplied string is
 *interpreted* by the client for display, so each member admits exactly one closed shape, matched
-by a client-fixed anchored regex, and hands only the matched value to the client's own
+by a client-fixed anchored regex **against the entire trimmed value, never a line within it** (an
+implementation whose `^`/`$` are line anchors MUST use whole-string anchors; a value with an
+interior line break fails every shape, so no line of verb-authored content can be silently
+dropped), and hands only the matched value to the client's own
 date/number machinery — never a free-form string, never an author-supplied pattern
 (advisory-validation rule's "no author regex anywhere in the catalog" is preserved). The output is
 client-generated text; nothing from the value reaches the DOM except as text. `gridColumn` is
@@ -262,7 +277,11 @@ governs every write regardless (advisory-validation rule). An embed with full ch
 reader who lacks write rights is exactly as safe as one with `readonly`; `readonly` merely stops
 showing affordances that would fail or that a dashboard does not want. A client that knows
 `viewEmbed` but not `readonly` ignores the field and renders full chrome (the v0.10 row's own
-sentence) — a cosmetic redundancy, never an incorrect or unreachable rendering.
+sentence) — a cosmetic redundancy, never an incorrect or unreachable rendering. One cost is not
+cosmetic and is named: an author who upgrades an existing `chrome: "none"` embed to `readonly`
+**loses the title/toolbar suppression on a pre-v0.16 client**, which ignores the unrecognized value
+and renders full chrome — an author targeting mixed-version clients keeps `none`, because
+`readonly` is not a superset there.
 
 Why a member and not a second field (`facets: "none"`): ADR-0078 designed `chrome` as the single
 "the embedder knows, the verb does not" field with ignore-on-unknown as its growth valve, and
@@ -274,25 +293,26 @@ finding to justify.
 
 A new registry-wide rule, and three rows brought under it.
 
-**Typed-entry rule (Since v0.16).** Where a field's Type names one or more node types as the
-element type of an array (`action`[]; (`action` | `link`)[]), an entry whose `type` is not exactly
-one of those renders as the **inert unknown-type placeholder in its position** — never
-re-interpreted as the node it names under the node-position rule, and never skipped (the
-`menu`-inside-`menu` disposition, generalized). A field typed `node`[] admits every registered
-node and is not a typed entry list.
+**Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types their rows
+name — `card.actions`, `gridColumn.menu` and `boardColumn.add` (`action` only) and
+`callout.actions` (`action` or `link`): an entry whose `type` is not exactly one of those renders
+as the **inert unknown-type placeholder in its position** — never re-interpreted as the node it
+names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
+generalized). **The rule is carried as normative prose in each row; no pre-existing row's Type
+column changes.** `card.actions` was typed `action`[] since v0 and gains the sentence it lacked;
+`gridColumn.menu` and `boardColumn.add` stay `node[]` and their "expected to be `action` …
+degrades under the route/node-position/unknown-type rules" sentence is resolved, in prose, to the
+inert-placeholder reading — the one the consumer's transcription (`requiredType: "action"`) and
+client already implement. `callout.actions` (D5) is born under it. `toolbar.items` and
+`menu.items` are unchanged: `toolbar` is deliberately `node`[] (a badge in a toolbar is content),
+and `menu` already states the strict disposition in its own words.
 
-The rows: `card.actions` (typed `action`[] since v0, now with the sentence it lacked);
-`gridColumn.menu` and `boardColumn.add` (their Type changes from `node[]` to `action`[], and their
-"expected to be `action` … degrades under the route/node-position/unknown-type rules" sentence
-resolves to the typed-entry rule — the reading the consumer's transcription and client already
-implement). `callout.actions` (D5) is born under it. `toolbar.items` and `menu.items` are
-unchanged: `toolbar` is deliberately `node`[] (a badge in a toolbar is content), and `menu`
-already states the strict disposition in its own words.
-
-This is a clarification that resolves an ambiguity in favor of the stricter reading, not a
-redefinition: no document that rendered its `action` entries renders differently, and the only
-behavior it could change — a `link` inside a column menu on a client that had chosen to render it
-as a link — has no known implementation.
+The prose-only form is chosen so that v0.16 stays **strictly additive** under the consumer's
+owner's constraint: nothing is removed or redefined in a Type column, and the sentence resolves an
+ambiguity the existing text left open rather than replacing a declared type. What it can change —
+a `link` inside a column menu on a client that had chosen to render it as a link — has no known
+implementation. Narrowing the two Type columns to `action`[] is recorded as a rejected alternative
+the owner may upgrade to explicitly.
 
 ### D11 — A v0.16 mint, not a dated amendment; deliberate scope
 
@@ -301,7 +321,8 @@ have always minted vocabulary (node types, shapes, `kind` values)" — is met ma
 field names (`link.label`, `then.emphasis`, `multiple`, `actions`, `dismiss`, `format`,
 `columnFormats`, `style` on `code`, and the two `then` input keys), eight enum members (`pre`,
 `readonly`, `muted`, and five format hints), two element-type widenings (D1, D7) and one
-registry-wide rule (D10). And as in v0.15, the tier needs a name: "a pre-v0.16 client" is what an
+registry-wide rule carried in prose (D10 — no Type column changes, so the batch stays strictly
+additive). And as in v0.15, the tier needs a name: "a pre-v0.16 client" is what an
 author reasons about when deciding whether an object entry in `badges` or `options` is safe to
 emit.
 
@@ -394,6 +415,13 @@ unconditionally.
   `link` in `card.actions` render as a link on one client and inert on another, which is the
   drift the rider exists to prevent; and a card's action row typed `action`[] since v0 was never
   meant to be a general node slot — `card.fields` (v0.10) is.
+- **Narrow `gridColumn.menu` and `boardColumn.add` from `node[]` to `action`[] in their Type
+  columns (D10).** The tidier statement of the same disposition, and this ADR's first draft did
+  it. Withdrawn because it is the batch's one non-additive edit: the registry's own rule says a
+  registered type is "never removed or redefined", a client that today renders a `badge` in a
+  column menu as a badge is conforming and would stop being so, and the consumer's owner's
+  constraint for this batch is additive-only — so the prose form ships and the narrowing waits for
+  his explicit upgrade, which a later dated amendment can carry.
 
 ## Consequences
 
