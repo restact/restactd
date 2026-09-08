@@ -62,8 +62,8 @@ These rules apply to every node type; per-node entries reference them rather tha
   placeholder that names the unsupported type. It MUST NOT be skipped-and-interpreted, and its
   content MUST NOT be treated as markup. The placeholder's exact copy is non-normative.
 - **Unknown-field rule.** Unrecognized fields on a known node type are ignored.
-- **Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types their rows
-  name — `card.actions` and `gridColumn.menu` and `boardColumn.add` (`action` only), and
+- **Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types named
+  here — `card.actions` and `gridColumn.menu` and `boardColumn.add` (`action` only), and
   `callout.actions` (`action` or `link`): an entry whose `type` is not exactly one of those renders
   as the **inert unknown-type placeholder in its position** — never re-interpreted as the node it
   names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
@@ -423,12 +423,14 @@ node is an inert placeholder on a pre-v0.6 client).
 Since v0.16 four value slots — `field.format`, `fieldList.fields[].format`, `stat.format`, and
 `table.columnFormats` (an array parallel to `columns`) — MAY carry a **format hint**: a member of
 one closed set that asks the client to render a value in the viewer's own locale instead of
-verbatim. It is the catalog's one bounded interpreter of a verb-supplied string, and it is
-bounded by construction: each member admits exactly one closed input shape, matched by a
-client-fixed anchored regex against the value (stringified per the malformed-input rule, then
-trimmed of ASCII whitespace) — matched against the **entire** trimmed value, never a line within it — an implementation whose `^`/`$` are line anchors MUST use whole-string anchors, so a value with an interior line break fails every shape — and hands only a matched value to the client's own date/number
-machinery — never a free-form string, never an author-supplied pattern (the advisory-validation
-rule's "no author regex anywhere in the catalog" holds).
+verbatim. It is the catalog's one bounded interpreter of a verb-supplied string, and it is bounded
+by construction: each member admits exactly one closed input shape, matched by a client-fixed
+anchored regex against the value (stringified per the malformed-input rule, then trimmed of ASCII
+whitespace) — matched against the **entire** trimmed value, never a line within it — an
+implementation whose `^`/`$` are line anchors MUST use whole-string anchors, so a value with an
+interior line break fails every shape — and hands only a matched value to the client's own
+date/number machinery — never a free-form string, never an author-supplied pattern (the
+advisory-validation rule's "no author regex anywhere in the catalog" holds).
 
 | Member | Consumed iff the value matches | Rendering when consumed |
 |---|---|---|
@@ -436,24 +438,28 @@ rule's "no author regex anywhere in the catalog" holds).
 | `date` | a calendar date `^\d{4}-\d{2}-\d{2}$` | the calendar date in the viewer's locale. A date-only value is a **civil** date: the client MUST NOT shift it by the viewer's time zone. |
 | `time` | a clock time `^\d{2}:\d{2}(:\d{2})?$` | the time of day in the viewer's locale, unshifted. |
 | `relative` | the `datetime` shape | the distance between the instant and the client's current time ("3 minutes ago", "in 2 days" — copy and granularity non-normative). A client MAY re-render it on its own clock; it MUST NOT issue any request on its account. |
-| `number` | `^-?\d+(\.\d+)?$` **with at most 15 significant digits** (leading zeros of the integer part excluded; a longer value fails the gate and renders verbatim — the bound is what makes the next obligation implementable on an IEEE-754 double) | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
+| `number` | `^-?\d+(\.\d+)?$` **with at most 15 digits, counting neither the sign, the decimal point, nor leading zeros** (an integer part's leading zeros and the zeros between the decimal point and the first non-zero fractional digit; trailing zeros count, they are digits to preserve); a longer value fails the gate and renders verbatim — the bound is what makes the next obligation implementable on an IEEE-754 double | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
 
-**Obligations (normative).** `format` is a strict whitelist: absent, non-string, or unrecognized
-→ no hint, and the raw value MUST never reach a class name or attribute (text rule). When a hint
-is consumed and the value **passes** its gate, the client renders **its own** localized text,
-generated from the parsed value; the raw value does not render as the slot's text (a client MAY
-additionally show it, as text). When the value **fails** the gate, the raw value renders
-**verbatim as text** — never empty, never an "invalid" placeholder, never a guessed
-interpretation (a zone-less date-time renders verbatim precisely because its instant is
-ambiguous, and the ambiguity MUST NOT be silently resolved). A value that satisfies a member's shape but is not a valid date, time, or instant (month 13, day 30 in February, hour 25, minute 61) MUST render **verbatim**, exactly as a gate failure — the shape gate is necessary, not sufficient. A format hint changes **nothing but
-the displayed text**: it MUST NOT affect the `table` comparison rule (sorting operates on the raw
-cell, where ISO dates and plain numbers already order correctly), MUST NOT change any submit
-payload, MUST NOT change an `edit` facet's seed text (a formatted `stat` displays the localized
-text while its editor opens on the raw value — the seam is accepted, and it is why `gridColumn`
-is excluded), and no value it touches reaches a route, a path, a class name, or an attribute. Locale
-and time zone are the viewer's environment and non-normative; two conforming clients in different
-locales legitimately render different text. `gridColumn` carries no format hint in this version —
-a formatted display over an editable cell is a second contract this registry has not needed.
+**Obligations (normative).** `format` is a strict whitelist: absent, non-string, or unrecognized →
+no hint, and the raw value MUST never reach a class name or attribute (text rule). When a hint is
+consumed and the value **passes** its gate, the client renders **its own** localized text, generated
+from the parsed value; the raw value does not render as the slot's text (a client MAY additionally
+show it, as text). When the value **fails** the gate, the raw value renders **verbatim as text** —
+never empty, never an "invalid" placeholder, never a guessed interpretation (a zone-less date-time
+renders verbatim precisely because its instant is ambiguous, and the ambiguity MUST NOT be silently
+resolved). A value that satisfies a member's shape but is not a valid date, time, or instant (month
+13, day 30 in February, hour 25, minute 61, a zone offset outside `-23:59`..`+23:59`, and — ruled
+for determinism, since clients' calendar machinery disagrees about it — a seconds field of `60`, the
+leap second) MUST render **verbatim**, exactly as a gate failure — the shape gate is necessary, not
+sufficient. A format hint changes **nothing but the displayed text**: it MUST NOT affect the `table`
+comparison rule (sorting operates on the raw cell, where ISO dates and plain numbers already order
+correctly), MUST NOT change any submit payload, MUST NOT change an `edit` facet's seed text (a
+formatted `stat` displays the localized text while its editor opens on the raw value — the seam is
+accepted, and it is why `gridColumn` is excluded), and no value it touches reaches a route, a path,
+a class name, or an attribute. Locale and time zone are the viewer's environment and non-normative;
+two conforming clients in different locales legitimately render different text. `gridColumn` carries
+no format hint in this version — a formatted display over an editable cell is a second contract this
+registry has not needed.
 
 ## Registered node types
 
@@ -837,7 +843,7 @@ An accented note; `hero` carries a page thesis.
 | `title` | string | no | Rendered as the callout's title, as text; omitted when absent (presence rule). |
 | `value` | string | no | The callout's body, always rendered, as text; nullish → empty text (malformed-input rule). |
 | `actions` | (`action` \| `link`)[] | no | Since v0.16. Rendered as the note's control row, in order, each entry per its own contract, validated independently (route rule before wiring). An entry whose `type` is not exactly `action` or `link` renders as the inert unknown-type placeholder in its position (typed-entry rule); nullish entries render nothing; non-array → no control row (malformed-input rule). A callout adds no behavior of its own: activating an entry does what that entry does and **MUST NOT dismiss the note on its account** (the `toolbar` posture — every entry keeps its own contract). |
-| `dismiss` | boolean | no | Since v0.16. Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard; activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content", no more): a change to the note's content — its `style`, `title`, `value`, or `actions` — MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
+| `dismiss` | boolean | no | Since v0.16. Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard; activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content", no more): a change to the note's rendered content — for example its `style`, `title`, `value`, or `actions` — MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**, governing the body. Unlike the component carriers, this node has a canonical display string: `value` defaults to this node's `value` (see the `edit` facet's `value` row). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
@@ -939,7 +945,7 @@ the capability is absent.
 | `pathPrefix` | string (object path) | yes | MUST pass the **path rule** (note: no trailing slash). The client forms the destination path as `pathPrefix + "/" + segment`, where `segment` is a client-generated unique token matching `[A-Za-z0-9_-]+`; the full path MUST itself satisfy the path rule — including its ≤ 1024-character limit, so a `pathPrefix` long enough that the generated path exceeds 1024 characters renders the control inert. Missing or invalid → the control renders inert. |
 | `accept` | string | no | Split on `,`, trimmed; an entry is consumed iff it matches `^(image\|audio\|video\|text\|application)/([A-Za-z0-9.+\-]+\|\*)$` or `^\.[A-Za-z0-9]+$`; other entries are dropped. Surviving entries feed the file picker's filter; none surviving or absent → no filter. Advisory only — the picker filter is UX, not a control. |
 | `then` | `{verb, label?, emphasis?}` | yes | `then.verb` MUST pass the route rule **at render time**; missing or invalid → the whole control renders inert. `then.label`: the submit affordance's text; nullish → a default label (copy non-normative). `then.emphasis` (Since v0.16): **exactly the `action.emphasis` contract by reference** — `"primary"` \| `"default"`, default `default`, strict whitelist, text rule, at most the visual weight the client gives a `form` submit, and no change to behavior on its account (same `PUT`, same `then.verb`, same input, same notification). |
-| `multiple` | boolean | no | Since v0.16. Consumed **iff** exactly `true` (any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (the Behavior paragraph) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative; SHOULD name the file), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a **stored object with no registration** — the same orphan the single-file path can leave today; a sequence makes it likelier, and the `err` SHOULD name that file's `path` so the author's verb or an operator can reconcile it. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence; activation with no file selected stays a no-op. |
+| `multiple` | boolean | no | Since v0.16. Consumed **iff** exactly `true` (any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (the Behavior paragraph) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative; SHOULD name the failing file's generated `path`), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a **stored object with no registration** — the same orphan the single-file path can leave today; a sequence makes it likelier, and the `path` that same `err` names is what the author's verb or an operator reconciles. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence; activation with no file selected stays a no-op. |
 
 Behavior: activation with no file selected is a no-op (no `PUT`, no notification, control stays
 enabled). On activation with a file selected, the client `PUT`s the raw bytes to `/v1/{path}`

@@ -92,10 +92,14 @@ The obligation with teeth is the cross-carrier one: **a consumed `tone` on a `ca
 and a consumed `tone` on a `badge` node MUST select the same treatment in the same client.** A
 card's chip row and a `badge` in its `fields` can then never disagree about one status **when both
 carry a consumed `tone`** — the state an author reaches by migrating to object entries. The untoned
-pair is the state every existing document is in, and the MUST does not reach it (a bare `"AAPL"`
-beside a `tone: "ok"` badge still disagrees on a client that hashes the untoned chip), so the row
-adds the one SHOULD that closes it without constraining the untoned treatment itself: a client
-SHOULD apply the same untoned treatment to a string entry as to an untoned `badge` node.
+state is the one every existing document is in, and **neither the MUST nor the SHOULD reaches the
+mixed case**: a bare `"AAPL"` beside a `tone: "ok"` badge still disagrees on a client that hashes
+the untoned chip. That disagreement is the **stated cost of reading a bare string as untoned**
+(the `neutral` reading, rejected below, would have removed it); it goes away only when the author
+migrates the string to an object entry, or when the client chooses a non-derived untoned treatment —
+its own choice, which this registry leaves unconstrained. What the row's SHOULD delivers is
+narrower and exact: two *untoned* carriers — a string entry here and a `badge` node with no `tone`
+— SHOULD receive the same untoned treatment, so one card cannot hash one and neutral-chip the other.
 
 **Old-client degradation (stated honestly).** A pre-v0.16 client renders an object entry per the
 malformed-input rule's "any other value is stringified" — visibly, as `[object Object]`. That is
@@ -129,17 +133,17 @@ on `image.link` (unknown-field rule) — the registry does not.
 The enum becomes `"body" | "muted" | "heading" | "pre"`, default `body` unchanged, the same
 strict-whitelist row.
 
-`pre` is pre-formatted **prose**: a client that consumes it MUST preserve every line break and
-every run of whitespace in the displayed text as rendered whitespace, MUST wrap a line that
-overflows its container (never a horizontal scroll, and never an overflow that widens the page) —
-**including a single unbroken run of non-whitespace characters longer than the container, which
-MUST also wrap**: a client that preserves whitespace without also breaking long unbroken runs (a
-400-character URL, a base64 blob, a stack frame) has not satisfied this obligation, and T3-F6's
-1,659 px line was exactly that — and renders in the body register — the same face and size as `body`, **not** monospace. The style
-applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in it
-is ever parsed as markup. Whitespace-only lines are content and MUST NOT be collapsed. A
-pre-v0.16 client falls back to `body` by its own row: the words render, the line structure
-collapses — lost layout, never lost content.
+`pre` is pre-formatted **prose**: a client that consumes it MUST preserve every line break and every
+run of whitespace in the displayed text as rendered whitespace, MUST wrap a line that overflows its
+container (never a horizontal scroll, and never an overflow that widens the page) — **including a
+single unbroken run of non-whitespace characters longer than the container, which MUST also wrap**:
+a client that preserves whitespace without also breaking long unbroken runs (a 400-character URL, a
+base64 blob, a stack frame) has not satisfied this obligation, and T3-F6's 1,659 px line was exactly
+that — and renders in the body register — the same face and size as `body`, **not** monospace. The
+style applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in
+it is ever parsed as markup. Whitespace-only lines are content and MUST NOT be collapsed. A
+pre-v0.16 client falls back to `body` by its own row: the words render, the line structure collapses
+— lost layout, never lost content.
 
 Why `text.style` and not a `wrap` flag on `code` (T3-F6's other suggestion): the finding is about
 prose that was forced into `code` to keep its lines; giving `code` a wrap would keep the monospace
@@ -151,27 +155,27 @@ monospace block — and gains one unrelated style member in D8.
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `then.emphasis` | `"primary"` \| `"default"` | no (default `default`) | **Exactly the `action.emphasis` contract by reference** — strict whitelist, text rule, at most the visual weight the client gives a `form` submit, and no change to behavior on its account (same `PUT`, same `then.verb`, same payload, same notification). |
-| `multiple` | boolean | no | Consumed **iff** exactly `true` (the `table.sortable` idiom; any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix + "/" + segment` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (below) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative, SHOULD name the file), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (there is no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a stored object with no registration — the orphan the single-file path can already leave; a sequence makes it likelier, and the `err` SHOULD name that file's `path` so it can be reconciled. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence. Activation with no file selected stays a no-op. |
+| `multiple` | boolean | no | Consumed **iff** exactly `true` (the `table.sortable` idiom; any other value → single-file, today's control). The picker admits several files. On activation the client processes the selected files **one at a time, in picker order**: each file is `PUT` to its own generated path (the `pathPrefix + "/" + segment` rule, one fresh `segment` per file), and on that `PUT`'s 2xx `then.verb` is invoked **once for that file** with that file's input (below) — never a batched payload, so a `then` verb written for a single upload keeps working unchanged. A non-2xx `PUT` or a failed `then` invocation for one file surfaces `err` (copy non-normative, SHOULD name the failing file's generated `path`), re-enables the control, and **stops the sequence**: files after it are not sent; files already registered stay registered (there is no rollback — the server owns what it accepted). A file whose `PUT` succeeded and whose `then` invocation then failed is a stored object with no registration — the orphan the single-file path can already leave; a sequence makes it likelier, and the `path` that same `err` names is what gets reconciled. The client MAY coalesce the per-file `ok` notifications and re-renders into one at the end of a fully successful sequence; it MUST NOT coalesce an `err`. In flight the control is disabled for the whole sequence. Activation with no file selected stays a no-op. |
 
-**The `then` input (normative, Since v0.16).** On a `PUT`'s 2xx the client invokes `then.verb`
-with input `{path, contentType, bytes}`: `path` unchanged (the string path, no leading `/v1/`);
+**The `then` input (normative, Since v0.16).** On a `PUT`'s 2xx the client invokes `then.verb` with
+input `{path, contentType, bytes}`: `path` unchanged (the string path, no leading `/v1/`);
 `contentType` — **the exact `Content-Type` string the client sent on that `PUT`**, after the
-media-type gate in the Behavior paragraph (so `application/octet-stream` when the file's
-reported type failed it), never the picker's unfiltered report; `bytes` — the number of bytes the
-client transferred in that `PUT`'s body, as a JSON number. Both are what the client *did*, not
-what the file *is*: the server's stored `Content-Type` and length are the facts of record, and a
-registering verb that must be certain reads the object. They are additive input keys — a verb
-reading only `path` is unaffected, and the reverse holds: a `then` verb invoked by a **pre**-v0.16
-client receives `{path}` only and MUST tolerate their absence — and, like every declared
-affordance, **advisory, never a security control** (advisory-validation rule): a verb MUST NOT treat `contentType` as proof of
-content.
+media-type gate in the Behavior paragraph (so `application/octet-stream` when the file's reported
+type failed it), never the picker's unfiltered report; `bytes` — the number of bytes the client
+transferred in that `PUT`'s body, as a JSON number. Both are what the client *did*, not what the
+file *is*: the server's stored `Content-Type` and length are the facts of record, and a registering
+verb that must be certain reads the object. They are additive input keys — a verb reading only
+`path` is unaffected, and the reverse holds: a `then` verb invoked by a **pre**-v0.16 client
+receives `{path}` only and MUST tolerate their absence — and, like every declared affordance,
+**advisory, never a security control** (advisory-validation rule): a verb MUST NOT treat
+`contentType` as proof of content.
 
 ### D5 — `callout` gains `actions` and `dismiss` (finding F26)
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `actions` | (`action` \| `link`)[] | no | Rendered as the note's control row, in order, each entry per its own contract, validated independently (route rule before wiring). An entry whose `type` is not exactly `action` or `link` renders as the inert unknown-type placeholder in its position (the **typed-entry rule**, D10); nullish entries render nothing; non-array → no control row (malformed-input rule). A callout adds no behavior of its own: activating an entry does what that entry does and **MUST NOT dismiss the note on its account** (the `toolbar` posture — every entry keeps its own contract). |
-| `dismiss` | boolean | no | Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard. Activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content" — its qualifier is load-bearing here): a change to the note's content (`style`, `title`, `value`, `actions`) MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
+| `dismiss` | boolean | no | Consumed **iff** exactly `true`: the note renders a dismiss affordance, operable by pointer and by keyboard. Activating it hides the note on the current surface. Dismissal is **client-local presentation state**: it MUST NOT issue any request, MUST NOT be round-tripped to the server, and MUST NOT be treated as an acknowledgement of the content by anyone. A client MAY keep the note hidden across repaints of the same view within the session when the node carries an `id` **and the node's rendered content is unchanged** (the Identity rule's "transient UI state across a refresh of unchanged content" — its qualifier is load-bearing here): a change to the note's rendered content (for example `style`, `title`, `value`, `actions`) MUST bring it back, so a verb that re-uses an `id` for a new message is never silenced by an old dismissal; without an `id` a repaint MAY restore it. Any other value → no dismiss affordance. |
 
 `dismiss` is a boolean, not an enum, on the `sortable`/`required` precedent: it has one
 consumable state and no plausible second member (a "dismiss for a day" would be server-held
@@ -189,25 +193,27 @@ parallel to `columns`).
 | `date` | a calendar date `^\d{4}-\d{2}-\d{2}$` | the calendar date in the viewer's locale. A date-only value is a **civil** date: the client MUST NOT shift it by the viewer's time zone (the "midnight UTC becomes yesterday" defect this row exists to forbid). |
 | `time` | a clock time `^\d{2}:\d{2}(:\d{2})?$` | the time of day in the viewer's locale, unshifted. |
 | `relative` | the `datetime` shape | the distance between the instant and the client's current time ("3 minutes ago", "in 2 days" — copy and granularity non-normative). A client MAY re-render it on its own clock; it MUST NOT issue any request on its account. |
-| `number` | `^-?\d+(\.\d+)?$` **with at most 15 significant digits** (leading zeros of the integer part excluded; longer → verbatim) | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
+| `number` | `^-?\d+(\.\d+)?$` **with at most 15 digits, counting neither the sign, the decimal point, nor leading zeros** (integer-part leading zeros and the zeros before the first non-zero fractional digit; trailing zeros count; longer → verbatim) | the number with the viewer's locale's digit grouping and decimal separator, **preserving every digit as given** — no rounding, no padding; a client that cannot format a gated value without changing any of its digits MUST render it verbatim. A currency symbol or unit is not part of the value: an author places it in the slot's `label`/`hint`, or formats verbatim. |
 
-**The rule with teeth.** When `format` is consumed and the value passes its gate, the client
-renders **its own** localized text, generated by the client from the parsed value; the raw value
-does not render as the slot's text (a client MAY additionally show it, as text). When the value
-**fails** the gate, the raw value renders **verbatim as text** — never empty, never the client's
-"invalid" placeholder, never a guessed interpretation (a zone-less date-time renders verbatim
-precisely because its instant is ambiguous and the ambiguity MUST NOT be silently resolved). A
-value that satisfies a member's shape but is not a valid date, time, or instant (month 13, day 30
-in February, hour 25, minute 61) MUST render **verbatim**, exactly as a gate failure — the shape
-gate is necessary, not sufficient, and "Invalid Date" is the forbidden placeholder. A format hint
-changes **nothing but the displayed text**: it MUST NOT affect the `table` comparison rule
-(sorting operates on the raw cell, where ISO dates and plain numbers already order correctly —
-which is why display formatting cannot disturb the sort), MUST NOT change any submit payload, MUST
-NOT change an `edit` facet's seed text (a formatted `stat` shows the localized text while its
-editor opens on the raw value — an accepted seam, and the reason `gridColumn` is excluded), and no
-value it touches reaches a route, a path, a class name, or an attribute (text rule). `format` is a strict whitelist: absent, non-string, or unrecognized → no hint, verbatim
-text. Locale and time zone are the viewer's environment and non-normative; two conforming
-clients in different locales legitimately render different text, so a test that must be
+**The rule with teeth.** When `format` is consumed and the value passes its gate, the client renders
+**its own** localized text, generated by the client from the parsed value; the raw value does not
+render as the slot's text (a client MAY additionally show it, as text). When the value **fails** the
+gate, the raw value renders **verbatim as text** — never empty, never the client's "invalid"
+placeholder, never a guessed interpretation (a zone-less date-time renders verbatim precisely
+because its instant is ambiguous and the ambiguity MUST NOT be silently resolved). A value that
+satisfies a member's shape but is not a valid date, time, or instant (month 13, day 30 in February,
+hour 25, minute 61, a zone offset outside `-23:59`..`+23:59`, and — ruled for determinism, since
+clients' calendar machinery disagrees about it — a seconds field of `60`, the leap second) MUST
+render **verbatim**, exactly as a gate failure — the shape gate is necessary, not sufficient, and
+"Invalid Date" is the forbidden placeholder. A format hint changes **nothing but the displayed
+text**: it MUST NOT affect the `table` comparison rule (sorting operates on the raw cell, where ISO
+dates and plain numbers already order correctly — which is why display formatting cannot disturb the
+sort), MUST NOT change any submit payload, MUST NOT change an `edit` facet's seed text (a formatted
+`stat` shows the localized text while its editor opens on the raw value — an accepted seam, and the
+reason `gridColumn` is excluded), and no value it touches reaches a route, a path, a class name, or
+an attribute (text rule). `format` is a strict whitelist: absent, non-string, or unrecognized → no
+hint, verbatim text. Locale and time zone are the viewer's environment and non-normative; two
+conforming clients in different locales legitimately render different text, so a test that must be
 reproducible pins its locale.
 
 `table.columnFormats` is `(string | null)[]`, parallel to `columns` by index (the `rowLinks`
@@ -293,8 +299,8 @@ finding to justify.
 
 A new registry-wide rule, and three rows brought under it.
 
-**Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types their rows
-name — `card.actions`, `gridColumn.menu` and `boardColumn.add` (`action` only) and
+**Typed-entry rule (Since v0.16).** Four entry lists admit exactly the node types named
+here — `card.actions`, `gridColumn.menu` and `boardColumn.add` (`action` only) and
 `callout.actions` (`action` or `link`): an entry whose `type` is not exactly one of those renders
 as the **inert unknown-type placeholder in its position** — never re-interpreted as the node it
 names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
