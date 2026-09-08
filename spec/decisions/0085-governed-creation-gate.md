@@ -349,3 +349,25 @@ repo supports untrusted principals, this conversation reopens with the same shap
   measurements); `spec/decisions/0024-m16-multiuser-contention.md` decision 8 and its 2026-08-08
   amendment (the ruling this ADR files); ADR-0011/ADR-0017 (the anchor discipline that makes D3
   a no-op for its verbs).
+
+## Amendment (2026-09-08) — D3 narrowed by ADR-0099: one templated creation function, and the ungoverned refusal survives it
+
+**Conditional on [ADR-0099](0099-object-create-private.md)'s acceptance; inert while that record
+is `proposed`.** D3 above opens *"Verbs stay policy-blind (R2 untouched — this ADR asks for **no**
+WIT, js-runner, or capability change)."* ADR-0099 is the WIT, js-runner and capability change
+that sentence said this ADR did not ask for; D3's opening is amended to read:
+
+> Verbs cannot write `$policy` text (ADR-0062 R2 as amended 2026-09-08); this ADR itself asked for
+> no WIT, js-runner, or capability change. ADR-0099 later added one host-templated creation
+> function, `object.create-private`, under its own token.
+
+The sentence that carries D3's weight is **unchanged and is made true by the new function's own
+gate**: *"a verb can never create an object at an ungoverned path — the self-anchoring branch is
+structurally unavailable to it, so branch 3 refuses."* `create-private` refuses whenever no marked
+anchor governs the path (`authorize_governed_policy_write` → `Ok(false)`) **before**
+`check_creation_gate` runs, so it never reaches branch 2. The five call sites enumerated in D3 keep
+their `incoming_has_policy` values: the function is a sixth caller of the shared write core that
+passes a host-built record, exactly as `budget::birth_row` does today — not a sixth site where a
+*verb-authored* `$policy` could be `true`. The D2 boot interlock's reasoning (with inheritance
+off, every verb-driven create refuses) is untouched: on such a host the new function is not
+advertised and refuses `unsupported-feature`.

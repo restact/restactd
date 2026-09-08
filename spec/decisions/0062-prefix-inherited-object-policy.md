@@ -191,3 +191,28 @@ flag-off leg; wired into `make suites` / CI).
 [ADR-0031]: 0031-object-policy-inheritance-accessors.md
 [ADR-0034]: 0034-object-ownership-transfer-and-raw-policy.md
 [ADR-0060]: 0060-verb-redeploy-write-acl.md
+
+## Amendment (2026-09-08) — R2 narrowed by ADR-0099: verbs cannot write policy *text*; one host-templated creation function is proposed
+
+**Conditional on [ADR-0099](0099-object-create-private.md)'s acceptance; inert while that record
+is `proposed`.** R2 above says *"Verbs remain forbidden to write `$policy` at any tier (`set-at`/
+`set` reject `$`-names, as before). All `$policy` writes stay client-side authenticated `PUT`s."*
+ADR-0099 proposes the first guest-visible policy-writing surface, and R2's sentence is amended to
+read:
+
+> Verbs remain forbidden to write `$policy` **text** at any tier — `set`/`set-at`/`set-at-if`
+> reject `$`-names byte-identically, as before. One host-templated creation function,
+> `object.create-private` (feature `object-create-private`, ADR-0099), lets a verb whose
+> runs-as-caller principal **owns the governing anchor** create a non-existent object born with a
+> **host-authored**, marked record admitting `owner` and at most one subject the anchor itself
+> already admits for that grant. The verb supplies no policy text, an ungoverned path refuses, and
+> an existing object is never re-policied. Every other `$policy` write stays a client-side
+> authenticated `PUT`.
+
+What does not move: the manage-tightening rule (the function is admitted only to the anchor's
+owner — an instance of the rule, not an exception), DECIDE = α, rule 5, the resolution ladder,
+and the retroactivity residual. The consumer consequence recorded under R2 (workspace create/share
+as client-`PUT` flows) is unchanged; the function adds a run-time path for *per-subject subtrees
+under an owned anchor*, nothing else. The measured baseline this amendment starts from — every
+verb-API entry refusing `$policy` identically at pin `76734ec5` — is reproduced in ADR-0099's
+Context.
