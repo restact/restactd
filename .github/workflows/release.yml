@@ -46,7 +46,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-14
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -81,7 +81,7 @@ jobs:
           done
           tar -czf "verbsmith-${tag}-${target}.tar.gz" -C dist "verbsmith-${tag}-${target}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: verbsmith-${{ matrix.target }}
           path: verbsmith-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
@@ -94,7 +94,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: verbsmith-*
           path: dist
@@ -105,7 +105,7 @@ jobs:
         run: sha256sum *.tar.gz > checksums.txt
 
       - name: Attach release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*.tar.gz
