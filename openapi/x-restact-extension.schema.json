@@ -536,6 +536,24 @@
         "defaultCapabilities": {
           "allOf": [{ "$ref": "#/$defs/capabilities" }],
           "description": "Default capability/resource envelope applied to verbs that do not override it."
+        },
+        "subTokenTtl": {
+          "description": "The sub-token lifetime the service applies when minting a path-scoped sub-credential (POST /v1/tokens/sub; ADR-0092 D2): the TTL used when the request omits ttl_seconds, and the ceiling an over-long request is clamped to. Both are host constants. Present only when the path-scoped-tokens feature is advertised; a client can otherwise learn the clamp only by minting and inspecting expires_at.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["defaultSeconds", "maxSeconds"],
+          "properties": {
+            "defaultSeconds": {
+              "description": "TTL applied when the mint request omits ttl_seconds.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "maxSeconds": {
+              "description": "Ceiling a longer requested ttl_seconds is clamped to (never refused).",
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },
