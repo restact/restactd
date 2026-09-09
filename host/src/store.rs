@@ -1752,6 +1752,28 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// `sha256_hex` is the CONTENT ADDRESS — the durable on-disk key of every
+    /// stored artifact and the `sha256` a `:verb/rollback` names. Every other
+    /// test computes it and compares it to itself, so a hash function that
+    /// changed output would stay self-consistent, pass the whole suite, and
+    /// silently orphan every existing store. Pin it to the FIPS 180-4 vectors
+    /// instead, so the digest is checked against something outside this crate.
+    #[test]
+    fn sha256_hex_matches_the_published_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
     #[test]
     fn deployment_record_loads_legacy_single_string_and_array_policy() {
         // Backward-compat contract of `de_string_or_vec` (ADR-0032): a pre-ADR-0032
