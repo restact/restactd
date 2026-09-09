@@ -77,7 +77,7 @@ sha2 = "0.10"
 # (RustCrypto p256/p384/rsa/sha2/hmac — no vendored C, unlike v9's `ring` or the
 # `aws_lc_rs` alternative) and drop the default `use_pem` (we decode keys from JWK
 # components, never PEM). Keeps the auth TCB C-free.
-hmac = "0.12"
+hmac = "0.13"
 base64 = "0.23"
 # Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
 # onto another (anonymous) caller's work. Already in the tree transitively.
