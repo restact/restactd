@@ -548,6 +548,77 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
 mod tests {
     use crate::http_tests::fresh_state;
 
+    /// A state with an HS256 secret configured — the ONLY condition under which
+    /// `path-scoped-tokens` (and with it `subTokenTtl`) is advertised.
+    fn jwt_state() -> std::sync::Arc<crate::app_state::AppState> {
+        let store = std::sync::Arc::new(crate::store::MemStore::new());
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
+        crate::http_tests::mk_state(
+            std::sync::Arc::new(exec),
+            Some(b"discovery-schema-test-secret".to_vec()),
+            Default::default(),
+        )
+    }
+
+    /// The x-restact `serviceConfig` schema
+    /// (`openapi/x-restact-extension.schema.json`) is `additionalProperties:
+    /// false` and is the machine-readable contract for THIS document — the
+    /// plugins' `verify-discovery.sh` validates a live host's
+    /// `/.well-known/restact` against a byte-copy of it. Nothing links the two at
+    /// compile time, so a field added here and not there makes the host's own
+    /// discovery document fail its own validator, silently, until a black-box
+    /// job happens to run. That is exactly what ADR-0092 D2's `subTokenTtl` did:
+    /// emitted from this function since 2026-08-12, never added to the schema,
+    /// and caught only by the `plugins-e2e` CI job weeks later.
+    ///
+    /// Pin the two together: every top-level key this function can emit, in
+    /// every configuration that changes the key SET, must be a declared
+    /// `serviceConfig` property. Deliberately checks the key set only — the
+    /// value-level types are the schema's own job (and the plugins job's).
+    #[test]
+    fn every_discovery_field_is_declared_in_the_x_restact_schema() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("the x-restact schema parses");
+        let declared = schema["$defs"]["serviceConfig"]["properties"]
+            .as_object()
+            .expect("$defs.serviceConfig.properties");
+        assert_eq!(
+            schema["$defs"]["serviceConfig"]["additionalProperties"],
+            serde_json::json!(false),
+            "this pin is only meaningful while serviceConfig is strict"
+        );
+
+        // Every configuration that adds a conditional top-level field. A state
+        // that omits one cannot catch its absence from the schema, so each
+        // condition gets its own row.
+        let states = [
+            ("default (anonymous, no egress)", fresh_state()),
+            ("HS256 secret (path-scoped-tokens)", jwt_state()),
+            (
+                "mediated egress configured",
+                crate::http_tests::fresh_state_egress_configured(),
+            ),
+        ];
+        let mut undeclared: Vec<String> = Vec::new();
+        for (label, state) in states {
+            let doc = super::service_config_json(&state);
+            for key in doc.as_object().expect("discovery is an object").keys() {
+                if !declared.contains_key(key) {
+                    undeclared.push(format!("{key} (emitted by: {label})"));
+                }
+            }
+        }
+        assert!(
+            undeclared.is_empty(),
+            "discovery emits {} field(s) the strict x-restact serviceConfig schema does not \
+             declare: {undeclared:?} — add them to \
+             openapi/x-restact-extension.schema.json and re-run `make plugins-sync`",
+            undeclared.len()
+        );
+    }
+
     fn features(state: &std::sync::Arc<crate::app_state::AppState>) -> Vec<String> {
         super::service_config_json(state)["features"]
             .as_array()

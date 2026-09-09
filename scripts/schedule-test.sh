@@ -97,13 +97,35 @@ SID="$(printf '%s' "$REG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 case "$REG" in *'"intervalSeconds":1'*) ok "schedule registered ($SID)";; *) bad "registration failed: $REG";; esac
 body "schedule listed in the collection" "$SID" "$B/v1/schedules"
 
-sleep 2.6
-C1="$(count_or_zero)"
-if [ "$C1" -ge 2 ]; then ok "the 1s schedule fired (count=$C1 after ~2.5s)"; else bad "schedule did not fire (count=$C1)"; fi
+# Wait for the 1s schedule to fire TWICE, polling to a generous ceiling rather
+# than sleeping a fixed 2.6s. The fixed sleep left no margin at all: the second
+# firing had to land within 2.6s of registration INCLUDING a QuickJS worker
+# spawn per firing, so one slow tick on a loaded runner reds the leg. Observed
+# on main (run 34372581678): `count=1` while `lastFiredAt` was already
+# persisted — i.e. it HAD fired, just once inside the window. The ceiling is
+# 20x the interval; the failure message reports what was actually observed.
+FIRE_TICKS=0
+FIRE_CEIL=200          # x0.1s = 20s = 20 intervals at the 1s test floor
+while :; do
+  C1="$(count_or_zero)"
+  [ "$C1" -ge 2 ] && break
+  [ "$FIRE_TICKS" -ge "$FIRE_CEIL" ] && break
+  sleep 0.1; FIRE_TICKS=$((FIRE_TICKS+1))
+done
+FIRE_S="$((FIRE_TICKS/10)).$((FIRE_TICKS%10))"
+if [ "$C1" -ge 2 ]; then
+  ok "the 1s schedule fired (count=$C1 after ~${FIRE_S}s)"
+else
+  bad "schedule did not fire twice within 20s (count=$C1 after ~${FIRE_S}s)"
+fi
 body "lastFiredAt persisted on the record" '"lastFiredAt"' "$B/v1/schedules/$SID"
 
 # ---------------------------------------------------------------------------
 say "Restart over the same data dir: resume, never burst"
+# Re-read the baseline immediately before the stop: the schedule keeps firing
+# through the assertion above, and a stale C1 inflates the resume GAIN below by
+# every firing that happened in between.
+C1="$(count_or_zero)"
 stop_host
 sleep 4   # downtime worth ~4 missed 1s intervals
 start_host_same || exit 1
