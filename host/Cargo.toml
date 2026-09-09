@@ -81,7 +81,7 @@ hmac = "0.12"
 base64 = "0.23"
 # Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
 # onto another (anonymous) caller's work. Already in the tree transitively.
-getrandom = "0.2"
+getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
 
