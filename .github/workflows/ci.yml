@@ -267,7 +267,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+        # `apt-get update` exits 100 if ANY configured index fails to refresh —
+        # including the runner image's third-party repos, which are none of our
+        # business. On 2026-09-09 google-chrome's Packages.gz started serving a
+        # Hash Sum mismatch and reddened this job on every open PR and on main,
+        # with nothing in this repo changed. A stale third-party index cannot
+        # affect the one Ubuntu-archive package we need, so tolerate the refresh
+        # and let the INSTALL be the gate: if Ubuntu's own index is genuinely
+        # broken, `apt-get install` fails and this step still goes red.
+        run: |
+          sudo apt-get update -q \
+            || echo "apt-get update reported errors (third-party index?) — the install below is the real gate"
+          sudo apt-get install -y -q shellcheck
+          shellcheck --version
       - name: plugins-check
         run: make plugins-check
 
