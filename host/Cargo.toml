@@ -62,7 +62,7 @@ serde_yaml_ng = "0.10"
 
 # WebAssembly execution + capability-scoped host + resource limits.
 wasmtime = "47"
-wasmtime-wasi = "47"
+wasmtime-wasi = "48"
 anyhow = "1"
 
 # Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
