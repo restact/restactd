@@ -78,7 +78,7 @@ sha2 = "0.10"
 # `aws_lc_rs` alternative) and drop the default `use_pem` (we decode keys from JWK
 # components, never PEM). Keeps the auth TCB C-free.
 hmac = "0.12"
-base64 = "0.22"
+base64 = "0.23"
 # Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.2"
