@@ -2338,7 +2338,7 @@ dependencies = [
  "hmac",
  "jsonwebtoken",
  "rcgen",
- "rmcp 3.1.4",
+ "rmcp",
  "rustix",
  "rustls",
  "serde",
@@ -2380,35 +2380,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rmcp"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f00a32c3b81b7b254076a65abd5ab2551209146713ba38f73818657e865e9433"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "futures",
- "http",
- "http-body",
- "http-body-util",
- "pastey",
- "pin-project-lite",
- "rand 0.10.1",
- "schemars",
- "serde",
- "serde_json",
- "sse-stream",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower-service",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3520,7 +3491,7 @@ dependencies = [
  "futures-util",
  "http",
  "reqwest",
- "rmcp 2.1.0",
+ "rmcp",
  "serde",
  "serde_json",
  "serde_yaml_ng",
