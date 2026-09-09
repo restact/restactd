@@ -98,7 +98,7 @@ zeroize = "1"
 # time (reads the .sql files; no DB needed). `json` maps `jsonb` columns to
 # `serde_json::Value`. We use the runtime `query()`/`query_scalar()` functions, NOT
 # the compile-time-checked `query!` macros, so a build never needs a live database.
-sqlx = { version = "0.8", optional = true, default-features = false, features = [
+sqlx = { version = "0.9", optional = true, default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
