@@ -67,7 +67,7 @@ anyhow = "1"
 
 # Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
 # own component-type introspection, so no separate parser dependency.)
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Authentication: HS256 bearer-JWT verification (pure-Rust; ADR-0017). RS256/ES256
 # + JWKS / OIDC verification (ADR-0026 Phase 2) is layered on top via
