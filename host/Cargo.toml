@@ -82,7 +82,7 @@ base64 = "0.23"
 # Unguessable async-operation ids (M3): a CSPRNG so a sequential id is not a handle
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.2"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
 
 # Zeroize-on-drop buffers for secret VALUES in memory (ADR-0087 D1/D2): already in
