@@ -61,7 +61,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 
 # WebAssembly execution + capability-scoped host + resource limits.
-wasmtime = "47"
+wasmtime = "48"
 wasmtime-wasi = "47"
 anyhow = "1"
 
