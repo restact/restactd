@@ -18,7 +18,7 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # all we want. DO NOT enable `rust-alloc`/`allocator`: they move QuickJS onto the
 # Rust allocator and silently NO-OP `Runtime::set_memory_limit`, which is
 # load-bearing defense-in-depth here (see `new_runtime` in lib.rs).
-rquickjs = { version = "=0.12.2", default-features = false, features = ["std"] }
+rquickjs = { version = "=0.13.0", default-features = false, features = ["std"] }
 
 [lib]
 crate-type = ["cdylib"]
