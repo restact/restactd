@@ -19,7 +19,9 @@ pub(crate) fn random_op_suffix() -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     let mut b = [0u8; 16];
-    let _ = getrandom::getrandom(&mut b);
+    // `getrandom::fill` is the 0.3+ name for what 0.2 called `getrandom::getrandom`
+    // — same OS-CSPRNG read, same `Result`, same never-panics contract here.
+    let _ = getrandom::fill(&mut b);
     URL_SAFE_NO_PAD.encode(b)
 }
 
@@ -597,6 +599,23 @@ fn common_ancestor(paths: &[String]) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The async-operation id's suffix is load-bearing: it is what stops a
+    /// sequential id from being a handle onto another caller's work. The
+    /// existing HTTP test (`async_op_ids_are_unguessable_and_owner_scoped`)
+    /// only asserts the id's LENGTH, so a `getrandom` call that silently
+    /// returned nothing would leave the suffix a constant 22 'A's — the
+    /// base64 of sixteen zero bytes — and still pass. Pin the property
+    /// itself, at the one function that reads the CSPRNG.
+    #[test]
+    fn random_op_suffix_is_actually_random() {
+        const ZEROS: &str = "AAAAAAAAAAAAAAAAAAAAAA"; // URL_SAFE_NO_PAD of [0u8; 16]
+        let a = random_op_suffix();
+        let b = random_op_suffix();
+        assert_eq!(a.len(), ZEROS.len(), "suffix width changed: {a}");
+        assert_ne!(a, ZEROS, "the CSPRNG read produced all-zero bytes");
+        assert_ne!(a, b, "two suffixes must not collide: {a} == {b}");
+    }
 
     /// M2.2: the wasm limiter bounds concurrent execution. With a 1-permit
     /// semaphore, four tasks serialize — only one closure runs at a time — proving

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use axum::http::HeaderMap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 
@@ -389,6 +389,24 @@ mod tests {
     use super::*;
 
     const SECRET: &[u8] = b"test-secret-key";
+
+    /// HS256 tokens have to verify against OTHER implementations — the smoke
+    /// suites mint them with `openssl dgst -sha256 -hmac`, and real clients mint
+    /// them with anything. Every other test here mints and verifies with the
+    /// same `HmacSha256`, so a MAC that changed output would remain
+    /// self-consistent and pass. Pin the primitive to RFC 4231's own vector so
+    /// it is checked against something outside this crate.
+    #[test]
+    fn hmac_sha256_matches_the_rfc_4231_vector() {
+        // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+        let mut mac = HmacSha256::new_from_slice(b"Jefe").unwrap();
+        mac.update(b"what do ya want for nothing?");
+        let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 
     /// Mint an HS256 token over the given header + payload JSON with `secret`.
     fn mint(header_json: &str, payload_json: &str, secret: &[u8]) -> String {
