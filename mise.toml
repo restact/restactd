@@ -1,0 +1,20 @@
+# Repo-local toolchain pin (2026-09-15, the dependency-currency audit).
+#
+# Node ONLY. Rust is deliberately NOT pinned here: `rust-toolchain.toml` already
+# pins the channel (`stable`) plus the `wasm32-wasip2` target and the
+# rustfmt/clippy components, and rustup honours that file for every cargo
+# invocation in this checkout. Putting rust in mise as well would give two
+# sources of truth for the same fact.
+#
+# Node is used by two things, so a checkout without it has a red `make ci`:
+#   * `make js-test` / CI's "Playground JS tests" step — `node --test
+#     site/play.test.mjs` (the esc() output-encoding / XSS regression).
+#   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
+#     node process; it hard-exits 2 when node is absent.
+#
+# Pinned to the major with the patch floating. NOTE: CI has no `actions/setup-node`
+# step — the `arc-restact` runner image's own node is what the CI legs use — so
+# this pin governs local dev only and cannot by itself keep the two in step.
+# Wiring a `node-version: 24` setup-node step into ci.yml is tracked in DEFERRED.md.
+[tools]
+node = "24"

@@ -45,7 +45,19 @@ tokio = { version = "1", features = ["full"] }
 # Middleware: an outer request timeout + a global in-flight concurrency cap so a
 # flood of slow verbs can't saturate the blocking pool (BP-M1).
 tower = { version = "0.5", features = ["limit"] }
-tower-http = { version = "0.6", features = ["timeout", "cors"] }
+# 0.7 (2026-09 dependency audit): effectively a no-op for this host. The only
+# tower-http item it constructs is `cors::CorsLayer` (`lib.rs`'s `cors_layer`),
+# whose API is unchanged; 0.7's breaking changes are all in `compression` /
+# `trace` / `follow-redirect` / `fs`, none of which are enabled. It still requires
+# tower 0.5 / http 1 / http-body 1, so axum 0.8 stays compatible, and its MSRV
+# (1.65) is far below the workspace floor. One OBSERVABLE change: `CorsLayer` now
+# derives the `Vary` response header from the configuration instead of always
+# sending the three preflight names, so this host — which varies on `origin` but
+# pins a fixed method + header list — now emits `Vary: origin` alone. That is a
+# correct narrowing (a name is dropped only when the response provably does not
+# depend on it) and is unrelated to the `Vary: Authorization` the data and
+# invocation planes insert themselves.
+tower-http = { version = "0.7", features = ["timeout", "cors"] }
 # Server-Sent Events (ADR-0030): wrap the per-topic broadcast receiver as a
 # Stream for axum's SSE response, and chain the ring-buffer replay before it.
 tokio-stream = { version = "0.1", features = ["sync"] }
