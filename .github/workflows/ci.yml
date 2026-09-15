@@ -39,7 +39,7 @@ env:
 jobs:
   lint-test:
     name: clippy + unit tests + openapi
-    runs-on: ubuntu-latest
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -72,7 +72,11 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
       - name: unit tests (workspace)
-        run: cargo test --workspace
+        # umask 022: the self-hosted runner image's ambient umask is 002, so a tempdir lands
+        # at 0775 and secrets.rs::check_secure_permissions (correctly) refuses it — five
+        # file_backend tests go red for a reason that is the runner's, not the code's.
+        # GitHub-hosted ubuntu has umask 022 already, so this is a no-op there.
+        run: umask 022 && cargo test --workspace
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
@@ -92,7 +96,7 @@ jobs:
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: ubuntu-latest
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -263,7 +267,7 @@ jobs:
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    runs-on: ubuntu-latest
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck
@@ -273,7 +277,7 @@ jobs:
 
   plugins-e2e:
     name: agent plugins — e2e vs local host
-    runs-on: ubuntu-latest
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -345,7 +349,7 @@ jobs:
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
-    runs-on: ubuntu-latest
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
