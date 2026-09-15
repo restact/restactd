@@ -10,7 +10,15 @@ publish = false
 wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # Pure-Rust CommonMark + GFM (tables, task lists, strikethrough, footnotes).
 # Compiles cleanly to wasm32-wasip2; no filesystem/network use.
-pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+# 0.13 (2026-09 dependency audit): no source change needed. The new `Tag`/`TagEnd`
+# variants (superscript/subscript) and `LinkType::WikiLink` are all gated behind
+# opt-in `Options` bits this verb does not set, and `render_markdown`'s event map
+# ends in a catch-all arm, so nothing new reaches it. `html::push_html`'s
+# signature, the feature set and the dependency set are unchanged. Taken for three
+# parser robustness fixes that land on an UNTRUSTED-input path: an out-of-bounds
+# access in `process_mask` (#990), a wikilink panic (#1004), and a
+# `TightParagraph` panic (#1096) — in a wasm component a panic is a trap.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [lib]
 crate-type = ["cdylib"]
