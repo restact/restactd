@@ -39,7 +39,7 @@ env:
 jobs:
   lint-test:
     name: clippy + unit tests + openapi
-    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -96,7 +96,7 @@ jobs:
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -267,7 +267,7 @@ jobs:
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck
@@ -277,7 +277,7 @@ jobs:
 
   plugins-e2e:
     name: agent plugins — e2e vs local host
-    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -301,7 +301,16 @@ jobs:
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
-    runs-on: ubuntu-latest
+    # Self-hosted like every other job in this file, since 2026-09-14. It was the ONE
+    # job left on `ubuntu-latest`, because its `services:` block needs a Docker daemon
+    # and the ARC runner pods had none — which, with this org's hosted minutes
+    # billing-blocked, meant this job simply never ran. The runner pods now carry a
+    # per-pod Docker-in-Docker sidecar (cbyrd01/stackcraft `infra/arc/README.md`,
+    # "Docker in the runner pod"); the service container below is started by the
+    # runner against that sidecar's daemon, and its published port lands in the pod's
+    # own network namespace, which the runner container shares — so
+    # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
+    runs-on: arc-restact
     services:
       postgres:
         image: postgres:16
@@ -316,6 +325,13 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
+      # The daemon proof. `services:` above has ALREADY had to talk to the sidecar by
+      # the time any step runs (the runner starts service containers before step 1),
+      # so a failure there is a job-setup failure with a less obvious message; this
+      # step puts the daemon's own identity in the log where a human can read it, and
+      # is the documented verification for the dind sidecar.
+      - name: docker info (proves the dind sidecar's daemon is reachable)
+        run: docker info
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -327,7 +343,12 @@ jobs:
       - name: clippy (--features postgres, warnings are errors)
         run: cargo clippy -p restact-host --features postgres --all-targets -- -D warnings
       - name: unit tests (--features postgres)
-        run: cargo test -p restact-host --features postgres
+        # umask 022, for the SAME reason the lint-test job's workspace unit tests set it:
+        # the self-hosted runner image's ambient umask is 002, a tempdir lands at 0775,
+        # and secrets.rs::check_secure_permissions (correctly) refuses it. Needed here as
+        # of 2026-09-14, when this job moved off GitHub-hosted ubuntu (whose umask is
+        # already 022, making this a no-op there).
+        run: umask 022 && cargo test -p restact-host --features postgres
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -349,7 +370,7 @@ jobs:
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
-    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc); postgres stays hosted: the runner has no Docker daemon
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
