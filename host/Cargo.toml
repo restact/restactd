@@ -117,10 +117,11 @@ sqlx = { version = "0.8", optional = true, default-features = false, features = 
 # `#[tool]` macros — the tool catalog is a fixed, hand-authored set per D4, not
 # generated) and only need the server + Streamable HTTP server transport, not
 # the client-side transports `mcp/`'s bridge also pulls in. Pinned to the 3.1.x
-# line the ADR cites (3.1.4 resolves at this pin) — a DIFFERENT major version
-# than `mcp/`'s own `rmcp = "=2.1.0"` (that crate is a separate binary target;
-# Cargo resolves both majors independently in the same workspace with no
-# conflict). `http` (carrying `http::request::Parts`, which
+# line the ADR cites (3.1.4 resolves at this pin) — the SAME version `mcp/`'s own
+# `rmcp = "=3.1.4"` names. Keep them equal: they are separate targets and Cargo
+# would happily resolve two majors side by side, which is what the workspace
+# carried until that pin was bumped — two rmcp majors and two copies of the
+# protocol model. `http` (carrying `http::request::Parts`, which
 # `StreamableHttpService` threads into every MCP request's extensions — see
 # `mcp_facet::extract_headers`) unifies to ONE version across the workspace
 # (axum 0.8's `^1` requirement and rmcp 3.1's both resolve to the same `http`
