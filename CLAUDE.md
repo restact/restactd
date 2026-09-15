@@ -29,8 +29,11 @@ one.
 ## Toolchain gotchas (read first)
 
 - **The pinned toolchain is in `rust-toolchain.toml`** (stable + `wasm32-wasip2`).
-- **The host binds `127.0.0.1:8080`.** Only one instance at a time; `pkill -f target/debug/restact-host`
-  before restarting. Run it in the background when you need it to persist across steps.
+- **The host binds `127.0.0.1:8080`.** Only one instance at a time; restart by killing whatever is
+  *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
+  `pkill -f target/debug/restact-host`: that regex matches by binary path, not port, so it kills
+  every restact-host on the machine, including other sessions' hosts on unrelated ports. Run it
+  in the background when you need it to persist across steps.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
   vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).

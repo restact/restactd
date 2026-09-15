@@ -18,9 +18,10 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 
 ### Gotchas (read these first)
 
-- **The host binds `127.0.0.1:8080`.** Only one instance at a time — `pkill -f
-  target/debug/restact-host` before restarting. Run it in the background when it must persist
-  across steps.
+- **The host binds `127.0.0.1:8080`.** Only one instance at a time — restart by killing whatever
+  is listening on that port (`lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`), never
+  `pkill -f target/debug/restact-host`, which matches by binary path and kills every restact-host
+  on the machine. Run it in the background when it must persist across steps.
 - **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
   build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
 - **The JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) is
