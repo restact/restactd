@@ -45,8 +45,9 @@ In another terminal, confirm it's up:
 curl localhost:8080/healthz          # -> ok
 ```
 
-> Only one instance can bind the port at a time. Before restarting, stop the old one:
-> `pkill -f target/debug/restact-host`.
+> Only one instance can bind the port at a time. Before restarting, stop the one listening on
+> it: `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` (kill by port, not by binary path — a
+> `pkill -f` on the binary name takes down every restact-host on the machine).
 
 > ⚠️ **The default configuration is OPEN — no access control.** With no `RESTACT_JWT_SECRET`
 > set, every request is the `anonymous` principal and any caller can upload, replace, re-policy,
