@@ -79,6 +79,25 @@ jobs:
         run: umask 022 && cargo test --workspace
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
+      # the TRACKED examples/*/src/bindings.rs. cargo-component regenerates them on
+      # every build, but nothing ever compared them to wit/ — so a wit/ change nobody
+      # rebuilt the examples after left five of them silently stale for five weeks
+      # (identity.invoker, ADR-0084; the set-at-if contract, ADR-0046's amendment).
+      # The guard regenerates into a throwaway tree and diffs; it compiles nothing and
+      # runs in under a second.
+      #
+      # cargo-component is PINNED here and NOWHERE ELSE in this file. This is the one
+      # step whose output is diffed byte-for-byte against a committed file, so a tool
+      # release must not be able to turn it red; the suites / plugins-e2e / postgres
+      # jobs keep installing the latest, deliberately. A deliberate cargo-component
+      # bump moves this pin and regenerates the bindings in the same change.
+      - name: Install cargo-component (pinned — this step's output is diffed)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component@0.21.1
+      - name: committed examples/*/bindings.rs match canonical wit/
+        run: make check-bindings
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
