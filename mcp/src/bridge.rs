@@ -4,9 +4,10 @@
 //! express, since they expect a fixed set of Rust-defined tool functions.
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
+    ResourceTemplate, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -962,11 +963,18 @@ impl ServerHandler for VerbsmithServer {
         Ok(ListToolsResult::with_all_items(tools))
     }
 
+    // rmcp 3 widened the `call_tool` return to the `CallToolResponse` ENUM
+    // (`Complete` | `InputRequired` | `Task`) so a handler can also start an
+    // elicitation or a long-running task. This bridge only ever completes, so
+    // every path still builds a `CallToolResult` and converts at the boundary
+    // via the SDK's own `From<CallToolResult>` — the inner `*_impl` helpers keep
+    // the narrower type, and nothing here can accidentally return a variant this
+    // bridge does not implement.
     async fn call_tool(
         &self,
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let name = params.name.as_ref();
         // The caller's own `Authorization: Bearer ...`, if this request arrived over
         // Streamable HTTP (see `host::bearer_override`) — every host call this method
@@ -997,7 +1005,7 @@ impl ServerHandler for VerbsmithServer {
                     );
                 }
             }
-            return Ok(result);
+            return Ok(result.into());
         }
 
         // The four M7 data-plane built-ins — same "reserved name, dispatched before the
@@ -1010,7 +1018,8 @@ impl ServerHandler for VerbsmithServer {
         {
             return self
                 .call_builtin_data_tool_impl(name, params.arguments, bearer)
-                .await;
+                .await
+                .map(Into::into);
         }
 
         // M8: the static generic invoker — reserved name, dispatched before the
@@ -1019,7 +1028,10 @@ impl ServerHandler for VerbsmithServer {
         // INTERNALLY is kind resolution for its own call, not a catalog change to
         // announce).
         if name == tools::INVOKE_VERB_TOOL_NAME {
-            return self.call_invoke_verb_impl(params.arguments, bearer).await;
+            return self
+                .call_invoke_verb_impl(params.arguments, bearer)
+                .await
+                .map(Into::into);
         }
 
         let entry = {
@@ -1048,6 +1060,7 @@ impl ServerHandler for VerbsmithServer {
 
         self.call_dynamic_verb_impl(&entry, params.arguments, bearer)
             .await
+            .map(Into::into)
     }
 
     /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
@@ -1083,14 +1096,18 @@ impl ServerHandler for VerbsmithServer {
     /// M1: read one object's caller-readable properties via the data plane. See
     /// `read_resource_impl` for URI parsing, the `data-plane` feature gate, and the
     /// problem/error mapping.
+    // Same widening as `call_tool`: rmcp 3's `read_resource` returns the
+    // `ReadResourceResponse` enum. This bridge always reads synchronously, so
+    // `read_resource_impl` keeps returning `ReadResourceResult` and converts here.
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         let bearer = host::bearer_override(&context.extensions);
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
+            .map(Into::into)
     }
 }
 

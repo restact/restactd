@@ -25,8 +25,10 @@ anyhow = "1"
 # discovery-advertised `service.openapi` URL, attacker-influenceable since it comes from
 # the host verbatim) must not be buffered unbounded via a bare `.text()`/`.bytes()` call.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-# Official MCP Rust SDK. Pinned exact (not `2.1`) because 2.x is still churning; bump
-# deliberately, not via an unattended `cargo update`. `default-features = false` because
+# Official MCP Rust SDK. Pinned exact (not `3.1`) because the SDK is still churning;
+# bump deliberately, not via an unattended `cargo update`. This is the SAME version
+# the host's own MCP facet uses (`host/Cargo.toml`, ADR-0093) — keep them equal, or
+# the workspace carries two rmcp majors and two copies of the protocol model. `default-features = false` because
 # we hand-roll `ServerHandler` (no `#[tool]`/tool_router macros — the tool catalog is
 # built dynamically from host discovery, which the macros can't express); `server` for
 # the server-side types, `transport-io` for the stdio transport the bridge runs on,
@@ -35,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP
 # request's extensions, which is how `host::bearer_override` sees the caller's own
 # `Authorization` header per-request with no extra middleware.
-rmcp = { version = "=2.1.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.1.4", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 # M4: hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when
 # `VERBSMITH_LISTEN` is set (see transport.rs). `default-features = false` — just
 # enough (`http1`, `tokio`) to nest a tower service behind a TCP listener; no need for
