@@ -371,7 +371,7 @@ a few properties follow from that design:
   capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
   policy), not by a per-verb WIT world. The runner is built from a network-fetched WASI SDK; its
   content hash is only reproducible once the build is pinned (the runner's `Cargo.lock` is now
-  committed and `rquickjs` is pinned to `=0.12.0`).
+  committed and `rquickjs` is pinned to `=0.13.0`).
 
 ## Python (server-side, no toolchain)
 
