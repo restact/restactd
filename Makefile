@@ -117,8 +117,12 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	done
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
+.PHONY: check-bindings
+check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift from the canonical wit/ (regenerates into a throwaway tree; needs cargo-component)
+	./scripts/check-bindings.sh
+
 .PHONY: ci
-ci: clippy test test-runners openapi-validate js-test check-sdk-wit deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally
+ci: clippy test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
