@@ -326,7 +326,19 @@ impl Store for PgStore {
                 sql.push_str(&format!(" LIMIT ${idx}"));
             }
 
-            let mut query = sqlx::query_as::<_, (String, serde_json::Value)>(&sql);
+            // sqlx 0.9 requires literal SQL unless the caller asserts it audited the
+            // string (`SqlSafeStr`). Audit, for the whole builder above: the only
+            // pieces ever concatenated into `sql` are (a) `$n` placeholder names
+            // built from the `idx` COUNTER, never from input, (b) the constant
+            // tokens `ASC`/`DESC` and `<`/`>` chosen by the boolean `q.descending`,
+            // and (c) `order_expr`, which is either the literal `object_path` or
+            // `coalesce(attrs->>$n, '')` — again a counter-built placeholder. EVERY
+            // caller-supplied value (the path prefix, the predicate key AND value,
+            // both cursor components, the limit) reaches Postgres through
+            // `query.bind(..)`, never through the string. No caller-controlled byte
+            // is interpolated, so there is nothing here to escape.
+            let mut query =
+                sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(sql));
             for b in &binds {
                 query = query.bind(b.clone());
             }

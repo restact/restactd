@@ -370,7 +370,13 @@ fn spawn_prune_loop(backend: &PgBackend) {
 
 /// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
 /// failure rather than aborting the loop.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &str, bound: i64) {
+///
+/// `sql` is `&'static str` deliberately, not `&str`: sqlx 0.9's `SqlSafeStr` bound
+/// admits only literal SQL unless the caller wraps the string in `AssertSqlSafe`.
+/// Every call site above passes a literal, so taking `&'static str` here satisfies
+/// the bound WITHOUT asserting anything — and it keeps a future caller from
+/// handing this helper a runtime-built string without noticing.
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: i64) {
     if let Err(e) = sqlx::query(sql).bind(bound).execute(&mut *conn).await {
         eprintln!("restact.pg.prune delete_failed sql={sql:?} err={e}");
     }
