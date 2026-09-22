@@ -2917,7 +2917,15 @@ async fn handle_v1_inner(
                     .map(|v| v.contains("respond-async"))
                     .unwrap_or(false);
                 if want_async {
-                    return start_async(&state, &route, principal, body);
+                    // ADR-0100 D10 fix round (R4/I5): `start_async` returns
+                    // before this branch could log — an async-accepted
+                    // invocation must still emit exactly one `access` line,
+                    // carrying the RESPONSE the caller received (202, or a
+                    // quota/saturation refusal), same as a synchronous call.
+                    let who = principal.label().to_string();
+                    let resp = start_async(&state, &route, principal, body);
+                    log_invocation_access("POST", &route, &who, resp.status());
+                    return resp;
                 }
                 // F-3: Idempotency-Key replays a prior successful result.
                 let idem = headers

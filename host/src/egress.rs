@@ -1497,14 +1497,18 @@ fn audit(
     );
 }
 
-/// R4 (fix round 3): a caller-controlled string rendered VERBATIM into the
-/// audit line can forge it — a `\n` splits one line into two, one of which
-/// can spell a fake `egress-audit:` record of its own. Every byte a caller
-/// could plausibly control ends up through this before it reaches
-/// [`audit_line`]'s `format!`: newline, carriage return, and every other
-/// C0 control byte become a `\xNN` escape; everything else passes through
-/// unchanged. Applied at the ONE place [`audit_line`] is built, so every
-/// call site (every gate `dispatch` audits from) gets it for free.
+/// R4 (fix round 3): a caller-controlled string rendered VERBATIM into an
+/// operator-facing line can forge it — a `\n` splits one line into two, one
+/// of which can spell a fake operator-facing record of its own. Every byte a
+/// caller could plausibly control goes through this before it reaches the
+/// `format!` that builds the line: newline, carriage return, and every
+/// other C0 control byte become a `\xNN` escape; everything else passes
+/// through unchanged. Shared, not duplicated: [`audit_line`] below is the
+/// original caller, and ADR-0100 (guest-log / access-log escaping) added
+/// three more — `access_log`'s `path`/`subject` (`lib.rs`) and the guest
+/// `host.log` line and its drop marker's route (`wasm_exec.rs`,
+/// `guest_log.rs`) — each calling this SAME function at the one place ITS
+/// own line is built, rather than re-implementing the escape.
 pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
     if s.bytes().all(|b| !b.is_ascii_control() || b == b'\t') {
         return std::borrow::Cow::Borrowed(s);

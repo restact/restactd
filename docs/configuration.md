@@ -172,7 +172,16 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_GUEST_LOG_CEILING_PER_SEC` | `200` | Process-wide ceiling on verb `host.log` lines reaching stderr ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D6). |
 | `RESTACT_GUEST_LOG_RATE_PER_SEC` | `20` | Per-tenant sustained rate inside that ceiling, keyed on the invoking (root) principal — never on an elevated verb's switched owner. |
 | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
-| `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **escaped** form. An over-cap line is dropped whole, never truncated. |
+| `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **whole escaped line** (the `[guest <route> log <level>] ` prefix included, not just the message). An over-cap line is dropped whole, never truncated. |
+
+A dropped line is announced on stderr at most once per window **per (tenant, route)** as
+`telemetry: guest log dropped route=… n=… reason=rate|size window=…s`, where `route` is the
+host-minted deployed route pattern — the dropped line itself never reaches stderr, so this marker
+is where the attribution lives. No subject, no principal id, no guest bytes. The window is a fixed
+**60 seconds**, not one of the four knobs above: a window yields at most two markers — one at the
+end of the invocation that first dropped (carrying the drops so far) and, only if more drops
+followed inside the window, one closing marker once the window has expired (carrying the carried
+remainder) — counts are carried forward, never discarded.
 
 ### Admin
 

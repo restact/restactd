@@ -495,11 +495,12 @@ separable from every OTel concern (see "Sequencing").
    `access ` and `egress-audit:`. Every `host.log` message goes through the existing audit escaper
    (`escape_for_audit`, `host/src/egress.rs:1508`, promoted to a shared helper) so that **one
    `host.log` call is exactly one line**, at the one place the line is built.
-2. **The byte cap is measured on the escaped form, and it drops the whole line.**
-   `escape_for_audit` expands a control byte to `\xNN`, so a cap applied before escaping would let a
-   4 KiB hostile message become a 16 KiB stderr write. Over the cap, the line is **dropped
-   entirely** — never truncated, because a truncation lets the caller choose what the surviving
-   prefix looks like and re-opens the forgery the escaper just closed.
+2. **The byte cap is measured on the WHOLE escaped line — the `[guest <route> log <level>] `
+   prefix included, not just the message — and it drops the whole line.** `escape_for_audit`
+   expands a control byte to `\xNN`, so a cap applied before escaping would let a 4 KiB hostile
+   message become a 16 KiB stderr write. Over the cap, the line is **dropped entirely** — never
+   truncated, because a truncation lets the caller choose what the surviving prefix looks like and
+   re-opens the forgery the escaper just closed.
 3. **A process-wide ceiling** is the hard bound: `RESTACT_GUEST_LOG_CEILING_PER_SEC`, default
    **200** lines/s across the whole process.
 4. **Inside it, one token bucket per tenant**, keyed on **`invoker.label()`** —
@@ -510,7 +511,8 @@ separable from every OTel concern (see "Sequencing").
    verbs. But a dropped line is never emitted, so the `[guest <route> log <level>]` prefix cannot
    carry the attribution either — it goes on the **drop marker**, which names the route pattern and
    is emitted once per **(tenant, route)** window.
-6. **`RESTACT_GUEST_LOG_MAX_BYTES`**, default **4096**, is the per-line cap of step 2.
+6. **`RESTACT_GUEST_LOG_MAX_BYTES`**, default **4096**, is the per-line cap of step 2 — the WHOLE
+   escaped line, prefix included, not the message alone.
 
 **The key is `invoker`, never `principal`.** `HostState.principal` is *reassigned* to the owner's
 synthesized principal on a `runs_as_owner` frame (`host/src/wasm_exec.rs:582-585`, ADR-0044);
@@ -533,6 +535,11 @@ telemetry: guest log dropped route=ws/{id}:noisyVerb n=<count> reason=<rate|size
 the same one D4 admits as an attribute — so per-verb attribution survives a drop. No subject, no
 principal id, no guest bytes. The `restact.guest.log.dropped` counter carries `reason` alone (D5).
 
+A window yields at most two markers per (tenant, route, reason): one at the end of the invocation
+that first dropped, carrying the drops so far, and — only if more drops followed inside the window —
+one closing marker carrying the remainder once the window has expired. Counts are carried, never
+discarded.
+
 **Guest text never becomes an OTLP record.** The OTLP log appender carries a **hard-coded target
 filter** excluding the guest-log target, unreachable from `RESTACT_LOG`: the exclusion is
 structural, not a filter directive an operator can widen.
@@ -549,10 +556,13 @@ so the gap is tracked rather than forgotten.
 
 **What a test pins.** (i) A newline-bearing message is exactly one stderr line; (ii) a verb logging
 past its bucket stops reaching stderr and increments the counter, while a negative control just
-below the bucket still reaches stderr; (iii) the drop marker appears once per **(tenant, route)** window,
-carries the right `route=`, and is itself rate-limited — pinned in both directions: two verbs at
-different routes under **one** tenant dropping in one window produce **two** markers, each naming
-its own route, while the **same** route dropping repeatedly in one window produces **one**; (iv) **RED, the one that matters:** an elevated (`runs_as=owner`) logging verb invoked
+below the bucket still reaches stderr; (iii) the drop marker is keyed on **(tenant, route, reason)**,
+carries the right (host-minted, pattern-form) `route=`, and is itself rate-limited to **at most two**
+markers per window (the opening one, carrying the drops so far, and — only if more drops followed —
+a closing one carrying the carried remainder, per the marker paragraph above) — pinned in both
+directions: two verbs at different routes under **one** tenant dropping in one window produce
+**two** markers, each naming its own route, while the **same** route dropping repeatedly in one
+window produces at most **two**, never one per dropped line; (iv) **RED, the one that matters:** an elevated (`runs_as=owner`) logging verb invoked
 by a non-owner charges the drop to the **invoker**, not the owner — the test that fails if the key
 is ever `principal`; (v) a message whose escaped form exceeds the cap is dropped whole, with nothing
 of it on stderr; (vi) `RESTACT_LOG=trace` plus a configured endpoint exports **zero** guest records
@@ -586,7 +596,8 @@ debits it per request root — and with `RESTACT_QUOTA_WINDOW_SECS` the tally is
 **both quota caps are unset by default and unset means unlimited** (`host/src/quota.rs:6`), so on a
 host with no quota configured the transitive bound is vacuous and the per-invocation ceiling is the
 only limit that binds. Phase 1 states the limitation instead of implying a guarantee it does not
-have; the in-process posture gets the full bound.
+have; the in-process posture gets the full bound. A child killed on its wall-clock deadline flushes
+no marker; the parent's 408 is the only signal for that invocation.
 
 ### D7 — Propagation crosses trusted hops only, carries `traceparent` only, and never leaves the perimeter
 

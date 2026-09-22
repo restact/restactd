@@ -581,8 +581,21 @@ struct HostState {
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
-    /// This verb's own id.
+    /// This verb's own id — the CONCRETE route this frame was invoked on
+    /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
+    /// cycle detection and error messages; NEVER for the guest-log line or
+    /// its drop marker (see `route_pattern` below — ADR-0100 D6 fix round
+    /// B1/B2).
     verb: String,
+    /// The HOST-MINTED DEPLOYED ROUTE PATTERN this frame resolved against
+    /// (e.g. `ws/{id}:noisy`), built from `Registry::resolve_def`'s
+    /// definition path plus the verb name. The ONLY route form `host.log`'s
+    /// line and its drop marker may ever carry — the concrete `verb` above
+    /// is caller-influenced (a crafted object id) and forging it into an
+    /// operator-facing line let a caller split it into a fake `access …`
+    /// record (ADR-0100 D6 fix round, review B1) or buy an unmetered marker
+    /// per invented id (B2).
+    route_pattern: String,
     /// This frame's verb kind (function/action). A `function` frame may not
     /// mutate observable state — no `object.set`/`set-at`, no `event.publish`, and
     /// no invoking an `action` through composition — so a `GET` root (always a
@@ -1031,8 +1044,14 @@ impl rest_act::plugin::types::Host for HostState {}
 // ADR-0100 D6: every message goes through the shared audit escaper before it
 // can ever reach stderr, so a guest can never forge a second operator-facing
 // line via an embedded newline (`escape_for_audit`, promoted to shared use
-// here from its original home in `egress.rs`). The escaped form is then
-// admitted or dropped by the process-wide ceiling + per-tenant token bucket
+// here from its original home in `egress.rs`). Fix round (review B1): the
+// ROUTE named on the line is ALSO escaped and, more importantly, is the
+// HOST-MINTED DEPLOYED PATTERN (`route_pattern`), never the caller-supplied
+// concrete route — the concrete form let a crafted object id forge a second
+// line (e.g. a fake `access …` record) via an embedded newline of its own.
+// The cap (fix round R6) is measured on the WHOLE resulting line, prefix
+// included, not just the message. The escaped, capped line is then admitted
+// or dropped by the process-wide ceiling + per-tenant token bucket
 // (`ctx.guest_log_limiter`), keyed on `invoker.label()` — the tree's ROOT
 // principal, unchanged by a `runs_as_owner` switch — never on `principal`,
 // which IS reassigned on such a switch (see the field doc above). A dropped
@@ -1040,16 +1059,12 @@ impl rest_act::plugin::types::Host for HostState {}
 // (batched, per request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
-        let escaped = crate::egress::escape_for_audit(&message);
+        let escaped_message = crate::egress::escape_for_audit(&message);
+        let escaped_route = crate::egress::escape_for_audit(&self.route_pattern);
+        let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
         let tenant = self.invoker.label();
-        match self
-            .ctx
-            .guest_log_limiter
-            .admit(tenant, &self.verb, escaped.as_ref())
-        {
-            crate::guest_log::GuestLogAdmit::Admitted => {
-                eprintln!("[guest {} log {level:?}] {escaped}", self.verb);
-            }
+        match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
+            crate::guest_log::GuestLogAdmit::Admitted => eprintln!("{line}"),
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
     }
@@ -2252,6 +2267,9 @@ fn invoke_core(
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
+                // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
+                // pattern, never the caller's concrete route.
+                route_pattern: format!("{def_path}:{verb}"),
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
@@ -2358,7 +2376,7 @@ fn invoke_native(
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let (object_path, _verb) = split_route(route);
+    let (object_path, verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
     {
         let stack = call_stack.lock_safe();
@@ -2395,6 +2413,11 @@ fn invoke_native(
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
+        // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
+        // never the caller's concrete route. Native verbs never call
+        // `host.log` themselves (no such export on `NativeCtx`), but the
+        // field is populated uniformly for parity with the wasm path.
+        route_pattern: format!("{def_path}:{verb}"),
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
@@ -2987,6 +3010,7 @@ mod llm_call_site_tests {
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
+            route_pattern: "ws/1/verbs/caller".to_string(),
             kind,
             principal: alice(),
             invoker: alice(),
