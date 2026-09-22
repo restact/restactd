@@ -510,11 +510,24 @@ fn adr0100_t3i_access_log_line_is_byte_identical_baseline() {
     assert_eq!(host.get_url("/v1"), 200);
     host.settle();
     let stderr = host.stderr_text();
+    // Line-anchored on purpose: a substring count would still pass if the
+    // formatter prepended a target or span prefix (`restact.access: access …`),
+    // which is exactly the regression this gate exists to catch (ADR-0100 D3,
+    // RA6). The line must START with the grammar and end with `status=200`.
+    let access_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("access method=GET path=/v1 subject="))
+        .collect();
     assert_eq!(
-        count_occurrences(&stderr, "access method=GET path=/v1 subject="),
+        access_lines.len(),
         1,
-        "the access-log grammar must be byte-identical today and after B.6's conversion; \
-         full stderr:\n{stderr}"
+        "exactly one access line expected; full stderr:\n{stderr}"
+    );
+    let line = access_lines[0];
+    assert!(
+        line.starts_with("access method=GET path=/v1 subject=") && line.ends_with(" status=200"),
+        "the access-log line must be byte-identical today and after conversion — no prefix, \
+         no suffix; got {line:?}\nfull stderr:\n{stderr}"
     );
 }
 
