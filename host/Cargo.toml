@@ -72,6 +72,16 @@ serde_json = "1"
 # in this workspace's dependency tree via `mcp/`.
 serde_yaml_ng = "0.10"
 
+# ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
+# C's exporter feature, which stays off `default`). `tracing-subscriber`'s
+# `env-filter` feature backs `RESTACT_LOG`; its `json` feature is enabled
+# per the ADR even though `host/src/telemetry.rs` hand-writes its own JSON
+# line (D3, RA6 — the same hand-written-formatter finding that rules out a
+# built-in formatter for the text layer) rather than using the crate's
+# built-in `.json()` layer.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
 # WebAssembly execution + capability-scoped host + resource limits.
 wasmtime = "48"
 wasmtime-wasi = "48"

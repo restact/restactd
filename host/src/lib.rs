@@ -105,6 +105,11 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+/// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
+/// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
+/// (D1): an embedder that prints its own boot diagnostics before calling
+/// [`run`] needs to install the subscriber first.
+pub mod telemetry;
 mod wasm_exec;
 
 #[cfg(test)]
@@ -886,6 +891,18 @@ pub fn run_default() -> anyhow::Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+    // ADR-0100 D1: install the process's one `tracing` subscriber first
+    // thing — before the worker/server split below — so an embedder that
+    // never calls `telemetry::init` itself still gets it (and one that
+    // already called it gets this call's idempotent no-op), in BOTH the
+    // parent and the `RESTACT_WORKER` re-exec'd child (which re-runs this
+    // same `run` via its own `main`). A failure is boot-fatal, matching the
+    // `secrets.rs` precedent below: print `fatal:` and refuse to start
+    // rather than run un-instrumented and un-warned.
+    if let Err(e) = crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+        eprintln!("fatal: telemetry initialization failed: {e}");
+        std::process::exit(1);
+    }
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.

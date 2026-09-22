@@ -72,6 +72,8 @@ tokens `401`).
 | `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
 | `RESTACT_ACCESS_LOG` | off | `1`/`true` → one `access method=… path=… subject=… status=…` line per data-plane read/write, `?meta` read, `GET /v1` listing, SSE subscribe, registration create/delete and sub-token mint (never object values). Fields are escaped so one event is one line and one field is one token. Verb invocations are NOT logged without the switch below (ADR-0100 D10). |
 | `RESTACT_ACCESS_LOG_INVOCATIONS` | off | With `RESTACT_ACCESS_LOG` on, adds the same line for every verb invocation (`path=` carries the `:verb` suffix). Inert on its own. |
+| `RESTACT_LOG` | `info` | `tracing`'s `EnvFilter` directive (`info`, `debug`, `restact_host::egress=debug`, …; ADR-0100 D1/D3). |
+| `RESTACT_LOG_FORMAT` | *(unset — text)* | `json` → one JSON object per line (`ts`, `level`, `target`, `trace_id`, `span_id`, `message`, fields). Unset → exactly the message plus a newline, unchanged even inside an entered `tracing` span with its own fields (D3). |
 | `RESTACT_GUEST_LOG_CEILING_PER_SEC` | 200 | Process-wide ceiling on verb `host.log` lines reaching stderr (ADR-0100 D6). |
 | `RESTACT_GUEST_LOG_RATE_PER_SEC` | 20 | Per-tenant sustained `host.log` rate inside that ceiling, keyed on the invoking root principal. |
 | `RESTACT_GUEST_LOG_BURST` | 50 | Per-tenant `host.log` burst. |
