@@ -348,7 +348,7 @@ closure captures `tracing::Span::current()` and enters it inside the task. It ge
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process` / `process` | resource | |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token` | span, metric | Derived from the principal's **shape** — `Principal::is_anonymous()` (`host/src/auth.rs:77-79`) and `sub_scope` (`:47`) — never from its id. There is no `agent` value: see the citation correction above. |
-| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | Recorded **inside `authenticate_request`** (`host/src/lib.rs:2095`; branches at `:2099`, `:2102`, and the HS256 fall-through), because `Principal` carries no mechanism field. **Absent when no credential was presented** — there is no `anonymous` mechanism, because `restact.caller.kind` already carries that fact and one value in two enums is one value too many. `restact.auth.decisions` is therefore incremented only for a presented credential; unauthenticated traffic is counted by `caller.kind` on the request metrics. |
+| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | Recorded **inside `authenticate_request`** (`host/src/lib.rs:2095`; branches at `:2099`, `:2102`, and the HS256 fall-through), because `Principal` carries no mechanism field. **Absent when no credential was presented** — there is no `anonymous` mechanism, because one value in two enums is one value too many and `restact.caller.kind` is where a request's anonymity belongs. `restact.auth.decisions` is therefore incremented only for a presented credential. **This is a deviation from the adopted §4.3 table**, which gave that counter an `anonymous` mechanism value, and it is a real loss, not a relabelling: no metric counts unauthenticated requests as such, because the HTTP instruments carry only semconv-stable labels (method, route, status, scheme) and gain no `caller.kind`. Anonymous traffic is therefore visible on spans and in the access log, not in a counter; restoring the value — rather than widening a stable label set — is the way back if an operator needs the rate. |
 | `enduser.id` | the authenticated subject, **raw** | span, log **only** | Never on a metric. One named function in the facade produces it and every plane calls that one. |
 | `restact.trace.parent_source` | `local` / `remote` | span | Set on the `http.server` span whenever its parent was adopted from a caller, so a grafted span is a labelled assertion and never an invisible forgery (D8). |
 | `restact.agent.turn_id` | an opaque turn id, `^[A-Za-z0-9_-]{1,64}$` | span | Accepted from a request header **only when the request resolved to a non-anonymous principal**, grammar-checked and length-bounded at the recording site, never a metric label, never interpreted. The host attaches no meaning to it; it is a join key for a caller that runs its own agent plane. **This is a widening of the adopted design**, which accepted the header "only from an agent principal, never from an arbitrary caller" — a predicate this host cannot express, because `Principal` has no agent class (see the correction above). Residual: any non-anonymous caller may therefore set it, including to another caller's value, so it joins spans and authorizes nothing (D8's standing rule). A maintainer who prefers the narrower predicate has only one option upstream — drop the attribute (open question 3). |
@@ -408,7 +408,7 @@ row here and a sentence saying why it is bounded.
 | `restact.egress.calls`, `restact.egress.duration` | counter, histogram | connector (`__unvalidated__` on the refusal arm), outcome class, status class | `dispatch` |
 | `restact.egress.bytes` | counter | connector, direction | `dispatch` |
 | `restact.llm.calls`, `restact.llm.tokens` | counter, counter | connector, provider, outcome; direction | `llm.rs` — **`model` struck** |
-| `restact.auth.decisions` | counter | mechanism (`trusted-header`/`oidc`/`hs256` — never `anonymous`; a request with no credential increments nothing here), outcome | `authenticate_request` |
+| `restact.auth.decisions` | counter | mechanism (`trusted-header`/`oidc`/`hs256` — never `anonymous`; a request with no credential increments nothing here, a deviation from the adopted table, D4), outcome | `authenticate_request` |
 | `restact.policy.decisions` | counter | decision (`allow`, `deny`), reason class | `policy.rs` |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) — **and nothing else** | the D6 limiter |
 
@@ -549,8 +549,10 @@ so the gap is tracked rather than forgotten.
 
 **What a test pins.** (i) A newline-bearing message is exactly one stderr line; (ii) a verb logging
 past its bucket stops reaching stderr and increments the counter, while a negative control just
-below the bucket still reaches stderr; (iii) the drop marker appears once per window and is itself
-rate-limited; (iv) **RED, the one that matters:** an elevated (`runs_as=owner`) logging verb invoked
+below the bucket still reaches stderr; (iii) the drop marker appears once per **(tenant, route)** window,
+carries the right `route=`, and is itself rate-limited — pinned in both directions: two verbs at
+different routes under **one** tenant dropping in one window produce **two** markers, each naming
+its own route, while the **same** route dropping repeatedly in one window produces **one**; (iv) **RED, the one that matters:** an elevated (`runs_as=owner`) logging verb invoked
 by a non-owner charges the drop to the **invoker**, not the owner — the test that fails if the key
 is ever `principal`; (v) a message whose escaped form exceeds the cap is dropped whole, with nothing
 of it on stderr; (vi) `RESTACT_LOG=trace` plus a configured endpoint exports **zero** guest records
@@ -777,7 +779,7 @@ count-assertion audit both need the site list rather than the sentence. `access_
 | Site | What it logs | `subject` from |
 |---|---|---|
 | `host/src/lib.rs:2237` | `GET /v1` collection listing (`list_objects_handler`), literal `path="/v1"` | `principal.label()` (`:2216`) |
-| `host/src/lib.rs:2662` | the SSE subscribe arm, with a **synthetic `method="GET-SSE"`** | `principal.label()` (`:2670`) |
+| `host/src/lib.rs:2662` | the SSE subscribe arm, with a **synthetic `method="GET-SSE"`** | `principal.label()` passed directly (`:2665`) — this arm returns at `:2668`, before the `who` binding at `:2670` that the three sites below use |
 | `host/src/lib.rs:2698` | the `?meta=…` facet read (`meta_op`, inside `handle_v1_inner`) | `principal.label()` |
 | `host/src/lib.rs:2748` | the accessor-dispatch data-plane exit | `principal.label()` |
 | `host/src/lib.rs:2783` | the bare-object data-plane exit (`GET`/`PUT`/`DELETE`) | `principal.label()` |
