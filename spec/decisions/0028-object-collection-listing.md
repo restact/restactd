@@ -97,12 +97,18 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
 [ADR-0100](0100-observability-tracing-otlp.md) D10 changes two things about the `access …` line
 this ADR defined.
 
-**Escaping, unconditionally.** `path` and `subject` pass through `escape_for_audit` before the line
-is built, so one access event is exactly one stderr line. Until this change a caller who could
-reach any emitting site with a crafted object path could write a newline into an operator-facing
-line and forge a second one. Escaping buys exactly that and no more: control bytes are escaped, a
-tab and every non-control byte pass through, so intra-line text that mimics a field is still
-possible and a parser reads each field at its first occurrence. `path` continues to come from the
+**Escaping, unconditionally.** `path` and `subject` pass through `escape_field` (fix round 2, R8 —
+the stricter sibling of `escape_for_audit`, needed here because this line's grammar puts a
+variable-width, caller-influenced field BEFORE fixed ones) before the line is built, so one access
+event is exactly one stderr line, and one field is exactly one token: every ASCII control byte
+(tab included), the space, and the backslash become a `\xNN` escape, so a value contains none of
+those bytes. Round 1 of this amendment closed only the newline vector — a caller who could reach
+any emitting site with a crafted object path could write a newline into an operator-facing line
+and forge a second one; a tab and every non-control byte, including a literal space, still passed
+through, so a crafted path could still write a `key=value`-looking token ahead of a real field for
+any parser that splits on spaces and reads the first occurrence of each key. Fix round 2 closes
+that too: a parser MAY split the line on single ASCII spaces and read each field at its first
+occurrence, and get the right answer. `path` continues to come from the
 **matched route parameter** and never from `req.uri()` — that was already true at every call site
 and is restated here as an invariant to preserve, not as a change. The grammar —
 `access method=… path=… subject=… status=…` — is unchanged.

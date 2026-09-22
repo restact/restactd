@@ -510,7 +510,10 @@ separable from every OTel concern (see "Sequencing").
    not allowance: a per-verb bucket would let a tenant multiply its own allowance by deploying more
    verbs. But a dropped line is never emitted, so the `[guest <route> log <level>]` prefix cannot
    carry the attribution either — it goes on the **drop marker**, which names the route pattern and
-   is emitted once per **(tenant, route)** window.
+   is emitted once per **(tenant, route, reason)** window — up to four lines per `(tenant, route)`,
+   since `reason` (`rate`/`size`) is part of the key and each window yields at most two markers
+   (fix round 2, review I6: two prior mentions of this key said `(tenant, route)`, which the
+   opening/closing marker paragraph below already contradicted with the correct key).
 6. **`RESTACT_GUEST_LOG_MAX_BYTES`**, default **4096**, is the per-line cap of step 2 — the WHOLE
    escaped line, prefix included, not the message alone.
 
@@ -524,8 +527,9 @@ own bucket by calling someone else's elevated verb. `WasmtimeExecutor::invoke` a
 per-tenant quota on the root principal's label (`host/src/wasm_exec.rs:2568`), so the limiter uses
 the key the quota already uses.
 
-**A drop is announced in band, once per (tenant, route) window.** One host-minted stderr marker,
-itself rate-limited, opening `telemetry:` (never `notice:`):
+**A drop is announced in band, once per (tenant, route, reason) window — up to four lines per
+(tenant, route).** One host-minted stderr marker, itself rate-limited, opening `telemetry:`
+(never `notice:`):
 
 ```
 telemetry: guest log dropped route=ws/{id}:noisyVerb n=<count> reason=<rate|size> window=<secs>s
@@ -597,7 +601,12 @@ debits it per request root — and with `RESTACT_QUOTA_WINDOW_SECS` the tally is
 host with no quota configured the transitive bound is vacuous and the per-invocation ceiling is the
 only limit that binds. Phase 1 states the limitation instead of implying a guarantee it does not
 have; the in-process posture gets the full bound. A child killed on its wall-clock deadline flushes
-no marker; the parent's 408 is the only signal for that invocation.
+no marker; the parent's 408 is the only signal for that invocation. Fix round 2, R9: a carried
+remainder is announced on the next flush of **any** tenant once its window has expired —
+`flush_drops` walks every key in the pending map, not just the flushing tenant's — so a tenant
+that goes quiet still gets its remainder surfaced by whichever tenant's request root happens to
+flush next; a tenant with no further traffic from **anyone**, ever, has its remainder printed at
+its next invocation, whenever that is.
 
 ### D7 — Propagation crosses trusted hops only, carries `traceparent` only, and never leaves the perimeter
 
@@ -842,11 +851,15 @@ line (the count-preserving control); (v) with both switches on it logs exactly o
 `RESTACT_ACCESS_LOG` unset and `RESTACT_ACCESS_LOG_INVOCATIONS=1`, nothing is logged.
 
 **Residuals.** The line still carries the concrete path and the subject in plain text on stderr, by
-design; escaping makes **one event exactly one line**, which is all it makes — `escape_for_audit`
-escapes ASCII control bytes and deliberately passes `\t` through (`host/src/egress.rs:1509-1517`),
-so a crafted path can still inject *intra-line* text that looks like another field
-(`subject=` inside a path). A parser must key on the first occurrence of each field, and this ADR
-does not claim the line is unforgeable — only unsplittable. And the invocation extension makes the access
+design; escaping makes **one event exactly one line**, and — fix round 2, R8, replacing the "not
+unforgeable, only unsplittable" wording this residual carried through round 1 — **one field exactly
+one token**: `path` and `subject` go through `escape_field` (`host/src/egress.rs`), not
+`escape_for_audit` — every ASCII control byte (tab included), the space, and the backslash become a
+`\xNN` escape, so a value can contain none of those bytes. That means a parser MAY split the line on
+single ASCII spaces and read each field at its first occurrence, and get the right answer — true
+now, not merely "unsplittable": round 1's escaping closed only the newline vector, and a crafted
+path or subject could still shadow the next field with its own `key=value` text (review B4, measured
+live, unauthenticated). And the invocation extension makes the access
 log the **unsampled per-route record** that D5's overflow fold relies on — so if an operator leaves
 `RESTACT_ACCESS_LOG_INVOCATIONS` off, the compensating control D5 names is not actually armed. The
 `docs/configuration.md` text says so in as many words.
@@ -1151,7 +1164,7 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 
 **A.1 — the rewritten `RESTACT_ACCESS_LOG` row:**
 
-> | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped, so one event is exactly one line — note that escaping is not anti-forgery beyond that: a tab and any non-control byte pass through, so parse each field at its first occurrence. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
+> | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped — every ASCII control byte (tab included), the space, and the backslash become a `\xNN` escape — so one event is exactly one line and each field is exactly one token: a value contains none of those bytes, so a parser may split the line on single ASCII spaces and read each field at its first occurrence and get the right answer. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
 > | `RESTACT_ACCESS_LOG_INVOCATIONS` | *(off)* | With `RESTACT_ACCESS_LOG` on, extends the same `access …` line to verb invocations (one line per invocation, same grammar, `path` including the `:verb` suffix). Inert unless `RESTACT_ACCESS_LOG` is set. This is the unsampled per-route record of last resort: metric route labels fold into an overflow series past their cardinality limit, and this line does not. |
 
 **A.2 — the new section:**
@@ -1170,10 +1183,11 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
 > | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **escaped** form. An over-cap line is dropped whole, never truncated. |
 >
-> A dropped line is announced on stderr at most once per window **per (tenant, route)** as
-> `telemetry: guest log dropped route=… n=… reason=rate|size window=…s`, where `route` is the
-> host-minted deployed route pattern — the dropped line itself never reaches stderr, so this marker
-> is where the attribution lives. No subject, no principal id, no guest bytes.
+> A dropped line is announced on stderr at most once per window **per (tenant, route, reason)** —
+> up to four lines per (tenant, route) — as `telemetry: guest log dropped route=… n=…
+> reason=rate|size window=…s`, where `route` is the host-minted deployed route pattern, itself
+> escaped like `path`/`subject` above — the dropped line itself never reaches stderr, so this
+> marker is where the attribution lives. No subject, no principal id, no guest bytes.
 >
 > **Export is off unless you configure an endpoint.** With `OTEL_EXPORTER_OTLP_ENDPOINT` unset, no
 > exporter is built and no socket is opened. Set it (and build the host with `--features otel`) and
@@ -1207,12 +1221,18 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > [ADR-0100](0100-observability-tracing-otlp.md) D10 changes two things about the `access …` line
 > this ADR defined.
 >
-> **Escaping, unconditionally.** `path` and `subject` pass through `escape_for_audit` before the line
-> is built, so one access event is exactly one stderr line. Until this change a caller who could
-> reach any emitting site with a crafted object path could write a newline into an operator-facing
-> line and forge a second one. Escaping buys exactly that and no more: control bytes are escaped, a
-> tab and every non-control byte pass through, so intra-line text that mimics a field is still
-> possible and a parser reads each field at its first occurrence. `path` continues to come from the
+> **Escaping, unconditionally.** `path` and `subject` pass through `escape_field` (fix round 2, R8 —
+> the stricter sibling of `escape_for_audit`, needed here because this line's grammar puts a
+> variable-width, caller-influenced field BEFORE fixed ones) before the line is built, so one access
+> event is exactly one stderr line, and one field is exactly one token: every ASCII control byte
+> (tab included), the space, and the backslash become a `\xNN` escape, so a value contains none of
+> those bytes. Round 1 of this amendment closed only the newline vector — a caller who could reach
+> any emitting site with a crafted object path could write a newline into an operator-facing line
+> and forge a second one; a tab and every non-control byte, including a literal space, still passed
+> through, so a crafted path could still write a `key=value`-looking token ahead of a real field for
+> any parser that splits on spaces and reads the first occurrence of each key. Fix round 2 closes
+> that too: a parser MAY split the line on single ASCII spaces and read each field at its first
+> occurrence, and get the right answer. `path` continues to come from the
 > **matched route parameter** and never from `req.uri()` — that was already true at every call site
 > and is restated here as an invariant to preserve, not as a change. The grammar —
 > `access method=… path=… subject=… status=…` — is unchanged.

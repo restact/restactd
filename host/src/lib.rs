@@ -2267,16 +2267,20 @@ fn access_log_enabled() -> bool {
 /// *values*. Gated by `RESTACT_ACCESS_LOG` so it's opt-in.
 ///
 /// ADR-0100 D10: `path` and `subject` are caller-influenced (a crafted object
-/// path or a JWT `sub` claim can carry a raw newline) and pass through the
-/// SAME escaper `host.log` uses (`egress::escape_for_audit`) before the line
+/// path or a JWT `sub` claim can carry a raw newline — or, review B4, a raw
+/// space followed by fake `subject=`/`status=` text) and pass through
+/// [`crate::egress::escape_field`] (fix round 2, R8 — the stricter sibling of
+/// `escape_for_audit`, which only closed the newline vector) before the line
 /// is built, at this ONE place every one of this function's callers shares —
-/// so one access event is exactly one stderr line, never a forged second one.
-/// `path` continues to come from the matched route parameter (never
+/// so one access event is exactly one stderr line, and `path=`/`subject=` are
+/// each exactly one token: a first-occurrence parser reading this line can no
+/// longer be shown an attacker-chosen `subject=`/`status=` ahead of the real
+/// ones. `path` continues to come from the matched route parameter (never
 /// `req.uri()`) at every call site, unchanged by this escaping.
 fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
-        let path = crate::egress::escape_for_audit(path);
-        let subject = crate::egress::escape_for_audit(subject);
+        let path = crate::egress::escape_field(path);
+        let subject = crate::egress::escape_field(subject);
         eprintln!(
             "access method={method} path={path} subject={subject} status={}",
             status.as_u16()

@@ -1041,26 +1041,33 @@ impl rest_act::plugin::types::Host for HostState {}
 
 // host.log — an ambient capability.
 //
-// ADR-0100 D6: every message goes through the shared audit escaper before it
+// ADR-0100 D6: the MESSAGE goes through the shared audit escaper before it
 // can ever reach stderr, so a guest can never forge a second operator-facing
 // line via an embedded newline (`escape_for_audit`, promoted to shared use
-// here from its original home in `egress.rs`). Fix round (review B1): the
-// ROUTE named on the line is ALSO escaped and, more importantly, is the
-// HOST-MINTED DEPLOYED PATTERN (`route_pattern`), never the caller-supplied
-// concrete route — the concrete form let a crafted object id forge a second
-// line (e.g. a fake `access …` record) via an embedded newline of its own.
-// The cap (fix round R6) is measured on the WHOLE resulting line, prefix
-// included, not just the message. The escaped, capped line is then admitted
-// or dropped by the process-wide ceiling + per-tenant token bucket
-// (`ctx.guest_log_limiter`), keyed on `invoker.label()` — the tree's ROOT
-// principal, unchanged by a `runs_as_owner` switch — never on `principal`,
-// which IS reassigned on such a switch (see the field doc above). A dropped
-// line is never printed here at all; it is only recorded, and reported later
-// (batched, per request root) by `guest_log_limiter::flush_drops`.
+// here from its original home in `egress.rs`) — it stays on that escaper
+// because it is this line's own last, free-form field, with nothing after
+// it to shadow. Fix round (review B1): the ROUTE named on the line is ALSO
+// escaped and, more importantly, is the HOST-MINTED DEPLOYED PATTERN
+// (`route_pattern`), never the caller-supplied concrete route — the
+// concrete form let a crafted object id forge a second line (e.g. a fake
+// `access …` record) via an embedded newline of its own. Fix round 2
+// (review B4/R8): the route is escaped with the STRICTER `escape_field`,
+// not `escape_for_audit` — a deployed pattern needs no control byte to
+// carry fake `n=`/`reason=` text into the drop marker built from this same
+// `route_pattern` (`guest_log.rs`'s `emit_marker`), so the route field must
+// be exactly one token, never merely newline-safe. The cap (fix round R6)
+// is measured on the WHOLE resulting line, prefix included, not just the
+// message. The escaped, capped line is then admitted or dropped by the
+// process-wide ceiling + per-tenant token bucket (`ctx.guest_log_limiter`),
+// keyed on `invoker.label()` — the tree's ROOT principal, unchanged by a
+// `runs_as_owner` switch — never on `principal`, which IS reassigned on
+// such a switch (see the field doc above). A dropped line is never printed
+// here at all; it is only recorded, and reported later (batched, per
+// request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
         let escaped_message = crate::egress::escape_for_audit(&message);
-        let escaped_route = crate::egress::escape_for_audit(&self.route_pattern);
+        let escaped_route = crate::egress::escape_field(&self.route_pattern);
         let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
         let tenant = self.invoker.label();
         match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {

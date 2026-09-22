@@ -1502,13 +1502,29 @@ fn audit(
 /// of which can spell a fake operator-facing record of its own. Every byte a
 /// caller could plausibly control goes through this before it reaches the
 /// `format!` that builds the line: newline, carriage return, and every
-/// other C0 control byte become a `\xNN` escape; everything else passes
-/// through unchanged. Shared, not duplicated: [`audit_line`] below is the
-/// original caller, and ADR-0100 (guest-log / access-log escaping) added
-/// three more — `access_log`'s `path`/`subject` (`lib.rs`) and the guest
-/// `host.log` line and its drop marker's route (`wasm_exec.rs`,
-/// `guest_log.rs`) — each calling this SAME function at the one place ITS
-/// own line is built, rather than re-implementing the escape.
+/// other C0 control byte become a `\xNN` escape; everything else — a tab
+/// and every non-control byte, INCLUDING a literal space or backslash —
+/// passes through unchanged. That is deliberate here: this function closes
+/// only the NEWLINE vector, for a line's own trailing, free-form field,
+/// where nothing follows to be shadowed. A field that precedes another
+/// field in a space-delimited `key=value …` grammar needs the stricter
+/// [`escape_field`] below instead (fix round 2, review B4 / ruling R8),
+/// which also closes the space and `=`-shadowing vector; do not widen this
+/// function to do that — [`escape_field`] iterates `char`s so multibyte
+/// UTF-8 survives its `Owned` path, and this function's byte loop does NOT
+/// (`b as char` on a continuation byte mangles it), so the two are not
+/// interchangeable on non-ASCII input either.
+///
+/// Callers today: [`audit_line`] below (the original caller — `connector`,
+/// `method`, `path_and_query`, none of them followed by another field this
+/// escaper needs to protect from), `llm.rs`'s `llm-audit:` line (`connector`,
+/// `principal` — a caller that predates ADR-0100), and ADR-0100's guest
+/// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
+/// still on this escaper, because it is that line's last, free-form field.
+/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `lib.rs`,
+/// the guest line's route and its drop marker's route in `wasm_exec.rs` /
+/// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
+/// interpolates) moved to [`escape_field`] in fix round 2.
 pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
     if s.bytes().all(|b| !b.is_ascii_control() || b == b'\t') {
         return std::borrow::Cow::Borrowed(s);
@@ -1519,6 +1535,55 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
             out.push_str(&format!("\\x{b:02x}"));
         } else {
             out.push(b as char);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Fix round 2, R8 (review B4): the stricter sibling of [`escape_for_audit`]
+/// above, for a field that sits BEFORE another field in a space-delimited
+/// `key=value key=value …` grammar. `escape_for_audit` only closes the
+/// newline vector — a caller-controlled value that contains a literal space
+/// (or an `=`-bearing token after one) can still shadow the next field for
+/// any parser that splits on spaces and reads the first occurrence of each
+/// key, which is exactly the grammar every line this escaper feeds uses
+/// (review B4: measured live, unauthenticated, no deploy needed). This
+/// function escapes every ASCII control byte (0x00-0x1F, 0x7F) —
+/// INCLUDING TAB, unlike `escape_for_audit` — plus the space (0x20) and the
+/// backslash (0x5C, so a value can never forge a literal `\xNN` escape
+/// sequence of its own) as `\xNN`; every other character, INCLUDING
+/// multibyte UTF-8, passes through unchanged. Iterates `chars()`, not
+/// bytes — unlike `escape_for_audit`'s byte loop, which mangles multibyte
+/// text once it takes its `Owned` path; do not copy that bug here. The
+/// result: a value that used this escaper contains no space, tab,
+/// backslash or control byte, so it is exactly ONE token, and a parser may
+/// split a line on single ASCII spaces and read each field at its FIRST
+/// occurrence — true now, not merely "unsplittable" (ADR-0100 D10's
+/// superseded wording).
+///
+/// Applied at: `access_log`'s `path=`/`subject=` (`lib.rs`, the one place
+/// every `access ` line is built — every call site inherits it), the guest
+/// `host.log` line's `<route>` and its drop marker's `route=`
+/// (`wasm_exec.rs`, `guest_log.rs` — the MESSAGE stays on
+/// `escape_for_audit`, since it is that line's own last, free-form field),
+/// and the raw env value `guest_log.rs`'s `parse_u64_warn` interpolates
+/// into its `warning:` line.
+pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
+    fn needs_escape(c: char) -> bool {
+        c.is_ascii() && {
+            let b = c as u8;
+            b.is_ascii_control() || b == b' ' || b == b'\\'
+        }
+    }
+    if !s.chars().any(needs_escape) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if needs_escape(c) {
+            out.push_str(&format!("\\x{:02x}", c as u8));
+        } else {
+            out.push(c);
         }
     }
     std::borrow::Cow::Owned(out)

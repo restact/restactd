@@ -167,21 +167,24 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values** ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)): a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
-| `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped, so one event is exactly one line — note that escaping is not anti-forgery beyond that: a tab and any non-control byte pass through, so parse each field at its first occurrence. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
+| `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped — every ASCII control byte (tab included), the space, and the backslash become a `\xNN` escape — so one event is exactly one line and each field is exactly one token: a value contains none of those bytes, so a parser may split the line on single ASCII spaces and read each field at its first occurrence and get the right answer. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
 | `RESTACT_ACCESS_LOG_INVOCATIONS` | *(off)* | With `RESTACT_ACCESS_LOG` on, extends the same `access …` line to verb invocations (one line per invocation, same grammar, `path` including the `:verb` suffix). Inert unless `RESTACT_ACCESS_LOG` is set. This is the unsampled per-route record of last resort: metric route labels fold into an overflow series past their cardinality limit, and this line does not. |
 | `RESTACT_GUEST_LOG_CEILING_PER_SEC` | `200` | Process-wide ceiling on verb `host.log` lines reaching stderr ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D6). |
 | `RESTACT_GUEST_LOG_RATE_PER_SEC` | `20` | Per-tenant sustained rate inside that ceiling, keyed on the invoking (root) principal — never on an elevated verb's switched owner. |
 | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
 | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **whole escaped line** (the `[guest <route> log <level>] ` prefix included, not just the message). An over-cap line is dropped whole, never truncated. |
 
-A dropped line is announced on stderr at most once per window **per (tenant, route)** as
+A dropped line is announced on stderr at most once per window **per (tenant, route, reason)** —
+up to four lines per (tenant, route), since `reason` (`rate`/`size`) is part of the key — as
 `telemetry: guest log dropped route=… n=… reason=rate|size window=…s`, where `route` is the
-host-minted deployed route pattern — the dropped line itself never reaches stderr, so this marker
-is where the attribution lives. No subject, no principal id, no guest bytes. The window is a fixed
-**60 seconds**, not one of the four knobs above: a window yields at most two markers — one at the
-end of the invocation that first dropped (carrying the drops so far) and, only if more drops
-followed inside the window, one closing marker once the window has expired (carrying the carried
-remainder) — counts are carried forward, never discarded.
+host-minted deployed route pattern, itself escaped the same way `path`/`subject` are above (a
+deployed pattern needs no control byte to carry fake `n=`/`reason=` text) — the dropped line itself
+never reaches stderr, so this marker is where the attribution lives. No subject, no principal id,
+no guest bytes. The window is a fixed **60 seconds**, not one of the four knobs above: a window
+yields at most two markers — one at the end of the invocation that first dropped (carrying the
+drops so far) and, only if more drops followed inside the window, one closing marker once the
+window has expired (carrying the carried remainder) — counts are carried forward, never discarded,
+and are announced on the next flush of **any** tenant, not only the one that dropped.
 
 ### Admin
 
