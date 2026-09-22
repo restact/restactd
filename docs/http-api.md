@@ -204,10 +204,18 @@ also auto-publishes data-plane changes. See [Configuration → Eventing](configu
 ### Deploy a verb
 
 ```
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&object=deny][&compose=deny][&event=deny][&llm=deny]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&object=deny][&compose=deny][&event=deny][&llm=deny]
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
 ```
+
+`description` (ADR-0102) is deployer-authored prose, for people and models — documentation, not a
+declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
+1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. Absent or empty
+→ none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
+`/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
+re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
+preserve the currently-registered one.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /

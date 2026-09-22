@@ -226,6 +226,20 @@ check_code "PUT policy bad visibility -> 400 (fail-closed)" 400 -X PUT -H 'Conte
 check_code "DELETE code -> 204"          204 -X DELETE "$B/v1/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/v1/mgmt:op/code"
 
+say "ADR-0102: verb description (declared at deploy, carried in discovery)"
+check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words."
+check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
+check_body "description reaches :meta"     '"description":"Counts the words."' -X GET "$B/v1/desc:hasText/meta"
+# A POST replacement WITHOUT the parameter re-declares every deploy-time
+# profile field (exactly like `produces`) — the description clears.
+check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText"
+check_json "description gone from discovery after redeploy" \
+  "'description' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'desc:hasText')" \
+  "$B/.well-known/restact"
+check_json "description gone from :meta after redeploy" \
+  "'description' not in d['verb']" \
+  "$B/v1/desc:hasText/meta"
+
 say "Clean examples: word-count (function) + summarize (action composes it)"
 check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function"
 check_body "wordCount counts 5"      "5"    -X GET --data-binary 'the quick brown fox jumps' "$B/v1/docs:wordCount"

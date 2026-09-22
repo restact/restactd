@@ -1,11 +1,24 @@
 # ADR-0102 — Verb description: declared at deploy, carried in discovery
 
 - Status: accepted 2026-09-22 — implemented on branch `adr-0102-verb-description`,
-  [PR #132](https://github.com/cognitivegears/restact/pull/132): the `?description=` upload
-  param (bounded, validated), the `DeployOptions`/`DeployedVerb`/`VerbInfo`/`DeploymentRecord`
-  footprint, the carry-forward across `replace_code`/`replace_source`/`set_policy`/`rollback`,
-  the durable-reload path, and the unredacted discovery/`:meta`/`/openapi.json`/`/mcp` facet
-  emission — the ADR's own T1–T8 test matrix, no schema change, no feature token.
+  [PR #132](https://github.com/cognitivegears/restact/pull/132), with a same-day fix-forward on
+  branch `adr-0102-fix-forward`,
+  [PR #133](https://github.com/cognitivegears/restact/pull/133): the `?description=` upload param (bounded,
+  and — since the fix-forward — decoded STRICTLY off the raw query string rather than through
+  `Query<UploadParams>`'s lossy `serde_urlencoded` path, so invalid UTF-8 is refused rather than
+  silently replaced with U+FFFD, matching this ADR's own text), the
+  `DeployOptions`/`DeployedVerb`/`VerbInfo`/`DeploymentRecord` footprint, the carry-forward across
+  `replace_code`/`replace_source`/`set_policy`/`rollback` (covered on BOTH the wasm and the
+  source/JS deploy path as of the fix-forward — PR #132's suite exercised only wasm), the
+  durable-reload path (covered for BOTH verb classes as of the fix-forward, via a REAL `FsStore`
+  restart rather than a shared in-memory store that cannot actually prove durability), and the
+  unredacted discovery/`:meta`/`/openapi.json`/`/mcp` facet emission — the ADR's own T1–T8 test
+  matrix, run for real in hosted CI as of the fix-forward (PR #132's own T1–T5 silently skipped
+  there — no `examples/` artifact ever gets built ahead of that job — and two of its assertions
+  read the wrong JSON path, `:meta`'s response nests the descriptor under `"verb"`; the
+  fix-forward made T1–T5 artifact-free, fixed both assertion paths, and added a mutation-proven
+  JS/source-path lifecycle test and two durable-restart tests), no schema change, no feature
+  token.
 - Date: 2026-09-22
 
 ## Context
