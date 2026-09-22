@@ -105,6 +105,11 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+/// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
+/// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
+/// (D1): an embedder that prints its own boot diagnostics before calling
+/// [`run`] needs to install the subscriber first.
+pub mod telemetry;
 mod wasm_exec;
 
 #[cfg(test)]
@@ -886,6 +891,18 @@ pub fn run_default() -> anyhow::Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+    // ADR-0100 D1: install the process's one `tracing` subscriber first
+    // thing — before the worker/server split below — so an embedder that
+    // never calls `telemetry::init` itself still gets it (and one that
+    // already called it gets this call's idempotent no-op), in BOTH the
+    // parent and the `RESTACT_WORKER` re-exec'd child (which re-runs this
+    // same `run` via its own `main`). A failure is boot-fatal, matching the
+    // `secrets.rs` precedent below: print `fatal:` and refuse to start
+    // rather than run un-instrumented and un-warned.
+    if let Err(e) = crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+        eprintln!("fatal: telemetry initialization failed: {e}");
+        std::process::exit(1);
+    }
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
@@ -2281,9 +2298,25 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
-        eprintln!(
-            "access method={method} path={path} subject={subject} status={}",
-            status.as_u16()
+        let status_code = status.as_u16();
+        // ADR-0100 B.4 pilot conversion (orchestrator ruling 2026-09-22): the
+        // ONE `eprintln!` site converted to a `tracing` event this
+        // increment — `message` is byte-identical to the pre-conversion
+        // line (T3(i) pins this in `adr0100_telemetry_boot.rs`, and is the
+        // reason this must never drift from the literal grammar below), with
+        // the four values also carried as structured fields on target
+        // `restact.access` for `RESTACT_LOG_FORMAT=json` and (once stage C
+        // ships) the OTLP log plane. No other `eprintln!` site is converted
+        // in this increment (B.6's job) — `host/src/telemetry.rs`'s
+        // hand-written `FormatEvent` is what keeps stderr's TEXT-mode output
+        // unchanged despite the mechanism switch.
+        tracing::info!(
+            target: "restact.access",
+            method,
+            path = %path,
+            subject = %subject,
+            status = status_code,
+            "access method={method} path={path} subject={subject} status={status_code}"
         );
     }
 }

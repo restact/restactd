@@ -177,6 +177,24 @@ impl ProcessExecutor {
             .env_remove("RESTACT_QUOTA_FUEL")
             .env_remove("RESTACT_QUOTA_CALLS")
             .env_remove("RESTACT_JWT_SECRET")
+            // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
+            // all nine): defence in depth, not the mechanism — the worker
+            // never builds an exporter regardless, through the single
+            // `RESTACT_WORKER` accessor in `telemetry.rs` (D2). Strips the
+            // base OTLP endpoint + its three per-signal spellings, the OTLP
+            // headers variable (which may carry a backend credential) + its
+            // three per-signal spellings, and the SDK kill switch, so a
+            // future OTel-aware library the worker links transitively can't
+            // pick any of these up from an inherited environment either.
+            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_HEADERS")
+            .env_remove("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
+            .env_remove("OTEL_EXPORTER_OTLP_METRICS_HEADERS")
+            .env_remove("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
+            .env_remove("OTEL_SDK_DISABLED")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
