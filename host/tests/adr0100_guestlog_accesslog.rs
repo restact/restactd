@@ -433,12 +433,25 @@ fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() 
          full stderr:\n{after_second}"
     );
 
-    // Negative control: a fresh route/tenant logging well under the bucket
-    // reaches stderr in full, with no marker at all.
-    assert_eq!(host.deploy_js("ratelog:t3ctrl", "action", LOG_LOOP, &[], None), 201);
-    assert_eq!(host.post_route("ratelog:t3ctrl", "10", None), 200);
-    host.settle();
-    let ctrl = host.stderr_text();
+    // Negative control (ADR-0100 D6 pin (ii): "a negative control just below
+    // the bucket still reaches stderr"). It runs in a FRESH host process: on an
+    // anonymous-open host every caller is ONE tenant (D6 residual (a)), and the
+    // bucket is per tenant, never per route (D6 step 5) — so a second route in
+    // the drained host above would share the drained bucket, and a control
+    // there would be testing a per-route allowance the ADR rejects.
+    drop(host);
+    let ctrl_host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "20"),
+            ("RESTACT_GUEST_LOG_BURST", "50"),
+            ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
+        ],
+    );
+    assert_eq!(ctrl_host.deploy_js("ratelog:t3ctrl", "action", LOG_LOOP, &[], None), 201);
+    assert_eq!(ctrl_host.post_route("ratelog:t3ctrl", "10", None), 200);
+    ctrl_host.settle();
+    let ctrl = ctrl_host.stderr_text();
     let ctrl_landed = count_occurrences(&ctrl, "[guest ratelog:t3ctrl log");
     assert_eq!(
         ctrl_landed, 10,
