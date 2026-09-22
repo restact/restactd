@@ -357,3 +357,40 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
          name, span id, or other prefix may appear on this line; full stderr:\n{stderr}"
     );
 }
+
+/// B-2 (review-B5-final.md): the SSE-subscribe event (`lib.rs`'s
+/// `sse_subscribe`, target `telemetry::facade::TARGET_SSE`) fires at
+/// `tracing::info!`, so on the DEFAULT posture (no `RESTACT_LOG`, i.e. the
+/// `info` floor) it prints a bare `sse subscribe` line with no recognisable
+/// prefix — a D3 "stderr stays byte-identical" violation neither gate above
+/// can see, because neither ever opens an SSE subscription. RED today: the
+/// fix is to move the event to `debug!`, which the default `info` floor
+/// drops (D3 residual (b): diagnostic-only, since the access log's own
+/// GET-SSE line already records the subscription at info).
+#[test]
+fn adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[]);
+    host.settle();
+    let before = host.stderr_text();
+
+    // `@host/checkpoint` (ADR-0048) needs no backing object and admits an
+    // anonymous caller on this auth-unconfigured host (`RESTACT_JWT_SECRET`
+    // is stripped by `strip_telemetry_env`).
+    let url = format!("{}/v1/@host/checkpoint", host.base);
+    let resp = ureq::get(&url).set("Accept", "text/event-stream").call();
+    assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
+    drop(resp);
+
+    host.settle();
+    let after = host.stderr_text();
+    let new_text = after.strip_prefix(before.as_str()).unwrap_or(&after);
+    let unexpected: Vec<&str> = new_text.lines().filter(|l| !l.is_empty()).collect();
+    assert!(
+        unexpected.is_empty(),
+        "B-2: a live SSE subscribe on the DEFAULT posture must add NO stderr line beyond what \
+         already existed (D3: the access log's GET-SSE line already records the subscription at \
+         info; the `sse subscribe` event must move to debug!) — new lines: {unexpected:?}; \
+         before:\n{before}\nafter:\n{after}"
+    );
+}

@@ -1662,6 +1662,67 @@ mod tests {
         );
     }
 
+    /// I-4 (review-B5-final.md): the verb-arm `restact.policy` pre-check
+    /// (D4's documented parent of the root `restact.invoke` — see
+    /// `WasmtimeExecutor::invoke`, `wasm_exec.rs:2742-2759`, the execute-
+    /// policy re-evaluation entered just long enough for `invoke_span` to
+    /// pick it up as parent) exists ONLY in the in-process backend.
+    /// `ProcessExecutor::invoke` (this file, just above) mints
+    /// `restact.invoke` directly, with no `restact.policy` wrapping it at
+    /// all — so under `RESTACT_ISOLATION=process` (the ADR's own tree
+    /// diagram is explicitly captioned "under process isolation") the
+    /// documented parent is simply ABSENT. RED today: no restact.policy
+    /// span is captured in this window at all.
+    #[test]
+    fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:policytree",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let spans = capture_invoke_and_worker_spans(|| {
+            let out = pe
+                .invoke("wrk:policytree", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect("worker invoke");
+            assert_eq!(out, b"hi");
+        });
+        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+        let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
+        assert_eq!(invokes.len(), 1, "captured: {spans:?}");
+        assert_eq!(
+            policies.len(),
+            1,
+            "I-4: ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
+             policy pre-check) exactly like WasmtimeExecutor::invoke does, under process \
+             isolation too; captured: {spans:?}"
+        );
+        assert_eq!(
+            invokes[0].parent,
+            Some(policies[0].id),
+            "restact.invoke must be a CHILD of restact.policy (the tree diagram's documented \
+             parent), under process isolation too; policy.id={:?}, invoke.parent={:?}",
+            policies.first().map(|p| p.id),
+            invokes[0].parent
+        );
+    }
+
     /// A JS-source `DeployOptions` with a caller-supplied policy and every
     /// grant off — none of the B1 scenarios need compose/data/event/llm.
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {

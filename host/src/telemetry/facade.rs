@@ -684,4 +684,92 @@ mod tests {
         assert_eq!(WorkerExit::Killed.as_str(), "killed");
         assert_eq!(WorkerExit::DecodeFailed.as_str(), "decode-failed");
     }
+
+    /// B-1 (review-B5-final.md): `restact.invoke.outcome` still misreports
+    /// five native error classes under `RESTACT_ISOLATION=process`, and a
+    /// GUEST can STEER the outcome by choosing a reserved `code` for its own
+    /// `InvokeError::Guest{..}` (`forbidden`/`host-error` land on the SAME
+    /// bucket as the matching NATIVE class). The correct invariant: a
+    /// worker-reported failure must classify to the SAME
+    /// [`InvokeOutcome`] the in-process arm would give the SAME underlying
+    /// failure — for a NATIVE class that means its own dedicated arm; for a
+    /// GUEST-originated error (`invoke_outcome`'s in-process catch-all is
+    /// `VerbError` for EVERY `Guest{..}`, regardless of its `code`) that
+    /// means `VerbError` no matter which reserved code the guest names. No
+    /// worker-origin discriminator exists on the wire yet (B-1's fix), so
+    /// this drives the two EXISTING public functions
+    /// (`invoke_outcome`/`http_util::invoke_error_parts`) against each
+    /// other rather than a type that isn't there — exactly the oracle the
+    /// review's own probe used. RED today at the five native mismatches
+    /// (`remote_outcome`'s four-arm match falls through every one of them
+    /// to `VerbError`) and at both steering rows.
+    #[test]
+    fn b1_oracle_isolated_outcome_matches_in_process_for_every_native_class() {
+        type Ctor = fn() -> InvokeError;
+        let native_cases: &[(&str, Ctor)] = &[
+            ("Timeout", || InvokeError::Timeout),
+            ("OutOfMemory", || InvokeError::OutOfMemory),
+            ("OutOfFuel", || InvokeError::OutOfFuel),
+            ("BudgetExhausted", || InvokeError::BudgetExhausted),
+            ("Unauthorized", || InvokeError::Unauthorized),
+            ("Forbidden", || InvokeError::Forbidden("x".into())),
+            ("PreconditionFailed", || InvokeError::PreconditionFailed("x".into())),
+            ("FunctionSideEffect", || InvokeError::FunctionSideEffect("x".into())),
+        ];
+
+        for (name, make) in native_cases {
+            let in_process = invoke_outcome(&Err(make()));
+            let (_, code, _) = crate::http_util::invoke_error_parts(make());
+            let isolated = invoke_outcome(&Err(InvokeError::Remote {
+                status: 0,
+                code,
+                detail: String::new(),
+            }));
+            assert_eq!(
+                in_process, isolated,
+                "B-1: native class {name} must classify the SAME in-process and isolated; \
+                 in-process={in_process:?} isolated={isolated:?}"
+            );
+        }
+
+        // The steering half: in-process, EVERY `Guest{..}` is `VerbError`
+        // regardless of its `code` (invoke_outcome's own catch-all arm) — so
+        // under isolation the SAME must hold for every code a guest could
+        // choose, including the two reserved codes the review found
+        // exploitable (`forbidden` -> policy-denied, `host-error` ->
+        // worker-failed today).
+        let guest_reserved_codes = [
+            "forbidden",
+            "host-error",
+            "cpu-budget",
+            "quota",
+            "timeout",
+            "memory-limit",
+            "precondition-failed",
+            "forbidden-side-effect",
+        ];
+        for code in guest_reserved_codes {
+            let in_process = invoke_outcome(&Err(InvokeError::Guest {
+                code: code.to_string(),
+                message: "guest chose this reserved code".to_string(),
+            }));
+            assert_eq!(
+                in_process,
+                InvokeOutcome::VerbError,
+                "sanity: in-process Guest{{..}} is ALWAYS verb-error, regardless of code"
+            );
+            let isolated = invoke_outcome(&Err(InvokeError::Remote {
+                status: 0,
+                code: code.to_string(),
+                detail: String::new(),
+            }));
+            assert_eq!(
+                isolated,
+                InvokeOutcome::VerbError,
+                "B-1: a GUEST-originated error carrying reserved code {code:?} must classify as \
+                 verb-error under isolation too — never steered onto a native class's outcome \
+                 just because the guest happened to name that code; got {isolated:?}"
+            );
+        }
+    }
 }
