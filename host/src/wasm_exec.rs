@@ -1201,13 +1201,13 @@ impl HostState {
                     // never a re-splice of the caller's `vverb` token.
                     &route,
                     dv.kind.as_str(),
-                    // M3 (review-B5a.md): the SAME predicate `process_exec.rs`'s
-                    // isolation path uses (`source_media_type != "application/wasm"`),
-                    // not the sha256-presence proxy — `upload_module` always
-                    // defaults `source_media_type`, so the two fields agreed by
-                    // construction, but this reads the field the tier is actually
-                    // ABOUT, on both backends.
-                    crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
+                    // M3/Minor 8 (review-B5a.md/review-B5-final.md): the SAME field
+                    // `process_exec.rs`'s isolation path uses, not the sha256-presence
+                    // proxy — `upload_module` always defaults `source_media_type`, so
+                    // the two fields agreed by construction, but this reads the field
+                    // the tier is actually ABOUT, on both backends. The predicate
+                    // itself now lives in `verb_tier` (the facade), not here.
+                    crate::telemetry::facade::verb_tier(&dv.source_media_type),
                     depth,
                     crate::telemetry::facade::caller_kind(&self.principal),
                 )
@@ -2745,7 +2745,10 @@ impl WasmtimeExecutor {
             if dv.policy.allows(Action::Execute, principal) {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
-                crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+                crate::telemetry::facade::record_policy_deny(
+                    &policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
             }
             // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
             // seam — the request root, depth 0. Every early return below
@@ -2753,7 +2756,7 @@ impl WasmtimeExecutor {
             crate::telemetry::facade::invoke_span(
                 &route_pattern,
                 dv.kind.as_str(),
-                crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
                 crate::telemetry::facade::caller_kind(principal),
             )

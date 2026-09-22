@@ -386,7 +386,7 @@ impl WasmtimeExecutor {
             if delete_allowed {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
-                crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+                crate::telemetry::facade::record_policy_deny(&policy_span, crate::telemetry::facade::PolicyDenyReason::Policy);
             }
             drop(_policy_entered);
             if !delete_allowed {
@@ -1916,7 +1916,7 @@ impl ExecCtx {
         if allowed {
             crate::telemetry::facade::record_policy_allow(&span);
         } else {
-            crate::telemetry::facade::record_policy_deny(&span, "policy");
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
         }
         allowed
     }
@@ -2250,7 +2250,7 @@ pub(crate) fn check_object_write(
                         if write_allowed {
                             crate::telemetry::facade::record_policy_allow(&policy_span);
                         } else {
-                            crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+                            crate::telemetry::facade::record_policy_deny(&policy_span, crate::telemetry::facade::PolicyDenyReason::Policy);
                         }
                         drop(_policy_entered);
                         if !write_allowed {

@@ -831,8 +831,8 @@ pub trait Store: Send + Sync {
     /// Short backend tag for observability (`restact.store.backend`, ADR-0100
     /// D4/B.5b) — `"fs"`/`"pg"` for the two durable backends the ADR's closed
     /// enum names; `MemStore` (the ephemeral, non-durable fallback) reports
-    /// `"mem"`, a deliberate third value the D4 table doesn't yet list — see
-    /// `docs/host-changes.md`'s B.5b row for the amendment. Distinct from
+    /// `"mem"`, a deliberate third value D4's `restact.store.backend` row
+    /// documents alongside the two durable backends. Distinct from
     /// `label()` (a free-text human string for logs); this is a stable,
     /// closed-vocabulary token for a span field.
     fn backend_tag(&self) -> &'static str;

@@ -228,11 +228,15 @@ impl WorkerExit {
 }
 
 /// `restact.verb.kind`/`restact.verb.tier`: `function`/`action`; `wasm`/`js`.
-/// `tier` is derived from whether the verb has a source representation
-/// (ADR-0024's interpreted path) — `js` for every scripted verb (the only
-/// interpreted tier this host runs today), `wasm` otherwise.
-pub(crate) fn verb_tier(is_scripted: bool) -> &'static str {
-    if is_scripted {
+/// `tier` is derived from the deployed verb's `source_media_type`
+/// (ADR-0024's interpreted path): `js` for anything other than
+/// `"application/wasm"` — the only interpreted tier this host runs today —
+/// `wasm` for `"application/wasm"` itself. Minor 8 (review-B5-final.md):
+/// the predicate lives HERE, in the facade, not spelled out at each call
+/// site — every telemetry call site passes the raw `source_media_type`
+/// straight through.
+pub(crate) fn verb_tier(source_media_type: &str) -> &'static str {
+    if source_media_type != "application/wasm" {
         "js"
     } else {
         "wasm"
@@ -563,20 +567,126 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
     span.record(CONNECTOR, connector);
 }
 
-pub(crate) fn record_egress_outcome(span: &tracing::Span, outcome: &'static str) {
-    span.record(EGRESS_OUTCOME, outcome);
+/// `restact.egress.outcome` (ADR-0100 D4, ADR-0094 D9's outcome taxonomy): a
+/// closed enum — M1's pattern (`InvokeOutcome`/`WorkerExit`) applied here
+/// too (Minor 11, review-B5-final.md: `record_egress_outcome` took a bare
+/// `&'static str` before this, so any string could reach the field
+/// type-unchecked). Every `EgressError::code` is already a fixed
+/// `&'static str` constant `egress.rs` alone defines — this is a type
+/// layer over an already-closed taxonomy, never a new source of truth, and
+/// `Other` is a defensive catch-all (never expected to be hit; `egress.rs`
+/// mints no code outside this list) rather than a panic, matching
+/// `InvokeOutcome::from_wire_tag`'s `None` fallback for the same reason: a
+/// `&'static str` origin can't be proven exhaustive at compile time the way
+/// a native Rust enum (`InvokeError`) can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EgressOutcome {
+    Ok,
+    SecretNotDeclared,
+    SecretNotBound,
+    SecretNotMount,
+    SecretDenied,
+    SecretTooShort,
+    SecretNotUtf8,
+    SecretUnresolvable,
+    SpliceSlotConflict,
+    SpliceBodyNotJson,
+    EgressDenied,
+    EgressConnectorInvalid,
+    EgressConnectorUngoverned,
+    EgressNotAllowed,
+    EgressBlockedAddress,
+    EgressRedirectRefused,
+    Quota,
+    EgressBoundsExceeded,
+    EgressUpstreamError,
+    PlaceholderInCallerData,
+    EgressBusy,
+    EgressMethodRefused,
+    ConnectorTypedNotHttp,
+    ConnectorBirthUngoverned,
+    EgressUnavailableInWorker,
+    /// Defensive catch-all — see the doc comment above.
+    Other(&'static str),
+}
+
+impl EgressOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            EgressOutcome::Ok => "ok",
+            EgressOutcome::SecretNotDeclared => "secret-not-declared",
+            EgressOutcome::SecretNotBound => "secret-not-bound",
+            EgressOutcome::SecretNotMount => "secret-not-mount",
+            EgressOutcome::SecretDenied => "secret-denied",
+            EgressOutcome::SecretTooShort => "secret-too-short",
+            EgressOutcome::SecretNotUtf8 => "secret-not-utf8",
+            EgressOutcome::SecretUnresolvable => "secret-unresolvable",
+            EgressOutcome::SpliceSlotConflict => "splice-slot-conflict",
+            EgressOutcome::SpliceBodyNotJson => "splice-body-not-json",
+            EgressOutcome::EgressDenied => "egress-denied",
+            EgressOutcome::EgressConnectorInvalid => "egress-connector-invalid",
+            EgressOutcome::EgressConnectorUngoverned => "egress-connector-ungoverned",
+            EgressOutcome::EgressNotAllowed => "egress-not-allowed",
+            EgressOutcome::EgressBlockedAddress => "egress-blocked-address",
+            EgressOutcome::EgressRedirectRefused => "egress-redirect-refused",
+            EgressOutcome::Quota => "quota",
+            EgressOutcome::EgressBoundsExceeded => "egress-bounds-exceeded",
+            EgressOutcome::EgressUpstreamError => "egress-upstream-error",
+            EgressOutcome::PlaceholderInCallerData => "placeholder-in-caller-data",
+            EgressOutcome::EgressBusy => "egress-busy",
+            EgressOutcome::EgressMethodRefused => "egress-method-refused",
+            EgressOutcome::ConnectorTypedNotHttp => "connector-typed-not-http",
+            EgressOutcome::ConnectorBirthUngoverned => "connector-birth-ungoverned",
+            EgressOutcome::EgressUnavailableInWorker => "egress-unavailable-in-worker",
+            EgressOutcome::Other(code) => code,
+        }
+    }
+
+    fn from_code(code: &'static str) -> Self {
+        match code {
+            "secret-not-declared" => EgressOutcome::SecretNotDeclared,
+            "secret-not-bound" => EgressOutcome::SecretNotBound,
+            "secret-not-mount" => EgressOutcome::SecretNotMount,
+            "secret-denied" => EgressOutcome::SecretDenied,
+            "secret-too-short" => EgressOutcome::SecretTooShort,
+            "secret-not-utf8" => EgressOutcome::SecretNotUtf8,
+            "secret-unresolvable" => EgressOutcome::SecretUnresolvable,
+            "splice-slot-conflict" => EgressOutcome::SpliceSlotConflict,
+            "splice-body-not-json" => EgressOutcome::SpliceBodyNotJson,
+            "egress-denied" => EgressOutcome::EgressDenied,
+            "egress-connector-invalid" => EgressOutcome::EgressConnectorInvalid,
+            "egress-connector-ungoverned" => EgressOutcome::EgressConnectorUngoverned,
+            "egress-not-allowed" => EgressOutcome::EgressNotAllowed,
+            "egress-blocked-address" => EgressOutcome::EgressBlockedAddress,
+            "egress-redirect-refused" => EgressOutcome::EgressRedirectRefused,
+            "quota" => EgressOutcome::Quota,
+            "egress-bounds-exceeded" => EgressOutcome::EgressBoundsExceeded,
+            "egress-upstream-error" => EgressOutcome::EgressUpstreamError,
+            "placeholder-in-caller-data" => EgressOutcome::PlaceholderInCallerData,
+            "egress-busy" => EgressOutcome::EgressBusy,
+            "egress-method-refused" => EgressOutcome::EgressMethodRefused,
+            "connector-typed-not-http" => EgressOutcome::ConnectorTypedNotHttp,
+            "connector-birth-ungoverned" => EgressOutcome::ConnectorBirthUngoverned,
+            "egress-unavailable-in-worker" => EgressOutcome::EgressUnavailableInWorker,
+            other => EgressOutcome::Other(other),
+        }
+    }
+}
+
+pub(crate) fn record_egress_outcome(span: &tracing::Span, outcome: EgressOutcome) {
+    span.record(EGRESS_OUTCOME, outcome.as_str());
 }
 
 /// `restact.egress.outcome` (ADR-0100 D4): `ok` on success, or the
-/// [`EgressError`]'s own reserved `code` — an already-closed taxonomy
-/// (ADR-0094 D9), never the free-text `detail`. M6 (review-B5a.md): moved
-/// INTO the facade from `egress.rs` so `restact.invoke.outcome`'s twin
-/// (`invoke_outcome` above) and this one share one home, per D1's
-/// single-accessor discipline.
-pub(crate) fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> &'static str {
+/// [`EgressError`]'s own reserved `code`, classified onto the closed
+/// [`EgressOutcome`] enum above (Minor 11, review-B5-final.md) — never the
+/// free-text `detail`. M6 (review-B5a.md): moved INTO the facade from
+/// `egress.rs` so `restact.invoke.outcome`'s twin (`invoke_outcome` above)
+/// and this one share one home, per D1's single-accessor discipline.
+pub(crate) fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> EgressOutcome {
     match outcome {
-        Ok(_) => "ok",
-        Err(e) => e.code,
+        Ok(_) => EgressOutcome::Ok,
+        Err(e) => EgressOutcome::from_code(e.code),
     }
 }
 
@@ -600,11 +710,31 @@ pub(crate) fn record_policy_allow(span: &tracing::Span) {
     span.record(POLICY_DECISION, "allow");
 }
 
-/// `reason` is one of the three closed values (D4/B.5b ruling) — never a
+/// `restact.policy.reason` (D4/B.5b ruling): a closed enum — M1's pattern
+/// applied here too (Minor 11, review-B5-final.md: `record_policy_deny`
+/// took a bare `&'static str` before this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyDenyReason {
+    ObjectBinding,
+    Policy,
+    SubTokenScope,
+}
+
+impl PolicyDenyReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            PolicyDenyReason::ObjectBinding => "object-binding",
+            PolicyDenyReason::Policy => "policy",
+            PolicyDenyReason::SubTokenScope => "sub-token-scope",
+        }
+    }
+}
+
+/// `reason` is one of the three closed [`PolicyDenyReason`] values — never a
 /// caller-derived string.
-pub(crate) fn record_policy_deny(span: &tracing::Span, reason: &'static str) {
+pub(crate) fn record_policy_deny(span: &tracing::Span, reason: PolicyDenyReason) {
     span.record(POLICY_DECISION, "deny");
-    span.record(POLICY_REASON, reason);
+    span.record(POLICY_REASON, reason.as_str());
 }
 
 /// `restact.store.op` (D4): `restact.store.backend` (`fs`/`pg`),
@@ -773,26 +903,38 @@ mod tests {
         assert_eq!(WorkerExit::Timeout.as_str(), "timeout");
         assert_eq!(WorkerExit::Killed.as_str(), "killed");
         assert_eq!(WorkerExit::DecodeFailed.as_str(), "decode-failed");
+        // Minor 11 (review-B5-final.md): the enum test omitted `SpawnFailed`.
+        assert_eq!(WorkerExit::SpawnFailed.as_str(), "spawn-failed");
     }
 
-    /// B-1 (review-B5-final.md): `restact.invoke.outcome` still misreports
-    /// five native error classes under `RESTACT_ISOLATION=process`, and a
-    /// GUEST can STEER the outcome by choosing a reserved `code` for its own
-    /// `InvokeError::Guest{..}` (`forbidden`/`host-error` land on the SAME
-    /// bucket as the matching NATIVE class). The correct invariant: a
-    /// worker-reported failure must classify to the SAME
-    /// [`InvokeOutcome`] the in-process arm would give the SAME underlying
-    /// failure — for a NATIVE class that means its own dedicated arm; for a
-    /// GUEST-originated error (`invoke_outcome`'s in-process catch-all is
-    /// `VerbError` for EVERY `Guest{..}`, regardless of its `code`) that
-    /// means `VerbError` no matter which reserved code the guest names. No
-    /// worker-origin discriminator exists on the wire yet (B-1's fix), so
-    /// this drives the two EXISTING public functions
-    /// (`invoke_outcome`/`http_util::invoke_error_parts`) against each
-    /// other rather than a type that isn't there — exactly the oracle the
-    /// review's own probe used. RED today at the five native mismatches
-    /// (`remote_outcome`'s four-arm match falls through every one of them
-    /// to `VerbError`) and at both steering rows.
+    /// B-1 Part A item 1 (brief-B5-fix-final-2.md): the PRIOR form of this
+    /// oracle was unsatisfiable — it fed the SAME `Remote{code}` value
+    /// through `invoke_outcome` twice, once standing in for a NATIVE class
+    /// (whose `code` came from `invoke_error_parts`) and once standing in
+    /// for a GUEST choosing that same reserved `code`, and asserted two
+    /// different expected outcomes for it. A pure function of `code` alone
+    /// cannot satisfy both — that contradiction restates B-1's original
+    /// defect (classifying `Remote` by `code`) rather than pinning its fix.
+    ///
+    /// The REAL mechanism: under isolation the worker never leaves the
+    /// parent to re-interpret a bare `code`. It classifies its OWN failure
+    /// natively, in-process, on the fully-typed `InvokeError`, via
+    /// `invoke_outcome(&result).as_str()` — the exact call `lib.rs`'s
+    /// `RESTACT_WORKER` path makes before flattening to `code`/`detail` —
+    /// and sends that tag on `WireResponse.outcome`. (a) below reproduces
+    /// that computation for every native class AND, separately, for a
+    /// `Guest{code}` carrying each of the eight reserved codes, and asserts
+    /// the tag round-trips through `InvokeOutcome::from_wire_tag` back to
+    /// the SAME `InvokeOutcome` `invoke_outcome` gave it — trivially true by
+    /// construction for `as_str`/`from_wire_tag` themselves, but it pins
+    /// that pair against ever drifting (a renamed or added variant missing
+    /// from one side) AND pins that `Guest{..}`'s catch-all never inspects
+    /// `code` — every reserved code a guest could choose still classifies
+    /// (and therefore tags) as `verb-error`, because `invoke_outcome`
+    /// decides the tag BEFORE the guest's `code` string even exists on the
+    /// wire, not after. (c): an unrecognized wire tag decodes to `None`
+    /// (`process_exec.rs` then falls back to `worker-failed` for it — Part A
+    /// item 1(b), pinned in `process_exec.rs`, not here).
     #[test]
     fn b1_oracle_isolated_outcome_matches_in_process_for_every_native_class() {
         type Ctor = fn() -> InvokeError;
@@ -808,26 +950,24 @@ mod tests {
         ];
 
         for (name, make) in native_cases {
+            // "compute it the way the worker does" (lib.rs's RESTACT_WORKER
+            // path): classify the fully-typed error, then take its wire tag.
             let in_process = invoke_outcome(&Err(make()));
-            let (_, code, _) = crate::http_util::invoke_error_parts(make());
-            let isolated = invoke_outcome(&Err(InvokeError::Remote {
-                status: 0,
-                code,
-                detail: String::new(),
-            }));
+            let wire_tag = in_process.as_str();
+            let round_tripped = InvokeOutcome::from_wire_tag(wire_tag);
             assert_eq!(
-                in_process, isolated,
-                "B-1: native class {name} must classify the SAME in-process and isolated; \
-                 in-process={in_process:?} isolated={isolated:?}"
+                round_tripped,
+                Some(in_process),
+                "B-1: native class {name}'s worker-computed wire tag {wire_tag:?} must round- \
+                 trip back to the SAME in-process outcome {in_process:?}; got {round_tripped:?}"
             );
         }
 
-        // The steering half: in-process, EVERY `Guest{..}` is `VerbError`
-        // regardless of its `code` (invoke_outcome's own catch-all arm) — so
-        // under isolation the SAME must hold for every code a guest could
-        // choose, including the two reserved codes the review found
-        // exploitable (`forbidden` -> policy-denied, `host-error` ->
-        // worker-failed today).
+        // The steering half: a guest cannot land on a native class's outcome
+        // by naming that class's reserved `code` for its OWN `Guest{..}` —
+        // `invoke_outcome`'s `Guest{..}` arm is `VerbError` unconditionally,
+        // so the TAG the worker computes and sends is `verb-error` for every
+        // one of these codes, regardless of which one the guest chose.
         let guest_reserved_codes = [
             "forbidden",
             "host-error",
@@ -839,27 +979,31 @@ mod tests {
             "forbidden-side-effect",
         ];
         for code in guest_reserved_codes {
-            let in_process = invoke_outcome(&Err(InvokeError::Guest {
+            let guest_err = || InvokeError::Guest {
                 code: code.to_string(),
                 message: "guest chose this reserved code".to_string(),
-            }));
+            };
+            let in_process = invoke_outcome(&Err(guest_err()));
             assert_eq!(
                 in_process,
                 InvokeOutcome::VerbError,
                 "sanity: in-process Guest{{..}} is ALWAYS verb-error, regardless of code"
             );
-            let isolated = invoke_outcome(&Err(InvokeError::Remote {
-                status: 0,
-                code: code.to_string(),
-                detail: String::new(),
-            }));
+            let wire_tag = in_process.as_str();
+            let round_tripped = InvokeOutcome::from_wire_tag(wire_tag);
             assert_eq!(
-                isolated,
-                InvokeOutcome::VerbError,
-                "B-1: a GUEST-originated error carrying reserved code {code:?} must classify as \
-                 verb-error under isolation too — never steered onto a native class's outcome \
-                 just because the guest happened to name that code; got {isolated:?}"
+                round_tripped,
+                Some(InvokeOutcome::VerbError),
+                "B-1: a GUEST-originated error carrying reserved code {code:?} must produce a \
+                 wire tag that round-trips to verb-error — the guest chooses `code`, never the \
+                 tag; got {round_tripped:?} from tag {wire_tag:?}"
             );
         }
+
+        // (c): an unrecognized/corrupted wire tag — never a value
+        // `InvokeOutcome::as_str` itself produces — decodes to `None`, so
+        // the caller falls back rather than trusting an unparseable string.
+        assert_eq!(InvokeOutcome::from_wire_tag("not-a-real-outcome"), None);
+        assert_eq!(InvokeOutcome::from_wire_tag(""), None);
     }
 }

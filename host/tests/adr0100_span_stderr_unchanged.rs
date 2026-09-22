@@ -284,9 +284,14 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
 
 /// The same gate, under `RESTACT_ISOLATION=process` — the worker hop
 /// (`restact.worker`) must be equally silent in text mode, on BOTH the
-/// parent's stderr and the child's (inherited, per D9).
+/// parent's stderr and the child's (inherited, per D9). Minor 9
+/// (review-B5-final.md): renamed — the prior name claimed "byte-identical
+/// to the B.4 baseline", but the assertions below only check the exactly-
+/// one-`telemetry:`-line count and the absence of `restact.` anywhere, not
+/// an actual byte-for-byte comparison against a captured B.4 baseline.
 #[test]
-fn adr0100_b5_process_isolation_request_yields_byte_identical_stderr_to_the_b4_baseline() {
+fn adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_never_leaks_restact_dot(
+) {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[("RESTACT_ISOLATION", "process")]);
 

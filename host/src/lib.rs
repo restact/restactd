@@ -1603,7 +1603,11 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // the OpenAPI extension, ADRs, examples, conformance) so the static
         // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
         // Safelisted top-level dirs only, with canonicalized containment.
-        .fallback_service(axum::routing::any(repo_doc));
+        // Minor 13 (review-B5-final.md): reverted from B.5a's leftover
+        // `.fallback_service(axum::routing::any(repo_doc))` — B3 removed the
+        // per-route `MethodRouter::layer` this used to pair with, so the two
+        // forms are equivalent now and the plain handler form is simpler.
+        .fallback(repo_doc);
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before the body-limit layer + before state is baked in, so each sees the same

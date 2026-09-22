@@ -415,16 +415,28 @@ impl ProcessExecutor {
                 None,
             )
         } else {
-            // B-1 (review-B5-final.md): the worker's OWN native
-            // classification, parsed from its wire tag — `None` if the
-            // worker sent no recognized tag (an old-format response, or a
-            // decode issue on the field alone), in which case the caller
-            // falls back to re-deriving one from `code`/`detail` exactly as
-            // before this field existed.
-            let wire_outcome = resp
-                .outcome
-                .as_deref()
-                .and_then(crate::telemetry::facade::InvokeOutcome::from_wire_tag);
+            // B-1 (review-B5-final.md, Part A item 1(b) ruling): the worker's
+            // OWN native classification, parsed from its wire tag. A worker
+            // that produced a DECODABLE `WireResponse` (we are past the
+            // decode-failure arm above — the process spoke the protocol) but
+            // sent no recognized `outcome` tag is NOT given a second chance
+            // to steer the outcome via `code`/`detail` (those can carry a
+            // guest-chosen string, e.g. `Guest{code:"forbidden"}` flattened
+            // by `invoke_error_parts` — re-deriving from `code` here would
+            // reopen exactly the steering hole B-1 closed). Ruling: a worker
+            // that answered `ok:false` without tagging its own failure is
+            // itself a worker failure — always `WorkerFailed`, regardless of
+            // `code`. This is `Some(..)` unconditionally, so the `invoke()`
+            // call site's `unwrap_or_else` fallback (which still classifies
+            // genuine HOST-side failures — spawn/decode/timeout, all of which
+            // pass `None` here explicitly, never reaching this arm — from
+            // `result` directly) is never reached for this arm.
+            let wire_outcome = Some(
+                resp.outcome
+                    .as_deref()
+                    .and_then(crate::telemetry::facade::InvokeOutcome::from_wire_tag)
+                    .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
+            );
             (
                 Err(InvokeError::Remote {
                     status: resp.status.unwrap_or(500),
@@ -724,8 +736,20 @@ impl Executor for ProcessExecutor {
         // request), so it gets its own span rather than sharing the
         // in-process backend's. `None` (an undeployed route) leaves this
         // call unspanned — `run_in_worker` still runs and reports its own
-        // `restact.worker` span; the eventual `NotFound` needs no
-        // route/kind/tier fields to report.
+        // `restact.worker` span; the eventual `NotFound`-equivalent
+        // `Remote{status:404,..}` needs no route/kind/tier fields to report.
+        // Minor 5 (review-B5-final.md): a code fix that short-circuits here
+        // (mirroring `WasmtimeExecutor::invoke`'s `resolve_def_route(...)
+        // .ok_or(..)?`) was considered and REJECTED — it would change this
+        // call's returned error from `Remote{status:404,..}` (today's real,
+        // load-bearing shape, pinned by `worker_invocation_round_trips_
+        // through_real_host_binary`'s "An unknown route → Remote 404"
+        // assertion below, which this task is not authorised to touch) to a
+        // bare `InvokeError::NotFound`. See the ADR's corrected sentence
+        // (D4, near "Executor::invoke seam") for the documented mechanism
+        // this leaves in place: the worker DOES still spawn for an
+        // undeployed route today, and its own `restact.worker{exit=ok}`
+        // span sits under `restact.auth` with no `restact.invoke` sibling.
         let info = self.inner.verb_info(route);
         // ADR-0100 D4/I-4 (review-B5-final.md): mirror
         // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
@@ -743,14 +767,17 @@ impl Executor for ProcessExecutor {
             if policy.allows(Action::Execute, principal) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
-                crate::telemetry::facade::record_policy_deny(policy_span, "policy");
+                crate::telemetry::facade::record_policy_deny(
+                    policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
             }
         }
         let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
                 &i.route,
                 i.kind.as_str(),
-                crate::telemetry::facade::verb_tier(i.source_media_type != "application/wasm"),
+                crate::telemetry::facade::verb_tier(&i.source_media_type),
                 0,
                 crate::telemetry::facade::caller_kind(principal),
             )
@@ -2036,5 +2063,79 @@ mod tests {
             "got {:?}",
             invokes[0].fields
         );
+    }
+
+    /// B-1 Part A item 1(b) (brief-B5-fix-final-2.md ruling): a worker that
+    /// produced a DECODABLE `WireResponse` — it spoke the wire protocol,
+    /// unlike the decode-failure/spawn-failure/timeout paths above, all of
+    /// which never reach a worker able to classify anything — but sent no
+    /// recognized `outcome` tag is NOT given a second chance to steer the
+    /// outcome via `code`. Ruling: such a response is itself a worker
+    /// failure, classified `worker-failed` REGARDLESS of `code` — covering
+    /// both a value that `remote_outcome` would otherwise map to
+    /// `policy-denied` (`"forbidden"`) and one it would otherwise map to
+    /// `fuel-exhausted` (`"quota"`), the two codes review-B5-final.md's B-1
+    /// named as exploitable. Mutation: revert `run_in_worker_inner`'s
+    /// no-tag arm to fall back to `code`/`detail` (i.e. `None` instead of
+    /// `Some(WorkerFailed)`) → RED (both codes land back on their
+    /// `remote_outcome` bucket).
+    #[test]
+    fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        for code in ["forbidden", "quota"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(dir.path()).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                    .unwrap();
+            pe.deploy("wrk:notag", &demo, opts()).expect("deploy");
+
+            // A minimal "worker" that speaks the wire protocol (valid,
+            // decodable `WireResponse` JSON, `ok:false`) but never sets
+            // `outcome` (the field is `#[serde(default)]`, so an absent key
+            // decodes to `None` — exactly "the wire carries no outcome
+            // tag"). The kernel execs it directly off its shebang line
+            // (`Command::new` passes no args); it ignores stdin.
+            let responder = dir.path().join("no_tag_responder.sh");
+            let body = format!(
+                "#!/bin/sh\ncat <<'EOF'\n{{\"ok\":false,\"output_b64\":null,\"status\":500,\
+                 \"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}\nEOF\n"
+            );
+            std::fs::write(&responder, body).expect("write no-tag responder script");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms =
+                    std::fs::metadata(&responder).expect("stat script").permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&responder, perms).expect("chmod +x");
+            }
+            pe.set_exe(responder);
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:notag", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("an untagged failure response must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code: c, .. } if c == code),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span for code {code:?}");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("worker-failed"),
+                "B-1 Part A 1(b): a decodable WireResponse with code {code:?} and NO outcome tag \
+                 must classify worker-failed, never re-derived from `code` (which would leak \
+                 policy-denied/fuel-exhausted here); got {:?}",
+                invokes[0].fields
+            );
+        }
     }
 }

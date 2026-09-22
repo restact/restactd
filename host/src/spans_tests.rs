@@ -436,12 +436,25 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
 /// continuation's spans (`restact.policy`/`restact.invoke`) start a
 /// SEPARATE, disconnected trace instead of staying nested under the request
 /// that created them — the whole point of "one trace per inbound HTTP
-/// request" (D4). This captures the WHOLE window (kickoff + the background
-/// continuation, unlike the sibling test above, which deliberately captures
-/// only the poll) and asserts http.server is the ONLY root span in it. RED
-/// today: the continuation's own restact.policy verb-arm pre-check enters
-/// with `parent: None`-equivalent (nothing ambient), so it shows up as a
-/// second root.
+/// request" (D4).
+///
+/// Part A item 2 (brief-B5-fix-final-2.md): the PRIOR form of this test
+/// counted every root span in the whole capture window and demanded exactly
+/// one, `http.server` — but each poll `GET /operations/{id}` is its OWN
+/// inbound request, so it mints its OWN `http.server` root BY DESIGN (D4:
+/// "one trace per inbound HTTP request" — a poll is a request). That made
+/// the old assertion fail on green code too, the moment more than one poll
+/// was needed. The REAL invariant: the async CONTINUATION's spans
+/// (`restact.invoke`, and whatever it parents) must roll up to the KICKOFF
+/// request's `http.server` span specifically — not to a fresh root, and not
+/// to a poll's root. This identifies the kickoff span by its own identity
+/// (the POST to the dispatch route, i.e. `/v1/{*path}` — see `check 6`,
+/// review-B5-final.md: `http.route` is the `MatchedPath` TEMPLATE), walks
+/// every captured `restact.invoke` span's parent chain up to its root, and
+/// asserts that root IS the kickoff span — while separately confirming the
+/// poll requests still got their own (unrelated) `http.server` roots, so
+/// this pin cannot be satisfied by a change that simply stops giving polls
+/// their own span.
 #[tokio::test]
 async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
     require_js_runner!();
@@ -473,23 +486,83 @@ async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
+    let all_spans = layer.spans();
     let servers = layer.spans_named("http.server");
-    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert!(!servers.is_empty(), "captured: {all_spans:?}");
+
+    // The KICKOFF span: the one http.server span that IS the POST to the
+    // verb dispatch route (never a poll — every poll is a GET to
+    // `/operations/{id}`, asserted separately below).
+    let kickoffs: Vec<_> = servers
+        .iter()
+        .filter(|s| {
+            s.fields.get("http.request.method").map(String::as_str) == Some("POST")
+                && s.fields.get("http.route").map(String::as_str) == Some("/v1/{*path}")
+        })
+        .collect();
+    assert_eq!(
+        kickoffs.len(),
+        1,
+        "expected exactly one kickoff http.server span (POST to the verb dispatch route); \
+         captured: {all_spans:?}"
+    );
+    let kickoff_id = kickoffs[0].id;
+
+    // Paired presence: the poll(s) got their OWN, separate http.server
+    // roots — this pin is not satisfied by a change that merely stops
+    // giving polls a span of their own.
+    let polls: Vec<_> = servers
+        .iter()
+        .filter(|s| {
+            s.fields.get("http.request.method").map(String::as_str) == Some("GET")
+                && s.fields.get("http.route").map(String::as_str) == Some("/operations/{id}")
+        })
+        .collect();
+    assert!(
+        !polls.is_empty(),
+        "expected at least one poll http.server span with http.route \"/operations/{{id}}\"; \
+         captured: {all_spans:?}"
+    );
+    for poll in &polls {
+        assert!(
+            poll.parent.is_none(),
+            "a poll GET is its own inbound request and must be its OWN root, per D4's \"one \
+             trace per inbound HTTP request\" — got parent {:?}; captured: {all_spans:?}",
+            poll.parent
+        );
+    }
+
+    // The invariant under test: every captured restact.invoke span's parent
+    // chain rolls up to the KICKOFF span specifically, never a fresh root
+    // and never a poll's root.
     let invokes = layer.spans_named("restact.invoke");
     assert!(
         !invokes.is_empty(),
-        "expected the async continuation to record restact.invoke; captured: {:?}",
-        layer.spans()
+        "expected the async continuation to record restact.invoke; captured: {all_spans:?}"
     );
-    let root_spans: Vec<_> = layer.spans().into_iter().filter(|s| s.parent.is_none()).collect();
-    assert_eq!(
-        root_spans.len(),
-        1,
-        "I-5: the async continuation must stay in the KICKOFF request's trace — only http.server \
-         may be a root span in this whole window; captured roots: {root_spans:?}, all: {:?}",
-        layer.spans()
-    );
-    assert_eq!(root_spans[0].name, "http.server");
+    let by_id: std::collections::HashMap<u64, &crate::telemetry::test_capture::CapturedSpan> =
+        all_spans.iter().map(|s| (s.id, s)).collect();
+    for invoke in &invokes {
+        let mut current = invoke;
+        let mut chain = vec![current.id];
+        while let Some(parent_id) = current.parent {
+            current = by_id.get(&parent_id).unwrap_or_else(|| {
+                panic!(
+                    "restact.invoke {:?}'s parent chain references an uncaptured span id \
+                     {parent_id}; chain so far: {chain:?}, captured: {all_spans:?}",
+                    invoke.id
+                )
+            });
+            chain.push(current.id);
+        }
+        assert_eq!(
+            current.id, kickoff_id,
+            "I-5: restact.invoke (id {}) must carry the KICKOFF request's span — its root \
+             (chain {chain:?}) must be the kickoff http.server span (id {kickoff_id}), never a \
+             fresh disconnected root and never a poll's root; captured: {all_spans:?}",
+            invoke.id
+        );
+    }
 }
 
 #[tokio::test]
@@ -639,14 +712,14 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 1b''. I-3 (review-B5-final.md): `authenticate_request` runs, uninstrumented,
-//     at eight call sites that never enter a `restact.auth` span — seven of
-//     them undocumented (sub-token mint, schedule/subscription
-//     create/list/item, /admin/reset, checkpoint). These three drive the
-//     brief's own named examples: a sub-token mint, a schedule create, and a
-//     subscription create must each produce EXACTLY ONE restact.auth span,
-//     a child of that request's http.server. RED today: none of the three
-//     creates a restact.auth span at all.
+// 1b''. I-3 (review-B5-final.md): `authenticate_request` used to run,
+//     uninstrumented, at eight call sites that never entered a `restact.auth`
+//     span — seven of them undocumented (sub-token mint, schedule/
+//     subscription create/list/item, /admin/reset, checkpoint). These three
+//     drive the brief's own named examples: a sub-token mint, a schedule
+//     create, and a subscription create must each produce EXACTLY ONE
+//     restact.auth span, a child of that request's http.server. Minor 10:
+//     stale "RED today" note removed — green since I-3's fix.
 // ═════════════════════════════════════════════════════════════════════════
 
 fn assert_auth_span_is_a_child_of_http_server(layer: &CaptureLayer, what: &str) {
@@ -1243,9 +1316,9 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
 /// guest-log integration might mint. The guest log is still a plain
 /// `eprintln!` today (no such event exists to drive this for real), so this
 /// synthesizes the future shape (the reserved target name D6 reserves for
-/// it) to pin the exclusion ahead of stage C ever minting it. RED today:
-/// `export_filter`'s only rule is the generic `"restact."` prefix, which
-/// ADMITS this event.
+/// it) to pin the exclusion ahead of stage C ever minting it. Minor 10:
+/// stale "RED today" note removed — green since `export_filter`'s by-name
+/// exclusion landed.
 #[test]
 fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed() {
     let (layer, _guard) = install_capture();
@@ -1936,9 +2009,10 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
 }
 
 /// I-4 (review-B5-final.md): the object-level WRITE gate (`data.rs:1241`,
-/// "'{caller}' may not write '{path}'") mints NO restact.policy span at all
-/// today — every deny-reason pin above only ever drives a READ gate (or the
-/// object-binding deploy gate). RED today: `policies` is empty.
+/// "'{caller}' may not write '{path}'") now mints a restact.policy span too
+/// — every deny-reason pin above previously only ever drove a READ gate (or
+/// the object-binding deploy gate). Minor 10: stale "RED today" note
+/// removed — green since I-4's fix.
 #[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     let (layer, _guard) = install_capture();
@@ -1977,8 +2051,8 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
 }
 
 /// I-4 (review-B5-final.md): the object-level DELETE gate (`data.rs:379`,
-/// "may not delete object") mints NO restact.policy span at all today.
-/// RED today: `policies` is empty.
+/// "may not delete object") now mints a restact.policy span too. Minor 10:
+/// stale "RED today" note removed — green since I-4's fix.
 #[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_delete() {
     let (layer, _guard) = install_capture();
@@ -2079,11 +2153,7 @@ async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id()
     assert_eq!(ops.len(), 1, "one store.op span per GET; captured: {:?}", layer.spans());
     assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
     assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("get"), "got {:?}", ops[0].fields);
-    assert!(
-        !layer.all_text().contains(SENTINEL),
-        "the concrete object id must never appear in captured telemetry: {}",
-        layer.all_text()
-    );
+    assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (GET)");
 }
 
 #[tokio::test]
@@ -2100,7 +2170,7 @@ async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id()
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
     assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("put"), "got {:?}", ops[0].fields);
-    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+    assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (PUT)");
 }
 
 #[tokio::test]
@@ -2123,7 +2193,7 @@ async fn store_op_records_cas_for_an_if_match_gated_write() {
         "an If-Match-gated write must record the cas op, not put (D4's closed enum); got {:?}",
         ops[0].fields
     );
-    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+    assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (CAS)");
 }
 
 #[tokio::test]
@@ -2140,7 +2210,7 @@ async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_i
     assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
     assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
     assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("delete"), "got {:?}", ops[0].fields);
-    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+    assert_sentinel_absent_every_form(&layer.all_text(), SENTINEL, "concrete object id (DELETE)");
 }
 
 #[tokio::test]
@@ -2164,11 +2234,10 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
         ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")),
         "got {ops:?}"
     );
-    assert!(
-        !layer.all_text().contains(SENTINEL),
-        "the concrete object id must never appear in CAPTURED TELEMETRY (the response body listing \
-         it is a legitimate index, not telemetry): {}",
-        layer.all_text()
+    assert_sentinel_absent_every_form(
+        &layer.all_text(),
+        SENTINEL,
+        "concrete object id (LIST — the response body listing it is a legitimate index, not telemetry)",
     );
 }
 
@@ -2204,11 +2273,12 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
     );
 }
 
-/// Minor 10 (review-B5-final.md): the store.op pins above check only a
-/// PLAIN `contains`, never the every-form battery
-/// (`assert_sentinel_absent_every_form`) `brief-B5b-pins.md` asked for — a
-/// base64/percent-encoded leak of the concrete object id would slip past
-/// every existing store.op pin undetected.
+/// Minor 10 (review-B5-final.md): the GET/PUT/CAS/DELETE/LIST store.op pins
+/// above now also use the every-form battery
+/// (`assert_sentinel_absent_every_form`) `brief-B5b-pins.md` asked for, but
+/// this dedicated test is kept as its own standalone regression guard for
+/// the encoded forms specifically (base64/percent-encoded/prefix), separate
+/// from each op's own paired-presence assertions.
 #[tokio::test]
 async fn store_op_concrete_object_id_never_leaks_in_any_encoded_form() {
     const SENTINEL: &str = "storeop-battery-SENTINEL-9931";
@@ -2391,11 +2461,11 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
     );
 }
 
-/// I-5 (review-B5-final.md): "restact.schedule.fire is the ONLY other root"
-/// is false — subscription delivery (`deliver_event` -> `fire`,
-/// `registrations.rs`) mints NO span at all today, unlike its schedule
-/// sibling directly above (which the ADR's own tree diagram already lists).
-/// RED today: `delivers` is empty.
+/// I-5 (review-B5-final.md): subscription delivery (`deliver_event` ->
+/// `fire`, `registrations.rs`) now mints its own root span too, alongside
+/// its schedule sibling directly above — the ADR's D4 lists both under
+/// "Other roots" (Minor 10: stale "RED today" note removed — green since
+/// I-5's fix).
 #[tokio::test]
 async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     require_js_runner!();
@@ -2575,16 +2645,14 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
         "expected exactly one EVENT naming the subscribe (D4: 'SSE subscriptions get an event ... \
          never a long-lived span'); captured events: {events:?}"
     );
-    assert!(
-        !layer.all_text().contains(TOPIC_SENTINEL),
-        "the concrete topic/object path must never appear in captured telemetry: {}",
-        layer.all_text()
-    );
+    assert_sentinel_absent_every_form(&layer.all_text(), TOPIC_SENTINEL, "SSE topic/object path");
 }
 
-/// Minor 10 (review-B5-final.md): the SSE pin above checks only a PLAIN
-/// `contains` for the topic sentinel, never the every-form battery
-/// (`assert_sentinel_absent_every_form`) `brief-B5b-pins.md` asked for.
+/// Minor 10 (review-B5-final.md): kept as its own standalone regression
+/// guard for the encoded forms specifically (base64/percent-encoded/
+/// prefix), separate from the pin above — the pin above now also uses the
+/// every-form battery (`assert_sentinel_absent_every_form`)
+/// `brief-B5b-pins.md` asked for.
 #[tokio::test]
 async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     const TOPIC_SENTINEL: &str = "sse-topic-battery-SENTINEL-2244";

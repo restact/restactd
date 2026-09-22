@@ -159,10 +159,16 @@ pub(crate) fn object_binding_gate(
             crate::telemetry::facade::record_policy_allow(&span);
         }
         GateDecision::Reject { code: "object-binding", .. } => {
-            crate::telemetry::facade::record_policy_deny(&span, "object-binding");
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::ObjectBinding,
+            );
         }
         GateDecision::Reject { .. } => {
-            crate::telemetry::facade::record_policy_deny(&span, "policy");
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
         }
     }
     decision

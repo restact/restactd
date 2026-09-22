@@ -130,7 +130,7 @@ pub(crate) fn enforce_object_scope(
     let span = crate::telemetry::facade::policy_span();
     let _entered = span.enter();
     if !matches!(*method, Method::GET | Method::HEAD) {
-        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -139,7 +139,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_event_stream {
-        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -148,7 +148,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_meta_facet {
-        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -157,7 +157,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if !in_scope(object_path, &scope.prefix) {
-        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",

@@ -345,17 +345,31 @@ the per-tenant quota key is taken (`:2568`) — and **not** in `invoke_core`
 (`host/src/wasm_exec.rs:2044`). Under `RESTACT_ISOLATION=process`, `invoke_core` runs **in the
 child**, which exports nothing (D9); a span there would leave the hardened posture with no
 invocation span at all. Under in-process isolation the same seam wraps the in-process call, so one
-site serves both postures. An **undeployed route** is rejected by `resolve_def(...).ok_or(InvokeError::NotFound)?`
-before the seam is reached in either backend (M5, review-B5a.md; `process_exec.rs` documents its
-half, `wasm_exec.rs` does not) — a 404 on an undeployed route therefore produces **no**
-`restact.invoke` span at all, in either backend.
+site serves both postures. An **undeployed route** is rejected by
+`resolve_def_route(...).ok_or(InvokeError::NotFound)?` before the seam is ever reached in the
+WASMTIME backend, so a 404 there produces no `restact.invoke` span. The MECHANISM differs under
+`RESTACT_ISOLATION=process` (this sentence was corrected 2026-09-22, in favor of documenting the
+mechanism rather than changing the code — a code fix that short-circuits `ProcessExecutor::invoke`
+on an undeployed route would alter its returned error shape for a call site an existing pin
+depends on): `process_exec.rs`'s `ProcessExecutor::invoke` looks up `verb_info(route)` for SPAN
+purposes only — `None` leaves the call unspanned, but does NOT skip the worker spawn.
+`run_in_worker` still runs a full subprocess for an undeployed route; the CHILD's own
+`resolve_def`/registry lookup is what actually produces the `NotFound` (surfaced to the parent as
+`Remote{status:404,..}`), one hop later than the wasmtime backend's own rejection. So an undeployed
+route under process isolation still spawns a worker and records an orphaned
+`restact.worker{exit=ok}` span under `restact.auth`, with no `restact.invoke` sibling — a real,
+open residual, not merely a documentation gap. A future code fix that short-circuits
+`ProcessExecutor::invoke` on `info.is_none()` (mirroring the wasmtime backend exactly) is
+available but changes that call's returned error type, so it needs its own task with the
+dependent pin updated in the same change.
 
-Other roots and subsystem spans: `restact.schedule.fire` (a root span per tick) is the **only**
-other root. `restact.verb.deploy` (`host/src/management.rs`, `upload_module`),
+Other roots and subsystem spans: `restact.schedule.fire` (a root span per tick) and
+`restact.subscription.deliver` (a root span per SSE delivery, I-5) are the **only** two other
+roots. `restact.verb.deploy` (`host/src/management.rs`, `upload_module`),
 `restact.verb.property` (`property_op`, whose `is_verb_mutation` predicate gates the
 object-binding check), `restact.verb.rollback` (the `("rollback", &Method::POST)` arm of the same
 dispatch), and `restact.object.delete` when the deleted object binds a verb, are all **children**
-of that request's `http.server`/`restact.auth` (B3, review-B5a.md) — `upload_module` mints its own
+of that request's `http.server`/`restact.auth` (verified against a live capture) — `upload_module` mints its own
 `restact.auth` (a standalone route, not nested under `handle_v1`) with `restact.verb.deploy`
 entered as its child for the rest of the handler, once authentication has completed under
 `restact.auth` (B.5b regression fix: `restact.verb.deploy` must never be current at the
@@ -367,11 +381,8 @@ nested service, `mcp_facet.rs`'s `mount`), which calls our `call_tool` trait met
 there is no `handle_v1`-style seam to mint a dedicated `restact.auth` span around it; the router-
 wide `http.server` span (B3) is the only ambient parent. `call_tool_impl`'s own
 `authenticate_request` call therefore runs with `restact.mcp.call_tool` current, never
-`restact.auth` — a second B.5b regression fix (M9's debug_assert widened to accept
-`restact.mcp.call_tool`, which — like `http.server` — declares no auth-overlapping field, so
-recording onto it is a documented no-op; found live as a HANG, not a `FAILED`, because the panic
-fired inside a tokio task the SDK spawns per tool call and never propagated to the test's own
-task).
+`restact.auth` — M9's debug_assert is widened to accept `restact.mcp.call_tool`, which — like
+`http.server` — declares no auth-overlapping field, so recording onto it is a documented no-op.
 
 **SSE subscriptions get an event and a gauge, never a long-lived span.** A span open for hours is
 not exported until it closes and is lost entirely on `SIGKILL` (RA9), so a subscription span would
@@ -385,11 +396,12 @@ closure captures `tracing::Span::current()` and enters it inside the task. It ge
 
 | Attribute | Value | Signals | Notes |
 |---|---|---|---|
-| `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme`, `server.address` | semconv stable | span, metric | `http.route` is the axum route template. An unmatched route gets no `http.route`. |
+| `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` | semconv stable | span, metric | `http.route` is the axum route template. An unmatched route gets no `http.route`. `http.request.method` is derived onto semconv's closed set of the nine standard HTTP methods verbatim, else `_OTHER` — never the caller's raw bytes (semconv requires an unknown method be recorded as `_OTHER`). `url.scheme` is `http`/`https` only; any other value (a bogus/attacker-chosen scheme) leaves the field ABSENT rather than recorded verbatim. |
+| `server.address` | the raw `Host` header, grammar-checked | span, metric | Recorded ONLY when the header value parses as `host[:port]` — DNS-label characters (alnum + hyphen per label, dot-separated) or a bracketed IPv6 literal, total length ≤ 253 bytes; otherwise the field is ABSENT (never truncated, never the raw unvalidated bytes). **Residual:** the grammar check bounds the value, it does not authenticate it — any DNS-shaped string up to 253 bytes passes, including an attacker's own chosen name. It must stay off any stage-C metric label (an attacker-chosen label is a cardinality/injection hazard); span and log use is fine because those are not aggregated by label value. |
 | `restact.verb.route` | the deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric **only through D5's view** | Never the concrete path. Deployer-minted, and caller-extensible under `RESTACT_OBJECT_BINDING=implicit`. |
 | `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js` | span, metric | |
 | `restact.invoke.depth` | `0` at the root, `n` for composed | span | |
-| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | A closed enum, never the error message. `fuel-exhausted` covers every `InvokeError::Quota` hit — call-count quotas as well as fuel (M4, review-B5a.md); there is no separate quota-class value. |
+| `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | A closed enum, never the error message. `fuel-exhausted` covers every `InvokeError::Quota` hit — call-count quotas as well as fuel; there is no separate quota-class value. |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process` / `process` | resource | |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token` | span, metric | Derived from the principal's **shape** — `Principal::is_anonymous()` (`host/src/auth.rs:77-79`) and `sub_scope` (`:47`) — never from its id. There is no `agent` value: see the citation correction above. |
@@ -399,9 +411,9 @@ closure captures `tracing::Span::current()` and enters it inside the task. It ge
 | `restact.agent.turn_id` | an opaque turn id, `^[A-Za-z0-9_-]{1,64}$` | span | Accepted from the `X-Restact-Turn-Id` request header **only when the request resolved to a non-anonymous principal**, grammar-checked and length-bounded at the recording site, never a metric label, never interpreted. The host attaches no meaning to it; it is a join key for a caller that runs its own agent plane. **This is a widening of the adopted design**, which accepted the header "only from an agent principal, never from an arbitrary caller" — a predicate this host cannot express, because `Principal` has no agent class (see the correction above). Residual: any non-anonymous caller may therefore set it, including to another caller's value, so it joins spans and authorizes nothing (D8's standing rule). A maintainer who prefers the narrower predicate has only one option upstream — drop the attribute (open question 3). |
 | `restact.store.backend`, `restact.store.op` | `fs`/`pg`/`mem`; `get`, `put`, `cas`, `delete`, `list` | span, metric | `mem` (B.5b) is `MemStore`'s tag — a third value beyond the two durable backends this row originally documented; no test currently pins a specific `MemStore` value, so nothing depends on the name, but an exporter or dashboard built against just `fs`/`pg` should account for it. |
 | `restact.policy.decision`, `restact.policy.reason` | `allow`/`deny`; on deny only, one of `object-binding`, `policy`, `sub-token-scope` (closed) | span | B.5b. One `restact.policy` span per authorizing decision, at four sites: the verb-arm execute-policy check (parent of `restact.invoke` for that call, per the tree diagram above), the object-binding gate, the data-plane `$policy.read` check, and the sub-token confinement scope — never nested under `restact.store.op` (a raw store call under a policy span would misplace `restact.store.op`'s parent, which must stay a direct child of `restact.auth`). `allow` carries no reason. |
-| `restact.auth.outcome` | `ok`/`rejected` | span, metric | M8, review-B5a.md. Recorded on **every** `restact.auth` span, including a rejected authentication that carries no other field — no longer an empty span on failure. |
-| `restact.connector`, `restact.egress.outcome` | connector id (operator-configured); ADR-0094 D9's outcome taxonomy | span, metric | The `validate` refusal arm (`host/src/egress.rs:1359-1366`) records **`__unvalidated__`**, never the caller's bytes — that arm audits with the caller-supplied `req.connector`. Every other arm records `req.connector` **after** it resolved to a readable, `$policy`-governed connector object — "validated" here means exists, readable, governed, never canonicalised or checked against an operator allowlist (review-B5a.md, "on `record_egress_connector`'s 'validated id'"). |
-| `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed` (I6, review-B5a.md) covers `Command::spawn`/stdin-write/stdout-take/`wait`/reader-panic failures — host-side plumbing, never a decode failure; `decode-failed` is reserved for a genuinely malformed `WireResponse`. |
+| `restact.auth.outcome` | `ok`/`rejected` | span, metric | Recorded on **every** `restact.auth` span, including a rejected authentication that carries no other field — no longer an empty span on failure. |
+| `restact.connector`, `restact.egress.outcome` | connector id (operator-configured); ADR-0094 D9's outcome taxonomy | span, metric | The `validate` refusal arm (`host/src/egress.rs:1359-1366`) records **`__unvalidated__`**, never the caller's bytes — that arm audits with the caller-supplied `req.connector`. Every other arm records `req.connector` **after** it resolved to a readable, `$policy`-governed connector object — "validated" here means exists, readable, governed, never canonicalised or checked against an operator allowlist. |
+| `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed` covers the request's own `serde_json::to_vec` SERIALIZE failure (`process_exec.rs`'s `run_in_worker_inner`, before `Command::spawn` is even called) plus `Command::spawn`/stdin-write/stdout-take/`wait`/reader-panic failures — host-side plumbing, never a decode failure; `decode-failed` is reserved for a genuinely malformed `WireResponse`. |
 
 **Never an attribute, on any signal:** request or response bodies, verb inputs and results,
 `$secret` values (the draft's own invariant, `spec/draft-byrd-restact-protocol-00.md:1260-1263`),
@@ -421,8 +433,7 @@ Stage C's OTel layer wraps this same filter rather than inventing its own. The g
 reserved guest-log target (`facade::TARGET_GUEST`, `"restact.guest"`) BY NAME, checked before the
 prefix rule ever runs, so a future guest-log event (D6 — still `eprintln!` today, not yet a
 `tracing` event) is excluded structurally from admission today, ahead of stage C ever minting it,
-rather than relying on someone remembering to add the exclusion when it ships (Minor 3,
-review-B5-final.md).
+rather than relying on someone remembering to add the exclusion when it ships.
 
 `enduser.id` rides **raw**, in-network and off-box alike: the consumer's owner ruled on 2026-09-22
 that the authenticated subject is the same field the access log already records and needs no
@@ -434,7 +445,7 @@ as an operator option, off by default; and metrics still never carry a subject.
 **What a test pins.** Span names and attribute sets for a request through the full router, against
 an in-memory exporter; the `spawn_blocking` carry-over (stage B, a capture-layer test — no OTel
 context involved); `parent_source` on adoption (stage C only, once an OTel context exists to adopt
-from — see the Sequencing scope ruling above); and the exfiltration battery — sentinel bearer,
+from — see the Sequencing scope ruling below); and the exfiltration battery — sentinel bearer,
 sentinel `$secret`, sentinel body, sentinel verb result,
 sentinel guest-log line and a concrete object path, each searched for in **plain, base64,
 percent-encoded, per-JWT-segment and prefix forms** across every exported span, metric and log
@@ -613,7 +624,7 @@ filter** excluding the guest-log target, unreachable from `RESTACT_LOG`: the exc
 structural, not a filter directive an operator can widen. That filter is `export_filter()` (D4
 "Never exported"), and the exclusion ships in stage B, ahead of the guest log itself moving off
 `eprintln!` onto `tracing` — `facade::TARGET_GUEST` (`"restact.guest"`) reserves the name today so
-the by-name exclusion is already in place before any event uses it (Minor 3, review-B5-final.md).
+the by-name exclusion is already in place before any event uses it.
 
 **No WIT edit and no spec-changes row.** `wit/world.wit:46-52` stays **byte-unchanged**, keeping
 [ADR-0087](0087-secrets-backend-and-mediated-mount.md) D8's phrasing, because `:50` already says
@@ -859,7 +870,7 @@ child-line correlation turns on the JSON format; there is no third option in pha
 **What a test pins.** The child's stdout is byte-exact under process isolation with telemetry
 configured, and the child prints no `telemetry:` line; the child's `Command` environment contains
 `TRACEPARENT` (**stage C only**, once an OTel context exists to propagate — see the Sequencing
-scope ruling above; M11, review-B5a.md — D4's pin list carries the same marker for this move) and
+scope ruling below; D4's pin list carries the same marker for this move) and
 **no** exporter variable in any spelling; with the `RESTACT_WORKER` gate mutated away, the "worker
 builds no exporter" pin reddens (and a negative control stays green).
 
@@ -1152,6 +1163,13 @@ Collected from the decisions, in the order an operator meets them.
    label the source of until stage C's SDK is in the tree. `spawn_blocking`'s carry-over stays here:
    it is pure `tracing` (a `Span`/`Dispatch` handle crossing a thread hop), needs no OTel context,
    and is exercised at B.5 by the same in-memory capture layer as the rest of stage B's span tree.
+   **B.5 shipped, in this stage, every SPAN this ADR names — not just the tower-layer request
+   span above:** D4's `restact.invoke`/`restact.worker`/`restact.store.op`/`restact.egress.call`/
+   `restact.schedule.fire`/`restact.auth`/`restact.policy` spans, the verb lifecycle spans
+   (`restact.verb.deploy`/`.property`/`.rollback`, `restact.object.delete`), and the LLM/egress
+   spans, all pure `tracing::Span`s exercised by the same in-memory capture layer, none of them
+   needing an OTel context or exporter to exist. Only the two things stage C actually requires an
+   SDK for — D5's **metrics** and the verb lifecycle **counter** — stay deferred; see stage C below.
 3. **Stage B′ — the rolling conversion lane, trailing B and never gating it.** 148 `eprintln!` sites
    → `tracing` events, one file cluster per change (`lib`, `wasm_exec`, `egress`+`llm`, `store`+`pg`,
    registrations+`events`, `management`+`invoke`, the rest), each gated by the snapshot harness and
@@ -1161,10 +1179,12 @@ Collected from the decisions, in the order an operator meets them.
    guard, `cargo deny check` both ways; D8's post-auth parent/link attachment, the local sampler with
    its ratio-0.01 test, no-echo, `parent_source`, and `TRACEPARENT` onto the worker spawn (moved from
    stage B per the 2026-09-22 scope ruling above — this is where an actual OTel context first
-   exists to adopt one from); then D4's invocation/worker/store/event/schedule/auth/policy spans and
-   D5's metrics with the route view and its `limit + 1` negative control; then the verb lifecycle
-   spans and counter, the egress/LLM spans and the non-injection test, `model` struck. Last:
-   `docs/configuration.md`'s `### Observability` section (Appendix A), and this ADR moves to
+   exists to adopt one from); then D5's metrics with the route view and its `limit + 1` negative
+   control (D4's invocation/worker/store/event/schedule/auth/policy spans, the verb lifecycle spans,
+   and the egress/LLM spans all already shipped in stage B — see stage B above; only their METRIC
+   counterparts wait on the SDK); then the verb lifecycle counter and the non-injection test, `model`
+   struck. Last: `docs/configuration.md`'s `### Observability` section (Appendix A), and this ADR
+   moves to
    `accepted`.
 5. **Phase 3, deferred until measured need:** D11's response header (which re-decides D8), the
    worker option B re-measurement, and any client-side affordance — none of them in this program.
