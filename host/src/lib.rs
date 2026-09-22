@@ -2677,7 +2677,7 @@ fn sse_subscribe(
     // is recorded as ONE point-in-time event instead. Deliberately carries no
     // field naming the concrete topic/object path (D4's never-list) — a bare,
     // static message naming the event class only.
-    tracing::info!("sse subscribe");
+    tracing::info!(target: telemetry::facade::TARGET_SSE, "sse subscribe");
     // M5: bound concurrent subscriptions. The permit is held for the stream's
     // lifetime (captured in the stream below) and released when it ends; past the
     // cap a new subscribe is refused rather than accumulating long-lived streams.

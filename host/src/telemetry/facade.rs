@@ -612,6 +612,10 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// module-path check) is targeted under. `telemetry::export_filter()`'s
 /// target allowlist checks against this rather than spelling the literal a
 /// second time outside this file.
+/// `#[allow(dead_code)]`: `export_filter()`'s only caller today is
+/// `spans_tests.rs` (cfg(test)), so a non-test build sees no reachable use —
+/// not dead scaffolding, see `telemetry.rs`'s matching allow on that fn.
+#[allow(dead_code)]
 pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
 // These four are read only from `pg/mod.rs` and `pg/shared.rs`, both under
 // `mod pg;`'s `#[cfg(feature = "postgres")]` — cfg'd the same way here so a

@@ -230,6 +230,12 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
 /// today it is exercised only by `spans_tests.rs`'s `install_capture()`,
 /// which is why a third-party target unexpectedly showing up in a captured
 /// test would mean this allowlist — not a test assertion — is stale.
+/// `#[allow(dead_code)]`: not dead scaffolding to trim — a non-test build has
+/// no caller yet because stage C's exporter layer (the production wiring
+/// this doc comment describes) doesn't exist until B.6; the same reasoning
+/// as `lib.rs`'s `mod spans_tests` allow, immediately below this fn's only
+/// current caller.
+#[allow(dead_code)]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
     const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
     tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
