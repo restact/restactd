@@ -215,6 +215,22 @@ impl HostProc {
         let url = format!("{}{path_and_query}", self.base);
         status_of(ureq::get(&url).call())
     }
+
+    /// R-B4-8 (review M6): seed a bare object so the SSE subscribe below has
+    /// something in-scope to GET.
+    fn put_url(&self, path_and_query: &str, body: &str) -> u16 {
+        let url = format!("{}{path_and_query}", self.base);
+        status_of(ureq::put(&url).set("Content-Type", "application/json").send_string(body))
+    }
+
+    /// A GET with `Accept: text/event-stream` — negotiates the SSE
+    /// subscribe branch (ADR-0039) instead of the ordinary data-plane read.
+    /// Only the status is read (never the streamed body), so this never
+    /// blocks on the connection staying open.
+    fn get_sse_url(&self, path_and_query: &str) -> u16 {
+        let url = format!("{}{path_and_query}", self.base);
+        status_of(ureq::get(&url).set("Accept", "text/event-stream").call())
+    }
 }
 
 fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
@@ -546,10 +562,13 @@ fn adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline() {
         Some(1),
         "the governed-creation boot interlock must still refuse to boot; full stderr:\n{stderr}"
     );
+    // R-B4-8 (review M5): line-anchored, not a substring — a substring
+    // check would still pass if the formatter prepended `restact_host: `
+    // or a target/span prefix, exactly the regression T3 exists to catch.
     assert!(
-        stderr.contains(
+        stderr.lines().any(|l| l.starts_with(
             "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"
-        ),
+        )),
         "the fatal: line's text must be unchanged by the telemetry conversion; full stderr:\n{stderr}"
     );
 }
@@ -571,10 +590,41 @@ fn adr0100_t3iii_guest_log_line_is_byte_identical_baseline() {
         "exactly one `[guest …]` line should carry this invocation's log record; \
          full stderr:\n{stderr}"
     );
+    // R-B4-8 (review M5): the WHOLE line, not a `.contains("hello")`
+    // substring check — a trailing field or suffix appended after the
+    // message would still pass a substring check, which is exactly the
+    // regression this pin exists to catch.
+    assert_eq!(
+        guest_lines[0], "[guest t3guest:v log LogLevel::Info] hello",
+        "the guest-log line must be byte-identical to today's grammar; full stderr:\n{stderr}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// R-B4-3 (review I4) — the ONE path on which `TelemetryError` is ever
+// observable: an invalid `RESTACT_LOG` EnvFilter directive refuses to boot
+// with a `fatal:` line, never a `telemetry:` line (init fails before ever
+// reaching the boot-line eprintln).
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
+    let (stderr, status) = spawn_expect_fast_exit(&[("RESTACT_LOG", "=debug")]);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "an invalid RESTACT_LOG filter must refuse to boot; full stderr:\n{stderr}"
+    );
     assert!(
-        guest_lines[0].contains("hello"),
-        "the guest-log line must carry the message unchanged; got: {}",
-        guest_lines[0]
+        stderr
+            .lines()
+            .any(|l| l.starts_with("fatal: telemetry initialization failed:")),
+        "expected a `fatal: telemetry initialization failed: …` line; full stderr:\n{stderr}"
+    );
+    assert!(
+        lines_starting_with(&stderr, "telemetry:").is_empty(),
+        "a failed telemetry init must never ALSO print a telemetry: boot line — that would mean \
+         the failure happened after the line, contradicting the boot refusal; full stderr:\n{stderr}"
     );
 }
 
@@ -666,11 +716,47 @@ fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
         let (stderr, status) =
             spawn_expect_fast_exit(&[("RESTACT_LOG", "error"), ("RESTACT_GOVERNED_CREATION", "1")]);
         assert_eq!(status.code(), Some(1), "the boot refusal must still occur; stderr:\n{stderr}");
+        // R-B4-8 (review M5): same anchored form as T3(ii) — line-anchored,
+        // not a substring.
         assert!(
-            stderr.contains("fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"),
+            stderr.lines().any(|l| l.starts_with(
+                "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"
+            )),
             "RESTACT_LOG=error must not hide a fatal: line; full stderr:\n{stderr}"
         );
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// R-B4-8 (review M6) — the one `access_log` call site with no test:
+// `access method=GET-SSE path=…` (`host/src/lib.rs`'s SSE-subscribe
+// branch). All nine `access_log` callers share the one format string
+// (verified by the sibling `adr0100_guestlog_accesslog` suite), so this is
+// a byte-identity gap the B.4 pilot surfaced rather than introduced —
+// closed here.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn adr0100_m6_get_sse_access_line_is_logged() {
+    let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(
+        host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#),
+        204,
+        "seed object PUT should succeed"
+    );
+    assert_eq!(
+        host.get_sse_url("/v1/m6sse/1"),
+        200,
+        "an SSE subscribe on an existing bare object should open the event stream"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    let sse_lines = lines_starting_with(&stderr, "access method=GET-SSE path=");
+    assert_eq!(
+        sse_lines.len(),
+        1,
+        "exactly one `access method=GET-SSE path=…` line expected; full stderr:\n{stderr}"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -726,8 +812,29 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     assert_eq!(egress_count, 1, "egress.rs's pre-existing RESTACT_WORKER read must stay at 1");
 }
 
-/// T6(ii) — no `OTEL_`-prefixed literal outside `telemetry.rs` and
-/// `process_exec.rs`'s `env_remove` block.
+/// The worker-spawn `env_remove` chain's byte window in `process_exec.rs` —
+/// the SAME window T6(ii)'s narrowed exemption (R-B4-4 / review I5) and
+/// T6(iii)'s spelling pin both read, so the exemption enforces exactly the
+/// rule `telemetry.rs`'s own doc comment states ("except process_exec.rs's
+/// worker-spawn env_remove block") rather than the whole file.
+fn process_exec_env_remove_window(text: &str) -> (usize, usize) {
+    let start = text.find(".env_remove(\"RESTACT_ISOLATION\")").unwrap_or_else(|| {
+        panic!("could not locate the worker-spawn env_remove chain in process_exec.rs")
+    });
+    // The chain is a handful of `.env_remove(...)` calls in a row; a
+    // generous fixed window covers it comfortably without depending on an
+    // exact end marker (which the implementer's edit will move anyway).
+    let end = (start + 4000).min(text.len());
+    (start, end)
+}
+
+/// T6(ii) — no `OTEL_`-prefixed literal outside `telemetry.rs`, and outside
+/// `process_exec.rs` ONLY inside its worker-spawn `env_remove` window (R-B4-4
+/// / review I5: the exemption used to cover the WHOLE of `process_exec.rs`,
+/// so an `env::var("OTEL_EXPORTER_OTLP_ENDPOINT")` read anywhere else in that
+/// file would have passed this pin — narrowed to the same window T6(iii)
+/// computes, so an offender outside the window reddens this test even
+/// though it's in the "allowed" file).
 /// green by design: baseline (vacuously true today — zero `OTEL_` literals
 /// exist anywhere in `host/src/` yet — but this is a REAL regression pin: it
 /// reddens the moment an OTEL_ name is spelled in a fourth file, e.g. if the
@@ -739,11 +846,23 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
     let mut offenders = Vec::new();
     visit_rs_files(&src_dir, &mut |path| {
         let rel = path.strip_prefix(&src_dir).unwrap_or(path);
-        let rel_str = rel.to_string_lossy();
-        if rel_str == "telemetry.rs" || rel_str == "process_exec.rs" {
+        let rel_str = rel.to_string_lossy().into_owned();
+        if rel_str == "telemetry.rs" {
             return;
         }
         let text = std::fs::read_to_string(path).unwrap_or_default();
+        if rel_str == "process_exec.rs" {
+            let (win_start, win_end) = process_exec_env_remove_window(&text);
+            for (byte_idx, _) in text.match_indices("OTEL_") {
+                if byte_idx >= win_start && byte_idx < win_end {
+                    continue;
+                }
+                let line_no = text[..byte_idx].matches('\n').count() + 1;
+                let line = text.lines().nth(line_no - 1).unwrap_or("").trim();
+                offenders.push(format!("{rel_str}:{line_no}: {line} (outside the env_remove window)"));
+            }
+            return;
+        }
         for (i, line) in text.lines().enumerate() {
             if line.contains("OTEL_") {
                 offenders.push(format!("{rel_str}:{}: {}", i + 1, line.trim()));
@@ -752,8 +871,8 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
     });
     assert!(
         offenders.is_empty(),
-        "an `OTEL_`-prefixed literal appeared outside telemetry.rs/process_exec.rs \
-         (ADR-0100 D1 pin (ii)): {offenders:?}"
+        "an `OTEL_`-prefixed literal appeared outside telemetry.rs, or outside \
+         process_exec.rs's env_remove window (ADR-0100 D1 pin (ii), narrowed by I5): {offenders:?}"
     );
 }
 
@@ -768,13 +887,7 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
 #[test]
 fn adr0100_t6iii_process_exec_env_removes_nine_otel_spellings() {
     let text = read_src("src/process_exec.rs");
-    let block_start = text.find(".env_remove(\"RESTACT_ISOLATION\")").unwrap_or_else(|| {
-        panic!("could not locate the worker-spawn env_remove chain in process_exec.rs")
-    });
-    // The chain is a handful of `.env_remove(...)` calls in a row; a
-    // generous fixed window covers it comfortably without depending on an
-    // exact end marker (which the implementer's edit will move anyway).
-    let window_end = (block_start + 4000).min(text.len());
+    let (block_start, window_end) = process_exec_env_remove_window(&text);
     let block = &text[block_start..window_end];
 
     let required = [

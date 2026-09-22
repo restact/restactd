@@ -143,13 +143,19 @@ weakens legibility, it names the unsampled record that survives.
 
 ### D1 — `tracing` is the instrumentation API; OpenTelemetry is only an exporter, behind an `otel` feature that is off by default
 
-**Mechanism.** `tracing` and `tracing-subscriber` (features `env-filter`, `json`) become
-**unconditional** host dependencies. Every diagnostic — today's 148 `eprintln!` sites, the audit
-lines, the access log — becomes a `tracing` event; every request, invocation, store operation and
-outbound call becomes a `tracing` span. Behind a new `otel` feature, with `default = []` preserved
+**Mechanism.** `tracing` and `tracing-subscriber` (feature `env-filter`) become **unconditional**
+host dependencies. Every diagnostic — today's 148 `eprintln!` sites, the audit lines, the access
+log — becomes a `tracing` event; every request, invocation, store operation and outbound call
+becomes a `tracing` span. Behind a new `otel` feature, with `default = []` preserved
 (`host/Cargo.toml:24-25`): `opentelemetry`, `opentelemetry_sdk`, `tracing-opentelemetry` (spans),
 `opentelemetry-appender-tracing` (log records) and `opentelemetry-otlp` (D12's exact line).
 `opentelemetry-prometheus` is deprecated upstream and is not used.
+
+**Amendment (2026-09-22, B.4 fix round 1).** `tracing-subscriber`'s `json` feature is dropped from
+the dependency line above: D3's stderr JSON format is a hand-written `serde_json` object (the same
+`FormatEvent` that rules out every built-in text formatter for RA6's span-prefix reason also rules
+out the crate's built-in `.json()` layer), so the feature was never referenced anywhere in this
+tree and only compiled `tracing-serde` into every build for nothing.
 
 Exactly **one module**, `host/src/telemetry.rs`, knows OpenTelemetry exists. Inside it, one facade
 is the only place a span-attribute key or a metric-instrument name is minted; no other file names
@@ -250,10 +256,16 @@ tracing::info!(target: "restact.audit.egress",
     "egress-audit: connector={connector} principal={principal} …");
 ```
 
-`RESTACT_LOG_FORMAT=json` switches the layer to one JSON object per line carrying `ts`, `level`,
-`target`, `trace_id`, `span_id`, the message and the fields. It is opt-in and it is the **only**
-format in which a correlation handle appears on stderr — which is also why D9's child process has
-no correlation handle in the default format.
+`RESTACT_LOG_FORMAT=json` switches the layer to one JSON object per line whose top-level keys are
+exactly `ts`, `level`, `target`, `trace_id`, `span_id`, `message` and `fields`; the event's own
+fields nest **under** the `fields` key and can never shadow a canonical one — an event field named
+`level` or `target` (the `target = %escaped_target` field in the conversion example above, for
+instance) lands at `fields.target`, never replacing the top-level `target` the layer itself sets
+from the event's metadata (B.4 fix round 1 amendment, 2026-09-22: the first implementation inserted
+fields at the top level, so a field literally named `target`, `level`, `ts`, `trace_id` or
+`span_id` silently overwrote the canonical value). It is opt-in and it is the **only** format in
+which a correlation handle appears on stderr — which is also why D9's child process has no
+correlation handle in the default format.
 
 **One boot line, on the server process only.** It opens `telemetry:` — a new opening, deliberately
 neither `warning:` (which means a safety rule was overridden) nor `notice:` (a channel the

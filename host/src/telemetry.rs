@@ -11,7 +11,7 @@
 //! `env_remove` block, which is defence in depth, not the mechanism — the
 //! mechanism is [`is_worker`] below, D9's single accessor.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
@@ -37,8 +37,13 @@ pub enum LogFormat {
 }
 
 /// Built from the process environment by [`TelemetryConfig::from_env`].
-/// Every field here is read from the environment in exactly one place —
-/// this struct — never re-read elsewhere (D1's structural pin).
+/// Every field here is read from the environment in exactly one place
+/// *inside this module* — this struct — never re-read elsewhere in
+/// `telemetry.rs` (D1's structural pin). `is_worker` is the one field whose
+/// underlying `RESTACT_WORKER` variable IS re-read outside this module, at
+/// the four pre-existing call sites D1's pin names as unchanged
+/// (`lib.rs` ×2, `wasm_exec.rs` ×1, `egress.rs` ×1) — those predate this
+/// struct and are untouched by it.
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     /// `RESTACT_LOG`, default `info` — an `EnvFilter` directive string.
@@ -75,8 +80,11 @@ impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
     pub fn from_env() -> Self {
         let log_filter = env_nonempty("RESTACT_LOG").unwrap_or_else(|| "info".to_string());
-        let format = match std::env::var("RESTACT_LOG_FORMAT").ok() {
-            Some(v) if v.eq_ignore_ascii_case("json") => LogFormat::Json,
+        // M8: trimmed like `RESTACT_LOG` and the endpoint vars (`env_nonempty`)
+        // — `"json "` (a trailing-space typo) must still select JSON, not
+        // silently fall back to text with no diagnostic.
+        let format = match env_nonempty("RESTACT_LOG_FORMAT") {
+            Some(v) if v.trim().eq_ignore_ascii_case("json") => LogFormat::Json,
             _ => LogFormat::Text,
         };
         let endpoint = env_nonempty("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -99,6 +107,7 @@ impl TelemetryConfig {
 /// Returned by [`init`]. Owns nothing in stage B — `Drop` is the implicit
 /// no-op. Stage C's provider shutdown, run **off** the runtime's main task
 /// (a shutdown on the runtime thread can deadlock, D1), lands here.
+#[derive(Debug)]
 pub struct TelemetryGuard {
     _private: (),
 }
@@ -130,7 +139,14 @@ impl std::fmt::Display for TelemetryError {
 
 impl std::error::Error for TelemetryError {}
 
-static INITIALIZED: OnceLock<()> = OnceLock::new();
+/// `false` until an install has actually SUCCEEDED (R-B4-2 / review I3).
+/// Held as a `Mutex`, not a `OnceLock<()>`, so the WHOLE install — filter
+/// parse through `try_init()` — runs under the lock: two concurrent first
+/// callers serialize on it, the loser blocks until the winner has either
+/// installed (and set the flag) or failed (leaving it unset, so the loser
+/// gets its own real attempt), and neither can observe `Ok` before an
+/// install has actually happened.
+static INIT_CLAIMED: Mutex<bool> = Mutex::new(false);
 
 /// Install the process's one `tracing` subscriber — public because an
 /// embedder prints its own boot diagnostics *before* calling
@@ -145,13 +161,32 @@ static INITIALIZED: OnceLock<()> = OnceLock::new();
 /// which runs the same `main` — returns `Ok` with a guard that owns
 /// nothing. One subscriber, ever, per process.
 ///
+/// **Claims only on success** (R-B4-2 / review I3): a failed call — e.g. an
+/// invalid `RESTACT_LOG` filter — never marks the latch, so the NEXT call
+/// (typically `run()`'s own) gets a real install attempt instead of a
+/// silent `Ok` with nothing installed. Two threads racing the first call
+/// are fully serialized (see [`INIT_CLAIMED`]), so the loser can never
+/// return `Ok` before the winner's install has completed.
+///
 /// No `unwrap`/`expect`: a failure is returned, never panicked, matching
 /// `secrets.rs`'s precedent for a boot-fatal misconfiguration.
 pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
-    if INITIALIZED.set(()).is_err() {
-        return Ok(TelemetryGuard { _private: () });
-    }
+    // D2/D9: the single decision point for whether an exporter would be
+    // built. Stage B builds one under NO input — there is nothing to build
+    // — so this value is computed and discarded; stage C adds only the
+    // branch BODY here, never moves where the decision is made.
+    let _otel_export_admitted =
+        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
 
+    init_with(&INIT_CLAIMED, config, install_subscriber)
+}
+
+/// The real subscriber install: `EnvFilter` parse, then the stderr layer,
+/// then `try_init()`. Split out of [`init`] so [`init_with`]'s claim-ordering
+/// and race-serialization logic can be unit-tested against a fake `install`
+/// closure and a LOCAL `Mutex`, never the real process-global subscriber
+/// (which can only ever be installed once per test binary).
+fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
     let filter = EnvFilter::try_new(&config.log_filter)
         .map_err(|e| TelemetryError::Filter(e.to_string()))?;
     let layer = tracing_subscriber::fmt::layer()
@@ -163,20 +198,38 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
         .with(filter)
         .with(layer)
         .try_init()
-        .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))?;
+        .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))
+}
 
-    // D2/D9: the single decision point for whether an exporter would be
-    // built. Stage B builds one under NO input — there is nothing to build
-    // — so this value is computed and discarded; stage C adds only the
-    // branch BODY here, never moves where the decision is made.
-    let _otel_export_admitted =
-        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
+/// The claim-only-on-success, race-serialized core of [`init`] (R-B4-2).
+/// Holding `state`'s lock across the WHOLE `install` call is the mechanism:
+/// it is what makes "claim after success" atomic with "no other caller can
+/// be mid-install at the same time" — a `compare_exchange`-style
+/// check-then-set without holding the lock through `install` would still let
+/// two first callers both start installing.
+fn init_with(
+    state: &Mutex<bool>,
+    config: TelemetryConfig,
+    install: impl FnOnce(&TelemetryConfig) -> Result<(), TelemetryError>,
+) -> Result<TelemetryGuard, TelemetryError> {
+    let mut claimed = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *claimed {
+        return Ok(TelemetryGuard { _private: () });
+    }
+
+    install(&config)?;
+    *claimed = true;
+    drop(claimed);
 
     // D3: exactly one boot line, server process only, opened `telemetry:`
     // and never `warning:`/`notice:`. Printed via a raw `eprintln!` — not a
     // `tracing` event — so it is unconditional and unaffected by
     // `RESTACT_LOG`/`RESTACT_LOG_FORMAT`, and stays plain text in every
-    // format (the one line JSON mode does not wrap).
+    // format (the one line JSON mode does not wrap). Reached only on the
+    // call whose `install` just succeeded — an idempotent no-op call never
+    // gets here (it returned above), so this still prints exactly once.
     if !config.is_worker {
         eprintln!("{}", boot_line(&config));
     }
@@ -258,6 +311,17 @@ impl Visit for FieldVisitor {
     }
 }
 
+/// Renders a field value for the M1 `key=value` text-mode fallback: a
+/// string renders unquoted (matching how it was recorded — `record_str`
+/// stores the raw text), anything else via its `Display`-equivalent JSON
+/// rendering.
+fn field_value_as_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The stderr event formatter (D3). **Hand-written, never a built-in
 /// formatter** — RA6 compiled and ran the alternatives (`without_time()`,
 /// `with_target(false)`, `with_level(false)`, `.compact()`, even a custom
@@ -287,6 +351,14 @@ where
         event.record(&mut visitor);
 
         if self.json {
+            // R-B4-2 (review I1): the object's top-level keys are EXACTLY
+            // `ts`, `level`, `target`, `trace_id`, `span_id`, `message` and
+            // `fields` — the event's own fields nest UNDER `fields` and are
+            // never merged into the top level, so a field literally named
+            // `level`/`target`/`ts`/`trace_id`/`span_id` can never shadow
+            // the canonical value (the D3 conversion example's
+            // `target = %escaped_target` lands at `fields.target`, not at
+            // the top-level `target` this layer itself sets).
             let mut obj = serde_json::Map::new();
             obj.insert("ts".to_string(), serde_json::Value::String(now_rfc3339()));
             obj.insert(
@@ -312,16 +384,38 @@ where
                 "message".to_string(),
                 serde_json::Value::String(visitor.message),
             );
-            for (k, v) in visitor.fields {
-                obj.insert(k, v);
-            }
+            obj.insert(
+                "fields".to_string(),
+                serde_json::Value::Object(visitor.fields),
+            );
             let line = serde_json::to_string(&serde_json::Value::Object(obj))
                 .unwrap_or_else(|_| "{}".to_string());
             write!(writer, "{line}")?;
-        } else {
-            // Exactly the message field, nothing else.
+        } else if !visitor.message.is_empty() {
+            // Exactly the message field, nothing else (D3, RA6) — unchanged
+            // for every message-carrying event, which is every pinned
+            // baseline grammar (T3).
             write!(writer, "{}", visitor.message)?;
+        } else if !visitor.fields.is_empty() {
+            // M1: a message-less event (e.g. `tracing::info!(a = 1)`) has no
+            // `message` field for the grammar above to write. Falling
+            // through to writing nothing would emit a bare blank line — no
+            // `eprintln!` predecessor ever produced one, and nothing reading
+            // this stream expects one. Render the fields as space-joined
+            // `key=value` pairs instead (alphabetical — `serde_json::Map`
+            // without the `preserve_order` feature is a `BTreeMap`, so this
+            // is deterministic).
+            let rendered: Vec<String> = visitor
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{k}={}", field_value_as_text(v)))
+                .collect();
+            write!(writer, "{}", rendered.join(" "))?;
         }
+        // A truly field-less, message-less event writes nothing before the
+        // trailing newline below; no `tracing` call site in this codebase
+        // produces one (every event records at least a `message` field
+        // unless it explicitly carries other fields).
         writeln!(writer)
     }
 }
@@ -361,6 +455,7 @@ fn now_rfc3339() -> String {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// A `MakeWriter` over a shared buffer, for driving a scoped (not
     /// global) subscriber via `tracing::subscriber::with_default` — so
@@ -437,7 +532,10 @@ mod tests {
     }
 
     /// `RESTACT_LOG_FORMAT=json`: one parseable JSON object per line,
-    /// carrying `level`/`target`/`message` plus the event's own fields.
+    /// carrying `level`/`target`/`message` at the top level and the event's
+    /// own fields NESTED under `fields` (R-B4-1 / review I1 — the field
+    /// used to be merged into the top level, which let it shadow a
+    /// canonical key; see the shadowing test below for that regression).
     #[test]
     fn format_event_json_mode_produces_one_parseable_line_with_fields() {
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -459,8 +557,203 @@ mod tests {
         assert_eq!(v["message"], "hello world");
         assert_eq!(v["level"], "INFO");
         assert_eq!(v["target"], "restact_host::telemetry::tests");
-        assert_eq!(v["answer"], 42);
+        assert_eq!(v["fields"]["answer"], 42);
         assert_eq!(v["trace_id"], "");
         assert_eq!(v["span_id"], "");
+        assert_eq!(
+            v.as_object().expect("object").len(),
+            7,
+            "exactly the seven canonical top-level keys, nothing else: {v}"
+        );
+    }
+
+    /// R-B4-1 (review I1): an event field named `level`, `target`, `ts`,
+    /// `trace_id` or `span_id` must NEVER shadow the canonical value — it
+    /// must show up under `fields` instead. This is exactly the mutation
+    /// the review executed live to prove the old (top-level-merge) code was
+    /// broken; kept as a permanent regression pin.
+    #[test]
+    fn format_event_json_mode_event_field_named_like_a_canonical_key_cannot_shadow_it() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = {
+            let buf = buf.clone();
+            move || BufWriter(buf.clone())
+        };
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(StderrFormat { json: true })
+            .with_writer(make_writer);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                ts = "SHADOW_TS",
+                trace_id = "SHADOW_TID",
+                span_id = "SHADOW_SID",
+                level = "SHADOW_LVL",
+                target = "SHADOW_TGT",
+                "m"
+            );
+        });
+        let text = captured_text(&buf);
+        let line = text.trim_end_matches('\n');
+        let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
+        // Canonical top-level values must be the REAL ones, untouched.
+        assert_eq!(v["level"], "INFO", "real level must survive: {v}");
+        assert_eq!(
+            v["target"], "restact_host::telemetry::tests",
+            "real target must survive: {v}"
+        );
+        assert_ne!(
+            v["ts"], "SHADOW_TS",
+            "canonical ts must not be shadowed: {v}"
+        );
+        assert_eq!(
+            v["trace_id"], "",
+            "canonical trace_id must not be shadowed: {v}"
+        );
+        assert_eq!(
+            v["span_id"], "",
+            "canonical span_id must not be shadowed: {v}"
+        );
+        // The colliding names must still be VISIBLE, just nested.
+        assert_eq!(v["fields"]["ts"], "SHADOW_TS");
+        assert_eq!(v["fields"]["trace_id"], "SHADOW_TID");
+        assert_eq!(v["fields"]["span_id"], "SHADOW_SID");
+        assert_eq!(v["fields"]["level"], "SHADOW_LVL");
+        assert_eq!(v["fields"]["target"], "SHADOW_TGT");
+    }
+
+    /// R-B4-6 (review M1): a message-less event must never print a bare
+    /// blank line in text mode — it prints its fields as space-joined
+    /// `key=value` pairs instead.
+    #[test]
+    fn format_event_text_mode_message_less_event_prints_fields_not_a_blank_line() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = {
+            let buf = buf.clone();
+            move || BufWriter(buf.clone())
+        };
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(StderrFormat { json: false })
+            .with_writer(make_writer);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(a = 1, b = "two");
+        });
+        let text = captured_text(&buf);
+        assert_ne!(text, "\n", "must not be a bare blank line: {text:?}");
+        assert_eq!(text, "a=1 b=two\n");
+    }
+
+    /// R-B4-2 (review I3): a FAILED install must never claim the latch — the
+    /// call after it (real production shape: `run()`'s own `init` call
+    /// after an embedder's failed one) must still get a genuine install
+    /// attempt, not a silent `Ok` with nothing installed. Exercised against
+    /// [`init_with`] directly with a LOCAL `Mutex` and a fake `install`, so
+    /// this never touches the real process-global subscriber (which only
+    /// installs once, ever, per test binary — see `init_is_idempotent…`
+    /// above for that test).
+    #[test]
+    fn init_with_a_failed_first_install_does_not_claim_the_latch() {
+        let state = Mutex::new(false);
+        let calls = Arc::new(Mutex::new(0u32));
+        let cfg = || TelemetryConfig {
+            log_filter: "info".to_string(),
+            format: LogFormat::Text,
+            endpoint: None,
+            sdk_disabled: false,
+            is_worker: true,
+        };
+
+        let calls_for_first = calls.clone();
+        let first = init_with(&state, cfg(), move |_| {
+            *calls_for_first.lock().expect("calls mutex") += 1;
+            Err(TelemetryError::SubscriberInit("boom".to_string()))
+        });
+        assert!(
+            first.is_err(),
+            "a failing install must surface its error: {first:?}"
+        );
+        assert!(
+            !*state.lock().expect("state mutex"),
+            "a failed install must leave the latch UNCLAIMED"
+        );
+
+        let calls_for_second = calls.clone();
+        let second = init_with(&state, cfg(), move |_| {
+            *calls_for_second.lock().expect("calls mutex") += 1;
+            Ok(())
+        });
+        assert!(
+            second.is_ok(),
+            "the call after a failed one must get a REAL install attempt: {second:?}"
+        );
+        assert!(
+            *state.lock().expect("state mutex"),
+            "a succeeded install must claim the latch"
+        );
+        assert_eq!(
+            *calls.lock().expect("calls mutex"),
+            2,
+            "both calls must have actually invoked install — the second must not have been \
+             skipped by a falsely-claimed latch"
+        );
+    }
+
+    /// R-B4-2 (review I3): two THREADS racing the first call must serialize
+    /// on the lock, so the install runs exactly once across the whole race,
+    /// and every returning `Ok` observes the latch already claimed — no
+    /// loser may return `Ok` before the winner's install has completed
+    /// (which would drop any event that loser emits in the gap).
+    #[test]
+    fn init_with_concurrent_first_calls_are_serialized_no_loser_returns_early() {
+        let state = Arc::new(Mutex::new(false));
+        let install_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_unclaimed_on_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cfg = || TelemetryConfig {
+            log_filter: "info".to_string(),
+            format: LogFormat::Text,
+            endpoint: None,
+            sdk_disabled: false,
+            is_worker: true,
+        };
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let install_count = install_count.clone();
+                let saw_unclaimed_on_ok = saw_unclaimed_on_ok.clone();
+                std::thread::spawn(move || {
+                    let result = init_with(&state, cfg(), |_| {
+                        std::thread::sleep(Duration::from_millis(5));
+                        install_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    });
+                    if result.is_ok() && !*state.lock().expect("state mutex") {
+                        saw_unclaimed_on_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    result
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "every racing first call must succeed: {results:?}"
+        );
+        assert_eq!(
+            install_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "install must run EXACTLY ONCE across the whole race — a loser that started its \
+             own install before observing the winner's claim would fail this"
+        );
+        assert!(
+            !saw_unclaimed_on_ok.load(std::sync::atomic::Ordering::SeqCst),
+            "every thread that got Ok back must find the latch already claimed — a loser \
+             returning Ok before the winner installed would fail this"
+        );
     }
 }
