@@ -2131,6 +2131,51 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
     );
 }
 
+/// The mint's own attenuation check (`sub_tokens.rs`, "can the CALLER itself
+/// read `prefix`, against LIVE policy") runs `Executor::object_get` off the
+/// reactor via a bare `spawn_blocking` — if that hop carries neither the
+/// span nor the dispatch, the `restact.policy` span `object_read_allowed`
+/// mints for that read never reaches this request's tree at all: it
+/// resolves the AMBIENT dispatcher on the blocking pool's own OS thread,
+/// which a thread-local-only subscriber (this test's `install_capture()`)
+/// never sees.
+#[tokio::test]
+async fn sub_token_mint_attenuation_read_gate_is_a_child_of_auth_span() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_as(&st, "/v1/spans/subReadGate", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (s, b) = post_as(
+        &st,
+        "/v1/tokens/sub",
+        &alice,
+        &serde_json::json!({ "prefix": "spans/subReadGate" }).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // Two restact.auth spans are captured: one from the setup PUT above,
+    // one from the mint itself — the mint's is the LAST one, and it is the
+    // one the mint's own restact.policy span must nest under.
+    let auths = layer.spans_named("restact.auth");
+    let mint_auth = auths.last().expect("no restact.auth span captured at all");
+    let policies = layer.spans_named("restact.policy");
+    assert!(
+        !policies.is_empty(),
+        "the mint's attenuation read gate must record a restact.policy span, carried across the \
+         spawn_blocking hop; captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        policies.last().unwrap().parent,
+        Some(mint_auth.id),
+        "an uncarried spawn_blocking drops the span from the tree instead of nesting it under \
+         restact.auth; captured: {:?}",
+        layer.spans()
+    );
+}
+
 #[tokio::test]
 async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object() {
     require_js_runner!();
