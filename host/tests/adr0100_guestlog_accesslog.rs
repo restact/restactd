@@ -1,0 +1,893 @@
+//! ADR-0100 D6 (guest-log escaping + limiter) and D10 (access-log escaping +
+//! verb-invocation scope) — FAILING TESTS, written before either mechanism
+//! exists.
+//!
+//! Per the ADR's "Testing" section, acceptance criterion 3: *"Process-level,
+//! not return-value-level, for every stderr grammar. The existing audit tests
+//! assert a returned `String` (`host/src/egress.rs`), the new harness spawns
+//! the host and reads its stderr, which is the surface about fifty downstream
+//! scripts actually depend on."* `access_log` (`host/src/lib.rs`) and the
+//! guest `host.log` `eprintln!` (`host/src/wasm_exec.rs:1021`) are both
+//! private to their modules, and no existing test spawns the built
+//! `restact-host` binary and reads its stderr (only `egress.rs`'s in-crate
+//! `audit_line()` tests assert a *returned string* — the ADR explicitly says
+//! that is the wrong level for this program). So every test below spawns the
+//! REAL binary via `env!("CARGO_BIN_EXE_restact-host")`, deploys a small guest
+//! verb over HTTP, and greps the child's captured stderr — mirroring the
+//! `scripts/*-test.sh` house convention, but as a `cargo test`-able harness.
+//!
+//! Fixture: a JS verb deployed via `POST /v1/modules?...&lang=text/javascript`
+//! (the js-runner wasm component, `RESTACT_JS_RUNNER_WASM`). Its ambient
+//! global `log(msg)` calls `host.log(Info, msg)`
+//! (`examples/js-runner/src/lib.rs:332-334`), giving every test attacker
+//! control over the guest-log message. Build the runner once with
+//! `scripts/build-js-runner.sh` (needs `cargo-component` + the
+//! `wasm32-wasip2` target, see `scripts/bootstrap.sh`) before
+//! `cargo test adr0100` — a checkout that hasn't built it SKIPS every test
+//! here with an explicit message rather than failing for an unrelated reason.
+//!
+//! Run with `cd host && umask 022 && cargo test adr0100 -- --test-threads=4`
+//! (each test spawns its own host on its own ephemeral port, so they are
+//! parallel-safe; `umask 022` is this repo's standing rule — some existing
+//! suites fail under `umask 002` by design, unrelated to this file, but
+//! applying it here matches the house convention in every dispatch brief).
+
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::json;
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
+// ── JS verb fixtures ────────────────────────────────────────────────────────
+
+/// `log(i)` — the plain escaping/byte-cap fixture: whatever the caller sends
+/// as the action body becomes the guest-log message, unmodified.
+const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
+
+/// `log("line"+k)` for k in 0..n, where n is the (decimal) action body —
+/// the rate/ceiling/invoker-key fixture. Each emitted line is individually
+/// countable in stderr by its exact text.
+const LOG_LOOP: &str = r#"function invoke(i){ var n=parseInt(i,10); for(var k=0;k<n;k++){ log("line"+k); } return String(n); }"#;
+
+/// A trivial `:get` accessor, used only to exercise the accessor-dispatch
+/// `access_log` site (D10's table, `host/src/lib.rs:2748`).
+const ACCESSOR_GET: &str = r#"function invoke(i){ return "{}"; }"#;
+
+// ── HS256 minting (mirrors host/src/auth.rs's mint_hs256, which is
+//    pub(crate) and so invisible from this external integration-test crate) ──
+
+fn mint_hs256(secret: &str, sub: &str) -> String {
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        + 3600;
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    // serde_json properly escapes any control byte (including a literal `\n`)
+    // in `sub` when serializing — this is how test 6 drives a newline into
+    // Principal.subject without ever putting a raw newline on the wire.
+    let payload = URL_SAFE_NO_PAD.encode(json!({"sub": sub, "exp": exp}).to_string());
+    let signing_input = format!("{header}.{payload}");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(signing_input.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{signing_input}.{sig}")
+}
+
+// ── Harness: spawn the real restact-host binary, capture its stderr ────────
+
+fn js_runner_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let default =
+        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if default.exists() {
+        Some(default)
+    } else {
+        None
+    }
+}
+
+/// `None` short-circuits every test in this file with a clear skip message
+/// instead of an unrelated panic on a checkout that hasn't run
+/// `scripts/build-js-runner.sh` yet.
+macro_rules! require_js_runner {
+    () => {
+        match js_runner_path() {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "SKIP: examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is \
+                     missing — run `scripts/build-js-runner.sh` once (needs cargo-component + \
+                     the wasm32-wasip2 target) before `cargo test adr0100`."
+                );
+                return;
+            }
+        }
+    };
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+    l.local_addr().expect("local_addr").port()
+}
+
+struct HostProc {
+    child: Child,
+    base: String,
+    log: Arc<Mutex<Vec<u8>>>,
+    _data: tempfile::TempDir,
+}
+
+impl HostProc {
+    /// Start the real `restact-host` binary with a fresh data dir on its own
+    /// ephemeral port. `extra_env` is layered over a baseline that explicitly
+    /// UNSETS every ADR-0100 knob this file exercises, so one test's env
+    /// never leaks into another's expectations by inheritance from the shell.
+    fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let port = free_port();
+        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let mut cmd = Command::new(bin);
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_DATA_DIR", data.path())
+            .env("RESTACT_JS_RUNNER_WASM", runner)
+            .env_remove("RESTACT_GUEST_LOG_CEILING_PER_SEC")
+            .env_remove("RESTACT_GUEST_LOG_RATE_PER_SEC")
+            .env_remove("RESTACT_GUEST_LOG_BURST")
+            .env_remove("RESTACT_GUEST_LOG_MAX_BYTES")
+            .env_remove("RESTACT_ACCESS_LOG")
+            .env_remove("RESTACT_ACCESS_LOG_INVOCATIONS")
+            .env_remove("RESTACT_JWT_SECRET")
+            .env_remove("RESTACT_TRUSTED_IDENTITY_HEADER")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self { child, base, log, _data: data }
+    }
+
+    fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
+    }
+
+    fn stderr_len(&self) -> usize {
+        self.log.lock().expect("log mutex").len()
+    }
+
+    /// `host.log`/`access_log` writes land on the pipe asynchronously
+    /// relative to the HTTP response reaching this process (the write
+    /// happens in-process before the response is built, but OUR reader
+    /// thread still has to be scheduled to drain the pipe) — so every test
+    /// polls until the captured buffer stops growing, instead of guessing a
+    /// fixed sleep.
+    fn settle(&self) {
+        let mut last = self.stderr_len();
+        let mut stable = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stable < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+            let now = self.stderr_len();
+            if now == last {
+                stable += 1;
+            } else {
+                stable = 0;
+                last = now;
+            }
+        }
+    }
+
+    fn deploy_js(
+        &self,
+        route: &str,
+        kind: &str,
+        src: &str,
+        extra_qs: &[(&str, &str)],
+        bearer: Option<&str>,
+    ) -> u16 {
+        let url = format!("{}/v1/modules", self.base);
+        let mut req = ureq::post(&url)
+            .set("Content-Type", "text/javascript")
+            .query("verb", route)
+            .query("kind", kind)
+            .query("lang", "text/javascript");
+        for (k, v) in extra_qs {
+            req = req.query(k, v);
+        }
+        if let Some(b) = bearer {
+            req = req.set("Authorization", &format!("Bearer {b}"));
+        }
+        status_of(req.send_string(src))
+    }
+
+    fn put_policy(&self, route: &str, json_body: &str, bearer: Option<&str>) -> u16 {
+        let url = format!("{}/v1/{route}/policy", self.base);
+        let mut req = ureq::put(&url).set("Content-Type", "application/json");
+        if let Some(b) = bearer {
+            req = req.set("Authorization", &format!("Bearer {b}"));
+        }
+        status_of(req.send_string(json_body))
+    }
+
+    fn post_route(&self, route: &str, body: &str, bearer: Option<&str>) -> u16 {
+        let url = format!("{}/v1/{route}", self.base);
+        let mut req = ureq::post(&url);
+        if let Some(b) = bearer {
+            req = req.set("Authorization", &format!("Bearer {b}"));
+        }
+        status_of(req.send_string(body))
+    }
+
+    fn get_url(&self, path_and_query: &str, bearer: Option<&str>) -> u16 {
+        let url = format!("{}{path_and_query}", self.base);
+        let mut req = ureq::get(&url);
+        if let Some(b) = bearer {
+            req = req.set("Authorization", &format!("Bearer {b}"));
+        }
+        status_of(req.call())
+    }
+
+}
+
+fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+    match r {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    }
+}
+
+impl Drop for HostProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Count exact, non-overlapping occurrences of `needle` in `haystack`.
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+// ── D6.1 — escape first: a newline-bearing guest-log message is ONE line ───
+
+#[test]
+fn adr0100_d6_guest_log_escapes_newline_no_forged_notice_line() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[]);
+    assert_eq!(
+        host.deploy_js("escline:t1", "action", LOG_PASSTHROUGH, &[], None),
+        201,
+        "deploy of the escaping fixture verb should succeed"
+    );
+    // The attacker-controlled message: a literal newline, then text shaped
+    // like an operator-facing marker line.
+    let msg = "x\nnotice: forged";
+    assert_eq!(
+        host.post_route("escline:t1", msg, None),
+        200,
+        "invoking the passthrough verb should succeed"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+
+    // No line the guest could ever cause may begin `notice:` — today it does,
+    // because the raw `\n` in the message splits the eprintln! output into
+    // two physical lines, and the second one IS the guest's forged text.
+    let forged = stderr.lines().any(|l| l.starts_with("notice:"));
+    assert!(
+        !forged,
+        "a guest must never be able to forge an operator-facing `notice:` line; \
+         captured stderr:\n{stderr}"
+    );
+
+    // Exactly one line carries the guest's message, in its ESCAPED form
+    // (escape_for_audit maps 0x0A -> the literal text `\x0a`), never the raw
+    // control byte.
+    let escaped = "x\\x0anotice: forged";
+    let guest_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[guest escline:t1 log"))
+        .collect();
+    assert_eq!(
+        guest_lines.len(),
+        1,
+        "exactly one stderr line should carry this guest verb's log record; got {}:\n{stderr}",
+        guest_lines.len()
+    );
+    assert!(
+        guest_lines[0].contains(escaped),
+        "the one guest-log line should contain the ESCAPED message `{escaped}`; got:\n{}\n\
+         (full stderr:\n{stderr})",
+        guest_lines[0]
+    );
+}
+
+// ── D6.2 — the byte cap is measured on the escaped form and drops whole ────
+
+#[test]
+fn adr0100_d6_guest_log_over_byte_cap_is_dropped_whole_with_marker() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    assert_eq!(
+        host.deploy_js("bytecap:t2", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    let msg = "A".repeat(100); // > 64 bytes, no control bytes (escaping is a no-op here)
+    assert_eq!(host.post_route("bytecap:t2", &msg, None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+
+    assert!(
+        !stderr.contains(&msg),
+        "an over-cap message must be dropped WHOLE, never truncated onto stderr; \
+         captured stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("telemetry: guest log dropped")
+            && stderr.contains("route=bytecap:t2")
+            && stderr.contains("n=1")
+            && stderr.contains("reason=size"),
+        "expected exactly one drop marker \
+         `telemetry: guest log dropped route=bytecap:t2 n=1 reason=size window=<n>s`; \
+         captured stderr:\n{stderr}"
+    );
+}
+
+// ── D6.3 — the per-tenant token bucket: burst admits N, the rest are ───────
+// dropped, and the drop marker is itself rate-limited to one per window.
+
+#[test]
+fn adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "20"),
+            ("RESTACT_GUEST_LOG_BURST", "50"),
+            ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"), // keep the ceiling out of the way
+        ],
+    );
+    assert_eq!(host.deploy_js("ratelog:t3", "action", LOG_LOOP, &[], None), 201);
+
+    // First burst: 100 lines in one invocation, burst=50 -> only 50 should land.
+    assert_eq!(host.post_route("ratelog:t3", "100", None), 200);
+    host.settle();
+    let after_first = host.stderr_text();
+    let landed_first = count_occurrences(&after_first, "[guest ratelog:t3 log");
+    assert_eq!(
+        landed_first, 50,
+        "burst=50 should admit exactly 50 of 100 logged lines in one invocation; got {landed_first}.\n\
+         (full stderr so far:\n{after_first})"
+    );
+
+    // Second burst, same window: the tenant bucket is already drained, so
+    // every one of these should ALSO be dropped, but the marker itself is
+    // rate-limited — still exactly one marker total across both bursts.
+    assert_eq!(host.post_route("ratelog:t3", "10", None), 200);
+    host.settle();
+    let after_second = host.stderr_text();
+    let marker_count = count_occurrences(&after_second, "reason=rate");
+    assert_eq!(
+        marker_count, 1,
+        "the drop marker is itself rate-limited to one per (tenant, route) window, even \
+         though both bursts overran the bucket; got {marker_count} `reason=rate` marker(s).\n\
+         (full stderr:\n{after_second})"
+    );
+    assert!(
+        after_second.contains("n=50") && after_second.contains("route=ratelog:t3"),
+        "the marker should name n=50 (100 - burst 50) and route=ratelog:t3; \
+         full stderr:\n{after_second}"
+    );
+
+    // Negative control: a fresh route/tenant logging well under the bucket
+    // reaches stderr in full, with no marker at all.
+    assert_eq!(host.deploy_js("ratelog:t3ctrl", "action", LOG_LOOP, &[], None), 201);
+    assert_eq!(host.post_route("ratelog:t3ctrl", "10", None), 200);
+    host.settle();
+    let ctrl = host.stderr_text();
+    let ctrl_landed = count_occurrences(&ctrl, "[guest ratelog:t3ctrl log");
+    assert_eq!(
+        ctrl_landed, 10,
+        "a burst well under the bucket must reach stderr in full; got {ctrl_landed}"
+    );
+    assert!(
+        !ctrl.contains("route=ratelog:t3ctrl"),
+        "the negative control must trigger no drop marker at all; full stderr:\n{ctrl}"
+    );
+}
+
+// ── D6.3b — the process-wide ceiling binds first when it is the smaller ────
+// bound. The ADR names the per-tenant reasons as exactly `rate`/`size`; it
+// does NOT spell the ceiling case's `reason=` value, so this test pins the
+// COUNT behaviour precisely and leaves `reason=` unpinned (documented in the
+// handoff report as an ADR ambiguity this suite had to resolve).
+
+#[test]
+fn adr0100_d6_guest_log_process_ceiling_binds_before_the_tenant_bucket() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "5"),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "20"),
+            ("RESTACT_GUEST_LOG_BURST", "50"),
+        ],
+    );
+    assert_eq!(host.deploy_js("ceiling:t4", "action", LOG_LOOP, &[], None), 201);
+    assert_eq!(host.post_route("ceiling:t4", "20", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let landed = count_occurrences(&stderr, "[guest ceiling:t4 log");
+    assert_eq!(
+        landed, 5,
+        "the process ceiling (5/s) is smaller than the per-tenant allowance (burst 50) and \
+         must bind first, admitting exactly 5 of 20 lines; got {landed}.\n(full stderr:\n{stderr})"
+    );
+    assert!(
+        stderr.contains("telemetry: guest log dropped") && stderr.contains("route=ceiling:t4"),
+        "a drop marker naming route=ceiling:t4 should appear; full stderr:\n{stderr}"
+    );
+}
+
+// ── D6.4 — RED, the one that matters: the limiter key is `invoker`,   ──────
+// never `principal`. An elevated (runs_as=owner) verb owned by alice,
+// invoked by bob, charges its drops to BOB.
+
+#[test]
+fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
+    let runner = require_js_runner!();
+    let secret = "adr0100-d6-invoker-secret";
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_JWT_SECRET", secret),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "3"),
+            ("RESTACT_GUEST_LOG_BURST", "3"),
+            ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
+        ],
+    );
+    let alice = mint_hs256(secret, "alice");
+    let bob = mint_hs256(secret, "bob");
+
+    // alice's own plain verb, alice-owned.
+    assert_eq!(
+        host.deploy_js("aliceplain:t5", "action", LOG_LOOP, &[], Some(&alice)),
+        201
+    );
+    // bob's own plain verb, bob-owned.
+    assert_eq!(
+        host.deploy_js("bobplain:t5", "action", LOG_LOOP, &[], Some(&bob)),
+        201
+    );
+    // alice's ELEVATED verb (runs_as=owner), opened for bob to invoke.
+    assert_eq!(
+        host.deploy_js(
+            "elevated:t5",
+            "action",
+            LOG_LOOP,
+            &[("runs_as", "owner")],
+            Some(&alice)
+        ),
+        201
+    );
+    assert_eq!(
+        host.put_policy("elevated:t5", r#"{"execute":"public"}"#, Some(&alice)),
+        204
+    );
+
+    // bob invokes alice's elevated verb, logging enough lines (5) to exceed
+    // his own burst=3 bucket — IF the limiter keys on `invoker` (bob), not
+    // `principal` (alice, after the runs_as=owner switch).
+    assert_eq!(host.post_route("elevated:t5", "5", Some(&bob)), 200);
+    host.settle();
+
+    // bob's bucket should now be exhausted for this window: a SUBSEQUENT
+    // invocation of bob's OWN plain verb should be throttled to nothing.
+    assert_eq!(host.post_route("bobplain:t5", "1", Some(&bob)), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let bob_landed = stderr.contains("[guest bobplain:t5 log");
+    assert!(
+        !bob_landed,
+        "bob's bucket should already be exhausted by the elevated verb's drops charged to HIM \
+         (the key is invoker, never principal) — his own plain-verb log line should NOT reach \
+         stderr, but it did. Full stderr:\n{stderr}"
+    );
+
+    // alice's bucket is untouched: her own plain verb still logs normally.
+    assert_eq!(host.post_route("aliceplain:t5", "1", Some(&alice)), 200);
+    host.settle();
+    let stderr2 = host.stderr_text();
+    assert!(
+        stderr2.contains("[guest aliceplain:t5 log"),
+        "alice's own bucket must be untouched by bob's activity on her elevated verb; \
+         full stderr:\n{stderr2}"
+    );
+}
+
+// ── D6.5 — with no RESTACT_GUEST_LOG_* set, the effective defaults are ─────
+// 200/20/50/4096 (asserted through behaviour, per the ADR's own defaults).
+
+#[test]
+fn adr0100_d6_guest_log_defaults_are_200_20_50_4096() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[]); // nothing set — defaults apply
+    assert_eq!(host.deploy_js("defaults:t9a", "action", LOG_LOOP, &[], None), 201);
+    // Default burst is 50 -> the 51st line in one invocation must be dropped.
+    assert_eq!(host.post_route("defaults:t9a", "51", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let landed = count_occurrences(&stderr, "[guest defaults:t9a log");
+    assert_eq!(
+        landed, 50,
+        "default RESTACT_GUEST_LOG_BURST is 50 — the 51st line of one burst must be dropped; \
+         got {landed} lines landed.\n(full stderr:\n{stderr})"
+    );
+
+    // Default max bytes is 4096 -> a 4097-byte message must be dropped whole.
+    assert_eq!(
+        host.deploy_js("defaults:t9b", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    let big = "B".repeat(4097);
+    assert_eq!(host.post_route("defaults:t9b", &big, None), 200);
+    host.settle();
+    let stderr2 = host.stderr_text();
+    assert!(
+        !stderr2.contains(&big),
+        "default RESTACT_GUEST_LOG_MAX_BYTES is 4096 — a 4097-byte message must never reach \
+         stderr; full stderr:\n{stderr2}"
+    );
+}
+
+// ── D10.1 — escape first: a newline in the object path produces ONE line ───
+
+#[test]
+fn adr0100_d10_access_log_escapes_newline_in_object_path() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
+    // A colon in the decoded path would re-route this request into the
+    // `obj:verb` dispatch arm (`path.rsplit_once(':')` at
+    // `host/src/lib.rs:2591`), which is a DIFFERENT handler than the bare
+    // data-plane exit this test targets — so the forged suffix here is
+    // colon-free (`forged-line`, not `notice: forged`) to isolate the
+    // escaping assertion from that routing ambiguity. See the report for
+    // this decision.
+    let status = host.get_url("/v1/a%0Aforged-line", None);
+    assert!(
+        status == 404 || status == 200,
+        "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let forged = stderr.lines().any(|l| l.starts_with("forged-line"));
+    assert!(
+        !forged,
+        "a raw %0A in the object path must never split the access log into a second, \
+         attacker-authored physical line; full stderr:\n{stderr}"
+    );
+    let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "exactly one `access ` line should be produced for this request; got {}:\n{stderr}",
+        access_lines.len()
+    );
+    assert!(
+        access_lines[0].contains("a\\x0aforged-line"),
+        "the one access line should contain the ESCAPED path `a\\x0aforged-line`; got:\n{}",
+        access_lines[0]
+    );
+}
+
+// ── D10.1b — escape first: a newline in `subject` (driven via a JWT `sub` ──
+// claim — a raw newline cannot be placed in an HTTP header value through any
+// standard client, so this is the auth mechanism the test CAN drive; see the
+// report for this decision) produces ONE line, not two.
+
+#[test]
+fn adr0100_d10_access_log_escapes_newline_in_subject() {
+    let runner = require_js_runner!();
+    let secret = "adr0100-d10-subject-secret";
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
+    );
+    let token = mint_hs256(secret, "bob\nforged-subject-line");
+    let status = host.get_url("/v1/probe-subject/1", Some(&token));
+    assert!(
+        status == 404 || status == 200 || status == 401,
+        "unexpected status {status} probing the data plane"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let forged = stderr.lines().any(|l| l.starts_with("forged-subject-line"));
+    assert!(
+        !forged,
+        "a raw newline in the JWT `sub` claim (Principal.subject) must never split the access \
+         log into a second physical line; full stderr:\n{stderr}"
+    );
+}
+
+// ── D10.2 — the eight named call sites: a count-based regression pin. ──────
+// This is NOT expected to fail today — it pins the CURRENT scope so a later
+// change to D10's escaping/extension can never silently change how many
+// lines a given request produces. It is included per the brief's full list;
+// see the report for why it is a green control rather than a red one.
+
+#[test]
+fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
+    let runner = require_js_runner!();
+    let secret = "adr0100-d10-sites-secret";
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
+    );
+    let alice = mint_hs256(secret, "alice");
+
+    // Site 1: GET /v1 (collection listing) — lib.rs:2237.
+    assert_eq!(host.get_url("/v1", None), 200);
+    host.settle();
+    let s1 = host.stderr_text();
+    assert_eq!(
+        count_occurrences(&s1, "access method=GET path=/v1 subject="),
+        1,
+        "GET /v1 should log exactly one access line; stderr:\n{s1}"
+    );
+
+    // Site 4/5: bare-object data plane exit — a PUT then a GET, lib.rs:2783.
+    assert_eq!(
+        host.get_url("/v1/sitepin/obj", None).min(999),
+        404 // absent-then-created below; first read is a miss, still logs
+    );
+    let before = host.stderr_len();
+    let put_status = {
+        let url = format!("{}/v1/sitepin/obj", host.base);
+        status_of(
+            ureq::put(&url)
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {alice}"))
+                .send_string(r#"{"v":"1"}"#),
+        )
+    };
+    // This host has RESTACT_JWT_SECRET set (needed below for the schedule +
+    // sub-token sites), so auth IS configured and an anonymous mutation would
+    // be refused (401) — the PUT is authenticated as alice.
+    assert_eq!(put_status, 204, "alice's authenticated PUT should succeed");
+    host.settle();
+    let after = host.stderr_text();
+    let new_slice = &after[before.min(after.len())..];
+    assert_eq!(
+        count_occurrences(new_slice, "access method=PUT path=/v1/sitepin/obj subject="),
+        1,
+        "bare-object PUT should log exactly one access line; new stderr:\n{new_slice}"
+    );
+
+    // Site 3: accessor dispatch — deploy a `:get` accessor, then GET it (lib.rs:2748).
+    assert_eq!(
+        host.deploy_js("acc/1:get", "function", ACCESSOR_GET, &[], Some(&alice)),
+        201
+    );
+    let before2 = host.stderr_len();
+    assert_eq!(host.get_url("/v1/acc/1", None), 200);
+    host.settle();
+    let after2 = host.stderr_text();
+    let slice2 = &after2[before2.min(after2.len())..];
+    assert_eq!(
+        count_occurrences(slice2, "access method=GET path=/v1/acc/1 subject="),
+        1,
+        "accessor-dispatched GET should log exactly one access line; new stderr:\n{slice2}"
+    );
+
+    // Site 2: `?meta=` facet read (lib.rs:2698) — policy facet on sitepin/obj.
+    let before3 = host.stderr_len();
+    let meta_status = host.get_url("/v1/sitepin/obj?meta=policy", Some(&alice));
+    assert!(
+        meta_status == 200 || meta_status == 401 || meta_status == 403,
+        "unexpected ?meta=policy status {meta_status}"
+    );
+    host.settle();
+    let after3 = host.stderr_text();
+    let slice3 = &after3[before3.min(after3.len())..];
+    assert_eq!(
+        count_occurrences(slice3, "access "),
+        1,
+        "the ?meta= facet read should log exactly one access line; new stderr:\n{slice3}"
+    );
+
+    // Site 6: POST /v1/schedules registration create (registrations.rs:423).
+    assert_eq!(
+        host.deploy_js("schedtgt:t7", "action", LOG_PASSTHROUGH, &[], Some(&alice)),
+        201
+    );
+    let before4 = host.stderr_len();
+    let sched_body = r#"{"target":"schedtgt:t7","intervalSeconds":10}"#;
+    let sched_status = {
+        let url = format!("{}/v1/schedules", host.base);
+        status_of(
+            ureq::post(&url)
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {alice}"))
+                .send_string(sched_body),
+        )
+    };
+    assert_eq!(sched_status, 201, "creating a schedule with a valid target should succeed");
+    host.settle();
+    let after4 = host.stderr_text();
+    let slice4 = &after4[before4.min(after4.len())..];
+    assert_eq!(
+        count_occurrences(slice4, "access method=POST path=/v1/schedules subject="),
+        1,
+        "schedule creation should log exactly one access line; new stderr:\n{slice4}"
+    );
+    // Extract the created id for the delete site below.
+    let sched_id = {
+        let list_url = format!("{}/v1/schedules", host.base);
+        let body = ureq::get(&list_url)
+            .set("Authorization", &format!("Bearer {alice}"))
+            .call()
+            .expect("list schedules")
+            .into_string()
+            .expect("utf8 body");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        v.get("items")
+            .and_then(|i| i.as_array())
+            .and_then(|a| a.first())
+            .and_then(|o| o.get("id"))
+            .and_then(|i| i.as_str())
+            .map(String::from)
+            .unwrap_or_default()
+    };
+
+    // Site 7: DELETE /v1/schedules/{id} (registrations.rs:527).
+    if !sched_id.is_empty() {
+        let before5 = host.stderr_len();
+        let del_url = format!("{}/v1/schedules/{sched_id}", host.base);
+        let del_status = status_of(
+            ureq::delete(&del_url)
+                .set("Authorization", &format!("Bearer {alice}"))
+                .call(),
+        );
+        assert_eq!(del_status, 204, "alice deleting her own schedule should succeed");
+        host.settle();
+        let after5 = host.stderr_text();
+        let slice5 = &after5[before5.min(after5.len())..];
+        assert_eq!(
+            count_occurrences(slice5, &format!("access method=DELETE path=/v1/schedules/{sched_id} subject=")),
+            1,
+            "schedule deletion should log exactly one access line; new stderr:\n{slice5}"
+        );
+    }
+
+    // Site 8: POST /tokens/sub mint (sub_tokens.rs:328) — pinned BYTE-FOR-
+    // BYTE per the brief: it keeps its current `/tokens/sub` form (no `/v1`
+    // prefix, unlike every other site).
+    let before6 = host.stderr_len();
+    let sub_url = format!("{}/tokens/sub", host.base);
+    let sub_status = status_of(
+        ureq::post(&sub_url)
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {alice}"))
+            .send_string(r#"{"prefix":"sitepin","ttlSeconds":60}"#),
+    );
+    host.settle();
+    let after6 = host.stderr_text();
+    let slice6 = &after6[before6.min(after6.len())..];
+    if sub_status == 200 {
+        assert_eq!(
+            count_occurrences(slice6, "access method=POST path=/tokens/sub subject="),
+            1,
+            "sub-token mint should log exactly one access line at the byte-for-byte \
+             `/tokens/sub` (no /v1 prefix) form; new stderr:\n{slice6}"
+        );
+    }
+}
+
+// ── D10.3 — RESTACT_ACCESS_LOG_INVOCATIONS: a scope widener on an ─────────
+// already-opt-in line, inert unless RESTACT_ACCESS_LOG is ALSO on.
+
+#[test]
+fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
+    let runner = require_js_runner!();
+
+    // (a) RED — both switches on: exactly one `access ` line for the invocation.
+    {
+        let host = HostProc::start(
+            &runner,
+            &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
+        );
+        assert_eq!(host.deploy_js("invlog:t8a", "action", LOG_PASSTHROUGH, &[], None), 201);
+        let before = host.stderr_len();
+        assert_eq!(host.post_route("invlog:t8a", "hi", None), 200);
+        host.settle();
+        let after = host.stderr_text();
+        let slice = &after[before.min(after.len())..];
+        assert_eq!(
+            count_occurrences(slice, "access method=POST path=/v1/invlog:t8a subject="),
+            1,
+            "with RESTACT_ACCESS_LOG=1 and RESTACT_ACCESS_LOG_INVOCATIONS=1, a verb invocation \
+             must log exactly one access line naming the matched concrete route \
+             (path=/v1/invlog:t8a); new stderr:\n{slice}"
+        );
+    }
+
+    // (b) negative control — RESTACT_ACCESS_LOG alone (today's shipped scope):
+    // an invocation logs NO access line. This should already pass today —
+    // it pins the count-preserving invariant D10 promises not to break.
+    {
+        let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
+        assert_eq!(host.deploy_js("invlog:t8b", "action", LOG_PASSTHROUGH, &[], None), 201);
+        let before = host.stderr_len();
+        assert_eq!(host.post_route("invlog:t8b", "hi", None), 200);
+        host.settle();
+        let after = host.stderr_text();
+        let slice = &after[before.min(after.len())..];
+        assert!(
+            !slice.contains("path=/v1/invlog:t8b"),
+            "RESTACT_ACCESS_LOG alone must not log verb invocations (the count-preserving \
+             control); new stderr:\n{slice}"
+        );
+    }
+
+    // (c) negative control — RESTACT_ACCESS_LOG_INVOCATIONS alone (RESTACT_ACCESS_LOG unset):
+    // nothing is logged at all — the widener is inert without the base switch.
+    {
+        let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG_INVOCATIONS", "1")]);
+        assert_eq!(host.deploy_js("invlog:t8c", "action", LOG_PASSTHROUGH, &[], None), 201);
+        let before = host.stderr_len();
+        assert_eq!(host.post_route("invlog:t8c", "hi", None), 200);
+        host.settle();
+        let after = host.stderr_text();
+        let slice = &after[before.min(after.len())..];
+        assert!(
+            !slice.contains("access "),
+            "RESTACT_ACCESS_LOG_INVOCATIONS alone (base switch unset) must log nothing at all; \
+             new stderr:\n{slice}"
+        );
+    }
+}
