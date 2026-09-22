@@ -61,6 +61,13 @@ fn js_runner_path() -> PathBuf {
 macro_rules! require_js_runner {
     () => {
         if !js_runner_path().exists() {
+            // I3 (review-B5a.md): mirror the sibling harnesses'
+            // `RESTACT_REQUIRE_JS=1` escape hatch (`adr0100_guestlog_accesslog.rs`,
+            // `adr0100_telemetry_boot.rs`) — without it, every span pin in this
+            // file passes VACUOUSLY on any lane missing the js-runner artifact.
+            if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                panic!("RESTACT_REQUIRE_JS=1 but js-runner.wasm unavailable");
+            }
             eprintln!("  (skip) js-runner.wasm unavailable");
             return;
         }
@@ -244,10 +251,25 @@ fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
 
 #[tokio::test]
 async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route() {
+    // NOTE for the implementer (I1 interaction, review-B5a.md): this request
+    // sends no Host header, so once I1 lands (server.address ABSENT for a
+    // Host that doesn't parse as host[:port]) this test's "exactly five
+    // keys, all present" assertion will need a `get_hdr` + a valid Host
+    // header — an empty Host is not a *valid* one. Left as-is here
+    // (unrelated to this brief's own scope) so it stays a faithful,
+    // un-pre-empted trip wire for whoever implements I1.
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_state();
+    // B3 (review-B5a.md): `install_capture()` must start AFTER the deploy —
+    // once `http.server` becomes router-wide (this file's new
+    // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
+    // request` pin below), a management deploy (`POST /v1/modules`) under
+    // the SAME capture window would add a second `http.server` span here,
+    // making `servers.len() == 1` brittle for the wrong reason (the deploy,
+    // not the GET under test). Capturing only the driven request selects it
+    // by construction instead of by counting every span in the window.
     deploy_js(&st, "verb=spans:echo&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let (s, b) = get(&st, "/v1/spans:echo?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -305,6 +327,235 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+// 1b. B3 (review-B5a.md; ADR-0100 D4 "one trace per inbound HTTP request"):
+//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
+//     doc-site fallback only. Today `lib.rs`'s router applies
+//     `http_server_span_middleware` per-route to those two only (see its
+//     comment above `.route("/v1/{*path}", …)`), so `GET /v1`, `GET
+//     /operations/{id}`, and every static management route (`/v1/modules`,
+//     `/v1/schedules`, …) get NO http.server span at all. RED until the
+//     middleware (or an equivalent) covers the whole router.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn http_server_span_is_router_wide_for_the_object_collection_route() {
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+
+    let (s, b) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(
+        servers.len(),
+        1,
+        "GET /v1 (list_objects_handler, a static route today unwrapped by \
+         http_server_span_middleware) must produce exactly one http.server \
+         span; captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        servers[0].fields.get("http.route").map(String::as_str),
+        Some("/v1"),
+        "got {:?}",
+        servers[0].fields
+    );
+}
+
+#[tokio::test]
+async fn http_server_span_is_router_wide_for_an_operation_item_route() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:opitem&kind=action", "function invoke(i){ return i; }").await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/spans:opitem")
+        .header("prefer", "respond-async")
+        .body(Body::from("hi"))
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let v: serde_json::Value =
+        serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
+    let id = v["callId"].as_str().expect("callId").to_string();
+
+    // Capture only the poll — the setup above (deploy + the async kickoff
+    // itself) is deliberately uncaptured noise, same rationale as the
+    // rewritten `http_server_span_has_exactly_the_five_semconv_keys_on_a_
+    // matched_route` above.
+    let (layer, _guard) = install_capture();
+    let (s, b) = get(&st, &format!("/operations/{id}")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(
+        servers.len(),
+        1,
+        "GET /operations/{{id}} (a static route today unwrapped by \
+         http_server_span_middleware) must produce exactly one http.server \
+         span; captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        servers[0].fields.get("http.route").map(String::as_str),
+        Some("/operations/{id}"),
+        "got {:?}",
+        servers[0].fields
+    );
+}
+
+#[tokio::test]
+async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_request() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    deploy_js_as(&st, "verb=spans:mgmtdeploy", &alice, "function invoke(i){ return i; }").await;
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(
+        servers.len(),
+        1,
+        "a management deploy (POST /v1/modules, a static route today \
+         unwrapped by http_server_span_middleware) must produce exactly one \
+         http.server span, per D4's \"one trace per inbound HTTP request\"; \
+         captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        servers[0].fields.get("http.route").map(String::as_str),
+        Some("/v1/modules"),
+        "got {:?}",
+        servers[0].fields
+    );
+
+    // B3's second half: a management request must ALSO get its own
+    // restact.auth span (today only the /v1/{*path} wildcard's
+    // `handle_v1_inner` creates one), parented under THIS request's
+    // http.server span.
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(
+        auths.len(),
+        1,
+        "a management deploy must produce exactly one restact.auth span; \
+         captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        layer.parent_name(&auths[0]).as_deref(),
+        Some("http.server"),
+        "restact.auth's parent must be this request's http.server span"
+    );
+}
+
+/// I4 (review-B5a.md): the same http.server → restact.auth parent-chain
+/// pin as the management-deploy test above, for the ORDINARY (`/v1/{*path}`)
+/// dispatch path — a `CapturedSpan.parent` id comparison, not just a name
+/// match (two spans can share a name; only the id proves parentage). This
+/// leg of the chain was already wired by B.5a, so it is a REGRESSION guard
+/// (may already be green), not a new-behavior pin — the review's I4 finding
+/// was precisely that no assertion existed to catch a future break here.
+#[tokio::test]
+async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:authparent&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
+
+    let (s, b) = get(&st, "/v1/spans:authparent?input=hi").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(
+        auths[0].parent,
+        Some(servers[0].id),
+        "restact.auth must be a child of THIS request's http.server span; http.server.id={}, \
+         restact.auth.parent={:?}",
+        servers[0].id,
+        auths[0].parent
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 1c. I1 (review-B5a.md ruling): `server.address` is recorded ONLY when the
+//     Host header parses as `host[:port]`, ≤ 253 bytes total; otherwise the
+//     FIELD IS ABSENT (never a truncated or malformed value). Today
+//     `http_server_span_middleware` (`lib.rs`) records the raw Host header
+//     verbatim with no validation at all, so the two "absent" pins below are
+//     RED until that gate exists; the "present" pin is a paired control.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn server_address_is_absent_for_an_oversized_host_header() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:hostoversized&kind=function", "function invoke(i){ return i; }")
+        .await;
+    let (layer, _guard) = install_capture();
+
+    let huge_host = "a".repeat(300);
+    let (s, b) =
+        get_hdr(&st, "/v1/spans:hostoversized?input=hi", ("host", &huge_host)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert!(
+        !servers[0].fields.contains_key("server.address"),
+        "a Host header over 253 bytes must leave server.address ABSENT (I1), never truncated; \
+         got {:?}",
+        servers[0].fields
+    );
+}
+
+#[tokio::test]
+async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:hostuserinfo&kind=function", "function invoke(i){ return i; }")
+        .await;
+    let (layer, _guard) = install_capture();
+
+    let (s, b) =
+        get_hdr(&st, "/v1/spans:hostuserinfo?input=hi", ("host", "user:pw@x")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert!(
+        !servers[0].fields.contains_key("server.address"),
+        "a Host header that doesn't parse as host[:port] (here carrying userinfo) must leave \
+         server.address ABSENT (I1); got {:?}",
+        servers[0].fields
+    );
+}
+
+#[tokio::test]
+async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:hostok&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
+
+    let (s, b) =
+        get_hdr(&st, "/v1/spans:hostok?input=hi", ("host", "example.test:8080")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(
+        servers[0].fields.get("server.address").map(String::as_str),
+        Some("example.test:8080"),
+        "got {:?}",
+        servers[0].fields
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 // 2. `restact.auth` — mechanism recorded ONLY when a credential was
 //    presented; `restact.caller.kind` always present.
 // ═════════════════════════════════════════════════════════════════════════
@@ -312,10 +563,16 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 #[tokio::test]
 async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // B3 (review-B5a.md): capture starts AFTER the deploy for the same
+    // reason as the http.server rewrite above — once management requests
+    // get their own restact.auth span too (this file's
+    // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
+    // request` pin), an in-window `deploy_js_as` would add a second
+    // restact.auth span here.
     deploy_js_as(&st, "verb=spans:auth1", &alice, "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let (s, b) = post_as(&st, "/v1/spans:auth1", &alice, "hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -554,6 +811,28 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
         depths.contains(&Some(&"1".to_string())),
         "no restact.invoke span recorded depth=1 for the composed call; got {depths:?}"
     );
+
+    // I4 (review-B5a.md): the TREE, not just the field set — the depth=1
+    // composed invoke must be a child of the depth=0 root invoke (D4's span
+    // tree diagram), not merely a sibling span that happens to carry
+    // depth=1. `parent_name` alone can't distinguish (both spans share the
+    // name "restact.invoke"), so this compares span ids directly.
+    let depth0 = invokes
+        .iter()
+        .find(|s| s.fields.get("restact.invoke.depth").map(String::as_str) == Some("0"))
+        .expect("a depth=0 restact.invoke span");
+    let depth1 = invokes
+        .iter()
+        .find(|s| s.fields.get("restact.invoke.depth").map(String::as_str) == Some("1"))
+        .expect("a depth=1 restact.invoke span");
+    assert_eq!(
+        depth1.parent,
+        Some(depth0.id),
+        "the composed depth=1 restact.invoke must be a child of the depth=0 one; depth0.id={}, \
+         depth1.parent={:?}",
+        depth0.id,
+        depth1.parent
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -711,33 +990,33 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
         }
         let text = std::fs::read_to_string(&entry).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
-        // Depth of braces inside an inline `#[cfg(test)] mod … {` block;
-        // `None` while in production code.
-        let mut test_mod_depth: Option<usize> = None;
+        // `true` while inside a column-0 `#[cfg(test)]` + `mod … {` block;
+        // production code is never skipped.
+        let mut in_test_mod = false;
         for (lineno, line) in lines.iter().enumerate() {
             // Inline `#[cfg(test)] mod … {` blocks, like the excluded test
             // files, assert against the facade's OUTPUT (e.g.
-            // `process_exec.rs`'s worker-exit tests) and are skipped by
-            // brace depth — production code before AND after such a block
-            // (`lib.rs` has `handle_v1` below one) stays policed. A file
+            // `process_exec.rs`'s worker-exit tests) and are skipped —
+            // production code before AND after such a block (`lib.rs` has
+            // `handle_v1` below one) stays policed. The block is recognised
+            // ONLY at column 0 (attribute, `mod` line, and the closing `}`
+            // alone on its line), the shape rustfmt gives a top-level item;
+            // braces are deliberately NOT counted, because a `"{"` string
+            // literal inside the module would otherwise extend the skip to
+            // end-of-file (review B.5a B2, mutation-verified). A file
             // declaration (`mod x;`) names a sibling this walk visits on its
-            // own, and a lone `#[cfg(test)]` on a `use`/helper item is not a
-            // block.
-            if let Some(depth) = test_mod_depth {
-                let opens = line.matches('{').count();
-                let closes = line.matches('}').count();
-                let next = (depth + opens).saturating_sub(closes);
-                test_mod_depth = if next == 0 { None } else { Some(next) };
+            // own, and an indented `#[cfg(test)]` on a helper is not a block.
+            if in_test_mod {
+                if *line == "}" {
+                    in_test_mod = false;
+                }
                 continue;
             }
-            let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| {
-                let t = n.trim();
-                t.starts_with("mod ") && t.ends_with('{')
-            });
-            if line.trim_start().starts_with("#[cfg(test)]") && next_is_inline_mod {
-                // The `mod … {` line itself opens the block; account for it
-                // by seeding depth 0 and letting the next iteration count it.
-                test_mod_depth = Some(0);
+            let next_is_inline_mod = lines
+                .get(lineno + 1)
+                .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+            if *line == "#[cfg(test)]" && next_is_inline_mod {
+                in_test_mod = true;
                 continue;
             }
             // A crude but sufficient literal-string scan: a `"restact.`
@@ -1023,4 +1302,795 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     );
 
     let _ = std::fs::remove_file(&file);
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// B.5b — RED tests for policy / store / management / schedule / mcp spans,
+// the turn_id header, and SSE-subscribe-is-an-event (brief `brief-B5b-pins.md`).
+// Written against B.5a HEAD (facade + http.server/auth/invoke/worker/egress
+// spans already exist and are green) — none of this section's span names are
+// implemented yet, so every span-presence/field assertion below is RED at
+// the assertion, not at compile.
+// ═════════════════════════════════════════════════════════════════════════
+
+// ── extra request plumbing (PUT-as-bearer, plain PUT, DELETE, rollback) ────
+
+async fn put_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    send(state, req).await
+}
+
+async fn put_plain(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
+    let req = Request::builder().method("PUT").uri(uri).body(Body::from(body.to_string())).unwrap();
+    send(state, req).await
+}
+
+async fn put_if_match(state: &Arc<AppState>, uri: &str, if_match: &str, body: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::IF_MATCH, if_match)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    send(state, req).await
+}
+
+async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
+    let req = Request::builder().method("DELETE").uri(uri).body(Body::empty()).unwrap();
+    send(state, req).await.0
+}
+
+/// `PUT :verb/rollback`-equivalent helper (trimmed copy of `http_tests.rs`'s
+/// `rollback_as`): POST a JSON echo body as a bearer principal.
+async fn rollback_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    sha256: &str,
+    source_sha256: Option<&str>,
+    source_media_type: Option<&str>,
+) -> (StatusCode, String) {
+    let mut body = serde_json::json!({ "sha256": sha256 });
+    if let Some(s) = source_sha256 {
+        body["sourceSha256"] = serde_json::Value::String(s.to_string());
+    }
+    if let Some(m) = source_media_type {
+        body["sourceMediaType"] = serde_json::Value::String(m.to_string());
+    }
+    post_as(state, uri, token, &body.to_string()).await
+}
+
+/// A fresh JS-capable state backed by a REAL `FsStore` — D4's
+/// `restact.store.backend` allowlist names `fs`/`pg` only (no `mem` token),
+/// so the store-op pins specifically need a filesystem-backed state, unlike
+/// every other test in this file (which uses `MemStore` and never asserts on
+/// `restact.store.backend`'s value). ADR silence flagged in this task's report.
+fn js_fs_state() -> (Arc<AppState>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(crate::store::FsStore::open(dir.path()).expect("open fs store"));
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    (st, dir)
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 8. `restact.policy` — one span per authorizing decision at the data-plane
+//    AND verb arms: `restact.policy.decision` = allow|deny; on deny only,
+//    `restact.policy.reason` ∈ {object-binding, policy, sub-token-scope}.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn policy_span_records_allow_when_the_owner_reads_its_own_governed_object() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spans/policyOwn",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, b) = get_as(&st, "/v1/spans/policyOwn", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(!policies.is_empty(), "expected at least one restact.policy span; captured: {:?}", layer.spans());
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("allow"),
+        "got {:?}",
+        last.fields
+    );
+    assert!(
+        !last.fields.contains_key("restact.policy.reason"),
+        "allow carries no reason (brief ruling); got {:?}",
+        last.fields
+    );
+    assert_eq!(
+        layer.parent_name(last).as_deref(),
+        Some("restact.auth"),
+        "restact.policy must be a child of restact.auth (D4 tree); parent was {:?}",
+        layer.parent_name(last)
+    );
+}
+
+#[tokio::test]
+async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner_only_object() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spans/policyDeny",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // No-oracle read refusal (this codebase's standing convention for an
+    // unreadable object): 404, not 403 — the deny REASON is what this pin
+    // cares about, independent of the caller-visible status.
+    let (s, b) = get_as(&st, "/v1/spans/policyDeny", &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("deny"),
+        "got {:?}",
+        last.fields
+    );
+    assert_eq!(
+        last.fields.get("restact.policy.reason").map(String::as_str),
+        Some("policy"),
+        "got {:?}",
+        last.fields
+    );
+}
+
+#[tokio::test]
+async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_as(&st, "/v1/spans/subIn", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put_as(&st, "/v1/spans/subOut", &alice, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (s, b) = post_as(
+        &st,
+        "/v1/tokens/sub",
+        &alice,
+        &serde_json::json!({ "prefix": "spans/subIn" }).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let minted: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let sub_token = minted["token"].as_str().unwrap();
+
+    let (s, b) = get_as(&st, "/v1/spans/subOut", sub_token).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(!policies.is_empty(), "captured: {:?}", layer.spans());
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("deny"),
+        "got {:?}",
+        last.fields
+    );
+    assert_eq!(
+        last.fields.get("restact.policy.reason").map(String::as_str),
+        Some("sub-token-scope"),
+        "got {:?}",
+        last.fields
+    );
+}
+
+#[tokio::test]
+async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object() {
+    require_js_runner!();
+    let st = crate::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+
+    let (layer, _guard) = install_capture();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=spansStrict:absent&kind=function&lang=text/javascript")
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from("function invoke(i){ return i; }"))
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(
+        !policies.is_empty(),
+        "expected at least one restact.policy span for the strict object-binding gate; captured: {:?}",
+        layer.spans()
+    );
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("deny"),
+        "got {:?}",
+        last.fields
+    );
+    assert_eq!(
+        last.fields.get("restact.policy.reason").map(String::as_str),
+        Some("object-binding"),
+        "got {:?}",
+        last.fields
+    );
+}
+
+/// I4 (review-B5a.md): D4's chain continues http.server → restact.auth →
+/// restact.policy → restact.invoke — the tests above only exercise the
+/// DATA-PLANE arm ($policy reads); a plain (public) verb execute check is
+/// the "verb arm" the brief's own ruling names ("ONE span per authorizing
+/// decision … at the data-plane arm AND the verb arm"), and this drives
+/// that arm, then checks `restact.invoke`'s parent BY ID against it (not
+/// just by name — `parent_name` alone can't tell a policy span for this
+/// request apart from one for another).
+#[tokio::test]
+async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:invokeParent&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
+
+    let (s, b) = get(&st, "/v1/spans:invokeParent?input=hi").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(
+        !policies.is_empty(),
+        "expected a restact.policy span for the verb-execute check (the \"verb arm\"); \
+         captured: {:?}",
+        layer.spans()
+    );
+    let invokes = layer.spans_named("restact.invoke");
+    assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
+    let verb_policy = policies.iter().find(|p| Some(p.id) == invokes[0].parent).unwrap_or_else(|| {
+        panic!(
+            "restact.invoke's parent must be a restact.policy span (the verb-execute arm); \
+             invoke.parent={:?}, policy ids={:?}",
+            invokes[0].parent,
+            policies.iter().map(|p| p.id).collect::<Vec<_>>()
+        )
+    });
+    assert_eq!(
+        verb_policy.fields.get("restact.policy.decision").map(String::as_str),
+        Some("allow"),
+        "got {:?}",
+        verb_policy.fields
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 9. `restact.store.op` — `restact.store.backend` (`fs`/`pg`),
+//    `restact.store.op` (`get`/`put`/`cas`/`delete`/`list`); the concrete
+//    object id never appears in any captured field or event.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn store_op_records_get_with_fs_backend_and_never_the_concrete_object_id() {
+    const SENTINEL: &str = "storeop-get-SENTINEL-4471";
+    let path = format!("/v1/spans/{SENTINEL}");
+    let (st, _dir) = js_fs_state();
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    let (s, b) = get(&st, &path).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let ops = layer.spans_named("restact.store.op");
+    assert_eq!(ops.len(), 1, "one store.op span per GET; captured: {:?}", layer.spans());
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("get"), "got {:?}", ops[0].fields);
+    assert!(
+        !layer.all_text().contains(SENTINEL),
+        "the concrete object id must never appear in captured telemetry: {}",
+        layer.all_text()
+    );
+}
+
+#[tokio::test]
+async fn store_op_records_put_with_fs_backend_and_never_the_concrete_object_id() {
+    const SENTINEL: &str = "storeop-put-SENTINEL-5582";
+    let path = format!("/v1/spans/{SENTINEL}");
+    let (st, _dir) = js_fs_state();
+
+    let (layer, _guard) = install_capture();
+    let (s, b) = put_plain(&st, &path, r#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let ops = layer.spans_named("restact.store.op");
+    assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("put"), "got {:?}", ops[0].fields);
+    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+}
+
+#[tokio::test]
+async fn store_op_records_cas_for_an_if_match_gated_write() {
+    const SENTINEL: &str = "storeop-cas-SENTINEL-6693";
+    let path = format!("/v1/spans/{SENTINEL}");
+    let (st, _dir) = js_fs_state();
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    let (s, b) = put_if_match(&st, &path, "*", r#"{"k":"v2"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let ops = layer.spans_named("restact.store.op");
+    assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(
+        ops[0].fields.get("restact.store.op").map(String::as_str),
+        Some("cas"),
+        "an If-Match-gated write must record the cas op, not put (D4's closed enum); got {:?}",
+        ops[0].fields
+    );
+    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+}
+
+#[tokio::test]
+async fn store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id() {
+    const SENTINEL: &str = "storeop-delete-SENTINEL-7714";
+    let path = format!("/v1/spans/{SENTINEL}");
+    let (st, _dir) = js_fs_state();
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    assert_eq!(delete(&st, &path).await, StatusCode::NO_CONTENT);
+
+    let ops = layer.spans_named("restact.store.op");
+    assert_eq!(ops.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(ops[0].fields.get("restact.store.backend").map(String::as_str), Some("fs"), "got {:?}", ops[0].fields);
+    assert_eq!(ops[0].fields.get("restact.store.op").map(String::as_str), Some("delete"), "got {:?}", ops[0].fields);
+    assert!(!layer.all_text().contains(SENTINEL), "leaked: {}", layer.all_text());
+}
+
+#[tokio::test]
+async fn store_op_records_list_for_the_object_collection_endpoint() {
+    const SENTINEL: &str = "storeop-list-SENTINEL-8825";
+    let path = format!("/v1/spans/{SENTINEL}");
+    let (st, _dir) = js_fs_state();
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    let (s, b) = get(&st, "/v1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let ops = layer.spans_named("restact.store.op");
+    assert!(
+        ops.iter().any(|o| o.fields.get("restact.store.op").map(String::as_str) == Some("list")),
+        "expected a restact.store.op span with op=list for GET /v1; captured: {:?}",
+        layer.spans()
+    );
+    assert!(
+        ops.iter().all(|o| o.fields.get("restact.store.backend").map(String::as_str) == Some("fs")),
+        "got {ops:?}"
+    );
+    assert!(
+        !layer.all_text().contains(SENTINEL),
+        "the concrete object id must never appear in CAPTURED TELEMETRY (the response body listing \
+         it is a legitimate index, not telemetry): {}",
+        layer.all_text()
+    );
+}
+
+#[tokio::test]
+async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    deploy_js(
+        &st,
+        "verb=spans:storeOpViaVerb&kind=action",
+        r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"#,
+    )
+    .await;
+
+    let (s, b) = post(&st, "/v1/spans:storeOpViaVerb", "x").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let invokes = layer.spans_named("restact.invoke");
+    assert_eq!(invokes.len(), 1, "captured: {:?}", layer.spans());
+    let ops = layer.spans_named("restact.store.op");
+    assert!(
+        !ops.is_empty(),
+        "expected at least one restact.store.op span from the verb's obj.set; captured: {:?}",
+        layer.spans()
+    );
+    assert_eq!(
+        layer.parent_name(&ops[0]).as_deref(),
+        Some("restact.invoke"),
+        "restact.store.op must be a child of restact.invoke when driven from a verb (D4 tree); \
+         parent was {:?}",
+        layer.parent_name(&ops[0])
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 10. Management-plane spans: `restact.verb.deploy` (`upload_module`),
+//    `restact.verb.property` (`property_op`), `restact.verb.rollback` (the
+//    `("rollback", POST)` arm), `restact.object.delete` ONLY when the deleted
+//    object binds a verb (paired negative control).
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn verb_deploy_span_wraps_upload_module() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:deploySpan&kind=function", "function invoke(i){ return i; }").await;
+
+    let deploys = layer.spans_named("restact.verb.deploy");
+    assert_eq!(
+        deploys.len(),
+        1,
+        "one restact.verb.deploy span per POST /v1/modules; captured: {:?}",
+        layer.spans()
+    );
+}
+
+#[tokio::test]
+async fn verb_property_span_wraps_a_props_write() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:propSpan&kind=function", "function invoke(i){ return i; }").await;
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/spans:propSpan/props")
+        .body(Body::from(r#"[{"name":"tag"}]"#))
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let props = layer.spans_named("restact.verb.property");
+    assert_eq!(props.len(), 1, "captured: {:?}", layer.spans());
+}
+
+#[tokio::test]
+async fn verb_rollback_span_wraps_the_rollback_post_arm() {
+    require_js_runner!();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let v1_src = r#"function invoke(i){ return "v1"; }"#;
+    deploy_js_as(&st, "verb=spans:rbSpan&kind=action", &alice, v1_src).await;
+    let v1_sha = crate::store::sha256_hex(v1_src.as_bytes());
+    deploy_js_as(&st, "verb=spans:rbSpan&kind=action", &alice, r#"function invoke(i){ return "v2"; }"#).await;
+
+    let (_, hist) = get_as(&st, "/v1/spans:rbSpan/history", &alice).await;
+    let hist: serde_json::Value = serde_json::from_str(&hist).unwrap();
+    let entries = hist["history"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{hist}");
+    assert_eq!(entries[0]["sourceSha256"], v1_sha);
+
+    let (layer, _guard) = install_capture();
+    let (s, b) = rollback_as(
+        &st,
+        "/v1/spans:rbSpan/rollback",
+        &alice,
+        entries[0]["sha256"].as_str().unwrap(),
+        Some(&v1_sha),
+        Some("text/javascript"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let rollbacks = layer.spans_named("restact.verb.rollback");
+    assert_eq!(rollbacks.len(), 1, "captured: {:?}", layer.spans());
+}
+
+#[tokio::test]
+async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
+    require_js_runner!();
+    let st = crate::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    deploy_js(&st, "verb=spansObjDel:act&kind=action", "function invoke(i){ return i; }").await;
+    assert_eq!(get(&st, "/v1/spansObjDel:act/code").await.0, StatusCode::OK);
+
+    let (layer, _guard) = install_capture();
+    assert_eq!(delete(&st, "/v1/spansObjDel").await, StatusCode::NO_CONTENT);
+
+    let dels = layer.spans_named("restact.object.delete");
+    assert_eq!(
+        dels.len(),
+        1,
+        "a coupled-mode delete of a verb-bound object must record restact.object.delete; captured: {:?}",
+        layer.spans()
+    );
+}
+
+#[tokio::test]
+async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
+    let st = crate::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    assert_eq!(delete(&st, "/v1/spansObjDelPlain").await, StatusCode::NO_CONTENT);
+
+    let dels = layer.spans_named("restact.object.delete");
+    assert!(
+        dels.is_empty(),
+        "negative control: deleting a PLAIN object (no bound verb) must create NO \
+         restact.object.delete span; captured: {:?}",
+        layer.spans()
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 11. `restact.schedule.fire` (a ROOT span per tick) and
+//    `restact.mcp.call_tool` (wraps the MCP facet's tool call; arguments and
+//    result never leak).
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn schedule_fire_span_is_a_root_span_per_tick() {
+    require_js_runner!();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:scheduleTick&kind=action", r#"function invoke(i){ return "ticked"; }"#).await;
+    let (s, b) =
+        post(&st, "/v1/schedules", r#"{"target":"spans:scheduleTick","intervalSeconds":10}"#).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let (layer, _guard) = install_capture();
+    let t0 = crate::store::now_unix();
+    let fired = crate::registrations::fire_due_schedules(&st, t0 + 10).await;
+    assert_eq!(fired, 1, "expected exactly one due schedule to fire");
+
+    let fires = layer.spans_named("restact.schedule.fire");
+    assert_eq!(fires.len(), 1, "one root restact.schedule.fire span per tick; captured: {:?}", layer.spans());
+    assert_eq!(
+        fires[0].parent, None,
+        "restact.schedule.fire is a ROOT span per tick (D4); got parent {:?}",
+        fires[0].parent
+    );
+}
+
+#[tokio::test]
+async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result() {
+    require_js_runner!();
+    const ARG_SENTINEL: &str = "MCP-ARG-SENTINEL-3344";
+    const RESULT_SENTINEL: &str = "MCP-RESULT-SENTINEL-5566";
+    let st = crate::http_tests::with_mcp_enabled(js_state());
+    deploy_js(
+        &st,
+        "verb=spans:mcpEcho&kind=action",
+        &format!(r#"function invoke(i){{ return "{RESULT_SENTINEL}"; }}"#),
+    )
+    .await;
+
+    let (layer, _guard) = install_capture();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "invoke_verb",
+            "arguments": {"route": "spans:mcpEcho", "input": ARG_SENTINEL}
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains(RESULT_SENTINEL), "the caller's own response still carries it: {b}");
+
+    let calls = layer.spans_named("restact.mcp.call_tool");
+    assert_eq!(calls.len(), 1, "one restact.mcp.call_tool span per tools/call; captured: {:?}", layer.spans());
+
+    let haystack = layer.all_text();
+    assert_sentinel_absent_every_form(&haystack, ARG_SENTINEL, "mcp tool argument");
+    assert_sentinel_absent_every_form(&haystack, RESULT_SENTINEL, "mcp tool result");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 12. SSE subscribe: an EVENT, never a span.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic() {
+    const TOPIC_SENTINEL: &str = "sse-topic-SENTINEL-9911";
+    let path = format!("/v1/spans/{TOPIC_SENTINEL}");
+    let st = js_state();
+    assert_eq!(put_plain(&st, &path, r#"{"k":"v"}"#).await.0, StatusCode::NO_CONTENT);
+
+    let (layer, _guard) = install_capture();
+    let req = Request::builder()
+        .method("GET")
+        .uri(&path)
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(&st).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "ct={ct}");
+
+    let bad_span =
+        layer.spans().into_iter().find(|s| {
+            let n = s.name.to_ascii_lowercase();
+            n.contains("sse") || n.contains("subscribe")
+        });
+    assert!(bad_span.is_none(), "SSE subscribe must never create a span (D4); got {bad_span:?}");
+
+    let events = layer.events();
+    let subscribe_event =
+        events.iter().find(|e| e.fields.values().any(|v| v.to_ascii_lowercase().contains("subscribe")));
+    assert!(
+        subscribe_event.is_some(),
+        "expected exactly one EVENT naming the subscribe (D4: 'SSE subscriptions get an event ... \
+         never a long-lived span'); captured events: {events:?}"
+    );
+    assert!(
+        !layer.all_text().contains(TOPIC_SENTINEL),
+        "the concrete topic/object path must never appear in captured telemetry: {}",
+        layer.all_text()
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 13. `restact.agent.turn_id` on the `restact.auth` span: accepted from
+//    `X-Restact-Turn-Id` (orchestrator ruling — the ADR names no header)
+//    ONLY for a non-anonymous principal; grammar `^[A-Za-z0-9_-]{1,64}$`; a
+//    non-matching or over-long value → field ABSENT (never truncated);
+//    anonymous caller with the header → ABSENT.
+// ═════════════════════════════════════════════════════════════════════════
+
+const TURN_ID_HEADER: &str = "x-restact-turn-id";
+
+#[tokio::test]
+async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_js_as(&st, "verb=spans:turnId1&kind=function", &alice, "function invoke(i){ return i; }").await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/spans:turnId1?input=hi")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(TURN_ID_HEADER, "turn-ABC_123")
+        .body(Body::empty())
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(
+        auths[0].fields.get("restact.agent.turn_id").map(String::as_str),
+        Some("turn-ABC_123"),
+        "a valid X-Restact-Turn-Id from a non-anonymous caller must be recorded VERBATIM (D4/D8, \
+         orchestrator ruling on the header name); got {:?}",
+        auths[0].fields
+    );
+}
+
+/// Currently vacuously true (see this task's report): nothing reads
+/// `X-Restact-Turn-Id` yet, so the field is absent for every request today
+/// regardless of grammar. This pin becomes a live regression guard once the
+/// implementer wires the header + grammar check.
+#[tokio::test]
+async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_js_as(&st, "verb=spans:turnId2&kind=function", &alice, "function invoke(i){ return i; }").await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/spans:turnId2?input=hi")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(TURN_ID_HEADER, "not a valid turn id!!")
+        .body(Body::empty())
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert!(
+        !auths[0].fields.contains_key("restact.agent.turn_id"),
+        "a grammar-failing turn id must be ABSENT, never truncated or substituted (D4); got {:?}",
+        auths[0].fields
+    );
+    // Paired presence: auth is otherwise recorded normally.
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"));
+}
+
+/// See the grammar test's note above: currently vacuously true.
+#[tokio::test]
+async fn turn_id_is_absent_for_a_value_over_64_characters() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_js_as(&st, "verb=spans:turnId3&kind=function", &alice, "function invoke(i){ return i; }").await;
+    let too_long = "a".repeat(65);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/spans:turnId3?input=hi")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(TURN_ID_HEADER, too_long.clone())
+        .body(Body::empty())
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert!(
+        !auths[0].fields.contains_key("restact.agent.turn_id"),
+        "a 65-character value is over the ^{{1,64}}$ bound and must be ABSENT (D4); got {:?}",
+        auths[0].fields
+    );
+    assert!(
+        !layer.all_text().contains(&too_long),
+        "an over-length value must never leak either: {}",
+        layer.all_text()
+    );
+}
+
+/// See the grammar test's note above: currently vacuously true.
+#[tokio::test]
+async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present() {
+    require_js_runner!();
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    deploy_js(&st, "verb=spans:turnId4&kind=function", "function invoke(i){ return i; }").await;
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/spans:turnId4?input=hi")
+        .header(TURN_ID_HEADER, "turn-should-be-ignored")
+        .body(Body::empty())
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert!(
+        !auths[0].fields.contains_key("restact.agent.turn_id"),
+        "an anonymous caller's turn id header must be ignored ENTIRELY (D4: 'only when the request \
+         resolved to a non-anonymous principal'); got {:?}",
+        auths[0].fields
+    );
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("anonymous"));
 }

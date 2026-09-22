@@ -930,3 +930,56 @@ fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
 // does not exist yet, so there is nothing process-level for this
 // test-engineer pass to pin). Left as a documented no-op per the brief.
 // ═════════════════════════════════════════════════════════════════════════
+
+// ═════════════════════════════════════════════════════════════════════════
+// B.5b item 7 — RESTACT_LOG_FORMAT=json: the access line for `GET /v1` (the
+// object COLLECTION endpoint, `list_objects_handler`) carries a non-empty
+// `span_id` once its request is wrapped in a span.
+//
+// `GET /v1` is deliberately chosen over the `/v1/{*path}` wildcard: B.5a
+// already scopes `http_server_span_middleware` + the `restact.auth` span to
+// the WILDCARD route only (never the static management routes, including
+// `/v1` itself — see `lib.rs`'s router comment above the `/v1/{*path}`
+// route), so a JSON access line for a WILDCARD-route GET would already
+// (correctly) carry a non-empty span_id today, from B.5a's own work — that
+// would make this pin vacuously green, not a B.5b RED. `GET /v1` has NO span
+// at all today, so its access line's `span_id` is genuinely `""` until B.5b
+// wraps the collection endpoint (or list_objects_handler's own
+// `restact.store.op`/`restact.policy` decision) in a span. This is a
+// test-engineer discretion call (the ADR's D4/D8 text does not name which
+// concrete request the JSON pin should drive) — flagged in this task's
+// report.
+//
+// RED today: `list_objects_handler` creates no span, so
+// `telemetry.rs`'s `ctx.lookup_current()` (already wired since B.4/B.5a) sees
+// none, and the access line's `span_id` is `""`.
+// ═════════════════════════════════════════════════════════════════════════
+#[test]
+fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonempty_span_id() {
+    let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(host.get_url("/v1"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let mut access_span_id: Option<String> = None;
+    for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo from ") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        if msg.starts_with("access method=GET path=/v1 subject=") {
+            access_span_id = v.get("span_id").and_then(|s| s.as_str()).map(str::to_string);
+        }
+    }
+    let access_span_id = access_span_id
+        .unwrap_or_else(|| panic!("expected a JSON access line for GET /v1; full stderr:\n{stderr}"));
+    assert!(
+        !access_span_id.is_empty() && access_span_id.chars().all(|c| c.is_ascii_hexdigit()),
+        "GET /v1's access line must carry a non-empty lowercase-hex span_id once the request is \
+         wrapped in a span (ADR-0100 B.5b — list_objects_handler creates none today); got \
+         {access_span_id:?}; full stderr:\n{stderr}"
+    );
+}

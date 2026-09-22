@@ -307,3 +307,53 @@ fn adr0100_b5_process_isolation_request_yields_byte_identical_stderr_to_the_b4_b
         "no line (parent OR inherited worker stderr) may contain `restact.`; full stderr:\n{stderr}"
     );
 }
+
+/// I2 (review-B5a.md): neither test above ever sets `RESTACT_ACCESS_LOG=1`,
+/// so the access-log formatter (`lib.rs`'s `access_log`, target
+/// `telemetry::facade::TARGET_ACCESS`) is never actually exercised in THIS
+/// file — the reviewer's mutation "the formatter prints the span name
+/// before the message" would pass every pin above undetected. This test
+/// turns the access log on AND drives a guest `log(...)` call in the SAME
+/// run, so both stderr grammars go through the live formatter together, and
+/// pins each line byte-exact and line-anchored (not a substring check).
+#[test]
+fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_tree() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
+
+    assert_eq!(host.deploy_js("stderr:accesslogger", "action", None, LOG_PASSTHROUGH), 201);
+    assert_eq!(host.post_route("stderr:accesslogger", "byte-exact check"), 200);
+    // The OTHER access_log call site (`list_objects_handler`'s `GET /v1`),
+    // in the same run, so the formatter sees both an access line and a
+    // guest-log line interleaved.
+    let status = match ureq::get(&format!("{}/v1", host.base)).call() {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("GET /v1 failed to even get a status: {e}"),
+    };
+    assert_eq!(status, 200);
+
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let guest_lines = lines_starting_with(&stderr, "[guest stderr:accesslogger log");
+    assert_eq!(guest_lines.len(), 1, "full stderr:\n{stderr}");
+    assert_eq!(
+        guest_lines[0],
+        "[guest stderr:accesslogger log LogLevel::Info] byte-exact check",
+        "the guest-log grammar must stay byte-identical even with the access log ALSO active; \
+         full stderr:\n{stderr}"
+    );
+
+    let access_lines = lines_starting_with(&stderr, "access method=GET path=/v1 subject=");
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "expected exactly one GET /v1 access line; full stderr:\n{stderr}"
+    );
+    assert_eq!(
+        access_lines[0], "access method=GET path=/v1 subject=anonymous status=200",
+        "the access-log grammar must be byte-identical to B.4's pre-span-tree baseline — no span \
+         name, span id, or other prefix may appear on this line; full stderr:\n{stderr}"
+    );
+}

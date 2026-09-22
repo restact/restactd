@@ -465,7 +465,11 @@ async fn put_code_as(state: &Arc<AppState>, uri: &str, token: &str, wasm: &[u8])
 }
 
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
-fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
+/// `pub(crate)` (ADR-0100 B.5b) so `spans_tests.rs`'s own router-level tests can
+/// drive the strict/auto-create deploy gate and DELETE cascade under the
+/// capture layer — the same visibility rationale as `mk_state`'s own comment
+/// above, extended to this sibling builder.
+pub(crate) fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     mk_state_bound(Arc::new(exec), None, Default::default(), binding)
