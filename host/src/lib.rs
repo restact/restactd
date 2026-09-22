@@ -120,8 +120,13 @@ mod http_tests;
 /// a submodule of it, so it reuses that module's `pub(crate)` state builders
 /// (`fresh_state`, `mk_state`, `with_egress`, `with_secrets`,
 /// `fresh_state_egress_configured`) the same way `mcp_facet`'s own tests do
-/// — see `http_tests.rs`'s doc comments on those functions.
+/// — see `http_tests.rs`'s doc comments on those functions. `allow(dead_code)`
+/// at the module boundary (not inside the pinned file itself, which this
+/// task's brief holds unedited): `get_as` is request-plumbing this RED-pinned
+/// harness ships ahead of every test that will need a bearer-authenticated
+/// GET, not dead scaffolding to trim.
 #[cfg(test)]
+#[allow(dead_code)]
 mod spans_tests;
 
 use anyhow::Context;
@@ -1411,7 +1416,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     match tokio::task::spawn_blocking(move || store.ping()).await {
         Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
         Ok(Err(e)) => {
-            eprintln!("restact.readyz store_unreachable err={e}");
+            eprintln!("{} store_unreachable err={e}", telemetry::facade::LOG_READYZ);
             problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -1544,6 +1549,15 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
+        //
+        // ADR-0100 D4: the `http.server` span is scoped to THIS route (+ the
+        // unmatched-path fallback below) only — never the static management
+        // routes (`/v1/modules`, `/v1/schedules`, …), which get their OWN
+        // root spans in a later increment (`restact.verb.deploy` etc.,
+        // B.5b) rather than being nested under an http.server/restact.auth
+        // pair meant for the verb-DISPATCH tree in the ADR's diagram.
+        // Applied per-route (`MethodRouter::layer`), not router-wide, so a
+        // management-plane request creates neither span.
         .route(
             "/v1/{*path}",
             get(handle_v1)
@@ -1552,7 +1566,8 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
                 .put(handle_v1)
                 .patch(handle_v1)
                 .delete(handle_v1)
-                .options(handle_v1),
+                .options(handle_v1)
+                .layer(axum::middleware::from_fn(http_server_span_middleware)),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
@@ -1598,7 +1613,14 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // the OpenAPI extension, ADRs, examples, conformance) so the static
         // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
         // Safelisted top-level dirs only, with canonicalized containment.
-        .fallback(repo_doc);
+        //
+        // ADR-0100 D4: also carries the `http.server` span (see the
+        // `/v1/{*path}` comment above) — an unmatched request still gets
+        // one, just with no `http.route` recorded.
+        .fallback_service(
+            axum::routing::any(repo_doc)
+                .layer(axum::middleware::from_fn(http_server_span_middleware)),
+        );
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before the body-limit layer + before state is baked in, so each sees the same
@@ -1621,6 +1643,41 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+/// The `http.server` middleware span (ADR-0100 D4): method + matched route
+/// template, `http.route` present only when [`axum::extract::MatchedPath`]
+/// resolved (absent on an unmatched/fallback path — the `MatchedPath` docs'
+/// own "Accessing `MatchedPath` via extensions" pattern, read BEFORE
+/// `next.run` consumes the request). Status is recorded on the way out.
+async fn http_server_span_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use tracing::Instrument as _;
+    let method = req.method().as_str().to_string();
+    let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+    let server_address = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let matched_route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    let span = telemetry::facade::http_server_span(&method, &scheme, &server_address);
+    if let Some(route) = &matched_route {
+        telemetry::facade::record_http_route(&span, route);
+    }
+    async move {
+        let resp = next.run(req).await;
+        telemetry::facade::record_http_status(&tracing::Span::current(), resp.status().as_u16());
+        resp
+    }
+    .instrument(span)
+    .await
 }
 
 /// Build an axum [`MethodRouter`] that adapts a [`RouteHandler`] (ADR-0052 Phase 2): it
@@ -1699,7 +1756,22 @@ fn custom_route_handler(
                 };
                 // The handler runs on the blocking pool (it may `block_on`). A panic →
                 // 500; a returned `Err(RouteError)` → an RFC 9457 problem.
-                let resp = match tokio::task::spawn_blocking(move || handler(rc)).await {
+                //
+                // ADR-0100 D4: carries the calling task's span AND dispatch across
+                // the `spawn_blocking` hop (see `invoke.rs::run_wasm_blocking`'s
+                // longer comment on why both are needed) — an embedder's route
+                // handler may reach `RouteContext::mediated_call`, which creates
+                // `restact.egress.call`.
+                let carry_span = tracing::Span::current();
+                let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+                let resp = match tokio::task::spawn_blocking(move || {
+                    tracing::dispatcher::with_default(&carry_dispatch, || {
+                        let _entered = carry_span.enter();
+                        handler(rc)
+                    })
+                })
+                .await
+                {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         let status = StatusCode::from_u16(e.status)
@@ -2121,13 +2193,40 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 ///
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
+/// ADR-0100 D4: records onto whatever `restact.auth` span is already
+/// CURRENT (a no-op if none is — e.g. a management-plane call site that
+/// authenticates but was never wrapped in one), rather than minting its
+/// own. The span itself is created exactly once per request, around the
+/// `/v1/{*path}` verb-dispatch handler ([`handle_v1`]) — not here — because
+/// this function is shared by every authenticated call site (deploy,
+/// schedules, the data-plane branches, …) and only the dispatch path is
+/// part of the D4 span tree in B.5; a second `restact.auth` per request
+/// (one for a management-plane call this function ALSO serves) would be a
+/// wrong span count, not just a wrong parent.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, Response> {
+    let result = authenticate_request_inner(state, headers).await;
+    if let Ok((principal, mechanism)) = &result {
+        telemetry::facade::record_auth_success(&tracing::Span::current(), principal, *mechanism);
+    }
+    result.map(|(p, _)| p)
+}
+
+/// [`authenticate_request`]'s body, additionally returning WHICH mechanism
+/// (if any) produced the principal — `None` for anonymous (D4: "there is no
+/// `anonymous` mechanism value") — so the wrapper above can record
+/// `restact.auth.mechanism` on the `restact.auth` span only when a
+/// credential was actually presented.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn authenticate_request_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(Principal, Option<&'static str>), Response> {
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
-        return Ok(p);
+        return Ok((p, Some("trusted-header")));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2136,7 +2235,7 @@ async fn authenticate_request(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return Ok(p),
+                Ok(Ok(p)) => return Ok((p, Some("oidc"))),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2176,8 +2275,9 @@ async fn authenticate_request(
             let (scheme, rest) = s.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then_some(rest)
         });
+    let mechanism = token.is_some().then_some("hs256");
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => Ok(p),
+        Ok(p) => Ok((p, mechanism)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2320,7 +2420,7 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
         // hand-written `FormatEvent` is what keeps stderr's TEXT-mode output
         // unchanged despite the mechanism switch.
         tracing::info!(
-            target: "restact.access",
+            target: telemetry::facade::TARGET_ACCESS,
             method,
             path = %path,
             subject = %subject,
@@ -2663,9 +2763,18 @@ async fn handle_v1(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    use tracing::Instrument as _;
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
-    let resp = handle_v1_inner(eff_method, state, path, params, headers, body).await;
+    // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
+    // around the whole dispatch (not just the `authenticate_request` call)
+    // so it's the ambient parent for whatever `restact.invoke`/`restact.worker`
+    // spans a downstream branch goes on to create — see `authenticate_request`'s
+    // doc comment for why the span lives here and not in the shared function.
+    let auth_span = telemetry::facade::auth_span();
+    let resp = handle_v1_inner(eff_method, state, path, params, headers, body)
+        .instrument(auth_span)
+        .await;
     if is_head {
         let (parts, _) = resp.into_parts();
         Response::from_parts(parts, Body::empty())

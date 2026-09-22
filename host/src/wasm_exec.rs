@@ -1153,10 +1153,36 @@ impl HostState {
         }
         self.fan_out += 1;
 
+        // ADR-0100 D4: `restact.invoke` for this composed sub-invocation.
+        // NEVER created inside `invoke_core` itself (D4: under process
+        // isolation `invoke_core` runs in the worker child, which exports
+        // nothing) — this wraps the CALL to it instead, exactly like the
+        // request root does at the `Executor::invoke` seam. `depth` is how
+        // many frames are already on the shared call stack: the outer frame
+        // pushed itself before dispatching into wasm (which is what let this
+        // host function run at all), so that length IS the new frame's
+        // depth — 1 for a direct child of the root, etc. Resolution mirrors
+        // what `invoke_core` is about to do internally; a `None` here (an
+        // undeployed target) leaves this composed call unspanned — nothing
+        // downstream depends on this span existing, and `invoke_core` will
+        // itself return `NotFound`.
+        let (vobject_path, vverb) = split_route(&verb);
+        let depth = self.call_stack.lock_safe().len() as u32;
+        let span = self.ctx.registry.resolve_def(vobject_path, vverb).map(|(dv, def_path)| {
+            crate::telemetry::facade::invoke_span(
+                &format!("{def_path}:{vverb}"),
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(dv.source_sha256.is_some()),
+                depth,
+                crate::telemetry::facade::caller_kind(&self.principal),
+            )
+        });
+        let _entered = span.as_ref().map(tracing::Span::enter);
+
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
         // kind is threaded so a `function` can never compose an `action` (C2).
-        match invoke_core(
+        let core_result = invoke_core(
             &self.ctx,
             &verb,
             input,
@@ -1169,7 +1195,14 @@ impl HostState {
                 caps: self.effective,
                 kind: Some(self.kind),
             },
-        ) {
+        );
+        if let Some(span) = &span {
+            crate::telemetry::facade::record_invoke_outcome(
+                span,
+                crate::telemetry::facade::invoke_outcome(&core_result),
+            );
+        }
+        match core_result {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -2630,19 +2663,45 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let tenant = principal.label().to_string();
         let (object_path, verb) = split_route(route);
-        let dv = self
+        // `resolve_def` (not `resolve`): the DEFINITION path is what the
+        // `restact.invoke` span below records as `restact.verb.route`
+        // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
+        // `route`.
+        let (dv, def_path) = self
             .ctx
             .registry
-            .resolve(object_path, verb)
+            .resolve_def(object_path, verb)
             .ok_or(InvokeError::NotFound)?;
+        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
+        // seam — the request root, depth 0. Every early return below records
+        // an outcome on it before leaving.
+        let route_pattern = format!("{def_path}:{verb}");
+        let span = crate::telemetry::facade::invoke_span(
+            &route_pattern,
+            dv.kind.as_str(),
+            crate::telemetry::facade::verb_tier(dv.source_sha256.is_some()),
+            0,
+            crate::telemetry::facade::caller_kind(principal),
+        );
+        let _entered = span.enter();
+        let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
+            crate::telemetry::facade::record_invoke_outcome(
+                &span,
+                crate::telemetry::facade::invoke_outcome(result),
+            );
+        };
         if let Some(req) = required {
             if dv.kind != req {
-                return Err(InvokeError::MethodMismatch(dv.kind));
+                let result = Err(InvokeError::MethodMismatch(dv.kind));
+                record_outcome(&result);
+                return result;
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
         if let Some(hit) = self.ctx.quotas.exceeded(&tenant) {
-            return Err(InvokeError::Quota(hit));
+            let result = Err(InvokeError::Quota(hit));
+            record_outcome(&result);
+            return result;
         }
         // Authorization (execute) is enforced uniformly in invoke_core, so it
         // also covers every composed sub-invocation against this caller. The
@@ -2658,6 +2717,8 @@ impl WasmtimeExecutor {
         // Minor B9) — it is not scoped to this tree's own `tenant`, only
         // triggered by this request root having finished running.
         self.ctx.guest_log_limiter.flush_drops();
+        record_outcome(&result);
+        crate::telemetry::facade::record_invoke_fuel(&span, consumed);
         result
     }
 

@@ -1341,6 +1341,18 @@ fn mediated_call_inner(
     Some(dispatch(state, &cfg, principal, &req))
 }
 
+/// `restact.egress.outcome` (ADR-0100 D4): `ok` on success, or the
+/// [`EgressError`]'s own reserved `code` — an already-closed taxonomy
+/// (ADR-0094 D9), never the free-text `detail`. Not part of the facade: it
+/// mints no `restact.`-prefixed literal, only reuses a `&'static str` this
+/// module already defines elsewhere.
+fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> &'static str {
+    match outcome {
+        Ok(_) => "ok",
+        Err(e) => e.code,
+    }
+}
+
 /// Validate + authorize one mediated call and hand it to the outbound seam.
 /// Split out of [`mediated_call_inner`] so the whole refusal matrix is
 /// unit-testable against a synthesized principal; the `&Principal` here is
@@ -1351,6 +1363,14 @@ fn dispatch(
     principal: &Principal,
     req: &MediatedRequest,
 ) -> Result<MediatedResponse, EgressError> {
+    // ADR-0100 D4: the `restact.egress.call` span, entered for the whole
+    // call so every return point below can record onto it. `connector`
+    // starts absent; the `validate` refusal arm records the fixed
+    // `__unvalidated__` sentinel (never `req.connector`, the caller's own
+    // unvalidated bytes), every other arm records the VALIDATED
+    // `prepared.connector`.
+    let span = crate::telemetry::facade::egress_call_span();
+    let _entered = span.enter();
     // D9 (I6, fix round 2): EVERY call — including a refusal from `validate`
     // itself, before a `Prepared` exists — is audited and metered. The three
     // gates below used to return before either ran at all; now every one of
@@ -1362,9 +1382,18 @@ fn dispatch(
             let outcome = Err(e);
             audit(&req.connector, principal, req, &[], None, &outcome);
             meter(state, principal, &outcome);
+            crate::telemetry::facade::record_egress_connector(
+                &span,
+                crate::telemetry::facade::UNVALIDATED_CONNECTOR,
+            );
+            crate::telemetry::facade::record_egress_outcome(
+                &span,
+                egress_outcome(&outcome),
+            );
             return outcome;
         }
     };
+    crate::telemetry::facade::record_egress_connector(&span, &prepared.connector);
     // D6: the caller's own egress quota, checked BEFORE the call and counting
     // it (`+1` on `egress_calls`) — the `quota_storage_exceeded` precedent, so
     // an over-cap call is refused rather than performed and then billed.
@@ -1382,6 +1411,7 @@ fn dispatch(
             &outcome,
         );
         meter(state, principal, &outcome);
+        crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
         return outcome;
     }
     // D6: the process-wide in-flight bound, taken BEFORE the send and held for
@@ -1407,6 +1437,7 @@ fn dispatch(
                 &outcome,
             );
             meter(state, principal, &outcome);
+            crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
             return outcome;
         }
     };
@@ -1457,6 +1488,7 @@ fn dispatch(
         &outcome,
     );
     meter(state, principal, &outcome);
+    crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
     outcome
 }
 

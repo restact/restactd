@@ -42,9 +42,27 @@ where
 {
     // `acquire_owned` only errors if the semaphore is closed, which we never do.
     let permit = limiter.clone().acquire_owned().await.ok();
+    // ADR-0100 D4 "the one non-obvious wiring step": `spawn_blocking` does
+    // NOT propagate the current `tracing` span implicitly across the thread
+    // hop. Two things must cross, not one: the SPAN (so a new span/event
+    // created inside the closure gets the right parent) via
+    // `tracing::Span::current()`, entered inside the closure, AND the
+    // DISPATCH (subscriber) itself via `tracing::dispatcher::get_default`/
+    // `with_default` — a test-installed `tracing::subscriber::set_default`
+    // override is thread-local (`tracing-core`'s `CURRENT_STATE`), so
+    // without also carrying the dispatch, a new span/event minted inside
+    // the closure resolves the AMBIENT (global-or-none) dispatcher on the
+    // blocking-pool's OS thread instead, and is silently never recorded by
+    // a thread-local-only subscriber like the test capture layer. Its own
+    // pin, `spans_tests.rs::spawn_blocking_carries_the_calling_span_into_the_blocking_closure`.
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        let _permit = permit; // held until the wasm completes
-        f()
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _entered = span.enter();
+            let _permit = permit; // held until the wasm completes
+            f()
+        })
     })
     .await
 }
@@ -534,7 +552,8 @@ fn read_set_headers(
         // header (the client's non-targeted fallback still applies), logged since
         // this indicates an unusually read-heavy invocation worth knowing about.
         eprintln!(
-            "restact.read_set capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+            "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+            crate::telemetry::facade::LOG_READ_SET,
             raw_paths.len()
         );
         return ReadSetHeader::None;
@@ -572,7 +591,8 @@ fn read_set_headers(
         // rooted under its own bound object's tree), so logged if it happens.
         None => {
             eprintln!(
-                "restact.read_set no_common_ancestor paths={} (header omitted)",
+                "{} no_common_ancestor paths={} (header omitted)",
+                crate::telemetry::facade::LOG_READ_SET,
                 filtered.len()
             );
             ReadSetHeader::None

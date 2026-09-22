@@ -150,6 +150,10 @@ impl ProcessExecutor {
 
     /// Spawn a worker, run the verb tree in it, and return `(result, fuel
     /// consumed)`. The worker is killed if it outlives `worker_timeout_ms`.
+    /// ADR-0100 D4: wraps [`Self::run_in_worker_inner`] in the `restact.worker`
+    /// span, recording `restact.worker.exit` on the way out — the inner
+    /// method is the pre-B.5 body, unchanged, plus a third return value
+    /// classifying HOW it left.
     fn run_in_worker(
         &self,
         route: &str,
@@ -157,6 +161,25 @@ impl ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> (Result<Vec<u8>, InvokeError>, u64) {
+        let span = crate::telemetry::facade::worker_span();
+        let _entered = span.enter();
+        let (result, consumed, exit) = self.run_in_worker_inner(route, required, principal, input);
+        crate::telemetry::facade::record_worker_exit(&span, exit);
+        (result, consumed)
+    }
+
+    fn run_in_worker_inner(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> (
+        Result<Vec<u8>, InvokeError>,
+        u64,
+        crate::telemetry::facade::WorkerExit,
+    ) {
+        use crate::telemetry::facade::WorkerExit;
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -169,7 +192,7 @@ impl ProcessExecutor {
         };
         let req_json = match serde_json::to_vec(&req) {
             Ok(j) => j,
-            Err(e) => return (Err(host_err(e.to_string())), 0),
+            Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::DecodeFailed),
         };
         let mut cmd = Command::new(&self.exe);
         cmd.env("RESTACT_WORKER", "1")
@@ -206,7 +229,7 @@ impl ProcessExecutor {
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0),
+            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::DecodeFailed),
         };
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
@@ -220,14 +243,22 @@ impl ProcessExecutor {
                 if let Err(e) = stdin.write_all(&req_json) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (Err(host_err(format!("write worker stdin: {e}"))), 0);
+                    return (
+                        Err(host_err(format!("write worker stdin: {e}"))),
+                        0,
+                        WorkerExit::DecodeFailed,
+                    );
                 }
                 // `stdin` drops here, closing the pipe.
             }
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return (Err(host_err("worker stdin unavailable".into())), 0);
+                return (
+                    Err(host_err("worker stdin unavailable".into())),
+                    0,
+                    WorkerExit::DecodeFailed,
+                );
             }
         }
 
@@ -237,7 +268,11 @@ impl ProcessExecutor {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return (Err(host_err("worker stdout unavailable".into())), 0);
+                return (
+                    Err(host_err("worker stdout unavailable".into())),
+                    0,
+                    WorkerExit::DecodeFailed,
+                );
             }
         };
         let reader = std::thread::spawn(move || {
@@ -250,9 +285,17 @@ impl ProcessExecutor {
         // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
         let deadline = Duration::from_millis(self.worker_timeout_ms);
         let start = Instant::now();
+        // ADR-0100 D4: captured so the decode-failure arm below can tell a
+        // SIGNAL-killed child (`WorkerExit::Killed`) apart from a clean exit
+        // with unparseable stdout (`WorkerExit::DecodeFailed`) — both leave
+        // `out` empty/garbage, so only the OS exit status distinguishes them.
+        let mut exit_status: Option<std::process::ExitStatus> = None;
         let timed_out = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break false,
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break false;
+                }
                 Ok(None) => {
                     if start.elapsed() >= deadline {
                         let _ = child.kill();
@@ -265,7 +308,11 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
-                    return (Err(host_err(format!("worker wait: {e}"))), 0);
+                    return (
+                        Err(host_err(format!("worker wait: {e}"))),
+                        0,
+                        WorkerExit::DecodeFailed,
+                    );
                 }
             }
         };
@@ -277,18 +324,36 @@ impl ProcessExecutor {
 
         let out = match reader.join() {
             Ok(b) => b,
-            Err(_) => return (Err(host_err("worker stdout reader panicked".into())), 0),
+            Err(_) => {
+                return (
+                    Err(host_err("worker stdout reader panicked".into())),
+                    0,
+                    WorkerExit::DecodeFailed,
+                )
+            }
         };
         if timed_out {
-            return (Err(InvokeError::Timeout), 0);
+            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
             Err(e) => {
+                #[cfg(unix)]
+                let killed_by_signal = exit_status
+                    .map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some())
+                    .unwrap_or(false);
+                #[cfg(not(unix))]
+                let killed_by_signal = false;
+                let exit = if killed_by_signal {
+                    WorkerExit::Killed
+                } else {
+                    WorkerExit::DecodeFailed
+                };
                 return (
                     Err(host_err(format!("decode worker response: {e}; stderr was inherited"))),
                     0,
-                )
+                    exit,
+                );
             }
         };
         let consumed = resp.consumed_fuel;
@@ -299,7 +364,11 @@ impl ProcessExecutor {
             bus.publish(topic, name, data);
         }
         if resp.ok {
-            (Ok(unb64(&resp.output_b64.unwrap_or_default())), consumed)
+            (
+                Ok(unb64(&resp.output_b64.unwrap_or_default())),
+                consumed,
+                WorkerExit::Ok,
+            )
         } else {
             (
                 Err(InvokeError::Remote {
@@ -308,6 +377,7 @@ impl ProcessExecutor {
                     detail: resp.detail.unwrap_or_default(),
                 }),
                 consumed,
+                WorkerExit::Ok,
             )
         }
     }
@@ -592,15 +662,48 @@ impl Executor for ProcessExecutor {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
         let label = principal.label().to_string();
+        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
+        // seam — under process isolation THIS impl IS that seam (the
+        // wasmtime backend's own `invoke` never runs for a process-isolated
+        // request), so it gets its own span rather than sharing the
+        // in-process backend's. `None` (an undeployed route) leaves this
+        // call unspanned — `run_in_worker` still runs and reports its own
+        // `restact.worker` span; the eventual `NotFound` needs no
+        // route/kind/tier fields to report.
+        let info = self.inner.verb_info(route);
+        let span = info.as_ref().map(|i| {
+            crate::telemetry::facade::invoke_span(
+                &i.route,
+                i.kind.as_str(),
+                crate::telemetry::facade::verb_tier(i.source_media_type != "application/wasm"),
+                0,
+                crate::telemetry::facade::caller_kind(principal),
+            )
+        });
+        let _entered = span.as_ref().map(tracing::Span::enter);
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(hit) = self.inner.quota_exceeded(&label) {
-            return Err(InvokeError::Quota(hit));
+            let result = Err(InvokeError::Quota(hit));
+            if let Some(span) = &span {
+                crate::telemetry::facade::record_invoke_outcome(
+                    span,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                );
+            }
+            return result;
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
         let (result, consumed_fuel) = self.run_in_worker(route, required, principal, input);
         self.inner.quota_debit(&label, consumed_fuel);
+        if let Some(span) = &span {
+            crate::telemetry::facade::record_invoke_outcome(
+                span,
+                crate::telemetry::facade::invoke_outcome(&result),
+            );
+            crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
+        }
         result
     }
 }

@@ -14,6 +14,10 @@
 use std::sync::Mutex;
 
 use tracing::field::{Field, Visit};
+
+/// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
+/// or semconv attribute key is minted. See `facade.rs`'s own header comment.
+pub(crate) mod facade;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -346,7 +350,7 @@ where
 {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        ctx: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
@@ -372,17 +376,22 @@ where
                 "target".to_string(),
                 serde_json::Value::String(event.metadata().target().to_string()),
             );
-            // Stage B mints no OTel trace/span id (D2/D9) — always present,
-            // always empty, so a consumer's schema never has to branch on
-            // whether the keys exist.
+            // Stage B mints no OTel trace id (D2/D9) — always present, always
+            // empty, so a consumer's schema never has to branch on whether
+            // the key exists. `span_id` (B.5) is filled from the CURRENT
+            // `tracing` span's own id whenever the event was emitted inside
+            // one — hex of `Id::into_u64()`, never an OTel-format id (there
+            // is no OTel context in this stage) — and stays empty outside
+            // any span, exactly like `trace_id` does throughout stage B.
             obj.insert(
                 "trace_id".to_string(),
                 serde_json::Value::String(String::new()),
             );
-            obj.insert(
-                "span_id".to_string(),
-                serde_json::Value::String(String::new()),
-            );
+            let span_id = ctx
+                .lookup_current()
+                .map(|span| format!("{:x}", span.id().into_u64()))
+                .unwrap_or_default();
+            obj.insert("span_id".to_string(), serde_json::Value::String(span_id));
             obj.insert(
                 "message".to_string(),
                 serde_json::Value::String(visitor.message),
@@ -458,7 +467,13 @@ fn now_rfc3339() -> String {
 /// compose alongside a real subscriber (`tracing_subscriber::registry().with(...)`).
 /// `#[cfg(test)]`-gated at this declaration, exactly like `lib.rs`'s own
 /// `#[cfg(test)] mod http_tests;` — never compiled into a non-test build.
+/// `allow(dead_code)` at the module boundary (not inside the pinned file
+/// itself, which this task's brief holds unedited): `parent`/`parent_name`
+/// are read-back surface this RED-pinned harness ships ahead of every B.5
+/// test that will walk a parent chain (B.5b's span tree grows deeper), not
+/// dead scaffolding to trim.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod test_capture;
 
 #[cfg(test)]

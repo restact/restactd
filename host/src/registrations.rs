@@ -231,7 +231,7 @@ impl RegState {
         let recs = match self.store.registrations() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("restact.pg.registrations reload_failed err={e}");
+                eprintln!("{} reload_failed err={e}", crate::telemetry::facade::LOG_PG_REGISTRATIONS);
                 return;
             }
         };

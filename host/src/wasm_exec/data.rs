@@ -763,7 +763,10 @@ impl ExecCtx {
                     // A transient store error yields a short page (fail-closed), but is
                     // logged rather than silently swallowed (review M2). Stdout is sacred
                     // on the worker path, so diagnostics go to stderr.
-                    eprintln!("restact.query store_error prefix={prefix:?} err={e}");
+                    eprintln!(
+                        "{} store_error prefix={prefix:?} err={e}",
+                        crate::telemetry::facade::LOG_QUERY
+                    );
                     break 'fetch;
                 }
             };
@@ -839,7 +842,8 @@ impl ExecCtx {
             // Logged (stderr — worker stdout is sacred) so a low-yield query that keeps
             // hitting the cap is observable rather than a silent latency floor.
             eprintln!(
-                "restact.query scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                crate::telemetry::facade::LOG_QUERY,
                 out.len()
             );
             let next_cur = last_seen.map(|(order_value, path)| crate::store::Cursor {

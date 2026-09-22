@@ -395,8 +395,10 @@ boot line states `enduser=raw`; a collector-side `attributes/drop-subject` recip
 as an operator option, off by default; and metrics still never carry a subject.
 
 **What a test pins.** Span names and attribute sets for a request through the full router, against
-an in-memory exporter; the `spawn_blocking` carry-over; `parent_source` on adoption; and the
-exfiltration battery — sentinel bearer, sentinel `$secret`, sentinel body, sentinel verb result,
+an in-memory exporter; the `spawn_blocking` carry-over (stage B, a capture-layer test — no OTel
+context involved); `parent_source` on adoption (stage C only, once an OTel context exists to adopt
+from — see the Sequencing scope ruling above); and the exfiltration battery — sentinel bearer,
+sentinel `$secret`, sentinel body, sentinel verb result,
 sentinel guest-log line and a concrete object path, each searched for in **plain, base64,
 percent-encoded, per-JWT-segment and prefix forms** across every exported span, metric and log
 record, each absence assertion **paired with a presence assertion over the same payload**.
@@ -1100,18 +1102,27 @@ Collected from the decisions, in the order an operator meets them.
    `FormatEvent`, the public worker-safe `init`, the `RESTACT_WORKER` accessor, the `telemetry:`
    boot line with its bounded flush, the `env_remove` extension; the **process-level stderr snapshot
    harness lands here, before any conversion**; the tower-layer request span with semconv attributes
-   and no parent, D8's post-auth attachment, the local sampler with its ratio-0.01 test, no-echo,
-   `parent_source`, the `spawn_blocking` carry-over, and `TRACEPARENT` onto the worker spawn.
+   and no parent, and the `spawn_blocking` carry-over. **Scope ruling (orchestrator, 2026-09-22,
+   increment B.5):** D8's post-auth attachment, the local sampler with its ratio-0.01 test, no-echo,
+   `parent_source`, and `TRACEPARENT` onto the worker spawn all move to stage C — every one of them
+   is context ADOPTED from (or propagated to) an OpenTelemetry carrier, and stage B is, by this
+   stage's own name, OTel-free; there is no `traceparent`/context to adopt, echo, sample against, or
+   label the source of until stage C's SDK is in the tree. `spawn_blocking`'s carry-over stays here:
+   it is pure `tracing` (a `Span`/`Dispatch` handle crossing a thread hop), needs no OTel context,
+   and is exercised at B.5 by the same in-memory capture layer as the rest of stage B's span tree.
 3. **Stage B′ — the rolling conversion lane, trailing B and never gating it.** 148 `eprintln!` sites
    → `tracing` events, one file cluster per change (`lib`, `wasm_exec`, `egress`+`llm`, `store`+`pg`,
    registrations+`events`, `management`+`invoke`, the rest), each gated by the snapshot harness and
    each holding D3's level rule.
 4. **Stage C — OTLP export.** The `otel` feature with D12's exact line, the providers, the facade,
    D6's hard-coded target filter, shutdown off the runtime thread, the structural pins, the no-C-TLS
-   guard, `cargo deny check` both ways; then D4's invocation/worker/store/event/schedule/auth/policy
-   spans and D5's metrics with the route view and its `limit + 1` negative control; then the verb
-   lifecycle spans and counter, the egress/LLM spans and the non-injection test, `model` struck.
-   Last: `docs/configuration.md`'s `### Observability` section (Appendix A), and this ADR moves to
+   guard, `cargo deny check` both ways; D8's post-auth parent/link attachment, the local sampler with
+   its ratio-0.01 test, no-echo, `parent_source`, and `TRACEPARENT` onto the worker spawn (moved from
+   stage B per the 2026-09-22 scope ruling above — this is where an actual OTel context first
+   exists to adopt one from); then D4's invocation/worker/store/event/schedule/auth/policy spans and
+   D5's metrics with the route view and its `limit + 1` negative control; then the verb lifecycle
+   spans and counter, the egress/LLM spans and the non-injection test, `model` struck. Last:
+   `docs/configuration.md`'s `### Observability` section (Appendix A), and this ADR moves to
    `accepted`.
 5. **Phase 3, deferred until measured need:** D11's response header (which re-decides D8), the
    worker option B re-measurement, and any client-side affordance — none of them in this program.

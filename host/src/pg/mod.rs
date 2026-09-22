@@ -336,7 +336,10 @@ fn spawn_prune_loop(backend: &PgBackend) {
             let mut conn = match pool.acquire().await {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("restact.pg.prune acquire_failed err={e}");
+                    eprintln!(
+                        "{} acquire_failed err={e}",
+                        crate::telemetry::facade::LOG_PG_PRUNE
+                    );
                     continue;
                 }
             };
@@ -348,7 +351,10 @@ fn spawn_prune_loop(backend: &PgBackend) {
                 Ok(true) => {}
                 Ok(false) => continue, // another node is the pruner this tick
                 Err(e) => {
-                    eprintln!("restact.pg.prune lock_failed err={e}");
+                    eprintln!(
+                        "{} lock_failed err={e}",
+                        crate::telemetry::facade::LOG_PG_PRUNE
+                    );
                     continue;
                 }
             }
@@ -378,7 +384,10 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// handing this helper a runtime-built string without noticing.
 async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: i64) {
     if let Err(e) = sqlx::query(sql).bind(bound).execute(&mut *conn).await {
-        eprintln!("restact.pg.prune delete_failed sql={sql:?} err={e}");
+        eprintln!(
+            "{} delete_failed sql={sql:?} err={e}",
+            crate::telemetry::facade::LOG_PG_PRUNE
+        );
     }
 }
 
@@ -446,8 +455,9 @@ async fn connect_pool_with_retry(
                 last = to_io(e);
                 if i < attempts {
                     eprintln!(
-                        "restact.pg connect {label} attempt {i}/{attempts} failed ({last}); \
-                         retrying in {delay:?}"
+                        "{} connect {label} attempt {i}/{attempts} failed ({last}); \
+                         retrying in {delay:?}",
+                        crate::telemetry::facade::LOG_PG
                     );
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(10));

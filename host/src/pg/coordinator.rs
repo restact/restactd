@@ -211,7 +211,10 @@ impl Coordinator for PgCoordinator {
         if let Err(e) = r {
             // Best-effort: the registration row is already committed; peers converge on
             // their next reconnect reconcile even if this NOTIFY is lost.
-            eprintln!("restact.pg.registrations notify_failed err={e}");
+            eprintln!(
+                "{} notify_failed err={e}",
+                crate::telemetry::facade::LOG_PG_REGISTRATIONS
+            );
         }
     }
 }
