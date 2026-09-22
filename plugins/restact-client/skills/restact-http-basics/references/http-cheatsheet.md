@@ -64,7 +64,7 @@ Deploy a new verb:
 
 ```
 POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
-     [&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
+     [&description=<text>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&object=deny][&compose=deny][&event=deny][&llm=deny]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
@@ -76,7 +76,7 @@ Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 |---|---|---|---|
 | `…:<verb>/code` | effective code (`Accept` negotiates source vs wasm) | replace (`Content-Type` = language) → `204` | remove → `204` |
 | `…:<verb>/policy` | current policy | `{owner?, read, execute, write}` matchers → `204`; bad matcher → `400` | — |
-| `…:<verb>/meta` | owner, kind, limits, caps, call graph | — | — |
+| `…:<verb>/meta` | owner, kind, limits, caps, call graph, description (if declared) | — | — |
 | `…:<verb>/props` | declared data-property profile | declare properties → `204` | — |
 
 Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
