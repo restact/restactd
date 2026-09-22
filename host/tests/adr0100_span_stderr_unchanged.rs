@@ -216,7 +216,7 @@ fn lines_starting_with<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
 /// exactly that substring, since every span/field name this program mints
 /// is `restact.`-prefixed per D4's table).
 #[test]
-fn adr0100_b5_whole_tree_request_yields_byte_identical_stderr_to_the_b4_baseline() {
+fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_and_never_leaks_restact_dot() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[]);
 

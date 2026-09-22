@@ -358,7 +358,13 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 /// bounded by `MAX_OPERATIONS` and owner-filtered, so a page token would
 /// paginate at most a few hundred rows (the ADR records why AIP-158 is
 /// deliberately omitted).
-pub(crate) async fn list_operations(
+pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    list_operations_inner(state, headers).instrument(auth_span).await
+}
+
+async fn list_operations_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -384,6 +390,16 @@ pub(crate) async fn list_operations(
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
 pub(crate) async fn get_operation(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    get_operation_inner(state, headers, id).instrument(auth_span).await
+}
+
+async fn get_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -414,6 +430,16 @@ pub(crate) async fn get_operation(
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
 pub(crate) async fn cancel_operation(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    cancel_operation_inner(state, headers, id).instrument(auth_span).await
+}
+
+async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,

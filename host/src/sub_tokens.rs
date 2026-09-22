@@ -122,7 +122,15 @@ pub(crate) fn enforce_object_scope(
     route_for_problem: &str,
 ) -> Option<Response> {
     let scope = principal.sub_scope.as_ref()?;
+    // ADR-0100 D4/B.5b: `restact.policy` — the sub-token confinement gate is
+    // only APPLICABLE for a sub-scoped principal (the early `?` above), so
+    // the span is created only once we know a real decision is being made.
+    // Every deny branch below shares the one closed reason value
+    // `sub-token-scope` (D4's enum has no separate value per branch).
+    let span = crate::telemetry::facade::policy_span();
+    let _entered = span.enter();
     if !matches!(*method, Method::GET | Method::HEAD) {
+        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -131,6 +139,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_event_stream {
+        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -139,6 +148,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_meta_facet {
+        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -147,6 +157,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if !in_scope(object_path, &scope.prefix) {
+        crate::telemetry::facade::record_policy_deny(&span, "sub-token-scope");
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -154,6 +165,7 @@ pub(crate) fn enforce_object_scope(
             route_for_problem,
         ));
     }
+    crate::telemetry::facade::record_policy_allow(&span);
     None
 }
 

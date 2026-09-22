@@ -192,7 +192,7 @@ impl ProcessExecutor {
         };
         let req_json = match serde_json::to_vec(&req) {
             Ok(j) => j,
-            Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::DecodeFailed),
+            Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed),
         };
         let mut cmd = Command::new(&self.exe);
         cmd.env("RESTACT_WORKER", "1")
@@ -229,7 +229,7 @@ impl ProcessExecutor {
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::DecodeFailed),
+            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed),
         };
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
@@ -246,7 +246,7 @@ impl ProcessExecutor {
                     return (
                         Err(host_err(format!("write worker stdin: {e}"))),
                         0,
-                        WorkerExit::DecodeFailed,
+                        WorkerExit::SpawnFailed,
                     );
                 }
                 // `stdin` drops here, closing the pipe.
@@ -257,7 +257,7 @@ impl ProcessExecutor {
                 return (
                     Err(host_err("worker stdin unavailable".into())),
                     0,
-                    WorkerExit::DecodeFailed,
+                    WorkerExit::SpawnFailed,
                 );
             }
         }
@@ -271,7 +271,7 @@ impl ProcessExecutor {
                 return (
                     Err(host_err("worker stdout unavailable".into())),
                     0,
-                    WorkerExit::DecodeFailed,
+                    WorkerExit::SpawnFailed,
                 );
             }
         };
@@ -285,10 +285,14 @@ impl ProcessExecutor {
         // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
         let deadline = Duration::from_millis(self.worker_timeout_ms);
         let start = Instant::now();
-        // ADR-0100 D4: captured so the decode-failure arm below can tell a
-        // SIGNAL-killed child (`WorkerExit::Killed`) apart from a clean exit
-        // with unparseable stdout (`WorkerExit::DecodeFailed`) — both leave
-        // `out` empty/garbage, so only the OS exit status distinguishes them.
+        // ADR-0100 D4 / I6 (review-B5a.md): captured so the decode-failure
+        // arm below can tell a SIGNAL-killed child (`WorkerExit::Killed`)
+        // apart from a clean exit with unparseable stdout
+        // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
+        // only the OS exit status distinguishes them. Every OTHER early
+        // return above this point (serialize/spawn/stdin/stdout/wait/reader)
+        // means the worker never produced ANY output and is classified
+        // `WorkerExit::SpawnFailed` instead.
         let mut exit_status: Option<std::process::ExitStatus> = None;
         let timed_out = loop {
             match child.try_wait() {
@@ -311,7 +315,7 @@ impl ProcessExecutor {
                     return (
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
-                        WorkerExit::DecodeFailed,
+                        WorkerExit::SpawnFailed,
                     );
                 }
             }
@@ -328,7 +332,7 @@ impl ProcessExecutor {
                 return (
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
-                    WorkerExit::DecodeFailed,
+                    WorkerExit::SpawnFailed,
                 )
             }
         };

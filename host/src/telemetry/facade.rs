@@ -36,6 +36,7 @@ const ENDUSER_ID: &str = "enduser.id";
 // ── restact.* attribute keys ───────────────────────────────────────────────
 
 const AUTH_MECHANISM: &str = "restact.auth.mechanism";
+const AUTH_OUTCOME: &str = "restact.auth.outcome";
 const CALLER_KIND: &str = "restact.caller.kind";
 const VERB_ROUTE: &str = "restact.verb.route";
 const VERB_KIND: &str = "restact.verb.kind";
@@ -46,6 +47,11 @@ const FUEL_CONSUMED: &str = "restact.fuel.consumed";
 const WORKER_EXIT: &str = "restact.worker.exit";
 const CONNECTOR: &str = "restact.connector";
 const EGRESS_OUTCOME: &str = "restact.egress.outcome";
+const POLICY_DECISION: &str = "restact.policy.decision";
+const POLICY_REASON: &str = "restact.policy.reason";
+const STORE_BACKEND: &str = "restact.store.backend";
+const STORE_OP: &str = "restact.store.op";
+const AGENT_TURN_ID: &str = "restact.agent.turn_id";
 
 /// D4: "the `validate` refusal arm ... records `__unvalidated__`, never the
 /// caller's bytes" — a fixed sentinel, not derived from anything the caller
@@ -59,6 +65,14 @@ const SPAN_AUTH: &str = "restact.auth";
 const SPAN_INVOKE: &str = "restact.invoke";
 const SPAN_WORKER: &str = "restact.worker";
 const SPAN_EGRESS_CALL: &str = "restact.egress.call";
+const SPAN_POLICY: &str = "restact.policy";
+const SPAN_STORE_OP: &str = "restact.store.op";
+const SPAN_VERB_DEPLOY: &str = "restact.verb.deploy";
+const SPAN_VERB_PROPERTY: &str = "restact.verb.property";
+const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
+const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
+const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
+const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
 
@@ -86,20 +100,68 @@ pub(crate) fn caller_kind(principal: &Principal) -> &'static str {
 
 /// `restact.invoke.outcome` (D4's closed enum): `ok`, `verb-error`,
 /// `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`,
-/// `precondition-failed` — never the error message.
-pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> &'static str {
+/// `precondition-failed` — never the error message. M1 (review-B5a.md):
+/// symmetric with [`WorkerExit`] rather than a bare `&'static str`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InvokeOutcome {
+    Ok,
+    VerbError,
+    PolicyDenied,
+    FuelExhausted,
+    Timeout,
+    Memory,
+    WorkerFailed,
+    PreconditionFailed,
+}
+
+impl InvokeOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            InvokeOutcome::Ok => "ok",
+            InvokeOutcome::VerbError => "verb-error",
+            InvokeOutcome::PolicyDenied => "policy-denied",
+            InvokeOutcome::FuelExhausted => "fuel-exhausted",
+            InvokeOutcome::Timeout => "timeout",
+            InvokeOutcome::Memory => "memory",
+            InvokeOutcome::WorkerFailed => "worker-failed",
+            InvokeOutcome::PreconditionFailed => "precondition-failed",
+        }
+    }
+}
+
+/// B1 (review-B5a.md): a `Remote{code,..}` (returned by a process-isolated
+/// worker, `process_exec.rs`) is classified by the worker's own CLOSED
+/// `code` taxonomy — never by error text — the same way the in-process arms
+/// below classify the matching native `InvokeError` variant. `code ==
+/// "forbidden"` → `policy-denied` (matches `Forbidden` below); `"cpu-budget"`
+/// or `"quota"` → `fuel-exhausted` (matches `OutOfFuel`/`Quota` below);
+/// `"host-error"` → `worker-failed`, the one class this bucket legitimately
+/// covers (`process_exec.rs`'s own `host_err` sentinel, minted only for a
+/// host-side plumbing failure — see [`WorkerExit::SpawnFailed`] and
+/// `decode-failed`); anything else (a guest's own application code, e.g.
+/// `"script-error"`) → `verb-error`, matching `Guest{..}` below.
+fn remote_outcome(code: &str) -> InvokeOutcome {
+    match code {
+        "forbidden" => InvokeOutcome::PolicyDenied,
+        "cpu-budget" | "quota" => InvokeOutcome::FuelExhausted,
+        "host-error" => InvokeOutcome::WorkerFailed,
+        _ => InvokeOutcome::VerbError,
+    }
+}
+
+pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOutcome {
     match result {
-        Ok(_) => "ok",
-        Err(InvokeError::Timeout) => "timeout",
-        Err(InvokeError::OutOfMemory) => "memory",
+        Ok(_) => InvokeOutcome::Ok,
+        Err(InvokeError::Timeout) => InvokeOutcome::Timeout,
+        Err(InvokeError::OutOfMemory) => InvokeOutcome::Memory,
         Err(InvokeError::OutOfFuel)
         | Err(InvokeError::BudgetExhausted)
-        | Err(InvokeError::Quota(_)) => "fuel-exhausted",
+        | Err(InvokeError::Quota(_)) => InvokeOutcome::FuelExhausted,
         Err(InvokeError::Unauthorized)
         | Err(InvokeError::Forbidden(_))
-        | Err(InvokeError::FunctionSideEffect(_)) => "policy-denied",
-        Err(InvokeError::PreconditionFailed(_)) => "precondition-failed",
-        Err(InvokeError::Remote { .. }) => "worker-failed",
+        | Err(InvokeError::FunctionSideEffect(_)) => InvokeOutcome::PolicyDenied,
+        Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
+        Err(InvokeError::Remote { code, .. }) => remote_outcome(code),
         Err(InvokeError::Guest { .. })
         | Err(InvokeError::MethodMismatch(_))
         | Err(InvokeError::Composition(_))
@@ -108,18 +170,23 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> &'static 
         | Err(InvokeError::Trap(_))
         | Err(InvokeError::Unavailable(_))
         | Err(InvokeError::Refused { .. })
-        | Err(InvokeError::NotFound) => "verb-error",
+        | Err(InvokeError::NotFound) => InvokeOutcome::VerbError,
     }
 }
 
 /// `restact.worker.exit` (D4's closed enum): `ok`, `timeout`, `killed`,
-/// `decode-failed`.
+/// `decode-failed`, `spawn-failed` (I6, review-B5a.md: reserved for
+/// `Command::spawn`/stdin-write/stdout-take/`wait`/reader failures — a
+/// process that never ran, or one whose plumbing broke before it could
+/// produce ANY output — distinct from `decode-failed`, which means a process
+/// exited cleanly but its stdout was not valid `WireResponse` JSON).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerExit {
     Ok,
     Timeout,
     Killed,
     DecodeFailed,
+    SpawnFailed,
 }
 
 impl WorkerExit {
@@ -129,6 +196,7 @@ impl WorkerExit {
             WorkerExit::Timeout => "timeout",
             WorkerExit::Killed => "killed",
             WorkerExit::DecodeFailed => "decode-failed",
+            WorkerExit::SpawnFailed => "spawn-failed",
         }
     }
 }
@@ -153,10 +221,77 @@ pub(crate) fn verb_tier(is_scripted: bool) -> &'static str {
 // `record_*` below can only ever set a value for a key this module already
 // declared.
 
+/// I1 (review-B5a.md): `server.address` is recorded ONLY when the raw `Host`
+/// header VALUE parses as `host[:port]` — host is DNS-label characters
+/// (alnum + hyphen per label, dot-separated) or a bracketed IPv6 literal,
+/// total length ≤ 253 bytes; otherwise the field is ABSENT (never truncated,
+/// never the raw unvalidated bytes). This is the ONE facade function that
+/// takes caller-controlled bytes as input (every other function here takes a
+/// closed enum, a `&Principal`, or an already-validated value) — it exists
+/// only to VALIDATE those bytes down to a bounded, grammar-checked string or
+/// `None`; it mints no key and is called from the middleware before the span
+/// is even created.
+pub(crate) fn server_address(host_header: &str) -> Option<&str> {
+    if host_header.is_empty() || host_header.len() > 253 {
+        return None;
+    }
+    let valid = if let Some(rest) = host_header.strip_prefix('[') {
+        match rest.find(']') {
+            Some(close) => {
+                let literal = &rest[..close];
+                let after = &rest[close + 1..];
+                is_ipv6_literal(literal)
+                    && match after.strip_prefix(':') {
+                        Some(port) => is_valid_port(port),
+                        None => after.is_empty(),
+                    }
+            }
+            None => false,
+        }
+    } else {
+        match host_header.matches(':').count() {
+            0 => is_dns_or_ipv4_host(host_header),
+            1 => {
+                let (h, p) = host_header.split_once(':').expect("one colon present");
+                is_dns_or_ipv4_host(h) && is_valid_port(p)
+            }
+            // An unbracketed literal with more than one colon is ambiguous
+            // (bare IPv6 must be bracketed per RFC 3986) — refused, never
+            // guessed at.
+            _ => false,
+        }
+    };
+    valid.then_some(host_header)
+}
+
+fn is_valid_port(p: &str) -> bool {
+    !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_ipv6_literal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+}
+
+fn is_dns_or_ipv4_host(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
 /// The `http.server` span (D4): NO parent at creation (stage C attaches one
 /// from an adopted context) — the tower/axum middleware layer enters this
-/// immediately around `next.run(req)`.
-pub(crate) fn http_server_span(method: &str, scheme: &str, server_address: &str) -> tracing::Span {
+/// immediately around `next.run(req)`. `server_address` field starts EMPTY —
+/// call [`record_server_address`] with the ALREADY I1-validated value (see
+/// [`server_address`] above); the middleware never has a validated value
+/// before the span exists, so recording is a separate step, matching
+/// `http.route`'s own creation-then-record shape below.
+pub(crate) fn http_server_span(method: &str, scheme: &str) -> tracing::Span {
     tracing::info_span!(
         parent: None,
         SPAN_HTTP_SERVER,
@@ -164,8 +299,14 @@ pub(crate) fn http_server_span(method: &str, scheme: &str, server_address: &str)
         { HTTP_ROUTE } = tracing::field::Empty,
         { HTTP_RESPONSE_STATUS_CODE } = tracing::field::Empty,
         { URL_SCHEME } = %scheme,
-        { SERVER_ADDRESS } = %server_address,
+        { SERVER_ADDRESS } = tracing::field::Empty,
     )
+}
+
+/// Record `server.address` — ABSENT (never called) when [`server_address`]
+/// returned `None` for the request's raw `Host` header.
+pub(crate) fn record_server_address(span: &tracing::Span, address: &str) {
+    span.record(SERVER_ADDRESS, address);
 }
 
 /// Record the matched route TEMPLATE (e.g. `ws/{id}:x`) — never called for
@@ -178,25 +319,53 @@ pub(crate) fn record_http_status(span: &tracing::Span, status: u16) {
     span.record(HTTP_RESPONSE_STATUS_CODE, status);
 }
 
-/// The `restact.auth` span (D4).
+/// The `restact.auth` span (D4). `restact.auth.outcome` (M8, review-B5a.md):
+/// `ok`/`rejected` — recorded on EVERY path (unlike `mechanism`/`caller.kind`/
+/// `enduser.id`, which stay empty on a failed authentication), so a rejected
+/// auth is no longer an empty span. `restact.agent.turn_id` (D4/D8,
+/// orchestrator ruling): starts Empty; [`record_turn_id`] records it only for
+/// a non-anonymous principal whose `X-Restact-Turn-Id` header value passes
+/// the grammar.
 pub(crate) fn auth_span() -> tracing::Span {
     tracing::info_span!(
         SPAN_AUTH,
         { AUTH_MECHANISM } = tracing::field::Empty,
         { CALLER_KIND } = tracing::field::Empty,
         { ENDUSER_ID } = tracing::field::Empty,
+        { AUTH_OUTCOME } = tracing::field::Empty,
+        { AGENT_TURN_ID } = tracing::field::Empty,
     )
 }
 
 /// Record a successful authentication: `mechanism` is `None` for an
 /// anonymous caller (D4: "there is no `anonymous` mechanism value" — the
 /// field stays ABSENT, not present-and-empty, which is why this only
-/// `.record()`s it when `Some`).
+/// `.record()`s it when `Some`). Always records `restact.auth.outcome=ok`
+/// (M8) — the ONE call site for a successful authentication.
 pub(crate) fn record_auth_success(
     span: &tracing::Span,
     principal: &Principal,
     mechanism: Option<&'static str>,
 ) {
+    // M9 (review-B5a.md): `restact.caller.kind` is ALSO a declared field of
+    // `restact.invoke` (`invoke_span` above). This function writes onto
+    // whatever span its caller passes as `current()` — today that is always
+    // either `restact.auth` (the `/v1/{*path}` dispatch path) or the
+    // disabled `Span::none()` (a static/custom route with no span current,
+    // where `.record` is a documented no-op). A FUTURE call site that
+    // authenticates while an `restact.invoke` span is current would silently
+    // overwrite THAT span's `restact.caller.kind` instead. This assertion
+    // only runs in debug builds (a `record` on the wrong span is a caller
+    // bug, not a runtime fault worth paying for in release).
+    debug_assert!(
+        match span.metadata() {
+            None => true,
+            Some(m) => m.name() == SPAN_AUTH,
+        },
+        "record_auth_success must be called with either the restact.auth span current or no \
+         span current — got {:?} (M9, review-B5a.md)",
+        span.metadata().map(|m| m.name())
+    );
     if let Some(m) = mechanism {
         span.record(AUTH_MECHANISM, m);
     }
@@ -204,6 +373,37 @@ pub(crate) fn record_auth_success(
     if let Some(id) = enduser_id(principal) {
         span.record(ENDUSER_ID, id);
     }
+    span.record(AUTH_OUTCOME, "ok");
+}
+
+/// Record a REJECTED authentication (M8, review-B5a.md): a failed auth
+/// attempt still gets `restact.auth.outcome=rejected` — no other field is
+/// filled in (there is no successfully-resolved principal to derive
+/// `caller.kind`/`enduser.id`/`mechanism` from).
+pub(crate) fn record_auth_rejected(span: &tracing::Span) {
+    span.record(AUTH_OUTCOME, "rejected");
+}
+
+/// D4/D8 (orchestrator ruling, B.5b): `restact.agent.turn_id` is accepted
+/// from the `X-Restact-Turn-Id` request header ONLY for a non-anonymous
+/// principal, grammar `^[A-Za-z0-9_-]{1,64}$` — a non-matching or over-long
+/// value leaves the field ABSENT, never truncated or substituted.
+pub(crate) const TURN_ID_HEADER: &str = "x-restact-turn-id";
+
+pub(crate) fn record_turn_id(span: &tracing::Span, principal: &Principal, raw_value: Option<&str>) {
+    if principal.is_anonymous() {
+        return;
+    }
+    let Some(v) = raw_value else { return };
+    if is_valid_turn_id(v) {
+        span.record(AGENT_TURN_ID, v);
+    }
+}
+
+fn is_valid_turn_id(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The `restact.invoke` span (D4): created at the `Executor::invoke` seam
@@ -212,7 +412,6 @@ pub(crate) fn record_auth_success(
 /// moment of composing — the outer frame is already on the stack, so that
 /// length IS the new frame's depth). `route_pattern` is always the DEPLOYED
 /// pattern (e.g. `ws/{id}:x`), never a concrete instance path.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_span(
     route_pattern: &str,
     kind: &'static str,
@@ -232,8 +431,8 @@ pub(crate) fn invoke_span(
     )
 }
 
-pub(crate) fn record_invoke_outcome(span: &tracing::Span, outcome: &'static str) {
-    span.record(INVOKE_OUTCOME, outcome);
+pub(crate) fn record_invoke_outcome(span: &tracing::Span, outcome: InvokeOutcome) {
+    span.record(INVOKE_OUTCOME, outcome.as_str());
 }
 
 pub(crate) fn record_invoke_fuel(span: &tracing::Span, fuel_consumed: u64) {
@@ -268,6 +467,77 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
 
 pub(crate) fn record_egress_outcome(span: &tracing::Span, outcome: &'static str) {
     span.record(EGRESS_OUTCOME, outcome);
+}
+
+// ── B.5b: restact.policy, restact.store.op, management + schedule + mcp ────
+
+/// `restact.policy` (D4, B.5b): ONE span per authorizing decision, at the
+/// data-plane arm (the object-level `$policy.read` gate, the sub-token
+/// confinement gate) AND the verb arm (the execute-policy check, the
+/// object-binding gate). `restact.policy.decision` = `allow`/`deny`; on deny
+/// only, `restact.policy.reason` ∈ {`object-binding`, `policy`,
+/// `sub-token-scope`} (closed) — allow carries no reason.
+pub(crate) fn policy_span() -> tracing::Span {
+    tracing::info_span!(
+        SPAN_POLICY,
+        { POLICY_DECISION } = tracing::field::Empty,
+        { POLICY_REASON } = tracing::field::Empty,
+    )
+}
+
+pub(crate) fn record_policy_allow(span: &tracing::Span) {
+    span.record(POLICY_DECISION, "allow");
+}
+
+/// `reason` is one of the three closed values (D4/B.5b ruling) — never a
+/// caller-derived string.
+pub(crate) fn record_policy_deny(span: &tracing::Span, reason: &'static str) {
+    span.record(POLICY_DECISION, "deny");
+    span.record(POLICY_REASON, reason);
+}
+
+/// `restact.store.op` (D4): `restact.store.backend` (`fs`/`pg`),
+/// `restact.store.op` (`get`/`put`/`cas`/`delete`/`list`) — exactly those two
+/// keys, NEVER the concrete object id/path (B.5b pins).
+pub(crate) fn store_op_span(backend: &'static str, op: &'static str) -> tracing::Span {
+    tracing::info_span!(SPAN_STORE_OP, { STORE_BACKEND } = backend, { STORE_OP } = op,)
+}
+
+/// `restact.verb.deploy` (D4): wraps `management.rs`'s `upload_module`.
+pub(crate) fn verb_deploy_span() -> tracing::Span {
+    tracing::info_span!(SPAN_VERB_DEPLOY)
+}
+
+/// `restact.verb.property` (D4): wraps `management.rs`'s `property_op`
+/// (`code`/`policy`/`meta`/`props` — every non-`rollback` property access;
+/// `rollback` gets its own span below).
+pub(crate) fn verb_property_span() -> tracing::Span {
+    tracing::info_span!(SPAN_VERB_PROPERTY)
+}
+
+/// `restact.verb.rollback` (D4): wraps the `("rollback", POST)` arm.
+pub(crate) fn verb_rollback_span() -> tracing::Span {
+    tracing::info_span!(SPAN_VERB_ROLLBACK)
+}
+
+/// `restact.object.delete` (D4): ONLY for a `DELETE /v1/<obj>` whose object
+/// binds a verb (the coupled-mode cascade) — a plain object delete gets no
+/// such span (paired negative control).
+pub(crate) fn object_delete_span() -> tracing::Span {
+    tracing::info_span!(SPAN_OBJECT_DELETE)
+}
+
+/// `restact.schedule.fire` (D4): a ROOT span per tick — `parent: None`, the
+/// ONE other root besides `http.server` (D4's "Other roots and subsystem
+/// spans").
+pub(crate) fn schedule_fire_span() -> tracing::Span {
+    tracing::info_span!(parent: None, SPAN_SCHEDULE_FIRE)
+}
+
+/// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
+/// and result never recorded (D4's never-list: verb inputs/results).
+pub(crate) fn mcp_call_tool_span() -> tracing::Span {
+    tracing::info_span!(SPAN_MCP_CALL_TOOL)
 }
 
 // ── pre-existing `restact.`-prefixed LOG-LINE prefixes ─────────────────────
@@ -333,7 +603,16 @@ mod tests {
 
     #[test]
     fn invoke_outcome_ok_on_success() {
-        assert_eq!(invoke_outcome(&Ok(Vec::new())), "ok");
+        assert_eq!(invoke_outcome(&Ok(Vec::new())).as_str(), "ok");
+    }
+
+    #[test]
+    fn remote_outcome_classifies_by_the_workers_closed_code_never_by_worker_failed_catch_all() {
+        assert_eq!(remote_outcome("forbidden"), InvokeOutcome::PolicyDenied);
+        assert_eq!(remote_outcome("cpu-budget"), InvokeOutcome::FuelExhausted);
+        assert_eq!(remote_outcome("quota"), InvokeOutcome::FuelExhausted);
+        assert_eq!(remote_outcome("host-error"), InvokeOutcome::WorkerFailed);
+        assert_eq!(remote_outcome("script-error"), InvokeOutcome::VerbError);
     }
 
     #[test]

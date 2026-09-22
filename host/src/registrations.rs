@@ -653,7 +653,19 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                     "target": rec.target,
                     "firedAt": now,
                 });
-                fire(state, &rec, payload.to_string().into_bytes()).await;
+                // ADR-0100 D4/B.5b: `restact.schedule.fire` is a ROOT span
+                // (`parent: None`, facade.rs's own doc comment) per firing —
+                // this loop iterates ONE row per claimed due schedule, so one
+                // span wraps exactly one `fire` call. `.instrument()`, not
+                // `.enter()`, because the span must stay current across the
+                // `.await` inside `fire`.
+                {
+                    use tracing::Instrument as _;
+                    let span = crate::telemetry::facade::schedule_fire_span();
+                    fire(state, &rec, payload.to_string().into_bytes())
+                        .instrument(span)
+                        .await;
+                }
                 fired += 1;
             }
             // Another node claimed this firing (advanced `last_fired` first).

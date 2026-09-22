@@ -707,6 +707,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     fresh.insert(name.clone(), v.clone());
                 }
             }
+            // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the
+            // buffered `object.set`/foreign `set-at` best-effort commit (the
+            // non-atomic-invocation default path).
+            let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+            let _op_entered = op_span.enter();
             if let Err(e) = ctx.store.put_attrs(key, &fresh) {
                 eprintln!("warning: object-data persist failed for '{key}': {e}");
             }
@@ -786,6 +791,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
+                // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the
+                // bound instance's buffered `object.set` best-effort commit — a
+                // CHILD of `restact.invoke` (this runs synchronously inside the
+                // verb's own invocation, after the guest returns but before
+                // `invoke_span` exits).
+                let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+                let _op_entered = op_span.enter();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
                     eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
                 } else {
@@ -968,6 +980,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             .zip(&staged)
             .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
             .collect();
+        // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the buffered
+        // `object.set`/`set-at` commit — the atomic-invocation write path
+        // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
+        // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
+        // nothing was staged (`batch` empty): no span for a commit with no writes.
+        let _op_span_entered = if !batch.is_empty() {
+            let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+            Some(span.entered())
+        } else {
+            None
+        };
         if let Err(e) = ctx.store.put_attrs_batch(&batch) {
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
@@ -1172,7 +1195,13 @@ impl HostState {
             crate::telemetry::facade::invoke_span(
                 &format!("{def_path}:{vverb}"),
                 dv.kind.as_str(),
-                crate::telemetry::facade::verb_tier(dv.source_sha256.is_some()),
+                // M3 (review-B5a.md): the SAME predicate `process_exec.rs`'s
+                // isolation path uses (`source_media_type != "application/wasm"`),
+                // not the sha256-presence proxy — `upload_module` always
+                // defaults `source_media_type`, so the two fields agreed by
+                // construction, but this reads the field the tier is actually
+                // ABOUT, on both backends.
+                crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
                 depth,
                 crate::telemetry::facade::caller_kind(&self.principal),
             )
@@ -2672,17 +2701,36 @@ impl WasmtimeExecutor {
             .registry
             .resolve_def(object_path, verb)
             .ok_or(InvokeError::NotFound)?;
-        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
-        // seam — the request root, depth 0. Every early return below records
-        // an outcome on it before leaving.
-        let route_pattern = format!("{def_path}:{verb}");
-        let span = crate::telemetry::facade::invoke_span(
-            &route_pattern,
-            dv.kind.as_str(),
-            crate::telemetry::facade::verb_tier(dv.source_sha256.is_some()),
-            0,
-            crate::telemetry::facade::caller_kind(principal),
-        );
+        // ADR-0100 D4/B.5b: the "verb arm" `restact.policy` span — the
+        // request-root execute-policy decision, D4's tree parent of the root
+        // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
+        // real enforcement still runs inside `invoke_core`/`run_tree` at
+        // EVERY hop (composed sub-invocations included), so this duplicates
+        // that one check ONLY at the root — a pure, side-effect-free
+        // re-evaluation of the same `dv`/`principal`, never a second source
+        // of truth. Entered only long enough for `invoke_span` below to pick
+        // it up as parent; the actual `Err` (if denied) still comes from
+        // `invoke_core`, so `restact.invoke.outcome` is unaffected.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let span = {
+            let _policy_entered = policy_span.enter();
+            if dv.policy.allows(Action::Execute, principal) {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+            }
+            // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
+            // seam — the request root, depth 0. Every early return below
+            // records an outcome on it before leaving.
+            let route_pattern = format!("{def_path}:{verb}");
+            crate::telemetry::facade::invoke_span(
+                &route_pattern,
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
+                0,
+                crate::telemetry::facade::caller_kind(principal),
+            )
+        };
         let _entered = span.enter();
         let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
             crate::telemetry::facade::record_invoke_outcome(

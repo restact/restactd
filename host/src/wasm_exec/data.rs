@@ -187,6 +187,10 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`bootstrap_docs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
+        // ADR-0100 D4/B.5b: `restact.store.op` is minted inside the SHARED core
+        // `write_object_props_pre` (below), not here — that core also backs the
+        // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
+        // both callers with one site instead of two.
         let pre = if_match.map(|w| WritePrecondition::IfMatch(w.to_string()));
         self.ctx
             .write_object_props_pre(object_path, principal, incoming, pre)
@@ -385,6 +389,17 @@ impl WasmtimeExecutor {
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
                 let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+                // ADR-0100 D4 (B.5b): `restact.object.delete` is recorded ONLY when
+                // the deleted object actually binds a verb here (a coupled-mode
+                // cascade) — the same `routes` check that drives the cascade itself,
+                // so a plain object's delete (no bound verb) creates no such span
+                // (paired negative control, spans_tests.rs).
+                let _obj_delete_span = if !routes.is_empty() {
+                    Some(crate::telemetry::facade::object_delete_span())
+                } else {
+                    None
+                };
+                let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every bound verb must be the caller's to delete.
                 for route in &routes {
                     let (op, v) = split_route(route);
@@ -409,6 +424,11 @@ impl WasmtimeExecutor {
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
             }
+            // ADR-0100 D4/B.5b: `restact.store.op` (`op="delete"`) around the
+            // actual store delete (which fires regardless of `cascade`).
+            let op_span =
+                crate::telemetry::facade::store_op_span(self.ctx.store.backend_tag(), "delete");
+            let _op_entered = op_span.enter();
             self.ctx
                 .store
                 .delete_attrs(object_path)
@@ -757,17 +777,27 @@ impl ExecCtx {
                 limit: batch,
                 cursor: cur.clone(),
             };
-            let (rows, next) = match self.store.query(&q) {
-                Ok(r) => r,
-                Err(e) => {
-                    // A transient store error yields a short page (fail-closed), but is
-                    // logged rather than silently swallowed (review M2). Stdout is sacred
-                    // on the worker path, so diagnostics go to stderr.
-                    eprintln!(
-                        "{} store_error prefix={prefix:?} err={e}",
-                        crate::telemetry::facade::LOG_QUERY
-                    );
-                    break 'fetch;
+            // ADR-0100 D4/B.5b: `restact.store.op` (`op="list"`) wraps ONLY the
+            // raw store batch fetch — scoped tightly so it exits BEFORE the
+            // per-row ACL filtering below (`read_object_from_attrs` mints its
+            // own `restact.policy` span per row), keeping `restact.policy` a
+            // direct child of `restact.auth`, not nested under
+            // `restact.store.op`.
+            let (rows, next) = {
+                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+                let _entered = span.enter();
+                match self.store.query(&q) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // A transient store error yields a short page (fail-closed), but is
+                        // logged rather than silently swallowed (review M2). Stdout is sacred
+                        // on the worker path, so diagnostics go to stderr.
+                        eprintln!(
+                            "{} store_error prefix={prefix:?} err={e}",
+                            crate::telemetry::facade::LOG_QUERY
+                        );
+                        break 'fetch;
+                    }
                 }
             };
             if rows.is_empty() {
@@ -1127,6 +1157,15 @@ impl ExecCtx {
                 .entry("$owner".to_string())
                 .or_insert_with(|| caller.to_string());
             check_object_size(&fresh)?;
+            // ADR-0100 D4/B.5b: `restact.store.op` wraps the actual store write —
+            // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
+            // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
+            // covers both. A precondition present (whole-object `If-Match` or a
+            // per-property CAS) records `op="cas"` (D4's closed enum distinguishes
+            // a compare-and-swap from a plain unconditional `put`).
+            let op = if precondition.is_some() { "cas" } else { "put" };
+            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), op);
+            let _entered = span.enter();
             self.store
                 .put_attrs(object_path, &fresh)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -1286,9 +1325,18 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return ObjectRepr::Absent;
         }
-        let attrs = match self.store.get_attrs(path) {
-            Ok(a) => a,
-            Err(_) => return ObjectRepr::Absent,
+        // ADR-0100 D4/B.5b: `restact.store.op` (`op="get"`) wraps ONLY the raw
+        // store read — scoped tightly so it exits BEFORE `object_read_allowed`
+        // below mints its `restact.policy` span, keeping `restact.policy` a
+        // direct child of `restact.auth` (D4's tree), not nested under
+        // `restact.store.op`.
+        let attrs = {
+            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
+            let _entered = span.enter();
+            match self.store.get_attrs(path) {
+                Ok(a) => a,
+                Err(_) => return ObjectRepr::Absent,
+            }
         };
         if attrs.is_empty() {
             return ObjectRepr::Absent;
@@ -1846,8 +1894,19 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         principal: &Principal,
     ) -> bool {
-        self.effective_object_policy(object_path, attrs)
-            .allows_read(principal)
+        // ADR-0100 D4/B.5b: `restact.policy` — the data-plane arm's object-
+        // level `$policy.read` decision.
+        let span = crate::telemetry::facade::policy_span();
+        let _entered = span.enter();
+        let allowed = self
+            .effective_object_policy(object_path, attrs)
+            .allows_read(principal);
+        if allowed {
+            crate::telemetry::facade::record_policy_allow(&span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(&span, "policy");
+        }
+        allowed
     }
 
     /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`

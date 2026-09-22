@@ -1549,15 +1549,6 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
-        //
-        // ADR-0100 D4: the `http.server` span is scoped to THIS route (+ the
-        // unmatched-path fallback below) only — never the static management
-        // routes (`/v1/modules`, `/v1/schedules`, …), which get their OWN
-        // root spans in a later increment (`restact.verb.deploy` etc.,
-        // B.5b) rather than being nested under an http.server/restact.auth
-        // pair meant for the verb-DISPATCH tree in the ADR's diagram.
-        // Applied per-route (`MethodRouter::layer`), not router-wide, so a
-        // management-plane request creates neither span.
         .route(
             "/v1/{*path}",
             get(handle_v1)
@@ -1566,8 +1557,7 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
                 .put(handle_v1)
                 .patch(handle_v1)
                 .delete(handle_v1)
-                .options(handle_v1)
-                .layer(axum::middleware::from_fn(http_server_span_middleware)),
+                .options(handle_v1),
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
@@ -1613,14 +1603,7 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // the OpenAPI extension, ADRs, examples, conformance) so the static
         // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
         // Safelisted top-level dirs only, with canonicalized containment.
-        //
-        // ADR-0100 D4: also carries the `http.server` span (see the
-        // `/v1/{*path}` comment above) — an unmatched request still gets
-        // one, just with no `http.route` recorded.
-        .fallback_service(
-            axum::routing::any(repo_doc)
-                .layer(axum::middleware::from_fn(http_server_span_middleware)),
-        );
+        .fallback_service(axum::routing::any(repo_doc));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before the body-limit layer + before state is baked in, so each sees the same
@@ -1636,6 +1619,20 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state);
     router
+        // ADR-0100 D4 / B3 (review-B5a.md): `http.server` is ROUTER-WIDE — "one
+        // trace per inbound HTTP request" — applied here at the outermost
+        // router (replacing the former `MethodRouter::layer` +
+        // `fallback_service` pair scoped to `/v1/{*path}` + the doc-site
+        // fallback only), so every route this function registers (the static
+        // management plane, `/operations/*`, custom embedder routes, the MCP
+        // facet, the unmatched-path fallback, …) gets exactly one span, with
+        // `http.route` present only for a route axum actually matched (the
+        // `MatchedPath` request-extension is inserted by axum's routing
+        // BEFORE a router-level `.layer()` runs — see `MatchedPath`'s own
+        // "Accessing `MatchedPath` via extensions" doc example, which uses
+        // this exact `Router::layer` position — so it's visible here despite
+        // sitting outside any single `.route()` call).
+        .layer(axum::middleware::from_fn(http_server_span_middleware))
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
@@ -1657,19 +1654,28 @@ async fn http_server_span_middleware(
     use tracing::Instrument as _;
     let method = req.method().as_str().to_string();
     let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
-    let server_address = req
+    // I1 (review-B5a.md): the raw `Host` header value is validated by
+    // `telemetry::facade::server_address` (host[:port] grammar, ≤ 253 bytes)
+    // BEFORE it ever reaches a span field — an unparsed/oversized/userinfo-
+    // carrying Host header leaves `server.address` absent, never truncated
+    // or recorded verbatim.
+    let raw_host = req
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
     let matched_route = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .map(|m| m.as_str().to_string());
-    let span = telemetry::facade::http_server_span(&method, &scheme, &server_address);
+    let span = telemetry::facade::http_server_span(&method, &scheme);
     if let Some(route) = &matched_route {
         telemetry::facade::record_http_route(&span, route);
+    }
+    if let Some(address) = &validated_address {
+        telemetry::facade::record_server_address(&span, address);
     }
     async move {
         let resp = next.run(req).await;
@@ -2209,8 +2215,20 @@ async fn authenticate_request(
     headers: &HeaderMap,
 ) -> Result<Principal, Response> {
     let result = authenticate_request_inner(state, headers).await;
-    if let Ok((principal, mechanism)) = &result {
-        telemetry::facade::record_auth_success(&tracing::Span::current(), principal, *mechanism);
+    let span = tracing::Span::current();
+    match &result {
+        Ok((principal, mechanism)) => {
+            telemetry::facade::record_auth_success(&span, principal, *mechanism);
+            // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
+            // `X-Restact-Turn-Id`, non-anonymous principals only.
+            let raw = headers
+                .get(telemetry::facade::TURN_ID_HEADER)
+                .and_then(|v| v.to_str().ok());
+            telemetry::facade::record_turn_id(&span, principal, raw);
+        }
+        // M8 (review-B5a.md): a REJECTED authentication still gets
+        // `restact.auth.outcome=rejected` — no longer an empty span.
+        Err(_) => telemetry::facade::record_auth_rejected(&span),
     }
     result.map(|(p, _)| p)
 }
@@ -2321,7 +2339,23 @@ fn deny_anonymous_mutation(
 /// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0029.
 /// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
+///
+/// ADR-0100 B3 (review-B5a.md): a standalone route (not nested under
+/// `handle_v1`), so — now that `http.server` is router-wide — it mints its
+/// OWN `restact.auth` span here, matching `handle_v1`'s pattern.
 async fn list_objects_handler(
+    state: State<Arc<AppState>>,
+    params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = telemetry::facade::auth_span();
+    list_objects_handler_inner(state, params, headers)
+        .instrument(auth_span)
+        .await
+}
+
+async fn list_objects_handler_inner(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -2345,15 +2379,25 @@ async fn list_objects_handler(
         .cloned();
     let who = principal.label().to_string();
     let st = state.clone();
+    // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
+    // `run_wasm_blocking` doc comment): carry both the span and the dispatch
+    // across the thread hop, or `restact.store.op` (`op="list"`, minted inside
+    // `list_objects_op`'s `query_objects` call) is silently dropped by a
+    // thread-local-only subscriber.
+    let carry_span = tracing::Span::current();
+    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let resp = tokio::task::spawn_blocking(move || {
-        list_objects_op(
-            &st,
-            &principal,
-            page_size,
-            page_token.as_deref(),
-            filter.as_deref(),
-            read_mask.as_deref(),
-        )
+        tracing::dispatcher::with_default(&carry_dispatch, || {
+            let _entered = carry_span.enter();
+            list_objects_op(
+                &st,
+                &principal,
+                page_size,
+                page_token.as_deref(),
+                filter.as_deref(),
+                read_mask.as_deref(),
+            )
+        })
     })
     .await
     .unwrap_or_else(|j| {
@@ -2627,6 +2671,13 @@ fn sse_subscribe(
             topic,
         );
     }
+    // ADR-0100 D4/B.5b: "SSE subscriptions get an event ... never a long-lived
+    // span" — a span open for the stream's whole lifetime would never export
+    // until it closes (lost outright on `SIGKILL`), so an authorized subscribe
+    // is recorded as ONE point-in-time event instead. Deliberately carries no
+    // field naming the concrete topic/object path (D4's never-list) — a bare,
+    // static message naming the event class only.
+    tracing::info!("sse subscribe");
     // M5: bound concurrent subscriptions. The permit is held for the stream's
     // lifetime (captured in the stream below) and released when it ends; past the
     // cap a new subscribe is refused rather than accumulating long-lived streams.
@@ -3029,7 +3080,19 @@ async fn handle_v1_inner(
                 headers.clone(),
                 method.clone(),
             );
-            tokio::task::spawn_blocking(move || property_op(&st, &r2, &prop, &m2, &pr, &h2, body))
+            // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
+            // `run_wasm_blocking` doc comment): carry both the span and the dispatch
+            // across the thread hop, or `object_binding_gate`'s `restact.policy` span
+            // (and the `restact.verb.*` management spans) minted inside `property_op`
+            // are silently dropped by a thread-local-only subscriber.
+            let carry_span = tracing::Span::current();
+            let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+            tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&carry_dispatch, || {
+                    let _entered = carry_span.enter();
+                    property_op(&st, &r2, &prop, &m2, &pr, &h2, body)
+                })
+            })
                 .await
                 .unwrap_or_else(|j| {
                     problem(

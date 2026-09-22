@@ -378,8 +378,19 @@ impl ServerHandler for RestactMcpServer {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let result = self.call_tool_impl(params, &context).await?;
-        Ok(result.into())
+        // ADR-0100 D4/B.5b: `restact.mcp.call_tool` wraps the whole tool call —
+        // every `tools/call` (`invoke_verb`/`list_verbs`/`list_objects`/
+        // `get_object`) funnels through here. The facade span carries NO
+        // fields (no route, no args, no result), so there is nothing for a
+        // tool's arguments or result text to leak into.
+        use tracing::Instrument as _;
+        let span = crate::telemetry::facade::mcp_call_tool_span();
+        async {
+            let result = self.call_tool_impl(params, &context).await?;
+            Ok(result.into())
+        }
+        .instrument(span)
+        .await
     }
 }
 

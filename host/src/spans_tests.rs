@@ -236,9 +236,23 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 /// be held (not dropped) for as long as spans/events should be captured —
 /// every test below binds it to a `_guard` local that lives to the end of
 /// the function.
+///
+/// Floored at `INFO` (ADR-0100 B.5b): `telemetry.rs`'s `RESTACT_LOG` default
+/// is `info` (`TelemetryConfig::log_filter`'s doc comment), so this mirrors
+/// what a DEFAULT-posture host actually exports/captures. Without this
+/// floor, a third-party dependency's own DEBUG-level instrumentation (e.g.
+/// `rmcp::service`'s `tracing::debug!(%id, ?request, "received request")`,
+/// which is outside this crate's facade and carries a tool call's raw
+/// arguments) would be visible to every exfiltration-battery assertion below
+/// even though the default `info` filter would never export it — making the
+/// fixture assert against a stricter posture than the host actually ships.
+/// Every span this facade mints is `tracing::info_span!` (INFO), so this
+/// floor changes nothing any currently-pinned span/event assertion reads.
 fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = CaptureLayer::new();
-    let subscriber = tracing_subscriber::registry().with(layer.clone());
+    let subscriber = tracing_subscriber::registry()
+        .with(layer.clone())
+        .with(tracing_subscriber::filter::LevelFilter::INFO);
     let guard = tracing::subscriber::set_default(subscriber);
     (layer, guard)
 }
@@ -271,7 +285,13 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     deploy_js(&st, "verb=spans:echo&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    let (s, b) = get(&st, "/v1/spans:echo?input=hi").await;
+    // I1 (review-B5a.md, this test's own implementer note above): once
+    // `server.address` is grammar-checked, an absent Host header no longer
+    // yields a present-and-empty field — it's simply ABSENT, which would
+    // break this test's "all five keys present" assertion for a reason
+    // unrelated to what's under test. A valid Host header keeps the field
+    // present, as the comment above anticipated.
+    let (s, b) = get_hdr(&st, "/v1/spans:echo?input=hi", ("host", "example.test")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
     let servers = layer.spans_named("http.server");
@@ -309,7 +329,13 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
     let (layer, _guard) = install_capture();
     let st = js_state();
 
-    let (s, _) = get(&st, "/totally-bogus-unregistered-path-xyz").await;
+    // I1 (review-B5a.md): a valid Host header, so the "paired presence" loop
+    // below (the other four semconv keys, incl. server.address) stays
+    // meaningful once an absent/empty Host leaves server.address ABSENT
+    // rather than present-and-empty — same fix as the sibling "exactly five
+    // keys" test above.
+    let (s, _) =
+        get_hdr(&st, "/totally-bogus-unregistered-path-xyz", ("host", "example.test")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
     let servers = layer.spans_named("http.server");
@@ -602,8 +628,11 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
 #[tokio::test]
 async fn auth_span_records_trusted_header_mechanism_when_presented() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_trusted_header_state();
+    // B3 (review-B5a.md): capture starts AFTER the deploy — same rationale as
+    // `auth_span_records_hs256_mechanism_when_a_bearer_is_presented` above;
+    // now that a management deploy mints its own `restact.auth` span too, an
+    // in-window `deploy_js_hdr` would add a second one here.
     deploy_js_hdr(
         &st,
         "verb=spans:auth2&kind=function",
@@ -611,6 +640,7 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
         "function invoke(i){ return i; }",
     )
     .await;
+    let (layer, _guard) = install_capture();
 
     let (s, b) = get_hdr(&st, "/v1/spans:auth2?input=hi", ("x-spans-subject", "carol")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -628,9 +658,11 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
 #[tokio::test]
 async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_state();
+    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as
+    // the sibling fixes above.
     deploy_js(&st, "verb=spans:auth3&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let (s, b) = get(&st, "/v1/spans:auth3?input=hi").await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -1974,10 +2006,13 @@ const TURN_ID_HEADER: &str = "x-restact-turn-id";
 #[tokio::test]
 async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as
+    // the http.server/auth_span sibling fixes above — a management deploy
+    // now mints its own restact.auth span too.
     deploy_js_as(&st, "verb=spans:turnId1&kind=function", &alice, "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let req = Request::builder()
         .method("GET")
@@ -2007,10 +2042,11 @@ async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
 #[tokio::test]
 async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
     deploy_js_as(&st, "verb=spans:turnId2&kind=function", &alice, "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let req = Request::builder()
         .method("GET")
@@ -2037,10 +2073,11 @@ async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
 #[tokio::test]
 async fn turn_id_is_absent_for_a_value_over_64_characters() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
     deploy_js_as(&st, "verb=spans:turnId3&kind=function", &alice, "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
     let too_long = "a".repeat(65);
 
     let req = Request::builder()
@@ -2071,9 +2108,10 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
 #[tokio::test]
 async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present() {
     require_js_runner!();
-    let (layer, _guard) = install_capture();
     let st = js_state();
+    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
     deploy_js(&st, "verb=spans:turnId4&kind=function", "function invoke(i){ return i; }").await;
+    let (layer, _guard) = install_capture();
 
     let req = Request::builder()
         .method("GET")

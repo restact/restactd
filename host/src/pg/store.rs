@@ -165,6 +165,10 @@ impl Store for PgStore {
         "postgresql (durable, shared)"
     }
 
+    fn backend_tag(&self) -> &'static str {
+        "pg"
+    }
+
     fn ping(&self) -> io::Result<()> {
         let pool = self.backend.pool();
         self.backend.block(async move {
