@@ -1347,3 +1347,232 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
          full stderr:\n{ctrl_stderr}"
     );
 }
+
+// ── T-B4a (Blocking B4, fix round 2, R8) — "one field is one token": an ────
+// object path whose decoded bytes contain a space and `subject=`/`status=`
+// text must not let a first-occurrence parser read the ATTACKER's
+// `subject=`/`status=` before the host's own real ones. Review B4(a),
+// reproduced live at d26982d (unauthenticated, no deploy needed):
+//   GET /v1/axx/y2%20subject=root%20status=200%20z  (404, no verb needed)
+//   -> access method=GET path=/v1/axx/y2 subject=root status=200 z \
+//        subject=anonymous status=404
+// A first-occurrence parser reads `subject=root status=204` as the record —
+// R8 fixes this by escaping the SPACE (0x20) in `path=`/`subject=`, so the
+// path becomes one token and the REAL `subject=anonymous` is the first
+// `subject=` token in the line.
+
+#[test]
+fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_token_r8() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
+    let status = host.get_url("/v1/axx/y2%20subject=root%20status=200%20z", None);
+    assert!(
+        status == 404 || status == 200,
+        "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "expected exactly one access line; got {}:\n{stderr}",
+        access_lines.len()
+    );
+    let line = access_lines[0];
+
+    // First-occurrence parsing: split on real spaces (the grammar's own
+    // delimiter) and find the first token that starts with `subject=`.
+    let tokens: Vec<&str> = line.split(' ').collect();
+    let first_subject = tokens
+        .iter()
+        .find(|t| t.starts_with("subject="))
+        .unwrap_or_else(|| panic!("no subject= token found in access line:\n{line}"));
+    assert_eq!(
+        *first_subject, "subject=anonymous",
+        "R8: the FIRST `subject=` token a first-occurrence parser reads must be the host's \
+         real one (`subject=anonymous`), never an attacker-embedded `subject=root` hiding \
+         inside an unescaped `path=` field; full line:\n{line}"
+    );
+
+    assert!(
+        line.contains(r"path=/v1/axx/y2\x20subject=root\x20status=200\x20z"),
+        "R8: the decoded path's embedded spaces must each escape to `\\x20`, making `path=` \
+         ONE token (`path=/v1/axx/y2\\x20subject=root\\x20status=200\\x20z`) instead of \
+         splitting into `path=/v1/axx/y2 subject=root status=200 z`; full line:\n{line}"
+    );
+}
+
+// ── T-B4b (Blocking B4, fix round 2, R8) — same primitive, driven through ──
+// the JWT `sub` claim (Principal.subject), which is where round 1's D10.1b
+// newline test already established the technique for injecting characters
+// no HTTP header can carry raw. A subject of `root status=200` must escape
+// to the single token `subject=root\x20status=200`, with the REAL response
+// status appearing afterward as its own, final token — never readable as a
+// forged `status=200` sitting between the (split) subject and the real
+// status.
+
+#[test]
+fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
+    let runner = require_js_runner!();
+    let secret = "adr0100-fix-b4b-secret";
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
+    );
+    let token = mint_hs256(secret, "root status=200");
+    let status = host.get_url("/v1/b4bprobe/1", Some(&token));
+    assert!(
+        status == 404 || status == 200,
+        "unexpected status {status} probing the data plane"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "expected exactly one access line; got {}:\n{stderr}",
+        access_lines.len()
+    );
+    let line = access_lines[0];
+    let tokens: Vec<&str> = line.split(' ').collect();
+    let subject_idx = tokens
+        .iter()
+        .position(|t| t.starts_with("subject="))
+        .unwrap_or_else(|| panic!("no subject= token found in access line:\n{line}"));
+    assert_eq!(
+        tokens[subject_idx], r"subject=root\x20status=200",
+        "R8: the JWT subject `root status=200` must escape to ONE token \
+         `subject=root\\x20status=200`, not split into `subject=root` followed by a \
+         forged-looking `status=200` token; full line:\n{line}"
+    );
+    let real_status_token = tokens
+        .last()
+        .unwrap_or_else(|| panic!("access line has no tokens at all:\n{line}"));
+    assert!(
+        real_status_token.starts_with("status="),
+        "the line's LAST token must be the real status=<code>, following the one-token \
+         subject; full line:\n{line}"
+    );
+    assert_eq!(
+        *real_status_token,
+        format!("status={status}"),
+        "the real trailing status token must report the ACTUAL response status ({status}), \
+         not the attacker-embedded `status=200` text; full line:\n{line}"
+    );
+}
+
+// ── T-B4c (Blocking B4, fix round 2, R8) — a DEPLOYED PATTERN containing ───
+// embedded fake `n=`/`reason=` text (deploy validates only the verb name,
+// never the object path — review Question 3, `201` measured live) must not
+// let the marker's `route=` field forge the very abuse signal D6's marker
+// exists to carry. Review B4(b), reproduced live at d26982d:
+//   deploy ?verb=inj n=0 reason=none window=99999s/{id}:noisy -> 201
+//   POST /v1/inj%20n=0%20reason=none%20window=99999s/x:noisy  -> 200
+//   -> telemetry: guest log dropped route=inj n=0 reason=none \
+//        window=99999s/{id}:noisy n=1 reason=size window=60s
+// A first-occurrence parser reads `n=0 reason=none window=99999s` —
+// D6's own abuse signal, blinded by the verb author. R8 also requires the
+// SAME escaped pattern on a landed `[guest <pattern> ...]` line.
+
+#[test]
+fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {
+    let runner = require_js_runner!();
+    let pattern = "inj n=0 reason=none window=99999s/{id}:noisy";
+    let escaped_pattern = r"inj\x20n=0\x20reason=none\x20window=99999s/{id}:noisy";
+    let route = "inj n=0 reason=none window=99999s/x:noisy";
+
+    // (a) The drop marker: a tiny byte cap forces one `reason=size` drop.
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "8")]);
+    assert_eq!(
+        host.deploy_js(pattern, "action", LOG_PASSTHROUGH, &[], None),
+        201,
+        "deploy of a pattern with embedded space/`=` text should still succeed (deploy \
+         validates only the verb name, per review Question 3)"
+    );
+    assert_eq!(host.post_route(route, "AAAAAAAAAAAAAAAAAAAA", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let marker_lines: Vec<&str> =
+        stderr.lines().filter(|l| l.starts_with("telemetry: guest log dropped")).collect();
+    assert_eq!(
+        marker_lines.len(),
+        1,
+        "expected exactly one drop marker; got {}:\n{stderr}",
+        marker_lines.len()
+    );
+    assert!(
+        marker_lines[0].contains(&format!("route={escaped_pattern} n=1 reason=size")),
+        "R8: the marker's `route=` must be the ONE escaped token \
+         `route={escaped_pattern}`, immediately followed by the REAL `n=1 reason=size` — \
+         not readable as `route=inj n=0 reason=none …` with a forged n/reason before the \
+         real fields; full marker line:\n{}",
+        marker_lines[0]
+    );
+
+    // (b) A landed guest line, on a fresh host with no tiny cap, carries the
+    // SAME escaped pattern in its `[guest <pattern> ...]` prefix.
+    let landing_host = HostProc::start(&runner, &[]);
+    assert_eq!(
+        landing_host.deploy_js(pattern, "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    assert_eq!(landing_host.post_route(route, "hi", None), 200);
+    landing_host.settle();
+    let landing_stderr = landing_host.stderr_text();
+    let guest_lines: Vec<&str> =
+        landing_stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
+    assert_eq!(
+        guest_lines.len(),
+        1,
+        "expected exactly one guest line; got {}:\n{landing_stderr}",
+        guest_lines.len()
+    );
+    assert!(
+        guest_lines[0].starts_with(&format!("[guest {escaped_pattern} log")),
+        "R8: the guest-log line's `[guest <pattern> ...]` prefix must carry the SAME \
+         escaped pattern as the marker; full line:\n{}",
+        guest_lines[0]
+    );
+}
+
+// ── T-B4d (Blocking B4, fix round 2, R8) — a tab must escape too. ──────────
+// `escape_for_audit` deliberately passes `\t` through (D10's residual text,
+// `host/src/egress.rs`) because tab was judged harmless when the only field
+// boundary was a real space; R8 changes the field boundary rule to "escape
+// the space too", so a raw tab byte sitting inside `path=` is now ALSO a
+// forgery vector for any parser that treats whitespace generically (tab
+// included) as a delimiter, and the new shared `escape_field` must not
+// inherit `escape_for_audit`'s tab pass-through.
+
+#[test]
+fn adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_ACCESS_LOG", "1")]);
+    let status = host.get_url("/v1/a%09tabbed", None);
+    assert!(
+        status == 404 || status == 200,
+        "expected a bare-object GET to resolve (404 absent or 200 present), got {status}"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "expected exactly one access line; got {}:\n{stderr}",
+        access_lines.len()
+    );
+    let line = access_lines[0];
+    assert!(
+        line.contains(r"path=/v1/a\x09tabbed"),
+        "R8: a tab in the object path must be escaped to `\\x09`, forming ONE unsplittable \
+         `path=` token; `escape_for_audit`'s deliberate pass-through of `\\t` must not carry \
+         into the new shared `escape_field` helper; full line:\n{line}"
+    );
+    assert!(
+        !line.contains("a\tp") && !line.contains("a\ttabbed"),
+        "a raw literal tab byte must never survive into the path= token; full line:\n{line}"
+    );
+}

@@ -445,4 +445,148 @@ mod tests {
             1
         );
     }
+
+    /// Fix round 2, R9 (I1') — a carried remainder is announced on the NEXT
+    /// FLUSH OF ANY TENANT once its window has expired, not only a later
+    /// flush by the SAME tenant that dropped. Live at d26982d (see report):
+    /// `flush_drops` filters `pending.keys()` to `t == tenant`
+    /// (`:237-238`), so an unrelated tenant's flush walks straight past
+    /// another tenant's expired, already-opened entry — the remainder is
+    /// never surfaced unless that ORIGINAL tenant happens to make another
+    /// request after its own window expires. Review I1' measured this
+    /// losing 100 of 150 drops (67%) for a tenant that goes quiet after one
+    /// burst; this pin isolates the mechanism with the injectable clock
+    /// instead of two real HTTP round trips.
+    #[test]
+    fn a_carried_remainder_is_flushed_by_any_later_tenant_not_only_the_original_r9() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_for_clock = now.clone();
+        let limiter = limiter_with_clock(Arc::new(move || *now_for_clock.lock().unwrap()));
+        {
+            let mut buckets = limiter.tenant_buckets.lock_safe();
+            buckets.insert("A".to_string(), TokenBucket::new(0, 0));
+        }
+
+        // A's own request root: 2 drops, then A's own flush opens the
+        // window (matches the doc comment: "Called once per request root").
+        for _ in 0..2 {
+            assert!(matches!(limiter.admit("A", "r", "x"), GuestLogAdmit::Dropped));
+        }
+        limiter.flush_drops("A");
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending.get(&("A".to_string(), "r".to_string(), "rate")).unwrap();
+            assert!(entry.opened, "A's own flush must have opened the window");
+            assert_eq!(entry.count, 0, "count resets to 0 right after the opening marker");
+        }
+
+        // 7 more drops accrue against the SAME open window — the remainder.
+        for _ in 0..7 {
+            assert!(matches!(limiter.admit("A", "r", "x"), GuestLogAdmit::Dropped));
+        }
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending.get(&("A".to_string(), "r".to_string(), "rate")).unwrap();
+            assert_eq!(entry.count, 7, "sanity: the 7 post-opening drops are carried, not lost");
+        }
+
+        // A goes quiet: no further request from A, ever. The window expires.
+        *now.lock().unwrap() += Duration::from_secs(MARKER_WINDOW_SECS + 1);
+
+        // A completely unrelated tenant, B, makes its own request; its own
+        // request root calls flush_drops("B") — B has no pending drops of
+        // its own at all.
+        limiter.flush_drops("B");
+
+        let pending = limiter.pending.lock_safe();
+        assert!(
+            pending.get(&("A".to_string(), "r".to_string(), "rate")).is_none(),
+            "R9: tenant B's flush must close out tenant A's expired, already-opened window \
+             and retire it — the closing marker (n=7) is A's remainder, surfaced by ANY \
+             tenant's next flush, not only a later flush by A itself; the buggy `t == tenant` \
+             filter leaves A's entry (and its n=7 remainder) stuck in `pending` forever once \
+             A stops making requests"
+        );
+    }
+
+    /// Fix round 2, R10 (I2') — a burst that straddles a window boundary
+    /// must not have its pre-expiry and post-expiry drops merged into one
+    /// reported window: at record time, once the key's window has already
+    /// expired, the accrued count becomes a closing remainder and a FRESH
+    /// window starts (the ADR's own words), rather than silently folding
+    /// the post-expiry drops into whatever marker fires next. Live at
+    /// d26982d (see report): `record_drop` never checks expiry — it just
+    /// does `.count += 1` on whatever entry is already keyed there
+    /// (`:215-222`), however stale its `window_start`, so a burst straddling
+    /// the boundary is reported entirely under the closed (stale) window,
+    /// and a flush strictly inside the real new window is wrongly treated
+    /// as past expiry (since `window_start` was never refreshed) and
+    /// retires the entry with no further marker.
+    #[test]
+    fn drops_after_window_expiry_open_a_fresh_window_rather_than_merging_r10() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_for_clock = now.clone();
+        let limiter = limiter_with_clock(Arc::new(move || *now_for_clock.lock().unwrap()));
+        {
+            let mut buckets = limiter.tenant_buckets.lock_safe();
+            buckets.insert("t".to_string(), TokenBucket::new(0, 0));
+        }
+
+        // 3 drops open the window at t0 (never flushed yet).
+        for _ in 0..3 {
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
+        }
+        let t0 = *now.lock().unwrap();
+
+        // Advance the clock past the window's expiry BEFORE any flush has
+        // run — so the entry sitting in `pending` is a stale, unopened,
+        // already-expired window when the next drops land.
+        *now.lock().unwrap() = t0 + Duration::from_secs(MARKER_WINDOW_SECS + 1);
+        let t1 = *now.lock().unwrap();
+
+        // 2 more drops for the SAME key, recorded strictly after expiry.
+        for _ in 0..2 {
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
+        }
+
+        limiter.flush_drops("t");
+
+        // Primary pin: a flush strictly INSIDE the fresh window (5s later,
+        // window is 60s) must emit nothing and must not retire the entry —
+        // "carried, never discarded" applied to the NEW window. Under the
+        // bug, `window_start` is still t0, so `now - window_start` is
+        // already >= window and this flush wrongly retires the entry.
+        *now.lock().unwrap() += Duration::from_secs(5);
+        limiter.flush_drops("t");
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending.get(&("t".to_string(), "r".to_string(), "rate"));
+            assert!(
+                entry.is_some(),
+                "R10: a flush strictly inside the fresh window must emit nothing and must \
+                 not retire the entry; the buggy code (stale `window_start` from before the \
+                 rollover) wrongly treats this flush as past expiry and retires it, silently \
+                 losing the 2 post-expiry drops with no marker ever naming them"
+            );
+        }
+
+        // Secondary pin, same mechanism from the other side: the fresh
+        // window's own `window_start` must have advanced to (at least) the
+        // post-expiry drop time, never staying pinned at the stale t0 —
+        // "a fresh window starts", literally.
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending
+                .get(&("t".to_string(), "r".to_string(), "rate"))
+                .expect("R10: the fresh window's entry must still be pending");
+            assert!(
+                entry.window_start >= t1,
+                "R10: a window that has already expired at record time must start a FRESH \
+                 window (window_start advances to the post-expiry drop time, {t1:?}) rather \
+                 than keep reporting against the stale pre-expiry window_start ({t0:?}); got \
+                 {:?}",
+                entry.window_start
+            );
+        }
+    }
 }
