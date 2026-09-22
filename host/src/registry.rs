@@ -57,6 +57,11 @@ pub struct DeployedVerb {
     /// Output media type the invocation response carries (e.g. `text/html`).
     /// `None` → the default `application/octet-stream` (ADR-0023).
     pub produces: Option<String>,
+    /// Deployer-authored description (ADR-0102), declared at deploy
+    /// (`?description=`). `None` for a verb with none declared, and always
+    /// `None` for a native (host-registered) verb (that ADR carries no
+    /// native-verb description surface).
+    pub description: Option<String>,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
     pub data_properties: Vec<PropertyDef>,
     /// Runs-as-owner (ADR-0044): the verb executes with its OWNER's authority
@@ -118,6 +123,10 @@ pub struct VerbInfo {
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
+    /// Deployer-authored description (ADR-0102), surfaced in discovery as
+    /// `description`. `None` for a verb with none declared — the key is then
+    /// OMITTED from the descriptor, never emitted as `null`/`""`.
+    pub description: Option<String>,
     pub data_properties: Vec<PropertyDef>,
     /// Runs-as-owner (ADR-0044), surfaced in discovery as `runsAs: "owner"`.
     pub runs_as_owner: bool,
@@ -388,6 +397,7 @@ impl Registry {
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
+                    description: e.dv.description.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
@@ -420,6 +430,7 @@ impl Registry {
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
+                    description: e.dv.description.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
@@ -555,6 +566,7 @@ mod tests {
             source_media_type: "application/wasm".into(),
             source_sha256: None,
             produces: None,
+            description: None,
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,

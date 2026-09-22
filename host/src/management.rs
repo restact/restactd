@@ -53,7 +53,18 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
+    /// Deployer-authored description (ADR-0102): prose for people and models,
+    /// reflected verbatim in discovery/`:meta`/`/openapi.json`/`list_verbs`.
+    /// Absent or empty → none declared. Bounded at `MAX_DESCRIPTION_BYTES`
+    /// after percent-decoding; over the bound is refused (never truncated).
+    description: Option<String>,
 }
+
+/// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
+/// configuration knob — the schema itself carries no `maxLength` (another
+/// server may accept longer text and still validate), so this is purely this
+/// host's own deploy-time policy.
+const MAX_DESCRIPTION_BYTES: usize = 1024;
 
 /// Parse the `kind` upload param; defaults to `action`.
 pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
@@ -318,6 +329,25 @@ pub(crate) async fn upload_module(
             )
         }
     };
+    // Verb description (ADR-0102 D1): the percent-decoded query value is
+    // already UTF-8 (query decoding refuses non-UTF-8 for every string
+    // param). An empty value means absent — `description=` declares none,
+    // exactly like an omitted parameter. Over the bound: refuse rather than
+    // truncate (the deployer's own text, not the host's to trim).
+    let description = match p.description.as_deref() {
+        None | Some("") => None,
+        Some(d) => {
+            if d.len() > MAX_DESCRIPTION_BYTES {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", d.len()),
+                    &p.verb,
+                );
+            }
+            Some(d.to_string())
+        }
+    };
 
     // ADR-0089: the deployer of record is the authenticated uploader (absent
     // for an anonymous deploy, never fabricated).
@@ -333,6 +363,7 @@ pub(crate) async fn upload_module(
         grant_event,
         grant_llm,
         produces: p.produces.clone(),
+        description,
         runs_as_owner,
         invoker_grant,
         deployed_by,

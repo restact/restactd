@@ -45,6 +45,18 @@ nowhere to remember an author-supplied schema between one agent's `deploy_verb` 
 `tools/list` — recorded here, not worked around, because there is no interim short of the host
 gaining the field.
 
+**`description` half — SHIPPED (ADR-0102).** `POST /v1/modules` now accepts an optional
+`description` query parameter (UTF-8, ≤ 1024 bytes; refused, never truncated, over the bound),
+carried unredacted in `:meta`, discovery, `/openapi.json`'s `x-restact-verb`, and this facet's
+`list_verbs` — no schema change (`$defs.verb.description` was already declared) and no feature
+token. `describe()` (`src/tools.rs`) already put a descriptor's `description` first in the
+generated tool description; it now has something to read. **`inputSchema` stays OPEN** — ADR-0102
+deliberately did not propose it (D6): it is a real schema change (`$defs.verb` is
+`additionalProperties: false`), the bridge's OpenAPI-document chain already meets the need, and a
+per-verb schema would inflate the unauthenticated discovery document. The `deploy_verb` tool still
+has no way to declare either field itself (its input schema forbids extra arguments) — a bridge
+follow-up, sequenced after ADR-0102.
+
 ## (b) `defaultCapabilities` vs. `limits` naming mismatch — OPEN
 
 **Wanted:** a single authoritative name for the discovery document's per-service capability/limit
