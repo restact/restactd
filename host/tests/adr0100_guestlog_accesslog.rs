@@ -280,6 +280,26 @@ impl HostProc {
         status_of(req.call())
     }
 
+    /// Like `post_route`, but with arbitrary extra request headers — used by
+    /// the fix-round T-I5 pin to set `Prefer: respond-async`, which none of
+    /// the other helpers expose.
+    fn post_route_headers(
+        &self,
+        route: &str,
+        body: &str,
+        extra_headers: &[(&str, &str)],
+        bearer: Option<&str>,
+    ) -> u16 {
+        let url = format!("{}/v1/{route}", self.base);
+        let mut req = ureq::post(&url);
+        for (k, v) in extra_headers {
+            req = req.set(k, v);
+        }
+        if let Some(b) = bearer {
+            req = req.set("Authorization", &format!("Bearer {b}"));
+        }
+        status_of(req.send_string(body))
+    }
 }
 
 fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
@@ -914,4 +934,407 @@ fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
              new stderr:\n{slice}"
         );
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// ADR-0100 fix round 1 — pins for review-A2A3.md's Blocking/Important/Minor
+// findings, per the orchestrator's R1-R7 rulings (brief-A2A3-fix1.md). Each
+// test below is a PROCESS-level pin against the REAL binary, matching this
+// file's house convention. Every one of these is expected to be RED at
+// d36a1fe for the review's stated reason — see the handoff report for which
+// ones actually reproduce red (verified live before this commit) and which
+// (if any) already hold at head, per the test-engineer's mandate not to
+// force a red where the underlying behaviour is already correct.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// `log(i)` that also logs 9 short, individually-countable lines — the T-M1
+/// fixture: one oversized `log` call (a `reason=size` drop under a tight byte
+/// cap) followed by 9 small ones (each a `reason=rate` drop under a
+/// zero-capacity/zero-refill bucket), all inside ONE invocation so both
+/// drop kinds are recorded under the SAME (tenant, route) key before the
+/// single flush that follows this invocation's completion.
+const LOG_SIZE_THEN_RATE: &str =
+    r#"function invoke(i){ log("S".repeat(200)); for(var k=0;k<9;k++){ log("r"+k); } return "ok"; }"#;
+
+// ── T-B1 (Blocking B1) — the deployed ROUTE PATTERN, not the caller's ──────
+// concrete route, must reach the `[guest … log …]` line, and a newline
+// smuggled into the concrete `{id}` segment must never forge a second,
+// operator-facing `access …` line. Review probe 1, reproduced live before
+// this commit (see report): the raw route splits the one `eprintln!` call
+// into two physical stderr lines, and the second IS the guest's forged text,
+// verbatim `access method=DELETE path=/v1/victim subject=alice status=204:noisy log LogLevel::Info] hi`.
+
+#[test]
+fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_access_line() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[]);
+    assert_eq!(
+        host.deploy_js("ws/{id}:noisy", "action", LOG_PASSTHROUGH, &[], None),
+        201,
+        "deploy of the wildcard-pattern fixture verb should succeed"
+    );
+    // The concrete `{id}` segment decodes to a string shaped like a forged
+    // `access` audit line (colon-free, per this file's D10.1 rule about
+    // `obj.contains(':')` re-routing into the property/`:verb` arm — the
+    // forged content below has no literal `:`). No `:` appears anywhere in
+    // the forged segment; the RAW `/`s inside it are deliberate too — they
+    // are what let `Registry::resolve`'s ancestor walk still match the
+    // 2-segment `ws/{id}` pattern using only the first two path segments,
+    // exactly as the review's probe 1 demonstrated live.
+    let forged = "x%0Aaccess%20method=DELETE%20path=/v1/victim%20subject=alice%20status=204";
+    let route = format!("ws/{forged}:noisy");
+    assert_eq!(
+        host.post_route(&route, "hi", None),
+        200,
+        "invoking through the forged concrete route should still succeed"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+
+    // No physical line may ever begin `access ` from a guest-log call alone
+    // (RESTACT_ACCESS_LOG is not even set on this host) — that would be a
+    // fabricated audit record in the "record of record" line.
+    let forged_access_lines: Vec<&str> =
+        stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert!(
+        forged_access_lines.is_empty(),
+        "a guest must never be able to forge an `access …` line via a newline in the \
+         concrete route/id; captured stderr:\n{stderr}"
+    );
+
+    // Exactly one line carries this guest verb's log record, and it names
+    // the HOST-MINTED DEPLOYED PATTERN (`ws/{id}:noisy`), never the raw
+    // concrete route the caller invented.
+    let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
+    assert_eq!(
+        guest_lines.len(),
+        1,
+        "exactly one stderr line should carry this guest verb's log record; got {}:\n{stderr}",
+        guest_lines.len()
+    );
+    assert!(
+        guest_lines[0].contains("ws/{id}:noisy"),
+        "the one guest-log line should name the deployed PATTERN `ws/{{id}}:noisy`, not the \
+         caller's concrete route; got:\n{}\n(full stderr:\n{stderr})",
+        guest_lines[0]
+    );
+}
+
+// ── T-B2 (Blocking B2) — the drop marker is keyed on the PATTERN, so it is ─
+// itself rate-limited across every concrete id a caller can invent, not
+// bypassable by minting a fresh object id per request. Review probe 2,
+// reproduced live before this commit: 8 distinct ids under ONE deployed
+// pattern produced 8 markers, not 1.
+
+#[test]
+fn adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "8")]);
+    assert_eq!(
+        host.deploy_js("ws2/{id}:noisy", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    // 8 distinct concrete ids, each individually over the byte cap (one
+    // size-drop each) — one anonymous tenant, one deployed pattern.
+    for i in 1..=8 {
+        let route = format!("ws2/id{i}:noisy");
+        assert_eq!(host.post_route(&route, "AAAAAAAAAAAAAAAAAAAA", None), 200);
+    }
+    host.settle();
+    let stderr = host.stderr_text();
+    let marker_count = count_occurrences(&stderr, "telemetry: guest log dropped");
+    assert_eq!(
+        marker_count, 1,
+        "the marker is keyed on (tenant, PATTERN), so 8 distinct concrete ids under one \
+         deployed pattern must still produce exactly ONE marker; got {marker_count}.\n\
+         (full stderr:\n{stderr})"
+    );
+    assert!(
+        stderr.contains("route=ws2/{id}:noisy"),
+        "the marker should name the deployed PATTERN `route=ws2/{{id}}:noisy`, never a \
+         concrete id; full stderr:\n{stderr}"
+    );
+}
+
+// ── T-I3 (Important I3) — the byte cap is measured on the ESCAPED form, ────
+// never the raw message, so a control-byte-heavy message can be dropped
+// whole even though its raw length is well under the cap. This is a genuine
+// TEST GAP per the review (no existing test discriminates escaped-vs-raw
+// cap measurement — mutating the cap to measure the raw form left all 10
+// existing tests green) — but the underlying mechanism at d36a1fe is
+// ALREADY correct (verified live before writing this test, see report), so
+// this pin is a regression control, not a red one. It stays in the suite
+// because the fix round's ADR edit + carry-forward changes (R3) touch this
+// same code path and must not silently break it.
+
+#[test]
+fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    assert_eq!(
+        host.deploy_js("i3fix:t", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    // Raw 30 bytes (all newlines), escaped 120 bytes (`\x0a` per byte) — over
+    // the 64-byte cap only when measured on the ESCAPED form.
+    let msg = "\n".repeat(30);
+    assert_eq!(host.post_route("i3fix:t", &msg, None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains("[guest i3fix:t log"),
+        "a message whose ESCAPED form (120 bytes) exceeds the cap must be dropped whole, \
+         even though its raw form (30 bytes) does not; full stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("telemetry: guest log dropped")
+            && stderr.contains("route=i3fix:t")
+            && stderr.contains("reason=size"),
+        "expected a size drop marker for the over-(escaped-)cap message; full stderr:\n{stderr}"
+    );
+
+    // Control: a message whose ESCAPED line is just under the cap lands.
+    let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    assert_eq!(
+        ctrl_host.deploy_js("i3fixctrl:t", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    let ctrl_msg = "A".repeat(60);
+    assert_eq!(ctrl_host.post_route("i3fixctrl:t", &ctrl_msg, None), 200);
+    ctrl_host.settle();
+    let ctrl_stderr = ctrl_host.stderr_text();
+    assert!(
+        ctrl_stderr.contains("[guest i3fixctrl:t log") && ctrl_stderr.contains(&ctrl_msg),
+        "a 60-byte control-free message under the 64-byte cap must land; full stderr:\n{ctrl_stderr}"
+    );
+}
+
+// ── T-I4 (Important I4) — D6 pin (iii)'s missing direction: two DIFFERENT ──
+// deployed patterns dropping in one window under ONE tenant produce TWO
+// markers, each naming its OWN pattern. Live before this commit (see
+// report): the marker count is already 2 (concrete ids differ), but each
+// marker names the CONCRETE route, not the pattern — so the "each naming
+// its own route" half of D6 pin (iii), reread in light of R1's pattern-name
+// requirement, does not hold.
+
+#[test]
+fn adr0100_fix_t_i4_two_patterns_one_tenant_produce_two_markers_naming_their_own_pattern() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "8")]);
+    assert_eq!(host.deploy_js("iv4a/{id}:t", "action", LOG_PASSTHROUGH, &[], None), 201);
+    assert_eq!(host.deploy_js("iv4b/{id}:t", "action", LOG_PASSTHROUGH, &[], None), 201);
+    assert_eq!(host.post_route("iv4a/x1:t", "AAAAAAAAAAAAAAAA", None), 200);
+    assert_eq!(host.post_route("iv4b/x1:t", "AAAAAAAAAAAAAAAA", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let marker_count = count_occurrences(&stderr, "telemetry: guest log dropped");
+    assert_eq!(
+        marker_count, 2,
+        "two DIFFERENT deployed patterns dropping under one tenant must produce exactly two \
+         markers; got {marker_count}.\n(full stderr:\n{stderr})"
+    );
+    assert!(
+        stderr.contains("route=iv4a/{id}:t"),
+        "one marker should name the PATTERN `route=iv4a/{{id}}:t`, not a concrete id; \
+         full stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("route=iv4b/{id}:t"),
+        "the other marker should name the PATTERN `route=iv4b/{{id}}:t`, not a concrete id; \
+         full stderr:\n{stderr}"
+    );
+}
+
+// ── T-I5 (Important I5) — the D10 scope gap inside the branch it widened: ──
+// a `Prefer: respond-async` invocation must still log exactly one `access `
+// line (naming the accepted 202 status), matching the identical synchronous
+// call. `start_async` returns before `log_invocation_access` runs.
+
+#[test]
+fn adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_ACCESS_LOG_INVOCATIONS", "1")],
+    );
+    assert_eq!(
+        host.deploy_js("i5test:t", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    let status = host.post_route_headers("i5test:t", "hi", &[("Prefer", "respond-async")], None);
+    assert_eq!(status, 202, "a Prefer: respond-async POST should be accepted");
+    host.settle();
+    let stderr = host.stderr_text();
+    let access_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("access ")).collect();
+    assert_eq!(
+        access_lines.len(),
+        1,
+        "an async-accepted invocation must log exactly ONE `access ` line, same as a \
+         synchronous call; got {}:\n{stderr}",
+        access_lines.len()
+    );
+    assert!(
+        access_lines.first().is_some_and(|l| l.contains("status=202")),
+        "the one access line for an async-accepted invocation should carry the RESPONSE the \
+         caller received, status=202; full stderr:\n{stderr}"
+    );
+}
+
+// ── T-M1 (Minor 1) — the conflated reason: a size-drop and several ─────────
+// rate-drops recorded under the SAME (tenant, route) key inside one
+// invocation must be reported as TWO markers, one per reason, not merged
+// into one with the LAST-written reason covering the WHOLE count. Live
+// before this commit (see report): one marker, `n=10 reason=rate` (1
+// size-drop + 9 rate-drops conflated, and the size drop's own count is
+// silently attributed to "rate").
+
+#[test]
+fn adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_GUEST_LOG_MAX_BYTES", "50"),
+            ("RESTACT_GUEST_LOG_BURST", "0"),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "0"),
+            ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
+        ],
+    );
+    assert_eq!(
+        host.deploy_js("m1test:t", "action", LOG_SIZE_THEN_RATE, &[], None),
+        201
+    );
+    // One invocation: first `log` call is 200 bytes (over the 50-byte cap ->
+    // one `reason=size` drop); the following 9 are short (well under the
+    // cap) but the tenant bucket has zero capacity and never refills (burst
+    // 0, rate 0) -> nine `reason=rate` drops. All recorded under the SAME
+    // (tenant, route) key before the single flush that follows this
+    // invocation's completion.
+    assert_eq!(host.post_route("m1test:t", "go", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let marker_count = count_occurrences(&stderr, "telemetry: guest log dropped");
+    assert_eq!(
+        marker_count, 2,
+        "a size-drop and rate-drops under one key must report as TWO markers, one per reason; \
+         got {marker_count}.\n(full stderr:\n{stderr})"
+    );
+    assert!(
+        stderr.contains("n=1 reason=size"),
+        "expected a `n=1 reason=size` marker for the one oversized log call; full stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("n=9 reason=rate"),
+        "expected a `n=9 reason=rate` marker for the nine rate-limited log calls; \
+         full stderr:\n{stderr}"
+    );
+}
+
+// ── T-R5 (Minor 2) — unparseable or zero `RESTACT_GUEST_LOG_*` env values ──
+// must `warning:` on stderr naming the variable and fall back to the
+// default, matching `quota.rs`'s `parse_window` convention. Live before this
+// commit (see report): NEITHER case prints a warning; `=abc` silently falls
+// back to 50 (no diagnostic) but `=0` is silently ACCEPTED as a real value
+// (burst becomes 0, not the default 50).
+
+#[test]
+fn adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default() {
+    let runner = require_js_runner!();
+
+    // "0" is not a valid value for any of the four knobs.
+    let host_zero = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_BURST", "0")]);
+    assert_eq!(
+        host_zero.deploy_js("r5zero:t", "action", LOG_LOOP, &[], None),
+        201
+    );
+    assert_eq!(host_zero.post_route("r5zero:t", "51", None), 200);
+    host_zero.settle();
+    let stderr_zero = host_zero.stderr_text();
+    assert!(
+        stderr_zero
+            .lines()
+            .any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
+        "RESTACT_GUEST_LOG_BURST=0 should warn on stderr, naming the variable; \
+         full stderr:\n{stderr_zero}"
+    );
+    let landed_zero = count_occurrences(&stderr_zero, "[guest r5zero:t log");
+    assert_eq!(
+        landed_zero, 50,
+        "RESTACT_GUEST_LOG_BURST=0 is invalid and must fall back to the default (50), so the \
+         51st of 51 logged lines should be dropped; got {landed_zero} landed.\n\
+         (full stderr:\n{stderr_zero})"
+    );
+
+    // An unparseable value.
+    let host_abc = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_BURST", "abc")]);
+    assert_eq!(
+        host_abc.deploy_js("r5abc:t", "action", LOG_LOOP, &[], None),
+        201
+    );
+    assert_eq!(host_abc.post_route("r5abc:t", "51", None), 200);
+    host_abc.settle();
+    let stderr_abc = host_abc.stderr_text();
+    assert!(
+        stderr_abc
+            .lines()
+            .any(|l| l.starts_with("warning:") && l.contains("RESTACT_GUEST_LOG_BURST")),
+        "RESTACT_GUEST_LOG_BURST=abc should warn on stderr, naming the variable; \
+         full stderr:\n{stderr_abc}"
+    );
+    let landed_abc = count_occurrences(&stderr_abc, "[guest r5abc:t log");
+    assert_eq!(
+        landed_abc, 50,
+        "RESTACT_GUEST_LOG_BURST=abc is unparseable and must fall back to the default (50); \
+         got {landed_abc} landed.\n(full stderr:\n{stderr_abc})"
+    );
+}
+
+// ── T-R6 (Minor 6) — the byte cap is measured on the WHOLE escaped line, ───
+// the `[guest <route> log <level>] ` prefix included, not just the message —
+// the docs row says "per-line cap" and the fix round makes it mean that.
+// Live before this commit (see report): a 60-byte message under a 64-byte
+// cap LANDS even though the full line (prefix + message) is ~96 bytes.
+
+#[test]
+fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    assert_eq!(
+        host.deploy_js("r6test:t", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    // 60-byte, control-byte-free message: under the 64-byte cap by itself,
+    // but `[guest r6test:t log LogLevel::Info] ` (the prefix) pushes the
+    // WHOLE line past 64 bytes.
+    let msg = "A".repeat(60);
+    assert_eq!(host.post_route("r6test:t", &msg, None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains("[guest r6test:t log"),
+        "a message whose MESSAGE is under the cap but whose FULL LINE (prefix included) \
+         exceeds it must be dropped whole; full stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("telemetry: guest log dropped")
+            && stderr.contains("route=r6test:t")
+            && stderr.contains("reason=size"),
+        "expected a size drop marker for the over-(whole-line-)cap message; full stderr:\n{stderr}"
+    );
+
+    // Control: the same 60-byte message under a 200-byte cap (line height
+    // ~96 bytes) lands, on a fresh host.
+    let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "200")]);
+    assert_eq!(
+        ctrl_host.deploy_js("r6ctrl:t", "action", LOG_PASSTHROUGH, &[], None),
+        201
+    );
+    assert_eq!(ctrl_host.post_route("r6ctrl:t", &msg, None), 200);
+    ctrl_host.settle();
+    let ctrl_stderr = ctrl_host.stderr_text();
+    assert!(
+        ctrl_stderr.contains("[guest r6ctrl:t log") && ctrl_stderr.contains(&msg),
+        "the same message under a 200-byte cap (whole line ~96 bytes) must land; \
+         full stderr:\n{ctrl_stderr}"
+    );
 }
