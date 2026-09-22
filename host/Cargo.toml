@@ -91,6 +91,18 @@ anyhow = "1"
 # Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
 # own component-type introspection, so no separate parser dependency.)
 sha2 = "0.11"
+# Strict (non-lossy) percent-decoding of the `description` upload query param
+# (ADR-0102 D1/S1): axum's typed `Query<UploadParams>` extractor goes through
+# `serde_urlencoded`, which decodes every string field with `form_urlencoded`'s
+# LOSSY UTF-8 fallback (invalid bytes become U+FFFD rather than refusing) —
+# fine for the other upload params (host-authored tokens like `kind`/`runs_as`),
+# wrong for a deployer-authored free-text field the ADR requires to refuse
+# invalid UTF-8 outright. `management.rs` reads `description` from the raw
+# query string instead and decodes it itself via this crate's non-lossy
+# `decode_utf8()`. Already in the tree transitively (via `serde_urlencoded`),
+# added here directly for that one call site; no version change (2.3.2
+# resolves either way).
+percent-encoding = "2"
 
 # Authentication: HS256 bearer-JWT verification (pure-Rust; ADR-0017). RS256/ES256
 # + JWKS / OIDC verification (ADR-0026 Phase 2) is layered on top via
