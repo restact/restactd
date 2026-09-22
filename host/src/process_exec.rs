@@ -1240,4 +1240,174 @@ mod tests {
             .expect_err("deadline");
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
     }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // ADR-0100 B.5 — `restact.worker.exit` under `RESTACT_ISOLATION=process`
+    // (`ok`|`timeout`|`killed`|`decode-failed`, D4's closed enum). Every
+    // scenario here drives the REAL `ProcessExecutor::invoke` synchronously
+    // (no `.await` anywhere in this call chain), so a plain
+    // `tracing::subscriber::set_default` guard covering the whole call is
+    // sufficient — no spawn_blocking carry-over concern applies at this
+    // layer (that pin lives in `spans_tests.rs`, at the async HTTP seam).
+    // ═════════════════════════════════════════════════════════════════════
+
+    fn capture_worker_span(
+        f: impl FnOnce(),
+    ) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        layer.spans_named("restact.worker")
+    }
+
+    #[test]
+    fn worker_span_records_ok_exit_class() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source("wrk:ok", b"function invoke(i){ return i; }", js_llm_opts())
+            .expect("deploy js verb");
+
+        let workers = capture_worker_span(|| {
+            let out = pe
+                .invoke("wrk:ok", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect("worker invoke");
+            assert_eq!(out, b"hi");
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("ok"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_timeout_exit_class() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source("wrk:slow", b"function invoke(i){ return i; }", js_llm_opts())
+            .expect("deploy js verb");
+        pe.set_worker_timeout_ms(1); // the worker cannot finish in 1ms
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("wrk:slow", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect_err("deadline");
+            assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("timeout"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_decode_failed_exit_class() {
+        // No real host binary or deploy is needed: `set_exe` redirects the
+        // spawn at `/bin/echo`, which ignores stdin, prints one bare
+        // newline to stdout, and exits 0 near-instantly — valid process
+        // exit, invalid `WireResponse` JSON.
+        if !std::path::Path::new("/bin/echo").exists() {
+            eprintln!("  (skip) /bin/echo unavailable on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                .expect_err("garbage stdout must not decode as a WireResponse");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("decode-failed"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_killed_exit_class_when_the_child_dies_by_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+
+        // A minimal self-terminating "worker": the kernel execs it directly
+        // off its shebang line (`Command::new` passes no args), and it dies
+        // by SIGKILL of its OWN making before producing any stdout — a
+        // process death distinct from BOTH the parent's timeout-kill path
+        // AND a clean exit with unparseable stdout.
+        let killer = dir.path().join("self_kill.sh");
+        std::fs::write(&killer, "#!/bin/sh\nkill -9 $$\n").expect("write self-kill script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&killer).expect("stat script").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&killer, perms).expect("chmod +x");
+        }
+        pe.set_exe(killer);
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                .expect_err("a signal-killed worker must not report success");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("killed"),
+            "a child that dies by signal (not the parent's own timeout kill, not a clean exit \
+             with bad JSON) must be classified `killed`, distinct from `timeout`/`decode-failed`; \
+             got {:?}",
+            workers[0].fields
+        );
+    }
 }

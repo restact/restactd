@@ -115,6 +115,15 @@ mod wasm_exec;
 #[cfg(test)]
 mod http_tests;
 
+/// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery RED tests
+/// (test-engineer brief `brief-B5-spans.md`). A SIBLING of `http_tests`, not
+/// a submodule of it, so it reuses that module's `pub(crate)` state builders
+/// (`fresh_state`, `mk_state`, `with_egress`, `with_secrets`,
+/// `fresh_state_egress_configured`) the same way `mcp_facet`'s own tests do
+/// — see `http_tests.rs`'s doc comments on those functions.
+#[cfg(test)]
+mod spans_tests;
+
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;

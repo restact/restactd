@@ -454,6 +454,13 @@ fn now_rfc3339() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
+/// ADR-0100 B.5 — the in-memory capture `Layer` router-level span-tree tests
+/// compose alongside a real subscriber (`tracing_subscriber::registry().with(...)`).
+/// `#[cfg(test)]`-gated at this declaration, exactly like `lib.rs`'s own
+/// `#[cfg(test)] mod http_tests;` — never compiled into a non-test build.
+#[cfg(test)]
+pub(crate) mod test_capture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
