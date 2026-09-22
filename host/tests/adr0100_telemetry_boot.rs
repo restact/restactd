@@ -1,0 +1,805 @@
+//! ADR-0100 B.4 (`tracing` foundation, OTel-free stage) — FAILING TESTS,
+//! written before `host/src/telemetry.rs` exists.
+//!
+//! Per the ADR's D1/D2/D3/D9 and the "Testing" section's acceptance
+//! criterion 3 ("process-level, not return-value-level, for every stderr
+//! grammar"), every test below spawns the REAL `restact-host` binary via
+//! `env!("CARGO_BIN_EXE_restact-host")` and reads its captured stderr —
+//! mirroring `host/tests/adr0100_guestlog_accesslog.rs`'s `HostProc` harness
+//! shape. Per the test-engineer brief for this increment, this harness is
+//! copied (not imported — `cargo test` compiles each `tests/*.rs` as its own
+//! binary crate) rather than shared.
+//!
+//! Fixture note: T2 and T3(iii) need one guest verb invocation each, driven
+//! through the js-runner wasm component exactly as the guestlog/accesslog
+//! suite does (`RESTACT_JS_RUNNER_WASM` env var, else
+//! `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` relative
+//! to `CARGO_MANIFEST_DIR`) — every other test here needs no wasm artifact at
+//! all and runs with nothing but the built `restact-host` binary.
+//!
+//! Run with `cd host && umask 022 && cargo test --test adr0100_telemetry_boot
+//! -- --test-threads=1` (each test spawns its own host on its own ephemeral
+//! port, so `--test-threads=4` like the sibling suite would also be safe, but
+//! the brief pins `--test-threads=1` for this file and that is what CI runs).
+//!
+//! See this file's header-adjacent `#![allow(...)]` comment in
+//! `adr0100_guestlog_accesslog.rs` for why `unwrap`/`expect`/`panic` are
+//! allowed in this harness: the workspace's clippy denies target
+//! `#[cfg(test)]` unit modules, not a `tests/` integration binary, and a
+//! failed `.expect()`/`panic!()` here IS part of the test signal (bounded
+//! waits, harness setup) exactly like the in-crate unit tests those knobs
+//! already cover.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ── JS verb fixture (T2, T3-iii) ────────────────────────────────────────────
+
+/// `log(i)` — whatever the caller sends as the action body becomes the
+/// guest-log message, unmodified. Identical to the sibling suite's
+/// `LOG_PASSTHROUGH`.
+const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
+
+fn js_runner_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let default =
+        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if default.exists() {
+        Some(default)
+    } else {
+        None
+    }
+}
+
+/// `None` short-circuits the (two) tests that need a guest verb with a clear
+/// skip message, mirroring `adr0100_guestlog_accesslog.rs`'s
+/// `require_js_runner!` — UNLESS `RESTACT_REQUIRE_JS=1` is set, in which case
+/// the missing artifact is a HARD FAILURE naming it, never a silent skip.
+macro_rules! require_js_runner {
+    () => {
+        match js_runner_path() {
+            Some(p) => p,
+            None => {
+                let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is \
+                     missing — set RESTACT_JS_RUNNER_WASM or run \
+                     `scripts/build-js-runner.sh` before `cargo test --test \
+                     adr0100_telemetry_boot`.";
+                if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                    panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+                }
+                eprintln!("SKIP: {msg}");
+                return;
+            }
+        }
+    };
+}
+
+// ── Harness: spawn the real restact-host binary, capture its stderr ────────
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// Every ADR-0100 telemetry knob this file exercises, explicitly unset on the
+/// baseline `Command` so one test's env never leaks into another's
+/// expectations by inheritance from the shell (same rationale as the sibling
+/// suite's `env_remove` block for the guest-log/access-log knobs).
+fn strip_telemetry_env(cmd: &mut Command) {
+    cmd.env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_HEADERS")
+        .env_remove("OTEL_SDK_DISABLED")
+        .env_remove("RESTACT_LOG")
+        .env_remove("RESTACT_LOG_FORMAT")
+        .env_remove("RESTACT_ACCESS_LOG")
+        .env_remove("RESTACT_ACCESS_LOG_INVOCATIONS")
+        .env_remove("RESTACT_GOVERNED_CREATION")
+        .env_remove("RESTACT_POLICY_INHERITANCE")
+        .env_remove("RESTACT_ISOLATION")
+        .env_remove("RESTACT_JWT_SECRET");
+}
+
+struct HostProc {
+    child: Child,
+    base: String,
+    log: Arc<Mutex<Vec<u8>>>,
+    _data: tempfile::TempDir,
+}
+
+impl HostProc {
+    /// Start the real `restact-host` binary with a fresh data dir on its own
+    /// ephemeral port, and wait for `/healthz` to answer — i.e. for a normal
+    /// (non-fatal) boot to complete.
+    fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let port = free_port();
+        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let mut cmd = Command::new(bin);
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_DATA_DIR", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        strip_telemetry_env(&mut cmd);
+        if let Some(r) = runner {
+            cmd.env("RESTACT_JS_RUNNER_WASM", r);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self { child, base, log, _data: data }
+    }
+
+    fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
+    }
+
+    fn stderr_len(&self) -> usize {
+        self.log.lock().expect("log mutex").len()
+    }
+
+    /// Poll until the captured buffer stops growing, instead of guessing a
+    /// fixed sleep (identical rationale to the sibling suite's `settle`).
+    fn settle(&self) {
+        let mut last = self.stderr_len();
+        let mut stable = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stable < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+            let now = self.stderr_len();
+            if now == last {
+                stable += 1;
+            } else {
+                stable = 0;
+                last = now;
+            }
+        }
+    }
+
+    fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
+        let url = format!("{}/v1/modules", self.base);
+        let req = ureq::post(&url)
+            .set("Content-Type", "text/javascript")
+            .query("verb", route)
+            .query("kind", kind)
+            .query("lang", "text/javascript");
+        status_of(req.send_string(src))
+    }
+
+    fn post_route(&self, route: &str, body: &str) -> u16 {
+        let url = format!("{}/v1/{route}", self.base);
+        status_of(ureq::post(&url).send_string(body))
+    }
+
+    fn get_url(&self, path_and_query: &str) -> u16 {
+        let url = format!("{}{path_and_query}", self.base);
+        status_of(ureq::get(&url).call())
+    }
+}
+
+fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+    match r {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    }
+}
+
+impl Drop for HostProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// For the two fatal-boot-refusal cases (T3-ii, T5): spawn the binary WITHOUT
+/// waiting on `/healthz` (a refused boot never opens the listener, so that
+/// wait would just burn 45s before panicking with a confusing message) —
+/// instead poll `try_wait()` for the process to exit, bounded to 15s, which
+/// is generous for a check that runs before the Tokio runtime is even built
+/// (`serve()`'s governed-creation interlock, `host/src/lib.rs`).
+fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
+    let data = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let mut cmd = Command::new(bin);
+    cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    strip_telemetry_env(&mut cmd);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn restact-host");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let reader = std::thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut buf = [0u8; 8192];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+            panic!(
+                "restact-host did not exit within 15s; expected a fast fatal refusal. \
+                 stderr so far:\n{so_far}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = reader.join();
+    let text = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+    (text, status)
+}
+
+/// Count exact, non-overlapping occurrences of `needle` in `haystack`.
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+fn lines_starting_with<'a>(haystack: &'a str, prefix: &str) -> Vec<&'a str> {
+    haystack.lines().filter(|l| l.starts_with(prefix)).collect()
+}
+
+/// T1(e): "the line never opens `warning:` or `notice:`". A literal
+/// whole-boot `count_occurrences(stderr, "warning:") == 0` is NOT usable in
+/// this worktree (and possibly not in CI): `bootstrap_all`
+/// (`host/src/bootstrap.rs`) unconditionally prints
+/// `warning: could not bootstrap demo from examples/demo/target/…` whenever
+/// `examples/demo`'s wasm32-wasip1 artifact isn't built — a PRE-EXISTING,
+/// ADR-0100-unrelated line this test-engineer pass did not build (only the
+/// js-runner artifact, per the brief). So this checks the actual property
+/// the brief's (e) protects — the telemetry status is never reported through
+/// the `warning:`/`notice:` channels — by scoping to lines whose text
+/// AFTER that opener is itself the telemetry status, rather than asserting
+/// zero unrelated `warning:`/`notice:` lines exist anywhere in the boot log.
+fn assert_no_telemetry_line_misopened(stderr: &str) {
+    for opener in ["warning:", "notice:"] {
+        for line in lines_starting_with(stderr, opener) {
+            let rest = line[opener.len()..].trim_start();
+            assert!(
+                !rest.starts_with("telemetry"),
+                "the telemetry status must be reported only via its own `telemetry:` \
+                 boot line, never through the `{opener}` channel (D3); offending line: {line}"
+            );
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T1 — boot cells (D3's grammar; brief item (e) folded into every case as an
+// additional `warning:`/`notice:` = 0 assertion, per the brief's "count both
+// at 0 over the whole boot").
+// ═════════════════════════════════════════════════════════════════════════
+
+/// T1(a) — RED today: `telemetry.rs` prints no boot line at all, so "exactly
+/// one line starting `telemetry:`" finds ZERO, not one. Exercises D2's "no
+/// endpoint" cell and D3's boot-line grammar.
+#[test]
+fn adr0100_t1a_no_otel_vars_boot_line_is_off_no_endpoint() {
+    let host = HostProc::start(None, &[]);
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+    assert_eq!(
+        telemetry_lines.len(),
+        1,
+        "expected exactly one boot line starting `telemetry:` with no OTEL vars set; \
+         got {}. full stderr:\n{stderr}",
+        telemetry_lines.len()
+    );
+    assert_eq!(
+        telemetry_lines.first().copied().unwrap_or(""),
+        "telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)",
+        "the boot line must be byte-exact per D3's grammar; full stderr:\n{stderr}"
+    );
+    assert_no_telemetry_line_misopened(&stderr);
+}
+
+/// T1(b) — RED today (same reason as T1a): `OTEL_SDK_DISABLED=true` must
+/// select the `off (OTEL_SDK_DISABLED)` cell whether or not an endpoint is
+/// ALSO set (D2: "it honours OTEL_SDK_DISABLED=true by building none
+/// regardless").
+#[test]
+fn adr0100_t1b_sdk_disabled_boot_line_with_and_without_endpoint() {
+    // Without an endpoint.
+    {
+        let host = HostProc::start(None, &[("OTEL_SDK_DISABLED", "true")]);
+        host.settle();
+        let stderr = host.stderr_text();
+        let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+        assert_eq!(
+            telemetry_lines.len(),
+            1,
+            "expected exactly one boot line with OTEL_SDK_DISABLED=true, no endpoint; \
+             got {}. full stderr:\n{stderr}",
+            telemetry_lines.len()
+        );
+        assert_eq!(
+            telemetry_lines.first().copied().unwrap_or(""),
+            "telemetry: off (OTEL_SDK_DISABLED)",
+            "full stderr:\n{stderr}"
+        );
+        assert_no_telemetry_line_misopened(&stderr);
+    }
+    // With an endpoint — OTEL_SDK_DISABLED must still win.
+    {
+        let host = HostProc::start(
+            None,
+            &[
+                ("OTEL_SDK_DISABLED", "true"),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
+            ],
+        );
+        host.settle();
+        let stderr = host.stderr_text();
+        let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+        assert_eq!(
+            telemetry_lines.len(),
+            1,
+            "expected exactly one boot line with OTEL_SDK_DISABLED=true AND an endpoint set; \
+             got {}. full stderr:\n{stderr}",
+            telemetry_lines.len()
+        );
+        assert_eq!(
+            telemetry_lines.first().copied().unwrap_or(""),
+            "telemetry: off (OTEL_SDK_DISABLED)",
+            "OTEL_SDK_DISABLED must win over an endpoint being set (D2); full stderr:\n{stderr}"
+        );
+        assert_no_telemetry_line_misopened(&stderr);
+    }
+}
+
+/// T1(c) — RED today: `OTEL_EXPORTER_OTLP_ENDPOINT` set (SDK not disabled)
+/// on a build with no `otel` feature compiled selects the NEW stage-B cell
+/// `telemetry: off (otel feature not compiled)` — the ruling this brief adds
+/// to D3's grammar in the same change.
+#[test]
+fn adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell() {
+    let host = HostProc::start(None, &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")]);
+    host.settle();
+    let stderr = host.stderr_text();
+    let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+    assert_eq!(
+        telemetry_lines.len(),
+        1,
+        "expected exactly one boot line with an endpoint set on a stage-B (no `otel` feature) \
+         build; got {}. full stderr:\n{stderr}",
+        telemetry_lines.len()
+    );
+    assert_eq!(
+        telemetry_lines.first().copied().unwrap_or(""),
+        "telemetry: off (otel feature not compiled)",
+        "full stderr:\n{stderr}"
+    );
+    assert_no_telemetry_line_misopened(&stderr);
+}
+
+/// T1(d) — RED today: a PER-SIGNAL endpoint spelling alone (no base
+/// `OTEL_EXPORTER_OTLP_ENDPOINT`) counts as "an endpoint is set", landing on
+/// the same cell as T1c.
+#[test]
+fn adr0100_t1d_per_signal_traces_endpoint_alone_counts_as_an_endpoint() {
+    let host =
+        HostProc::start(None, &[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9")]);
+    host.settle();
+    let stderr = host.stderr_text();
+    let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+    assert_eq!(
+        telemetry_lines.len(),
+        1,
+        "expected exactly one boot line with only OTEL_EXPORTER_OTLP_TRACES_ENDPOINT set; \
+         got {}. full stderr:\n{stderr}",
+        telemetry_lines.len()
+    );
+    assert_eq!(
+        telemetry_lines.first().copied().unwrap_or(""),
+        "telemetry: off (otel feature not compiled)",
+        "a per-signal endpoint alone must be treated as \"an endpoint is set\"; \
+         full stderr:\n{stderr}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T2 — the worker prints nothing (D9): under RESTACT_ISOLATION=process, a
+// verb invocation spawns a worker child, and the WHOLE stderr (parent boot
+// line + anything the child might wrongly print) must still show exactly
+// ONE `telemetry:` line.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// RED today for the boot-line reason (count is 0, not 1) — but structured so
+/// that once the boot line exists, a regression where the worker ALSO prints
+/// one (count becomes 2) reddens this same assertion, which is the actual D9
+/// property under test.
+#[test]
+fn adr0100_t2_worker_child_prints_no_telemetry_line_under_process_isolation() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(Some(&runner), &[("RESTACT_ISOLATION", "process")]);
+    assert_eq!(
+        host.deploy_js("t2worker:v", "action", LOG_PASSTHROUGH),
+        201,
+        "deploy of the passthrough fixture verb should succeed"
+    );
+    assert_eq!(
+        host.post_route("t2worker:v", "hello from the worker"),
+        200,
+        "invoking the verb (which spawns a RESTACT_ISOLATION=process worker child) should succeed"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
+    assert_eq!(
+        telemetry_lines.len(),
+        1,
+        "the whole stderr (parent boot line + worker child, inherited per D9) must show \
+         exactly ONE `telemetry:` line — the parent's boot line only, never one from the \
+         worker; got {}. full stderr:\n{stderr}",
+        telemetry_lines.len()
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T3 — snapshot baseline (D3 pin (i)): these three grammars are GREEN TODAY
+// and must STAY green through the conversion — they are the conversion
+// gate, not a new-behavior pin. Marked accordingly per-block below.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// T3(i) — `access method=GET path=… subject=… status=…`
+/// (`host/src/lib.rs`'s `access_log`), unchanged.
+/// green by design: baseline (already true before telemetry.rs exists; this
+/// is the conversion gate B.6 must not break).
+#[test]
+fn adr0100_t3i_access_log_line_is_byte_identical_baseline() {
+    let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(host.get_url("/v1"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert_eq!(
+        count_occurrences(&stderr, "access method=GET path=/v1 subject="),
+        1,
+        "the access-log grammar must be byte-identical today and after B.6's conversion; \
+         full stderr:\n{stderr}"
+    );
+}
+
+/// T3(ii) — a `fatal:` line prints unchanged, and boot still refuses. The
+/// brief's example (`an invalid RESTACT_BIND`) does not reproduce a `fatal:`
+/// line in this worktree (an unparsable bind address surfaces through
+/// `anyhow`'s default `Termination` `Error: …` formatting, not a `fatal:`
+/// line) — this test instead drives the `RESTACT_GOVERNED_CREATION=1`
+/// without `RESTACT_POLICY_INHERITANCE=1` refusal (`host/src/lib.rs`'s
+/// `serve()`, ADR-0085 D2), which is an existing, easily-driven `fatal:` +
+/// `std::process::exit(1)` site. See this file's report for the substitution.
+/// green by design: baseline (already true; the conversion gate).
+#[test]
+fn adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline() {
+    let (stderr, status) = spawn_expect_fast_exit(&[
+        ("RESTACT_GOVERNED_CREATION", "1"),
+        // RESTACT_POLICY_INHERITANCE deliberately left unset.
+    ]);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the governed-creation boot interlock must still refuse to boot; full stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"
+        ),
+        "the fatal: line's text must be unchanged by the telemetry conversion; full stderr:\n{stderr}"
+    );
+}
+
+/// T3(iii) — a `[guest … log …]` line (`host/src/wasm_exec.rs`), unchanged.
+/// green by design: baseline (already true; the conversion gate).
+#[test]
+fn adr0100_t3iii_guest_log_line_is_byte_identical_baseline() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(Some(&runner), &[]);
+    assert_eq!(host.deploy_js("t3guest:v", "action", LOG_PASSTHROUGH), 201);
+    assert_eq!(host.post_route("t3guest:v", "hello"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let guest_lines = lines_starting_with(&stderr, "[guest t3guest:v log");
+    assert_eq!(
+        guest_lines.len(),
+        1,
+        "exactly one `[guest …]` line should carry this invocation's log record; \
+         full stderr:\n{stderr}"
+    );
+    assert!(
+        guest_lines[0].contains("hello"),
+        "the guest-log line must carry the message unchanged; got: {}",
+        guest_lines[0]
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T4 — RESTACT_LOG_FORMAT=json: every stderr line AFTER the (plain-text)
+// boot line parses as a JSON object with level/target/message, and the
+// access event's `message` matches the text-format grammar.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// RED today: with no JSON layer, every line is plain text and none of them
+/// parse as JSON at all (`serde_json::from_str` errors on every line), so the
+/// "every line after the boot line parses" assertion fails outright.
+#[test]
+fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text() {
+    let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(host.get_url("/v1"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines.is_empty(), "expected at least the boot line on stderr; got none");
+
+    // The boot line stays plain text in every format (D3's grammar is
+    // stated unconditionally, and it is the one line JSON mode does not
+    // wrap — it is printed before/outside the tracing subscriber's event
+    // stream). Every OTHER line must be one parseable JSON object.
+    let mut saw_access_message = false;
+    for line in &lines {
+        if line.starts_with("telemetry:") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("RESTACT_LOG_FORMAT=json: line did not parse as JSON ({e}): {line:?}")
+        });
+        let obj = v.as_object().unwrap_or_else(|| panic!("expected a JSON object, got: {line}"));
+        for field in ["level", "target", "message"] {
+            assert!(
+                obj.contains_key(field),
+                "JSON line missing required field `{field}`: {line}"
+            );
+        }
+        if let Some(msg) = obj.get("message").and_then(|m| m.as_str()) {
+            if msg.starts_with("access method=GET path=/v1 subject=") {
+                saw_access_message = true;
+            }
+        }
+    }
+    assert!(
+        saw_access_message,
+        "expected one JSON line whose `message` field equals the text-format access-log \
+         grammar (`access method=GET path=/v1 subject=…`); full stderr:\n{stderr}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T5 — RESTACT_LOG=error hides the (info-level) access line but not a
+// fatal: line — the EnvFilter is live.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// RED today: `RESTACT_LOG` is read nowhere, so the access line (currently a
+/// direct, unconditional `eprintln!`) still reaches stderr regardless of
+/// `RESTACT_LOG=error` — the "must be hidden" assertion fails.
+#[test]
+fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
+    // (a) RED — the access line (info) must be filtered out.
+    {
+        let host = HostProc::start(None, &[("RESTACT_LOG", "error"), ("RESTACT_ACCESS_LOG", "1")]);
+        assert_eq!(host.get_url("/v1"), 200);
+        host.settle();
+        let stderr = host.stderr_text();
+        assert!(
+            !stderr.contains("access method=GET path=/v1 subject="),
+            "RESTACT_LOG=error must hide the info-level access line via a live EnvFilter; \
+             full stderr:\n{stderr}"
+        );
+    }
+    // (b) positive control — a fatal: line (error-or-above) must NOT be
+    // hidden by the same filter. Already true today (fatal is unconditional,
+    // unaffected by an as-yet-nonexistent filter); must stay true.
+    {
+        let (stderr, status) =
+            spawn_expect_fast_exit(&[("RESTACT_LOG", "error"), ("RESTACT_GOVERNED_CREATION", "1")]);
+        assert_eq!(status.code(), Some(1), "the boot refusal must still occur; stderr:\n{stderr}");
+        assert!(
+            stderr.contains("fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"),
+            "RESTACT_LOG=error must not hide a fatal: line; full stderr:\n{stderr}"
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T6 — structural (source-shape) pins. Reads files under CARGO_MANIFEST_DIR
+// directly (no include_str! of a nonexistent module, so this crate still
+// compiles when telemetry.rs is absent).
+// ═════════════════════════════════════════════════════════════════════════
+
+fn read_src(rel: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+/// T6(i) — RED today via `telemetry.rs`'s EXISTENCE assertion (the one
+/// permitted exception to "fails at an assertion, not at compile time" — a
+/// nonexistent file can't be read at all). Once the implementer creates the
+/// file, the rest of this test starts exercising the actual pin: exactly one
+/// `"RESTACT_WORKER"` literal inside it, and the four PRE-EXISTING reads
+/// (`lib.rs` x2, `wasm_exec.rs` x1, `egress.rs` x1 — today's counts, verified
+/// live in this worktree; the ADR's own line numbers have drifted since it
+/// was written, so this pins occurrence COUNTS per file, not line numbers)
+/// unchanged.
+#[test]
+fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry.rs");
+    assert!(
+        path.exists(),
+        "host/src/telemetry.rs does not exist yet (ADR-0100 D1); this is the ONE test in this \
+         file allowed to fail on an existence check rather than a behavioral assertion"
+    );
+    let telemetry_src = read_src("src/telemetry.rs");
+    let count = telemetry_src.matches("\"RESTACT_WORKER\"").count();
+    assert_eq!(
+        count, 1,
+        "telemetry.rs must contain EXACTLY ONE `\"RESTACT_WORKER\"` literal (the single \
+         `pub(crate) fn is_worker()` accessor, ADR-0100 D1); found {count}"
+    );
+
+    // The four pre-existing reads, unchanged (counts verified live in this
+    // worktree before this file was written: lib.rs=2, wasm_exec.rs=1,
+    // egress.rs=1 — NOT counting process_exec.rs's unrelated
+    // `cmd.env("RESTACT_WORKER", "1")` WRITE, which the brief's D1 citation
+    // does not include in "reads").
+    let lib_count = read_src("src/lib.rs").matches("\"RESTACT_WORKER\"").count();
+    let wasm_exec_count = read_src("src/wasm_exec.rs").matches("\"RESTACT_WORKER\"").count();
+    let egress_count = read_src("src/egress.rs").matches("\"RESTACT_WORKER\"").count();
+    assert_eq!(lib_count, 2, "lib.rs's pre-existing RESTACT_WORKER reads must stay at 2");
+    assert_eq!(
+        wasm_exec_count, 1,
+        "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1"
+    );
+    assert_eq!(egress_count, 1, "egress.rs's pre-existing RESTACT_WORKER read must stay at 1");
+}
+
+/// T6(ii) — no `OTEL_`-prefixed literal outside `telemetry.rs` and
+/// `process_exec.rs`'s `env_remove` block.
+/// green by design: baseline (vacuously true today — zero `OTEL_` literals
+/// exist anywhere in `host/src/` yet — but this is a REAL regression pin: it
+/// reddens the moment an OTEL_ name is spelled in a fourth file, e.g. if the
+/// implementer inlines a per-signal endpoint check directly in `lib.rs`
+/// instead of confining it to the facade).
+#[test]
+fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    visit_rs_files(&src_dir, &mut |path| {
+        let rel = path.strip_prefix(&src_dir).unwrap_or(path);
+        let rel_str = rel.to_string_lossy();
+        if rel_str == "telemetry.rs" || rel_str == "process_exec.rs" {
+            return;
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("OTEL_") {
+                offenders.push(format!("{rel_str}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    });
+    assert!(
+        offenders.is_empty(),
+        "an `OTEL_`-prefixed literal appeared outside telemetry.rs/process_exec.rs \
+         (ADR-0100 D1 pin (ii)): {offenders:?}"
+    );
+}
+
+/// T6(iii) — `process_exec.rs`'s `env_remove` chain gains all six OTEL
+/// spellings the brief's item 4 names: the base endpoint, the three
+/// per-signal endpoint spellings, `OTEL_EXPORTER_OTLP_HEADERS`, and
+/// `OTEL_SDK_DISABLED`.
+///
+/// NOTE for the implementer/orchestrator: the brief's item 4 and D9's own
+/// prose disagree on the exact list — D9 says "OTEL_EXPORTER_OTLP_HEADERS
+/// and its three per-signal spellings" (8 total with the endpoint set), the
+/// brief's item 4 and this file's T6(iii) instruction say "six OTEL
+/// spellings" (1 base endpoint + 3 per-signal endpoints + 1 headers + 1
+/// SDK_DISABLED). This test pins the brief's six-item list, since the brief
+/// is what B.4 is scoped to build; flagged here rather than silently
+/// resolved, per the report.
+/// RED today: process_exec.rs's env_remove chain names none of these.
+#[test]
+fn adr0100_t6iii_process_exec_env_removes_six_otel_spellings() {
+    let text = read_src("src/process_exec.rs");
+    let block_start = text.find(".env_remove(\"RESTACT_ISOLATION\")").unwrap_or_else(|| {
+        panic!("could not locate the worker-spawn env_remove chain in process_exec.rs")
+    });
+    // The chain is a handful of `.env_remove(...)` calls in a row; a
+    // generous fixed window covers it comfortably without depending on an
+    // exact end marker (which the implementer's edit will move anyway).
+    let window_end = (block_start + 4000).min(text.len());
+    let block = &text[block_start..window_end];
+
+    let required = [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_SDK_DISABLED",
+    ];
+    let missing: Vec<&str> =
+        required.iter().copied().filter(|name| !block.contains(name)).collect();
+    assert!(
+        missing.is_empty(),
+        "process_exec.rs's worker-spawn env_remove chain is missing these OTEL spellings: \
+         {missing:?} (ADR-0100 D9 \"env_remove extension\")"
+    );
+}
+
+fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            visit_rs_files(&path, f);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            f(&path);
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// T7 — idempotence is the IMPLEMENTER's unit test (the `telemetry::init` API
+// does not exist yet, so there is nothing process-level for this
+// test-engineer pass to pin). Left as a documented no-op per the brief.
+// ═════════════════════════════════════════════════════════════════════════
