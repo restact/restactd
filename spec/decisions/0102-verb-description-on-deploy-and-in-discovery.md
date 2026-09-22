@@ -1,6 +1,11 @@
 # ADR-0102 — Verb description: declared at deploy, carried in discovery
 
-- Status: proposed
+- Status: accepted 2026-09-22 — implemented on branch `adr-0102-verb-description`,
+  [PR #132](https://github.com/cognitivegears/restact/pull/132): the `?description=` upload
+  param (bounded, validated), the `DeployOptions`/`DeployedVerb`/`VerbInfo`/`DeploymentRecord`
+  footprint, the carry-forward across `replace_code`/`replace_source`/`set_policy`/`rollback`,
+  the durable-reload path, and the unredacted discovery/`:meta`/`/openapi.json`/`/mcp` facet
+  emission — the ADR's own T1–T8 test matrix, no schema change, no feature token.
 - Date: 2026-09-22
 
 ## Context
