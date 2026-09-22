@@ -1070,21 +1070,24 @@ fn adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id() {
 #[test]
 fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     let runner = require_js_runner!();
-    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    // The cap covers the WHOLE escaped line (R6), whose prefix here is
+    // `[guest i3fix:t log LogLevel::Info] ` = 35 bytes. Raw message 30 bytes
+    // (all newlines) -> raw line 65; escaped message 120 bytes (`\x0a` per
+    // byte) -> escaped line 155. Cap 100 sits between them, so the line is
+    // over the cap ONLY when measured on the escaped form.
+    let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
     assert_eq!(
         host.deploy_js("i3fix:t", "action", LOG_PASSTHROUGH, &[], None),
         201
     );
-    // Raw 30 bytes (all newlines), escaped 120 bytes (`\x0a` per byte) — over
-    // the 64-byte cap only when measured on the ESCAPED form.
     let msg = "\n".repeat(30);
     assert_eq!(host.post_route("i3fix:t", &msg, None), 200);
     host.settle();
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("[guest i3fix:t log"),
-        "a message whose ESCAPED form (120 bytes) exceeds the cap must be dropped whole, \
-         even though its raw form (30 bytes) does not; full stderr:\n{stderr}"
+        "a line whose ESCAPED form (155 bytes) exceeds the 100-byte cap must be dropped whole, \
+         even though its raw form (65 bytes) does not; full stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("telemetry: guest log dropped")
@@ -1093,19 +1096,20 @@ fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
         "expected a size drop marker for the over-(escaped-)cap message; full stderr:\n{stderr}"
     );
 
-    // Control: a message whose ESCAPED line is just under the cap lands.
-    let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "64")]);
+    // Control: a message whose whole escaped line is under the cap lands
+    // (prefix 39 bytes + 50 = 89 < 100).
+    let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
     assert_eq!(
         ctrl_host.deploy_js("i3fixctrl:t", "action", LOG_PASSTHROUGH, &[], None),
         201
     );
-    let ctrl_msg = "A".repeat(60);
+    let ctrl_msg = "A".repeat(50);
     assert_eq!(ctrl_host.post_route("i3fixctrl:t", &ctrl_msg, None), 200);
     ctrl_host.settle();
     let ctrl_stderr = ctrl_host.stderr_text();
     assert!(
         ctrl_stderr.contains("[guest i3fixctrl:t log") && ctrl_stderr.contains(&ctrl_msg),
-        "a 60-byte control-free message under the 64-byte cap must land; full stderr:\n{ctrl_stderr}"
+        "a control-free line of 89 bytes under the 100-byte cap must land; full stderr:\n{ctrl_stderr}"
     );
 }
 
@@ -1195,8 +1199,11 @@ fn adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers() {
         &runner,
         &[
             ("RESTACT_GUEST_LOG_MAX_BYTES", "50"),
-            ("RESTACT_GUEST_LOG_BURST", "0"),
-            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "0"),
+            // 0 is not a valid value (R5: warn + default), so the smallest
+            // real bucket: one token, refilling at 1/s — far slower than the
+            // sub-millisecond loop below.
+            ("RESTACT_GUEST_LOG_BURST", "1"),
+            ("RESTACT_GUEST_LOG_RATE_PER_SEC", "1"),
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
         ],
     );
@@ -1205,14 +1212,16 @@ fn adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers() {
         201
     );
     // One invocation: first `log` call is 200 bytes (over the 50-byte cap ->
-    // one `reason=size` drop); the following 9 are short (well under the
-    // cap) but the tenant bucket has zero capacity and never refills (burst
-    // 0, rate 0) -> nine `reason=rate` drops. All recorded under the SAME
-    // (tenant, route) key before the single flush that follows this
-    // invocation's completion.
+    // one `reason=size` drop, which spends no bucket token because the cap
+    // is checked before the bucket); of the following 9 short calls the
+    // first takes the bucket's single token and lands, the other eight ->
+    // `reason=rate` drops. All recorded under the SAME (tenant, pattern)
+    // before the single flush that follows this invocation's completion.
     assert_eq!(host.post_route("m1test:t", "go", None), 200);
     host.settle();
     let stderr = host.stderr_text();
+    let landed = count_occurrences(&stderr, "[guest m1test:t log");
+    assert_eq!(landed, 1, "exactly one short line takes the single token; got {landed}.\n{stderr}");
     let marker_count = count_occurrences(&stderr, "telemetry: guest log dropped");
     assert_eq!(
         marker_count, 2,
@@ -1224,8 +1233,8 @@ fn adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers() {
         "expected a `n=1 reason=size` marker for the one oversized log call; full stderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("n=9 reason=rate"),
-        "expected a `n=9 reason=rate` marker for the nine rate-limited log calls; \
+        stderr.contains("n=8 reason=rate"),
+        "expected a `n=8 reason=rate` marker for the eight rate-limited log calls; \
          full stderr:\n{stderr}"
     );
 }
