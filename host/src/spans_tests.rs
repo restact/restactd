@@ -710,7 +710,36 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
             continue;
         }
         let text = std::fs::read_to_string(&entry).unwrap_or_default();
-        for (lineno, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        // Depth of braces inside an inline `#[cfg(test)] mod … {` block;
+        // `None` while in production code.
+        let mut test_mod_depth: Option<usize> = None;
+        for (lineno, line) in lines.iter().enumerate() {
+            // Inline `#[cfg(test)] mod … {` blocks, like the excluded test
+            // files, assert against the facade's OUTPUT (e.g.
+            // `process_exec.rs`'s worker-exit tests) and are skipped by
+            // brace depth — production code before AND after such a block
+            // (`lib.rs` has `handle_v1` below one) stays policed. A file
+            // declaration (`mod x;`) names a sibling this walk visits on its
+            // own, and a lone `#[cfg(test)]` on a `use`/helper item is not a
+            // block.
+            if let Some(depth) = test_mod_depth {
+                let opens = line.matches('{').count();
+                let closes = line.matches('}').count();
+                let next = (depth + opens).saturating_sub(closes);
+                test_mod_depth = if next == 0 { None } else { Some(next) };
+                continue;
+            }
+            let next_is_inline_mod = lines.get(lineno + 1).is_some_and(|n| {
+                let t = n.trim();
+                t.starts_with("mod ") && t.ends_with('{')
+            });
+            if line.trim_start().starts_with("#[cfg(test)]") && next_is_inline_mod {
+                // The `mod … {` line itself opens the block; account for it
+                // by seeding depth 0 and letting the next iteration count it.
+                test_mod_depth = Some(0);
+                continue;
+            }
             // A crude but sufficient literal-string scan: a `"restact.`
             // substring inside a `.rs` file that is not the facade.
             if line.contains("\"restact.") {
