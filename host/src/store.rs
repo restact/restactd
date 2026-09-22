@@ -100,6 +100,14 @@ pub struct DeploymentRecord {
     // absent → default `application/octet-stream` (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub produces: Option<String>,
+    // Deployer-authored description (ADR-0102): declared at deploy
+    // (`?description=`), reflected verbatim (never redacted) in discovery,
+    // `:meta`, `/openapi.json` and the `/mcp` facet's `list_verbs`. Absent in a
+    // pre-ADR-0102 record → reloads as none, as a pre-grant record reloads as
+    // not granted (`legacy_record_with_no_description_field_reloads_as_none`,
+    // `wasm_exec/deploy.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     // Content hash of the SOURCE representation for a verb deployed from a source
     // language interpreted by a shared runtime (ADR-0024). `sha256` then points at
     // the shared runner component; this points at the stored source. `None` for an
@@ -2401,6 +2409,7 @@ mod tests {
             granted_event: true,
             granted_llm: true,
             produces: Some("text/html".to_string()),
+            description: None,
             source_sha256: None,
             data_properties: vec![],
             runs_as_owner: false,

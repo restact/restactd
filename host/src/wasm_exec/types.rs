@@ -261,6 +261,14 @@ pub struct DeployOptions {
     /// Output media type the verb's invocation response carries (e.g.
     /// `text/html`). `None` → the default `application/octet-stream`.
     pub produces: Option<String>,
+    /// Deployer-authored description (ADR-0102): prose for people and models,
+    /// documentation only — no effect on invocation, authorization, or any
+    /// other property. Reflected verbatim (never redacted) in discovery,
+    /// `:meta`, `/openapi.json` and the facet's `list_verbs`. Bounded (1024
+    /// bytes after decoding) and validated at the management plane
+    /// (`upload_module`), so this is always either absent or already valid by
+    /// the time it reaches `deploy`/`deploy_source`.
+    pub description: Option<String>,
     /// Runs-as-owner (ADR-0044): deploy the verb to execute with its OWNER's
     /// authority (setuid-style opt-in via `?runs_as=owner`). Default false.
     pub runs_as_owner: bool,

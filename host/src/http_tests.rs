@@ -597,6 +597,133 @@ async fn discovery_lists_deployed_verb_descriptor() {
     assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
 }
 
+// ---- ADR-0102: verb description declared at deploy, carried in discovery ---
+
+/// Percent-encode every byte of `s` as `%XX` — a dependency-free stand-in for a
+/// URL-encoding crate, exact enough for constructing a `description=` query
+/// value from arbitrary UTF-8 text (including multi-byte characters) in these
+/// tests.
+fn pct_encode_bytes(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// T1 — a declared description is reflected verbatim in `/.well-known/restact`,
+/// `…:verb/meta` and `/openapi.json`'s `x-restact-verb`, unredacted (the
+/// unauthenticated discovery document carries the SAME text as the
+/// authenticated `:meta` read — a description is public documentation of a
+/// route discovery already discloses, not a secret like a data-property
+/// `default`).
+#[tokio::test]
+async fn deployed_description_reaches_discovery_meta_and_openapi() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=desc:withtext&description=Counts%20the%20words.", &demo).await;
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "desc:withtext")
+        .expect("desc:withtext in discovery");
+    assert_eq!(entry["verb"]["description"], "Counts the words.", "{disc}");
+
+    let (_, meta) = get(&st, "/v1/desc:withtext/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(mv["description"], "Counts the words.", "{meta}");
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        doc["paths"]["/v1/desc:withtext"]["post"]["x-restact-verb"]["description"],
+        "Counts the words.",
+        "{doc}"
+    );
+}
+
+/// T2 — when undeclared, the `description` key is ABSENT from all three
+/// surfaces: never `null`, never `""`.
+#[tokio::test]
+async fn undeclared_description_is_absent_not_null_or_empty() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=desc:notext", &demo).await;
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "desc:notext")
+        .expect("desc:notext in discovery");
+    assert!(
+        entry["verb"].get("description").is_none(),
+        "undeclared must OMIT the field, not carry null/empty: {disc}"
+    );
+
+    let (_, meta) = get(&st, "/v1/desc:notext/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert!(mv.get("description").is_none(), "{meta}");
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        doc["paths"]["/v1/desc:notext"]["post"]["x-restact-verb"]
+            .get("description")
+            .is_none(),
+        "{doc}"
+    );
+}
+
+/// T3 — a 1024-byte value built from multi-byte characters (512 × `é`, each 2
+/// UTF-8 bytes) deploys; one more character (1026 bytes) is refused with 400
+/// `invalid-input`, and the route never reaches discovery.
+#[tokio::test]
+async fn description_bound_is_1024_bytes_after_utf8_decoding() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    let exactly_1024 = "é".repeat(512); // 512 * 2 bytes = 1024 bytes
+    assert_eq!(exactly_1024.len(), 1024);
+    let query = format!(
+        "verb=desc:atbound&description={}",
+        pct_encode_bytes(&exactly_1024)
+    );
+    let (s, body) = upload(&st, &query, Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    let over_bound = "é".repeat(513); // 1026 bytes
+    let query = format!(
+        "verb=desc:overbound&description={}",
+        pct_encode_bytes(&over_bound)
+    );
+    let (s, body) = upload(&st, &query, Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(
+        !disc.contains("desc:overbound"),
+        "a refused deploy must not reach discovery: {disc}"
+    );
+}
+
+/// T4 — `description=` (an explicit but empty value) means absent, exactly
+/// like a wholly-omitted parameter.
+#[tokio::test]
+async fn empty_description_value_means_absent() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=desc:empty&description=", &demo).await;
+    let (_, meta) = get(&st, "/v1/desc:empty/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert!(mv.get("description").is_none(), "{meta}");
+}
+
 // The generated OpenAPI document (ADR-0054): served at the discovery-advertised
 // `service.openapi` (`/openapi.json`), it lists one path per deployed verb built
 // from the SAME descriptor source + redaction as discovery, maps a function to
@@ -1576,6 +1703,88 @@ async fn redeploy_grantee_may_not_shape_policy_or_authority() {
     let (s, body) = upload_as(&st, "verb=grant:shape&runs_as=owner", &bob, &demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
+}
+
+/// T5 — description lifecycle (ADR-0102 D3). A POST replacement without the
+/// parameter clears a previously-declared description (POST re-declares every
+/// deploy-time profile field, exactly like `produces`); `PUT :verb/code`
+/// preserves it (code-only paths take no query parameters); rollback keeps the
+/// CURRENT description, not the one that was current when the restored code
+/// was deployed; and a write-grantee's POST replacement may set it — unlike
+/// `exec`/`runs_as`/`invoker`, a description lends no authority.
+#[tokio::test]
+async fn description_lifecycle_post_code_and_rollback() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let wc = require!(read_artifact(WC), "word_count.wasm");
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Declare, then POST-replace WITHOUT the parameter: cleared.
+    deploy_demo_as(&st, "verb=desc:lc&description=first", &alice, &demo).await;
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["description"],
+        "first"
+    );
+    deploy_demo_as(&st, "verb=desc:lc", &alice, &demo).await;
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&meta)
+            .unwrap()
+            .get("description")
+            .is_none(),
+        "an omitted description on POST replacement clears it: {meta}"
+    );
+
+    // Re-declare, then PUT :verb/code (no query params at all): preserved.
+    deploy_demo_as(&st, "verb=desc:lc&description=second", &alice, &demo).await;
+    assert_eq!(
+        put_code_as(&st, "/v1/desc:lc/code", &alice, &wc).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["description"],
+        "second",
+        "PUT :verb/code takes no query params and must preserve the description: {meta}"
+    );
+    let demo_sha = crate::store::sha256_hex(&demo);
+
+    // Redeploy with a THIRD description (the "current" one at rollback time),
+    // then roll back to the demo bytes: the description stays the CURRENT
+    // one, not the one live when the demo bytes were first deployed.
+    deploy_demo_as(&st, "verb=desc:lc&description=third", &alice, &demo).await;
+    let (s, body) = rollback_as(&st, "/v1/desc:lc/rollback", &alice, &demo_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["description"],
+        "third",
+        "rollback preserves the CURRENTLY REGISTERED description: {meta}"
+    );
+
+    // A write-grantee's POST replacement may declare/change the description —
+    // it lends no authority, unlike exec/runs_as/invoker.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/desc:lc/policy",
+            &alice,
+            br#"{"write":["owner","sub:bob"]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, body) =
+        upload_as(&st, "verb=desc:lc&description=bob%27s%20words", &bob, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["description"],
+        "bob's words",
+        "a write-grantee may set the description: {meta}"
+    );
 }
 
 /// D2 — a verb deployed runs-as-owner is replaceable only by its OWNER: a
@@ -5609,6 +5818,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_event: false,
         grant_llm: false,
         produces: None,
+        description: None,
         runs_as_owner: false,
         invoker_grant: false,
         deployed_by: None,

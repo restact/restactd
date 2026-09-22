@@ -201,6 +201,7 @@ impl WasmtimeExecutor {
             grant_event,
             grant_llm,
             produces,
+            description,
             runs_as_owner,
             invoker_grant,
             deployed_by,
@@ -293,6 +294,7 @@ impl WasmtimeExecutor {
             granted_event,
             granted_llm,
             produces: produces.clone(),
+            description: description.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
             source_sha256: None,
@@ -334,6 +336,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
+                description,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -409,6 +412,7 @@ impl WasmtimeExecutor {
             grant_event,
             grant_llm,
             produces,
+            description,
             runs_as_owner,
             invoker_grant,
             deployed_by,
@@ -513,6 +517,7 @@ impl WasmtimeExecutor {
             granted_event,
             granted_llm,
             produces: produces.clone(),
+            description: description.clone(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
             runs_as_owner,
@@ -543,6 +548,7 @@ impl WasmtimeExecutor {
                 granted_llm,
                 source_media_type: source_media_type.clone(),
                 produces,
+                description,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -601,6 +607,7 @@ mod tests {
             grant_event: false,
             grant_llm,
             produces: None,
+            description: None,
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
@@ -795,6 +802,57 @@ mod tests {
             !rec.granted_llm,
             "an absent granted_llm must default to false, never true — a spend-bearing \
              capability is never granted by default"
+        );
+    }
+
+    /// ADR-0102 T6 (persistence, half 1): a `DeploymentRecord` JSON without the
+    /// `description` field — the exact shape every record persisted before this
+    /// ADR has — still deserializes, and reloads as none (not an error, not
+    /// `Some("")`).
+    #[test]
+    fn legacy_record_with_no_description_field_reloads_as_none() {
+        let json = serde_json::json!({
+            "route": "legacy:nodesc",
+            "kind": "action",
+            "sha256": "deadbeef",
+            "fuel": 1,
+            "memory_bytes": 1,
+            "wall_clock_ms": 1,
+            // `description` deliberately ABSENT.
+        });
+        let rec: DeploymentRecord = serde_json::from_value(json)
+            .expect("a pre-ADR-0102 record must still deserialize");
+        assert_eq!(
+            rec.description, None,
+            "an absent description must reload as none, as a pre-grant record reloads as \
+             not granted"
+        );
+    }
+
+    /// ADR-0102 T6 (persistence, half 2): a description survives a durable
+    /// restart. Two executors sharing ONE store stand in for a process
+    /// restart against the same durable manifest (the SAME technique
+    /// `reload_route_and_reload_all_converge_a_peer_change` uses for a cross-
+    /// node reload) — `WasmtimeExecutor::new` calls `load_from_store` at
+    /// construction, which is exactly the boot-time reload path.
+    #[test]
+    fn description_survives_a_reload_from_the_durable_store() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let node_a = WasmtimeExecutor::new(store.clone()).expect("node A");
+        let mut o = opts(VerbKind::Action, false);
+        o.description = Some("Counts the words.".to_string());
+        node_a
+            .deploy("persist:desc", &wat::parse_str("(component)").unwrap(), o)
+            .expect("deploy with description");
+
+        let node_b = WasmtimeExecutor::new(store).expect("node B (simulated restart)");
+        let info = node_b
+            .verb_info("persist:desc")
+            .expect("persist:desc reloaded on node B");
+        assert_eq!(
+            info.description.as_deref(),
+            Some("Counts the words."),
+            "a description must survive a durable reload"
         );
     }
 

@@ -520,6 +520,13 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());
     }
+    // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
+    // the full and the redacted descriptor (never gated on `redact`): unlike a
+    // data-property `default`/`acl`, a description is public documentation of
+    // a route discovery already discloses, not a secret.
+    if let Some(description) = &vi.description {
+        desc["description"] = serde_json::Value::String(description.clone());
+    }
     // Declared data properties (ADR-0020), if any — omitted when none declared.
     if !vi.data_properties.is_empty() {
         let props: Vec<serde_json::Value> = vi
@@ -619,6 +626,68 @@ mod tests {
         );
     }
 
+    /// T8 (ADR-0102), a sibling of `every_discovery_field_is_declared_in_the_x_restact_schema`
+    /// just above — that test checks `serviceConfig` keys only; this one checks
+    /// a single verb DESCRIPTOR's keys (`$defs.verb`, also `additionalProperties:
+    /// false`) with every conditional member set at once — `runs_as=owner`,
+    /// `invoker=1`, `produces`, `description`, and a data property — so a new
+    /// descriptor field emitted here and not declared in the schema fails the
+    /// SAME way `every_discovery_field_…` catches a `serviceConfig` drift.
+    #[test]
+    fn every_verb_descriptor_field_is_declared_in_the_x_restact_schema() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../openapi/x-restact-extension.schema.json"
+        ))
+        .expect("the x-restact schema parses");
+        let declared = schema["$defs"]["verb"]["properties"]
+            .as_object()
+            .expect("$defs.verb.properties");
+        assert_eq!(
+            schema["$defs"]["verb"]["additionalProperties"],
+            serde_json::json!(false),
+            "this pin is only meaningful while $defs.verb is strict"
+        );
+
+        let vi = crate::registry::VerbInfo {
+            route: "t8:probe".to_string(),
+            name: "probe".to_string(),
+            kind: crate::wasm_exec::VerbKind::Action,
+            binding: crate::registry::Binding::Entity,
+            imports: vec!["rest-act:plugin/object@0.1.0".to_string()],
+            allowed_calls: vec![],
+            limits: crate::wasm_exec::Limits::default(),
+            source_media_type: "application/wasm".to_string(),
+            granted_compose: false,
+            granted_data: true,
+            granted_event: false,
+            granted_llm: false,
+            produces: Some("text/html".to_string()),
+            data_properties: vec![crate::policy::PropertyDef {
+                name: "note".to_string(),
+                scope: crate::policy::PropScope::Instance,
+                final_: false,
+                ty: None,
+                default: None,
+                inherit: false,
+                acl: crate::policy::PropAcl::default_acl(),
+            }],
+            runs_as_owner: true,
+            invoker_grant: true,
+            description: Some("Every conditional member set at once.".to_string()),
+        };
+        let state = fresh_state();
+        let desc = super::verb_descriptor_json(&state, &vi);
+        let keys: Vec<&str> = desc.as_object().expect("descriptor is an object").keys().map(String::as_str).collect();
+        let undeclared: Vec<&str> = keys.iter().filter(|k| !declared.contains_key(**k)).copied().collect();
+        assert!(
+            undeclared.is_empty(),
+            "the verb descriptor emits field(s) $defs.verb does not declare: {undeclared:?} \
+             (descriptor: {desc})"
+        );
+        // Sanity: this test is only meaningful if `description` actually appeared.
+        assert!(desc.get("description").is_some(), "{desc}");
+    }
+
     fn features(state: &std::sync::Arc<crate::app_state::AppState>) -> Vec<String> {
         super::service_config_json(state)["features"]
             .as_array()
@@ -669,6 +738,7 @@ mod tests {
             grant_event: false,
             grant_llm: true,
             produces: None,
+            description: None,
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
@@ -770,6 +840,7 @@ mod tests {
             granted_event: false,
             granted_llm,
             produces: None,
+            description: None,
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
