@@ -153,6 +153,11 @@ pub(crate) struct ExecCtx {
     /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
     quotas: Arc<Quotas>,
+    /// ADR-0100 D6: the guest-log limiter (process ceiling + per-tenant token
+    /// bucket + the per-(tenant, route) drop marker) behind `HostState::log`.
+    /// Shared here for the same reason `quotas` is — a server-initiated tree
+    /// (`fire_hook`) needs it from the engine too.
+    guest_log_limiter: Arc<crate::guest_log::GuestLogLimiter>,
     /// The in-memory event bus (ADR-0039): the `event.publish` capability and the
     /// host's lifecycle auto-publish both feed it; the SSE endpoint tails it.
     event_bus: Arc<crate::events::EventBus>,
@@ -464,6 +469,11 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
     // side-channel in the worker protocol; tracked as a refinement.
     ctx.quotas.debit(&owner, consumed);
+    // ADR-0100 D6: a hook tree's root principal is the synthesized
+    // registrant, so its guest-log drops (if the hook verb logs) are
+    // attributed and flushed to the registrant, mirroring the quota debit
+    // just above.
+    ctx.guest_log_limiter.flush_drops(&owner);
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
     }
@@ -1017,9 +1027,31 @@ impl wasmtime::ResourceLimiter for HostState {
 impl rest_act::plugin::types::Host for HostState {}
 
 // host.log — an ambient capability.
+//
+// ADR-0100 D6: every message goes through the shared audit escaper before it
+// can ever reach stderr, so a guest can never forge a second operator-facing
+// line via an embedded newline (`escape_for_audit`, promoted to shared use
+// here from its original home in `egress.rs`). The escaped form is then
+// admitted or dropped by the process-wide ceiling + per-tenant token bucket
+// (`ctx.guest_log_limiter`), keyed on `invoker.label()` — the tree's ROOT
+// principal, unchanged by a `runs_as_owner` switch — never on `principal`,
+// which IS reassigned on such a switch (see the field doc above). A dropped
+// line is never printed here at all; it is only recorded, and reported later
+// (batched, per request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
-        eprintln!("[guest {} log {level:?}] {message}", self.verb);
+        let escaped = crate::egress::escape_for_audit(&message);
+        let tenant = self.invoker.label();
+        match self
+            .ctx
+            .guest_log_limiter
+            .admit(tenant, &self.verb, escaped.as_ref())
+        {
+            crate::guest_log::GuestLogAdmit::Admitted => {
+                eprintln!("[guest {} log {level:?}] {escaped}", self.verb);
+            }
+            crate::guest_log::GuestLogAdmit::Dropped => {}
+        }
     }
 }
 
@@ -2588,6 +2620,11 @@ impl WasmtimeExecutor {
         let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
+        // ADR-0100 D6: flush any guest-log drops this tree accrued, batched
+        // as (at most) one marker per (tenant, route) rather than one per
+        // dropped line — see `guest_log.rs`'s module doc. `tenant` here is
+        // exactly the invoker (this IS the request root, never reassigned).
+        self.ctx.guest_log_limiter.flush_drops(&tenant);
         result
     }
 
@@ -2613,7 +2650,12 @@ impl WasmtimeExecutor {
                 return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
             }
         }
-        run_tree(&self.ctx, route, dv.limits.fuel, input, principal)
+        let result = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
+        // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
+        // state (fresh in a process-isolation worker's own `ExecCtx`, per the
+        // ADR's residual (d)), keyed on the same root principal.
+        self.ctx.guest_log_limiter.flush_drops(principal.label());
+        result
     }
 }
 

@@ -55,6 +55,10 @@ mod discovery;
 mod egress;
 mod events;
 mod executors;
+// ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
+// token bucket + the per-(tenant, route) drop marker) behind `wasm_exec.rs`'s
+// `HostState::log`.
+mod guest_log;
 mod http_util;
 mod invoke;
 // ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
@@ -2261,12 +2265,44 @@ fn access_log_enabled() -> bool {
 /// SEC-F3/OPS-4): without it, bulk enumeration and object writes leave no trace.
 /// Emitted to stderr (the worker stdout path stays sacred) and never logs object
 /// *values*. Gated by `RESTACT_ACCESS_LOG` so it's opt-in.
+///
+/// ADR-0100 D10: `path` and `subject` are caller-influenced (a crafted object
+/// path or a JWT `sub` claim can carry a raw newline) and pass through the
+/// SAME escaper `host.log` uses (`egress::escape_for_audit`) before the line
+/// is built, at this ONE place every one of this function's callers shares —
+/// so one access event is exactly one stderr line, never a forged second one.
+/// `path` continues to come from the matched route parameter (never
+/// `req.uri()`) at every call site, unchanged by this escaping.
 fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
+        let path = crate::egress::escape_for_audit(path);
+        let subject = crate::egress::escape_for_audit(subject);
         eprintln!(
             "access method={method} path={path} subject={subject} status={}",
             status.as_u16()
         );
+    }
+}
+
+/// Whether `RESTACT_ACCESS_LOG_INVOCATIONS` is set — ADR-0100 D10's scope
+/// widener on the already-opt-in access log: inert unless `RESTACT_ACCESS_LOG`
+/// is ALSO on. That inertness needs no extra check here — this flag only gates
+/// whether [`log_invocation_access`] calls [`access_log`] at all, and
+/// `access_log` itself still gates on `access_log_enabled()` regardless.
+fn access_log_invocations_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_bool("RESTACT_ACCESS_LOG_INVOCATIONS"))
+}
+
+/// Extend the access log to a verb invocation (ADR-0100 D10): the DIRECT
+/// `obj:verb` dispatch arm (GET function / POST action) is the one site of
+/// the eight-plus-this-one that never logged before this ADR — accessor
+/// dispatch and the data plane already call [`access_log`] at their own call
+/// sites. Same grammar, `path=` the matched concrete route INCLUDING its
+/// `:verb` suffix (formatted here, once), no new field.
+fn log_invocation_access(method: &str, route: &str, subject: &str, status: StatusCode) {
+    if access_log_invocations_enabled() {
+        access_log(method, &format!("/v1/{route}"), subject, status);
     }
 }
 
@@ -2865,7 +2901,13 @@ async fn handle_v1_inner(
                     body
                 };
                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers)).await
+                // ADR-0100 D10: capture the subject before `principal` moves
+                // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
+                // access line can still name who made the call.
+                let who = principal.label().to_string();
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers)).await;
+                log_invocation_access("GET", &route, &who, resp.status());
+                resp
             }
             Method::POST => {
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
@@ -2882,7 +2924,10 @@ async fn handle_v1_inner(
                     .get("idempotency-key")
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
-                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await
+                let who = principal.label().to_string();
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await;
+                log_invocation_access("POST", &route, &who, resp.status());
+                resp
             }
             _ => problem(
                 StatusCode::METHOD_NOT_ALLOWED,

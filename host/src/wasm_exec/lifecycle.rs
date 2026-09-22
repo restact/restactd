@@ -124,6 +124,14 @@ impl WasmtimeExecutor {
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas,
+            // ADR-0100 D6: `RESTACT_GUEST_LOG_CEILING_PER_SEC` /
+            // `_RATE_PER_SEC` / `_BURST` / `_MAX_BYTES`, read fresh per
+            // executor — mirrors `quotas` immediately above. A
+            // `RESTACT_ISOLATION=process` worker builds its OWN `ExecCtx` (and
+            // so its own limiter) at spawn, which is the ADR's documented
+            // residual (d): the ceiling then bounds one invocation, not the
+            // process.
+            guest_log_limiter: Arc::new(crate::guest_log::GuestLogLimiter::from_env()),
             // Opt-in durable event log (ADR-0039): persist a bounded global log so
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.

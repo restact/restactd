@@ -31,6 +31,17 @@
 //! parallel-safe; `umask 022` is this repo's standing rule — some existing
 //! suites fail under `umask 002` by design, unrelated to this file, but
 //! applying it here matches the house convention in every dispatch brief).
+//!
+//! `clippy.toml`'s `allow-*-in-tests` knobs recognize `#[cfg(test)]` unit-test
+//! modules, not a `tests/` integration binary (which `cargo test` never
+//! compiles with `--cfg test`) — so the workspace's `expect_used`/
+//! `unwrap_used`/`panic` denies (`Cargo.toml`'s `[workspace.lints.clippy]`,
+//! BP-H1) would otherwise fire on this file's harness helpers even though a
+//! failed `.expect()`/`panic!()` here IS the test signal, exactly like the
+//! in-crate unit tests those knobs already cover. Same intent, only the
+//! mechanism differs for an integration-test crate; no assertion, fixture,
+//! expected string or count below is affected by this line.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
 use std::net::TcpListener;
