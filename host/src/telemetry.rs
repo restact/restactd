@@ -171,13 +171,6 @@ static INIT_CLAIMED: Mutex<bool> = Mutex::new(false);
 /// No `unwrap`/`expect`: a failure is returned, never panicked, matching
 /// `secrets.rs`'s precedent for a boot-fatal misconfiguration.
 pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
-    // D2/D9: the single decision point for whether an exporter would be
-    // built. Stage B builds one under NO input — there is nothing to build
-    // — so this value is computed and discarded; stage C adds only the
-    // branch BODY here, never moves where the decision is made.
-    let _otel_export_admitted =
-        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
-
     init_with(&INIT_CLAIMED, config, install_subscriber)
 }
 
@@ -187,6 +180,16 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
 /// closure and a LOCAL `Mutex`, never the real process-global subscriber
 /// (which can only ever be installed once per test binary).
 fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
+    // D2/D9: the single decision point for whether an exporter would be
+    // built. It lives INSIDE the once-guarded install (review B4-r2 N1), so
+    // stage C's exporter is built at most once per process and never on the
+    // idempotent second `init` call whose guard owns nothing. Stage B builds
+    // one under NO input — there is nothing to build — so the value is
+    // computed and discarded; stage C adds only the branch BODY here, never
+    // moves where the decision is made.
+    let _otel_export_admitted =
+        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
+
     let filter = EnvFilter::try_new(&config.log_filter)
         .map_err(|e| TelemetryError::Filter(e.to_string()))?;
     let layer = tracing_subscriber::fmt::layer()
