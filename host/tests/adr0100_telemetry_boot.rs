@@ -740,22 +740,16 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
     );
 }
 
-/// T6(iii) — `process_exec.rs`'s `env_remove` chain gains all six OTEL
-/// spellings the brief's item 4 names: the base endpoint, the three
-/// per-signal endpoint spellings, `OTEL_EXPORTER_OTLP_HEADERS`, and
-/// `OTEL_SDK_DISABLED`.
-///
-/// NOTE for the implementer/orchestrator: the brief's item 4 and D9's own
-/// prose disagree on the exact list — D9 says "OTEL_EXPORTER_OTLP_HEADERS
-/// and its three per-signal spellings" (8 total with the endpoint set), the
-/// brief's item 4 and this file's T6(iii) instruction say "six OTEL
-/// spellings" (1 base endpoint + 3 per-signal endpoints + 1 headers + 1
-/// SDK_DISABLED). This test pins the brief's six-item list, since the brief
-/// is what B.4 is scoped to build; flagged here rather than silently
-/// resolved, per the report.
+/// T6(iii) — `process_exec.rs`'s `env_remove` chain gains all NINE OTEL
+/// spellings (orchestrator ruling 2026-09-22, the union of ADR-0100 D9's
+/// text and the B.4 brief): the base endpoint and its three per-signal
+/// spellings, `OTEL_EXPORTER_OTLP_HEADERS` and ITS three per-signal
+/// spellings (headers may carry credentials, so they matter most), and
+/// `OTEL_SDK_DISABLED`. The worker never exports through the single
+/// accessor anyway; this is defence in depth and credential hygiene.
 /// RED today: process_exec.rs's env_remove chain names none of these.
 #[test]
-fn adr0100_t6iii_process_exec_env_removes_six_otel_spellings() {
+fn adr0100_t6iii_process_exec_env_removes_nine_otel_spellings() {
     let text = read_src("src/process_exec.rs");
     let block_start = text.find(".env_remove(\"RESTACT_ISOLATION\")").unwrap_or_else(|| {
         panic!("could not locate the worker-spawn env_remove chain in process_exec.rs")
@@ -772,6 +766,9 @@ fn adr0100_t6iii_process_exec_env_removes_six_otel_spellings() {
         "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
         "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
         "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
         "OTEL_SDK_DISABLED",
     ];
     let missing: Vec<&str> =
