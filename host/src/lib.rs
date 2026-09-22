@@ -1724,7 +1724,7 @@ fn custom_route_handler(
                 // wrong secret, ...) still reaches the handler exactly as
                 // before — it just carries the anonymous principal, which the
                 // mediated call refuses.
-                let principal = authenticate_request(&state, &parts.headers)
+                let principal = authenticate_in_span(&state, &parts.headers)
                     .await
                     .unwrap_or_else(|_| Principal::anonymous());
                 if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
@@ -2148,6 +2148,14 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
         let events = bus.drain_captured();
+        // B-1 (review-B5-final.md): classify NATIVELY, in-process, on the
+        // fully-typed `result` — BEFORE it is flattened to a `code` string a
+        // guest could otherwise steer — via the SAME `facade::invoke_outcome`
+        // the parent's in-process backend uses. Computed on `&result` so
+        // `result` is still available to move into the `match` below.
+        let outcome = telemetry::facade::invoke_outcome(&result)
+            .as_str()
+            .to_string();
         Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -2157,6 +2165,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 detail: None,
                 consumed_fuel,
                 events,
+                outcome: None,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -2168,6 +2177,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     detail: Some(detail),
                     consumed_fuel,
                     events,
+                    outcome: Some(outcome),
                 }
             }
         })
@@ -2231,6 +2241,30 @@ async fn authenticate_request(
         Err(_) => telemetry::facade::record_auth_rejected(&span),
     }
     result.map(|(p, _)| p)
+}
+
+/// ADR-0100 I-3 (review-B5-final.md): the ONE facade helper for a call site
+/// that authenticates with no dedicated `restact.auth` span already wrapping
+/// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
+/// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
+/// embedder-registered custom route (seven of the eight I-3 found — the
+/// eighth is MCP's `call_tool`, which cannot: its `authenticate_request` call
+/// runs from inside the `rmcp` SDK's own tool-call dispatch, already current
+/// under `restact.mcp.call_tool`, so D4 documents that span as MCP's auth
+/// span instead of minting a second one) route through this instead of
+/// calling `authenticate_request` directly — so a new authenticating call
+/// site gets a `restact.auth` span child of `http.server` by construction,
+/// not by remembering to wrap it.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn authenticate_in_span(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
+    use tracing::Instrument as _;
+    let auth_span = telemetry::facade::auth_span();
+    async { authenticate_request(state, headers).await }
+        .instrument(auth_span)
+        .await
 }
 
 /// [`authenticate_request`]'s body, additionally returning WHICH mechanism
@@ -2677,7 +2711,7 @@ fn sse_subscribe(
     // is recorded as ONE point-in-time event instead. Deliberately carries no
     // field naming the concrete topic/object path (D4's never-list) — a bare,
     // static message naming the event class only.
-    tracing::info!(target: telemetry::facade::TARGET_SSE, "sse subscribe");
+    tracing::debug!(target: telemetry::facade::TARGET_SSE, "sse subscribe");
     // M5: bound concurrent subscriptions. The permit is held for the stream's
     // lifetime (captured in the stream below) and released when it ends; past the
     // cap a new subscribe is refused rather than accumulating long-lived streams.

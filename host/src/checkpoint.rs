@@ -26,7 +26,7 @@ use axum::response::Response;
 use crate::app_state::AppState;
 use crate::http_util::{json_response, options_response, problem};
 use crate::store::now_unix;
-use crate::{authenticate_request, deny_anonymous_mutation};
+use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/checkpoint";
 
@@ -193,7 +193,7 @@ pub(crate) async fn admin_checkpoint(
     let Some(policy) = state.checkpoint_policy.clone() else {
         return not_configured();
     };
-    let principal = match authenticate_request(&state, &headers).await {
+    let principal = match authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };

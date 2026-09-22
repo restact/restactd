@@ -267,7 +267,7 @@ async fn create_registration(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_request(&state, &headers).await {
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -446,7 +446,7 @@ async fn list_registrations(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_request(&state, &headers).await {
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -482,7 +482,7 @@ async fn registration_item(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_request(&state, &headers).await {
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -736,7 +736,19 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             "seq": ev.seq,
             "subscription": rec.id,
         });
-        fire(state, &rec, payload.to_string().into_bytes()).await;
+        // ADR-0100 D4/I-5 (review-B5-final.md): `restact.subscription.deliver`
+        // is a ROOT span (`parent: None`, facade.rs's own doc comment) per
+        // delivery — this loop iterates one row per matching, claimed
+        // subscription, so one span wraps exactly one `fire` call.
+        // `.instrument()`, not `.enter()`, because the span must stay
+        // current across the `.await` inside `fire`.
+        {
+            use tracing::Instrument as _;
+            let span = crate::telemetry::facade::subscription_deliver_span();
+            fire(state, &rec, payload.to_string().into_bytes())
+                .instrument(span)
+                .await;
+        }
         fired += 1;
     }
     fired

@@ -222,7 +222,7 @@ pub(crate) async fn mint_sub_token(
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't
     // already do, and would collapse the per-principal rate limit into one
     // shared anonymous bucket).
-    let principal = match crate::authenticate_request(&state, &headers).await {
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };

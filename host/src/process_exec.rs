@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::policy::Policy;
+use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
@@ -62,6 +62,19 @@ pub struct WireResponse {
     /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
     #[serde(default)]
     pub events: Vec<(String, String, String)>,
+    /// B-1 (review-B5-final.md): the worker's OWN `restact.invoke.outcome`
+    /// classification of `code`/`detail` above — computed in-process, on the
+    /// fully-typed `InvokeError`, via the SAME `facade::invoke_outcome` the
+    /// parent uses, before the failure is ever flattened to a string. A
+    /// closed tag (`InvokeOutcome::as_str`/`from_wire_tag`), never derived
+    /// from the `code` a GUEST could choose to steer — the parent records
+    /// THIS value directly instead of re-guessing one from `code`. `None`
+    /// on success (there is nothing to classify) and, defensively, treated
+    /// as absent by the parent for any tag it doesn't recognize (worker and
+    /// parent are the same binary, so a mismatch here would mean a decode
+    /// bug, not a version skew — never trusted blindly either way).
+    #[serde(default)]
+    pub outcome: Option<String>,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -160,12 +173,17 @@ impl ProcessExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> (Result<Vec<u8>, InvokeError>, u64) {
+    ) -> (
+        Result<Vec<u8>, InvokeError>,
+        u64,
+        Option<crate::telemetry::facade::InvokeOutcome>,
+    ) {
         let span = crate::telemetry::facade::worker_span();
         let _entered = span.enter();
-        let (result, consumed, exit) = self.run_in_worker_inner(route, required, principal, input);
+        let (result, consumed, exit, wire_outcome) =
+            self.run_in_worker_inner(route, required, principal, input);
         crate::telemetry::facade::record_worker_exit(&span, exit);
-        (result, consumed)
+        (result, consumed, wire_outcome)
     }
 
     fn run_in_worker_inner(
@@ -178,6 +196,13 @@ impl ProcessExecutor {
         Result<Vec<u8>, InvokeError>,
         u64,
         crate::telemetry::facade::WorkerExit,
+        // B-1 (review-B5-final.md): the worker's OWN native classification of
+        // its failure (`WireResponse.outcome`), `None` for every HOST-side
+        // failure this function classifies itself (serialize/spawn/stdin/
+        // stdout/wait/reader/timeout/decode) — those never reached a worker
+        // that could classify anything, so the caller falls back to its own
+        // classification for them, exactly as before this field existed.
+        Option<crate::telemetry::facade::InvokeOutcome>,
     ) {
         use crate::telemetry::facade::WorkerExit;
         let req = WireRequest {
@@ -192,7 +217,9 @@ impl ProcessExecutor {
         };
         let req_json = match serde_json::to_vec(&req) {
             Ok(j) => j,
-            Err(e) => return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed),
+            Err(e) => {
+                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+            }
         };
         let mut cmd = Command::new(&self.exe);
         cmd.env("RESTACT_WORKER", "1")
@@ -229,7 +256,14 @@ impl ProcessExecutor {
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0, WorkerExit::SpawnFailed),
+            Err(e) => {
+                return (
+                    Err(host_err(format!("spawn worker: {e}"))),
+                    0,
+                    WorkerExit::SpawnFailed,
+                    None,
+                )
+            }
         };
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
@@ -247,6 +281,7 @@ impl ProcessExecutor {
                         Err(host_err(format!("write worker stdin: {e}"))),
                         0,
                         WorkerExit::SpawnFailed,
+                        None,
                     );
                 }
                 // `stdin` drops here, closing the pipe.
@@ -258,6 +293,7 @@ impl ProcessExecutor {
                     Err(host_err("worker stdin unavailable".into())),
                     0,
                     WorkerExit::SpawnFailed,
+                    None,
                 );
             }
         }
@@ -272,6 +308,7 @@ impl ProcessExecutor {
                     Err(host_err("worker stdout unavailable".into())),
                     0,
                     WorkerExit::SpawnFailed,
+                    None,
                 );
             }
         };
@@ -316,6 +353,7 @@ impl ProcessExecutor {
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
                         WorkerExit::SpawnFailed,
+                        None,
                     );
                 }
             }
@@ -333,11 +371,12 @@ impl ProcessExecutor {
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
                     WorkerExit::SpawnFailed,
+                    None,
                 )
             }
         };
         if timed_out {
-            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout);
+            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
@@ -357,6 +396,7 @@ impl ProcessExecutor {
                     Err(host_err(format!("decode worker response: {e}; stderr was inherited"))),
                     0,
                     exit,
+                    None,
                 );
             }
         };
@@ -372,8 +412,19 @@ impl ProcessExecutor {
                 Ok(unb64(&resp.output_b64.unwrap_or_default())),
                 consumed,
                 WorkerExit::Ok,
+                None,
             )
         } else {
+            // B-1 (review-B5-final.md): the worker's OWN native
+            // classification, parsed from its wire tag — `None` if the
+            // worker sent no recognized tag (an old-format response, or a
+            // decode issue on the field alone), in which case the caller
+            // falls back to re-deriving one from `code`/`detail` exactly as
+            // before this field existed.
+            let wire_outcome = resp
+                .outcome
+                .as_deref()
+                .and_then(crate::telemetry::facade::InvokeOutcome::from_wire_tag);
             (
                 Err(InvokeError::Remote {
                     status: resp.status.unwrap_or(500),
@@ -382,6 +433,7 @@ impl ProcessExecutor {
                 }),
                 consumed,
                 WorkerExit::Ok,
+                wire_outcome,
             )
         }
     }
@@ -675,6 +727,25 @@ impl Executor for ProcessExecutor {
         // `restact.worker` span; the eventual `NotFound` needs no
         // route/kind/tier fields to report.
         let info = self.inner.verb_info(route);
+        // ADR-0100 D4/I-4 (review-B5-final.md): mirror
+        // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
+        // under process isolation too — the SAME observability-only
+        // re-evaluation of the SAME route/principal (real enforcement still
+        // runs inside the worker; the eventual `Err` this function returns is
+        // unaffected). Entered only long enough for `invoke_span` below to
+        // pick it up as parent, exactly like the wasmtime backend.
+        let policy = self.inner.verb_policy(route);
+        let policy_span = policy
+            .as_ref()
+            .map(|_| crate::telemetry::facade::policy_span());
+        let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
+        if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
+            if policy.allows(Action::Execute, principal) {
+                crate::telemetry::facade::record_policy_allow(policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(policy_span, "policy");
+            }
+        }
         let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
                 &i.route,
@@ -684,6 +755,7 @@ impl Executor for ProcessExecutor {
                 crate::telemetry::facade::caller_kind(principal),
             )
         });
+        drop(_policy_entered);
         let _entered = span.as_ref().map(tracing::Span::enter);
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(hit) = self.inner.quota_exceeded(&label) {
@@ -699,13 +771,20 @@ impl Executor for ProcessExecutor {
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
-        let (result, consumed_fuel) = self.run_in_worker(route, required, principal, input);
+        let (result, consumed_fuel, wire_outcome) =
+            self.run_in_worker(route, required, principal, input);
         self.inner.quota_debit(&label, consumed_fuel);
         if let Some(span) = &span {
-            crate::telemetry::facade::record_invoke_outcome(
-                span,
-                crate::telemetry::facade::invoke_outcome(&result),
-            );
+            // B-1 (review-B5-final.md): record the WORKER's own native
+            // classification when it sent one — computed in-process, on the
+            // fully-typed error, before it was ever flattened to the `code`
+            // string a guest could otherwise steer. Falls back to re-deriving
+            // one from the (possibly guest-chosen) `code` only for the
+            // host-side failure paths that never reached a worker to
+            // classify anything (spawn/decode/timeout/…).
+            let outcome =
+                wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
+            crate::telemetry::facade::record_invoke_outcome(span, outcome);
             crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
         }
         result

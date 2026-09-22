@@ -1327,7 +1327,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
             // declaration (`mod x;`) names a sibling this walk visits on its
             // own, and an indented `#[cfg(test)]` on a helper is not a block.
             if in_test_mod {
-                if *line == "}" {
+                if line.starts_with('}') {
                     in_test_mod = false;
                 }
                 continue;
@@ -1386,7 +1386,7 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
     let mut offenders = Vec::new();
     for (lineno, line) in lines.iter().enumerate() {
         if in_test_mod {
-            if *line == "}" {
+            if line.starts_with('}') {
                 in_test_mod = false;
             }
             continue;

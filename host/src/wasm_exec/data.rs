@@ -373,11 +373,23 @@ impl WasmtimeExecutor {
             // else a governing anchor's (ADR-0062 full governance — a workspace
             // owner's `delete=[owner]` reaches editor-created descendants), else the
             // owner-only default.
-            if !self
+            // ADR-0100 D4/I-4 (review-B5-final.md): `restact.policy` — the
+            // data-plane arm's object-level `$policy.delete` decision,
+            // mirroring `object_read_allowed`'s span (previously only a
+            // denied READ minted one; a denied DELETE minted none).
+            let policy_span = crate::telemetry::facade::policy_span();
+            let _policy_entered = policy_span.enter();
+            let delete_allowed = self
                 .ctx
                 .effective_object_policy(object_path, &attrs)
-                .allows_delete(principal)
-            {
+                .allows_delete(principal);
+            if delete_allowed {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+            }
+            drop(_policy_entered);
+            if !delete_allowed {
                 return Err(InvokeError::Forbidden(format!(
                     "'{}' may not delete object '{object_path}'",
                     principal.label()
@@ -2221,15 +2233,31 @@ pub(crate) fn check_object_write(
                     // the object's own write-policy self-gate below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if object_owner.is_some() && !effective.allows_write(principal) {
+                    } else if object_owner.is_some() {
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`). Owner-only until owned —
                         // first-writer-owns; a governed-tree first write is
                         // admission-gated separately (`check_creation_gate`).
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{caller}' may not write property '{name}'"
-                        )));
+                        // ADR-0100 D4/I-4 (review-B5-final.md): `restact.policy`
+                        // — the data-plane arm's object-level `$policy.write`
+                        // decision, mirroring `object_read_allowed`'s span
+                        // (previously only a denied READ minted one, never a
+                        // denied WRITE).
+                        let policy_span = crate::telemetry::facade::policy_span();
+                        let _policy_entered = policy_span.enter();
+                        let write_allowed = effective.allows_write(principal);
+                        if write_allowed {
+                            crate::telemetry::facade::record_policy_allow(&policy_span);
+                        } else {
+                            crate::telemetry::facade::record_policy_deny(&policy_span, "policy");
+                        }
+                        drop(_policy_entered);
+                        if !write_allowed {
+                            return Err(InvokeError::Forbidden(format!(
+                                "'{caller}' may not write property '{name}'"
+                            )));
+                        }
                     }
                 }
             }

@@ -73,6 +73,7 @@ const SPAN_VERB_PROPERTY: &str = "restact.verb.property";
 const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
 const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
 const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
+const SPAN_SUBSCRIPTION_DELIVER: &str = "restact.subscription.deliver";
 const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
@@ -126,6 +127,30 @@ impl InvokeOutcome {
             InvokeOutcome::Memory => "memory",
             InvokeOutcome::WorkerFailed => "worker-failed",
             InvokeOutcome::PreconditionFailed => "precondition-failed",
+        }
+    }
+
+    /// B-1 (review-B5-final.md): the inverse of [`Self::as_str`] — parses the
+    /// wire-carried tag a worker sends when it classifies its OWN failure
+    /// natively (`process_exec.rs`'s `WireResponse.outcome`), so the parent
+    /// records the SAME [`InvokeOutcome`] the worker's in-process
+    /// `invoke_outcome` call already computed, rather than re-deriving one
+    /// from the `code` string (B-1's hole: a guest can choose a reserved
+    /// `code`, but it cannot make the WORKER's own `invoke_outcome` call
+    /// classify its `Guest{..}` as anything but `VerbError` — that
+    /// classification happens before serialization, on the fully-typed
+    /// error, not after, on a string a guest controls).
+    pub(crate) fn from_wire_tag(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(InvokeOutcome::Ok),
+            "verb-error" => Some(InvokeOutcome::VerbError),
+            "policy-denied" => Some(InvokeOutcome::PolicyDenied),
+            "fuel-exhausted" => Some(InvokeOutcome::FuelExhausted),
+            "timeout" => Some(InvokeOutcome::Timeout),
+            "memory" => Some(InvokeOutcome::Memory),
+            "worker-failed" => Some(InvokeOutcome::WorkerFailed),
+            "precondition-failed" => Some(InvokeOutcome::PreconditionFailed),
+            _ => None,
         }
     }
 }
@@ -289,23 +314,65 @@ fn is_dns_or_ipv4_host(s: &str) -> bool {
     })
 }
 
+/// I-1 (review-B5-final.md): `http.request.method` onto semconv's closed set
+/// of the nine standard HTTP methods verbatim, else `_OTHER` — never the
+/// caller's raw bytes (semconv: an unknown method **MUST** be recorded as
+/// `_OTHER`).
+fn http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+/// I-1 (review-B5-final.md): `url.scheme` is `http`/`https` only — any other
+/// value (a bogus/attacker-chosen scheme) is `None`, meaning the field is
+/// left ABSENT rather than recorded verbatim (never a metric-label-unsafe,
+/// unbounded string).
+fn url_scheme(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "http" => Some("http"),
+        "https" => Some("https"),
+        _ => None,
+    }
+}
+
 /// The `http.server` span (D4): NO parent at creation (stage C attaches one
 /// from an adopted context) — the tower/axum middleware layer enters this
 /// immediately around `next.run(req)`. `server_address` field starts EMPTY —
 /// call [`record_server_address`] with the ALREADY I1-validated value (see
 /// [`server_address`] above); the middleware never has a validated value
 /// before the span exists, so recording is a separate step, matching
-/// `http.route`'s own creation-then-record shape below.
+/// `http.route`'s own creation-then-record shape below. I-1
+/// (review-B5-final.md): `method`/`scheme` are derived onto their closed
+/// sets HERE, in the facade, before either ever reaches a span field —
+/// `method` is always recorded (falling back to `_OTHER`); `scheme` starts
+/// EMPTY and is recorded only when it validates to `http`/`https`, the same
+/// creation-then-record shape as `server_address`.
 pub(crate) fn http_server_span(method: &str, scheme: &str) -> tracing::Span {
-    tracing::info_span!(
+    let method = http_method(method);
+    let scheme = url_scheme(scheme);
+    let span = tracing::info_span!(
         parent: None,
         SPAN_HTTP_SERVER,
         { HTTP_REQUEST_METHOD } = %method,
         { HTTP_ROUTE } = tracing::field::Empty,
         { HTTP_RESPONSE_STATUS_CODE } = tracing::field::Empty,
-        { URL_SCHEME } = %scheme,
+        { URL_SCHEME } = tracing::field::Empty,
         { SERVER_ADDRESS } = tracing::field::Empty,
-    )
+    );
+    if let Some(scheme) = scheme {
+        span.record(URL_SCHEME, scheme);
+    }
+    span
 }
 
 /// Record `server.address` — ABSENT (never called) when [`server_address`]
@@ -578,6 +645,14 @@ pub(crate) fn schedule_fire_span() -> tracing::Span {
     tracing::info_span!(parent: None, SPAN_SCHEDULE_FIRE)
 }
 
+/// `restact.subscription.deliver` (D4/I-5, review-B5-final.md): a ROOT span
+/// per delivery — `parent: None`, `restact.schedule.fire`'s sibling on D4's
+/// "Other roots" list (previously subscription delivery minted no span at
+/// all).
+pub(crate) fn subscription_deliver_span() -> tracing::Span {
+    tracing::info_span!(parent: None, SPAN_SUBSCRIPTION_DELIVER)
+}
+
 /// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
 /// and result never recorded (D4's never-list: verb inputs/results).
 pub(crate) fn mcp_call_tool_span() -> tracing::Span {
@@ -612,11 +687,26 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// module-path check) is targeted under. `telemetry::export_filter()`'s
 /// target allowlist checks against this rather than spelling the literal a
 /// second time outside this file.
-/// `#[allow(dead_code)]`: `export_filter()`'s only caller today is
-/// `spans_tests.rs` (cfg(test)), so a non-test build sees no reachable use —
-/// not dead scaffolding, see `telemetry.rs`'s matching allow on that fn.
-#[allow(dead_code)]
+/// `#[cfg_attr(not(test), allow(dead_code))]` (narrowed from a blanket
+/// `#[allow(dead_code)]`, Minor 3, review-B5-final.md): `export_filter()`'s
+/// only caller today is `spans_tests.rs` (cfg(test)), so a non-test build
+/// sees no reachable use — not dead scaffolding, see `telemetry.rs`'s
+/// matching allow on that fn.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
+/// D6/Minor 3 (review-B5-final.md): the RESERVED (not-yet-shipped) target
+/// name for the guest log once it moves off `eprintln!` onto `tracing`
+/// (stage C) — D6: "the OTLP log appender carries a hard-coded target
+/// filter excluding the guest-log target, unreachable from `RESTACT_LOG`."
+/// `telemetry::export_filter()` excludes this target BY NAME today, ahead
+/// of any event ever actually minting it, so stage C inherits the exclusion
+/// by construction rather than having to remember to add it.
+/// `#[cfg_attr(not(test), allow(dead_code))]` for the same reason as
+/// `EXPORT_TARGET_PREFIX` immediately above: its only reader,
+/// `export_filter()`, is itself unreachable outside tests until stage C
+/// wires it in.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const TARGET_GUEST: &str = "restact.guest";
 // These four are read only from `pg/mod.rs` and `pg/shared.rs`, both under
 // `mod pg;`'s `#[cfg(feature = "postgres")]` — cfg'd the same way here so a
 // default (non-`postgres`) build doesn't see them as dead code.

@@ -416,7 +416,13 @@ rejects everything else regardless of `RESTACT_LOG`. The motivating case: `rmcp`
 `service.rs:1535`) emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`, carrying a
 tool call's raw arguments — a level-only gate would keep that out at the default `info` posture but
 hand it straight to stage C's exporter the moment an operator raised `RESTACT_LOG` to `debug`.
-Stage C's OTel layer wraps this same filter rather than inventing its own.
+Stage C's OTel layer wraps this same filter rather than inventing its own. The generic
+`restact.`-prefix admission rule is NOT sufficient on its own: `export_filter()` excludes the
+reserved guest-log target (`facade::TARGET_GUEST`, `"restact.guest"`) BY NAME, checked before the
+prefix rule ever runs, so a future guest-log event (D6 — still `eprintln!` today, not yet a
+`tracing` event) is excluded structurally from admission today, ahead of stage C ever minting it,
+rather than relying on someone remembering to add the exclusion when it ships (Minor 3,
+review-B5-final.md).
 
 `enduser.id` rides **raw**, in-network and off-box alike: the consumer's owner ruled on 2026-09-22
 that the authenticated subject is the same field the access log already records and needs no
@@ -604,7 +610,10 @@ discarded.
 
 **Guest text never becomes an OTLP record.** The OTLP log appender carries a **hard-coded target
 filter** excluding the guest-log target, unreachable from `RESTACT_LOG`: the exclusion is
-structural, not a filter directive an operator can widen.
+structural, not a filter directive an operator can widen. That filter is `export_filter()` (D4
+"Never exported"), and the exclusion ships in stage B, ahead of the guest log itself moving off
+`eprintln!` onto `tracing` — `facade::TARGET_GUEST` (`"restact.guest"`) reserves the name today so
+the by-name exclusion is already in place before any event uses it (Minor 3, review-B5-final.md).
 
 **No WIT edit and no spec-changes row.** `wit/world.wit:46-52` stays **byte-unchanged**, keeping
 [ADR-0087](0087-secrets-backend-and-mediated-mount.md) D8's phrasing, because `:50` already says

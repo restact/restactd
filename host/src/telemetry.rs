@@ -215,9 +215,15 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
 /// its `info_span!` invocations overrides `target:`, so each one's target is
 /// simply the module path of its call site, `concat!(module_path!(),
 /// "::facade")` evaluated here in the PARENT module, `restact_host::telemetry`
-/// — and (2) any event explicitly targeted at `restact.<area>` (today just
-/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`; B.6 will add more under the
-/// same prefix). Nothing else passes: `rmcp` (3.1.4, `service.rs:1535`)
+/// — and (2) any event explicitly targeted at `restact.<area>` (today
+/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`, and `restact.sse`,
+/// `lib.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
+/// EXCEPT the reserved guest-log target (`facade::TARGET_GUEST`), excluded
+/// BY NAME even though it is `restact.`-prefixed (D6/Minor 3,
+/// review-B5-final.md: the guest-log target must be excluded structurally
+/// ahead of stage C ever minting it, never merely by relying on the generic
+/// prefix rule to happen not to admit it). Nothing else passes: `rmcp`
+/// (3.1.4, `service.rs:1535`)
 /// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
 /// carrying a tool call's raw arguments — under the OLD `install_capture()`
 /// `LevelFilter::INFO` floor (reverted by this same change) that line would
@@ -230,16 +236,24 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
 /// today it is exercised only by `spans_tests.rs`'s `install_capture()`,
 /// which is why a third-party target unexpectedly showing up in a captured
 /// test would mean this allowlist — not a test assertion — is stale.
-/// `#[allow(dead_code)]`: not dead scaffolding to trim — a non-test build has
-/// no caller yet because stage C's exporter layer (the production wiring
-/// this doc comment describes) doesn't exist until B.6; the same reasoning
-/// as `lib.rs`'s `mod spans_tests` allow, immediately below this fn's only
-/// current caller.
-#[allow(dead_code)]
+/// `#[cfg_attr(not(test), allow(dead_code))]` (narrowed from a blanket
+/// `#[allow(dead_code)]`, Minor 3, review-B5-final.md): not dead scaffolding
+/// to trim — a non-test build has no caller yet because stage C's exporter
+/// layer (the production wiring this doc comment describes) doesn't exist
+/// until stage C; the same reasoning as `lib.rs`'s `mod spans_tests` allow,
+/// immediately below this fn's only current caller.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
     const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
     tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
         let target = meta.target();
+        // D6/Minor 3 (review-B5-final.md): the reserved guest-log target is
+        // excluded BY NAME, checked FIRST, before the generic prefix rule
+        // below ever gets a chance to admit it — `facade::TARGET_GUEST`,
+        // never the literal spelled again here.
+        if target == facade::TARGET_GUEST {
+            return false;
+        }
         // `facade::EXPORT_TARGET_PREFIX`, never the literal spelled again
         // here — this file is not the facade's one exemption from the
         // dotted-literal structural pin.

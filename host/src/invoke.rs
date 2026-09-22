@@ -303,32 +303,42 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
-    tokio::spawn(async move {
-        let st_inner = st.clone();
-        let r = route_s.clone();
-        let result = run_wasm_blocking(&st.wasm_limiter, move || {
-            st_inner
-                .exec
-                .invoke(&r, Some(VerbKind::Action), &principal, input)
-        })
-        .await;
-        let outcome = match result {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => {
-                let (s, c, d) = invoke_error_parts(e);
-                Err(problem_value(s, &c, d, &route_s))
-            }
-            Err(join) => Err(problem_value(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
-                format!("execution task failed: {join}"),
-                &route_s,
-            )),
-        };
-        // A no-op if the op was cancelled while running (the result is discarded) or
-        // already evicted — the `SharedState` impl enforces both.
-        st.shared.op_settle(&id2, outcome);
-    });
+    // ADR-0100 D4/I-5 (review-B5-final.md): the spawned continuation carries
+    // the KICKOFF request's span forward — without `.instrument()`, a tokio
+    // task starts with no ambient tracing context, so the continuation's own
+    // `restact.policy`/`restact.invoke` spans would start a disconnected
+    // SECOND trace instead of staying in the request that created them.
+    use tracing::Instrument as _;
+    let kickoff_span = tracing::Span::current();
+    tokio::spawn(
+        async move {
+            let st_inner = st.clone();
+            let r = route_s.clone();
+            let result = run_wasm_blocking(&st.wasm_limiter, move || {
+                st_inner
+                    .exec
+                    .invoke(&r, Some(VerbKind::Action), &principal, input)
+            })
+            .await;
+            let outcome = match result {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(e)) => {
+                    let (s, c, d) = invoke_error_parts(e);
+                    Err(problem_value(s, &c, d, &route_s))
+                }
+                Err(join) => Err(problem_value(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "host-error",
+                    format!("execution task failed: {join}"),
+                    &route_s,
+                )),
+            };
+            // A no-op if the op was cancelled while running (the result is discarded) or
+            // already evicted — the `SharedState` impl enforces both.
+            st.shared.op_settle(&id2, outcome);
+        }
+        .instrument(kickoff_span),
+    );
 
     let status_url = format!("/operations/{id}");
     let mut resp = json_response(
