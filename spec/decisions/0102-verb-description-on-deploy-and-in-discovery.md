@@ -2,7 +2,8 @@
 
 - Status: accepted 2026-09-22 — implemented on branch `adr-0102-verb-description`,
   [PR #132](https://github.com/cognitivegears/restact/pull/132), with a same-day fix-forward on
-  branch `adr-0102-fix-forward`, PR #<FIXFORWARD_PR>: the `?description=` upload param (bounded,
+  branch `adr-0102-fix-forward`,
+  [PR #133](https://github.com/cognitivegears/restact/pull/133): the `?description=` upload param (bounded,
   and — since the fix-forward — decoded STRICTLY off the raw query string rather than through
   `Query<UploadParams>`'s lossy `serde_urlencoded` path, so invalid UTF-8 is refused rather than
   silently replaced with U+FFFD, matching this ADR's own text), the
