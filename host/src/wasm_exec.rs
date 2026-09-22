@@ -153,6 +153,11 @@ pub(crate) struct ExecCtx {
     /// server-initiated invocations (lifecycle hooks, ADR-0039) can charge their
     /// registrant's tenant from the engine, where only `&ExecCtx` is in hand.
     quotas: Arc<Quotas>,
+    /// ADR-0100 D6: the guest-log limiter (process ceiling + per-tenant token
+    /// bucket + the per-(tenant, route) drop marker) behind `HostState::log`.
+    /// Shared here for the same reason `quotas` is — a server-initiated tree
+    /// (`fire_hook`) needs it from the engine too.
+    guest_log_limiter: Arc<crate::guest_log::GuestLogLimiter>,
     /// The in-memory event bus (ADR-0039): the `event.publish` capability and the
     /// host's lifecycle auto-publish both feed it; the SSE endpoint tails it.
     event_bus: Arc<crate::events::EventBus>,
@@ -464,6 +469,12 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
     // side-channel in the worker protocol; tracked as a refinement.
     ctx.quotas.debit(&owner, consumed);
+    // ADR-0100 D6: flush any guest-log drops this hook tree accrued (fix
+    // round 3, Minor B9: `flush_drops` walks the whole pending map, not a
+    // caller-selected tenant, so this call's own attribution comes from
+    // whatever tenant `record_drop` keyed the drop under — the registrant,
+    // for a hook verb that logs — mirroring the quota debit just above).
+    ctx.guest_log_limiter.flush_drops();
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
     }
@@ -571,8 +582,21 @@ struct HostState {
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
     allowed_calls: HashSet<String>,
-    /// This verb's own id.
+    /// This verb's own id — the CONCRETE route this frame was invoked on
+    /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
+    /// cycle detection and error messages; NEVER for the guest-log line or
+    /// its drop marker (see `route_pattern` below — ADR-0100 D6 fix round
+    /// B1/B2).
     verb: String,
+    /// The HOST-MINTED DEPLOYED ROUTE PATTERN this frame resolved against
+    /// (e.g. `ws/{id}:noisy`), built from `Registry::resolve_def`'s
+    /// definition path plus the verb name. The ONLY route form `host.log`'s
+    /// line and its drop marker may ever carry — the concrete `verb` above
+    /// is caller-influenced (a crafted object id) and forging it into an
+    /// operator-facing line let a caller split it into a fake `access …`
+    /// record (ADR-0100 D6 fix round, review B1) or buy an unmetered marker
+    /// per invented id (B2).
+    route_pattern: String,
     /// This frame's verb kind (function/action). A `function` frame may not
     /// mutate observable state — no `object.set`/`set-at`, no `event.publish`, and
     /// no invoking an `action` through composition — so a `GET` root (always a
@@ -1017,9 +1041,40 @@ impl wasmtime::ResourceLimiter for HostState {
 impl rest_act::plugin::types::Host for HostState {}
 
 // host.log — an ambient capability.
+//
+// ADR-0100 D6: the MESSAGE goes through the shared audit escaper before it
+// can ever reach stderr, so a guest can never forge a second operator-facing
+// line via an embedded newline (`escape_for_audit`, promoted to shared use
+// here from its original home in `egress.rs`) — it stays on that escaper
+// because it is this line's own last, free-form field, with nothing after
+// it to shadow. Fix round (review B1): the ROUTE named on the line is ALSO
+// escaped and, more importantly, is the HOST-MINTED DEPLOYED PATTERN
+// (`route_pattern`), never the caller-supplied concrete route — the
+// concrete form let a crafted object id forge a second line (e.g. a fake
+// `access …` record) via an embedded newline of its own. Fix round 2
+// (review B4/R8): the route is escaped with the STRICTER `escape_field`,
+// not `escape_for_audit` — a deployed pattern needs no control byte to
+// carry fake `n=`/`reason=` text into the drop marker built from this same
+// `route_pattern` (`guest_log.rs`'s `emit_marker`), so the route field must
+// be exactly one token, never merely newline-safe. The cap (fix round R6)
+// is measured on the WHOLE resulting line, prefix included, not just the
+// message. The escaped, capped line is then admitted or dropped by the
+// process-wide ceiling + per-tenant token bucket (`ctx.guest_log_limiter`),
+// keyed on `invoker.label()` — the tree's ROOT principal, unchanged by a
+// `runs_as_owner` switch — never on `principal`, which IS reassigned on
+// such a switch (see the field doc above). A dropped line is never printed
+// here at all; it is only recorded, and reported later (batched, per
+// request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
-        eprintln!("[guest {} log {level:?}] {message}", self.verb);
+        let escaped_message = crate::egress::escape_for_audit(&message);
+        let escaped_route = crate::egress::escape_field(&self.route_pattern);
+        let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
+        let tenant = self.invoker.label();
+        match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
+            crate::guest_log::GuestLogAdmit::Admitted => eprintln!("{line}"),
+            crate::guest_log::GuestLogAdmit::Dropped => {}
+        }
     }
 }
 
@@ -2220,6 +2275,9 @@ fn invoke_core(
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
+                // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
+                // pattern, never the caller's concrete route.
+                route_pattern: format!("{def_path}:{verb}"),
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
@@ -2326,7 +2384,7 @@ fn invoke_native(
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let (object_path, _verb) = split_route(route);
+    let (object_path, verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
     {
         let stack = call_stack.lock_safe();
@@ -2363,6 +2421,11 @@ fn invoke_native(
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
+        // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
+        // never the caller's concrete route. Native verbs never call
+        // `host.log` themselves (no such export on `NativeCtx`), but the
+        // field is populated uniformly for parity with the wasm path.
+        route_pattern: format!("{def_path}:{verb}"),
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
@@ -2588,6 +2651,13 @@ impl WasmtimeExecutor {
         let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
+        // ADR-0100 D6: flush any guest-log drops accrued anywhere in the
+        // pending map, batched as (at most) two markers per (tenant, route,
+        // reason) rather than one per dropped line — see `guest_log.rs`'s
+        // module doc. `flush_drops` takes no tenant argument (fix round 3,
+        // Minor B9) — it is not scoped to this tree's own `tenant`, only
+        // triggered by this request root having finished running.
+        self.ctx.guest_log_limiter.flush_drops();
         result
     }
 
@@ -2613,7 +2683,12 @@ impl WasmtimeExecutor {
                 return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
             }
         }
-        run_tree(&self.ctx, route, dv.limits.fuel, input, principal)
+        let result = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
+        // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
+        // state (fresh in a process-isolation worker's own `ExecCtx`, per the
+        // ADR's residual (d)).
+        self.ctx.guest_log_limiter.flush_drops();
+        result
     }
 }
 
@@ -2945,6 +3020,7 @@ mod llm_call_site_tests {
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
+            route_pattern: "ws/1/verbs/caller".to_string(),
             kind,
             principal: alice(),
             invoker: alice(),

@@ -377,6 +377,7 @@ impl WasmtimeExecutor {
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
+            route_pattern: "<validate>".to_string(),
             // Validation never runs the script and grants no capabilities, so the
             // side-effect gates are unreachable; the most restrictive kind anyway.
             kind: VerbKind::Function,

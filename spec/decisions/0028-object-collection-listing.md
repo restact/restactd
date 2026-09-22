@@ -91,3 +91,41 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   (`openapi/x-restact-extension.schema.json`), specified in the draft (§Object collection listing),
   gated in the conformance suite (`OPT/OBJLIST-01`, `AUTHZ/OBJLIST-FILTER`), and the playground's
   output encoding is regression-tested (`site/play.test.mjs`).
+
+## Amendment (2026-09-22) — the access log is escaped, and its scope is operator-selectable
+
+[ADR-0100](0100-observability-tracing-otlp.md) D10 changes two things about the `access …` line
+this ADR defined.
+
+**Escaping, unconditionally.** `path` and `subject` pass through `escape_field` (fix round 2, R8 —
+the stricter sibling of `escape_for_audit`, needed here because this line's grammar puts a
+variable-width, caller-influenced field BEFORE fixed ones) before the line is built, so one access
+event is exactly one stderr line, and one field is exactly one token: every ASCII control byte
+(tab included), the space, and the backslash become a `\xNN` escape, so a value contains none of
+those bytes. Round 1 of this amendment closed only the newline vector — a caller who could reach
+any emitting site with a crafted object path could write a newline into an operator-facing line
+and forge a second one; a tab and every non-control byte, including a literal space, still passed
+through, so a crafted path could still write a `key=value`-looking token ahead of a real field for
+any parser that splits on spaces and reads the first occurrence of each key. Fix round 2 closes
+that too: a parser MAY split the line on single ASCII spaces and read each field at its first
+occurrence, and get the right answer. `path` continues to come from the
+**matched route parameter** and never from `req.uri()` — that was already true at every call site
+and is restated here as an invariant to preserve, not as a change. The grammar —
+`access method=… path=… subject=… status=…` — is unchanged.
+
+**The scope this line actually had.** This ADR's own summary, and `docs/configuration.md`, said
+"data-plane + `GET /v1`". The emitting sites are in fact eight: the bare-object data plane, the
+`?meta=…` facet read, the accessor-dispatch exit, the `GET /v1` listing, the SSE subscribe arm
+(with a synthetic `method=GET-SSE`), registration create and delete, and the sub-token mint (at
+`/tokens/sub`, without the `/v1` prefix the others carry). Anything auditing this line's volume — including the
+downstream count-based assertions — takes that list as its baseline.
+
+**Scope, behind a second switch.** `RESTACT_ACCESS_LOG` keeps exactly those sites. A new
+`RESTACT_ACCESS_LOG_INVOCATIONS` (default off, inert unless `RESTACT_ACCESS_LOG` is on) extends
+the same line to verb invocations, one line per invocation, with `path` including the `:verb`
+suffix and **no new field**. A second switch rather than a widening, because this line's volume is
+deployed behaviour and count-based assertions exist downstream.
+
+Nothing else about the line changes: it still never logs object values, and it remains the
+unsampled record of record — ADR-0100's metric route labels fold into an overflow series past
+their cardinality limit, and this line does not.
