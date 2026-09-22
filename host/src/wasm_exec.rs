@@ -469,11 +469,12 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
     // side-channel in the worker protocol; tracked as a refinement.
     ctx.quotas.debit(&owner, consumed);
-    // ADR-0100 D6: a hook tree's root principal is the synthesized
-    // registrant, so its guest-log drops (if the hook verb logs) are
-    // attributed and flushed to the registrant, mirroring the quota debit
-    // just above.
-    ctx.guest_log_limiter.flush_drops(&owner);
+    // ADR-0100 D6: flush any guest-log drops this hook tree accrued (fix
+    // round 3, Minor B9: `flush_drops` walks the whole pending map, not a
+    // caller-selected tenant, so this call's own attribution comes from
+    // whatever tenant `record_drop` keyed the drop under — the registrant,
+    // for a hook verb that logs — mirroring the quota debit just above).
+    ctx.guest_log_limiter.flush_drops();
     if let Err(e) = result {
         eprintln!("[hook {route}] not fired: {e}");
     }
@@ -2650,11 +2651,13 @@ impl WasmtimeExecutor {
         let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
-        // ADR-0100 D6: flush any guest-log drops this tree accrued, batched
-        // as (at most) one marker per (tenant, route) rather than one per
-        // dropped line — see `guest_log.rs`'s module doc. `tenant` here is
-        // exactly the invoker (this IS the request root, never reassigned).
-        self.ctx.guest_log_limiter.flush_drops(&tenant);
+        // ADR-0100 D6: flush any guest-log drops accrued anywhere in the
+        // pending map, batched as (at most) two markers per (tenant, route,
+        // reason) rather than one per dropped line — see `guest_log.rs`'s
+        // module doc. `flush_drops` takes no tenant argument (fix round 3,
+        // Minor B9) — it is not scoped to this tree's own `tenant`, only
+        // triggered by this request root having finished running.
+        self.ctx.guest_log_limiter.flush_drops();
         result
     }
 
@@ -2683,8 +2686,8 @@ impl WasmtimeExecutor {
         let result = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
-        // ADR's residual (d)), keyed on the same root principal.
-        self.ctx.guest_log_limiter.flush_drops(principal.label());
+        // ADR's residual (d)).
+        self.ctx.guest_log_limiter.flush_drops();
         result
     }
 }

@@ -6621,4 +6621,23 @@ mod tests {
             MediatedRequest,
         ) -> Option<Result<MediatedResponse, EgressError>> = crate::RouteContext::mediated_call;
     }
+
+    #[test]
+    fn escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8() {
+        // Minor B3 (review-A2A3-r3): `escape_field` had no DIRECT unit test —
+        // only the four B4 process tests exercised space/tab indirectly, so
+        // two of its three loudly-claimed properties (the backslash is
+        // self-escaping, per `:1554-1555`; multibyte UTF-8 survives via the
+        // `chars()` loop, per `:1556-1559`) were unpinned.
+        assert_eq!(escape_field("\\").as_ref(), "\\x5c", "backslash is self-escaping");
+        assert_eq!(escape_field("\t").as_ref(), "\\x09", "tab is escaped, unlike escape_for_audit");
+        assert_eq!(escape_field(" ").as_ref(), "\\x20", "the space-shadowing vector B4 closed");
+        assert_eq!(escape_field("\x7f").as_ref(), "\\x7f", "DEL (0x7f) is an ASCII control byte");
+        assert_eq!(
+            escape_field("héllo wörld").as_ref(),
+            "héllo\\x20wörld",
+            "multibyte UTF-8 (é, ö) survives intact — only the ASCII space is escaped"
+        );
+        assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
+    }
 }

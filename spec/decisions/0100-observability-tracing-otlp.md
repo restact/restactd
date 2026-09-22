@@ -605,8 +605,11 @@ no marker; the parent's 408 is the only signal for that invocation. Fix round 2,
 remainder is announced on the next flush of **any** tenant once its window has expired —
 `flush_drops` walks every key in the pending map, not just the flushing tenant's — so a tenant
 that goes quiet still gets its remainder surfaced by whichever tenant's request root happens to
-flush next; a tenant with no further traffic from **anyone**, ever, has its remainder printed at
-its next invocation, whenever that is.
+flush next; a tenant with no further traffic from **anyone**, ever, never gets a closing marker
+printed at all — the same "silent to the operator" residual this ADR already accepts for a killed
+worker child (fix round 3, Minor B6: the prior wording here claimed the remainder is printed "at
+its next invocation, whenever that is", which is self-contradictory — if there is no further
+traffic ever, there is no next invocation to print it at).
 
 ### D7 — Propagation crosses trusted hops only, carries `traceparent` only, and never leaves the perimeter
 
@@ -862,7 +865,12 @@ path or subject could still shadow the next field with its own `key=value` text 
 live, unauthenticated). And the invocation extension makes the access
 log the **unsampled per-route record** that D5's overflow fold relies on — so if an operator leaves
 `RESTACT_ACCESS_LOG_INVOCATIONS` off, the compensating control D5 names is not actually armed. The
-`docs/configuration.md` text says so in as many words.
+`docs/configuration.md` text says so in as many words. One further residual (fix round 3, Minor B4):
+the split this guarantees is on the **ASCII** space (0x20) only — non-ASCII whitespace such as
+U+00A0, U+2028 or U+3000 is not escaped and passes through a value verbatim, so a Unicode-aware
+tokenizer (Python's `str.split()`, JS's `/\s+/`, Rust's `split_whitespace`) can still be shadowed by
+one of those; a parser must split on the single ASCII space specifically, as this residual already
+says, not on "whitespace" generally.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 
@@ -1181,7 +1189,7 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > | `RESTACT_GUEST_LOG_CEILING_PER_SEC` | `200` | Process-wide ceiling on verb `host.log` lines reaching stderr. |
 > | `RESTACT_GUEST_LOG_RATE_PER_SEC` | `20` | Per-tenant sustained rate inside that ceiling, keyed on the invoking (root) principal — never on an elevated verb's switched owner. |
 > | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
-> | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **escaped** form. An over-cap line is dropped whole, never truncated. |
+> | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **whole escaped line** (the `[guest <route> log <level>] ` prefix included, not just the message). An over-cap line is dropped whole, never truncated. |
 >
 > A dropped line is announced on stderr at most once per window **per (tenant, route, reason)** —
 > up to four lines per (tenant, route) — as `telemetry: guest log dropped route=… n=…

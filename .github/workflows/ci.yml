@@ -147,6 +147,15 @@ jobs:
       # a missing/broken artifact is a hard failure, not a false green.
       - name: ADR-0095 llm conformance (JS + process-isolation) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap
+      # ADR-0100 stage A (guest-log limiter + access-log escaping): this
+      # file's tests spawn the real binary and read its process-level
+      # stderr, so like the llm conformance step above they need the built
+      # js-runner artifact and would otherwise skip silently — lint-test's
+      # `cargo test --workspace` runs before any runner build, so it never
+      # exercises them. `--test-threads=1`: each test spawns its own host on
+      # its own ephemeral port; serial keeps this shared-runner box quiet.
+      - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_guestlog_accesslog -- --test-threads=1
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required

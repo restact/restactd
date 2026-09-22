@@ -24,7 +24,14 @@
 //! `scripts/build-js-runner.sh` (needs `cargo-component` + the
 //! `wasm32-wasip2` target, see `scripts/bootstrap.sh`) before
 //! `cargo test adr0100` — a checkout that hasn't built it SKIPS every test
-//! here with an explicit message rather than failing for an unrelated reason.
+//! here with an explicit message rather than failing for an unrelated reason,
+//! UNLESS `RESTACT_REQUIRE_JS=1` is set (fix round 3, item 10 — the same
+//! convention `http_tests.rs`'s `require_js_or_skip` and `process_exec.rs`'s
+//! `require_llm_test_artifacts_or_skip` use for the ADR-0095 conformance
+//! tests, and the CI `suites` job's dedicated step for this file sets it), in
+//! which case a missing runner is a HARD FAILURE naming the artifact — a
+//! broken runner build must never look like a passing (silently-skipped)
+//! leg.
 //!
 //! Run with `cd host && umask 022 && cargo test adr0100 -- --test-threads=4`
 //! (each test spawns its own host on its own ephemeral port, so they are
@@ -115,17 +122,23 @@ fn js_runner_path() -> Option<PathBuf> {
 
 /// `None` short-circuits every test in this file with a clear skip message
 /// instead of an unrelated panic on a checkout that hasn't run
-/// `scripts/build-js-runner.sh` yet.
+/// `scripts/build-js-runner.sh` yet — UNLESS `RESTACT_REQUIRE_JS=1` is set
+/// (fix round 3, item 10: the same convention `http_tests.rs`'s
+/// `require_js_or_skip` and `process_exec.rs`'s
+/// `require_llm_test_artifacts_or_skip` use), in which case the missing
+/// artifact is a HARD FAILURE naming it, never a silent skip.
 macro_rules! require_js_runner {
     () => {
         match js_runner_path() {
             Some(p) => p,
             None => {
-                eprintln!(
-                    "SKIP: examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is \
+                let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is \
                      missing — run `scripts/build-js-runner.sh` once (needs cargo-component + \
-                     the wasm32-wasip2 target) before `cargo test adr0100`."
-                );
+                     the wasm32-wasip2 target) before `cargo test adr0100`.";
+                if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                    panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+                }
+                eprintln!("SKIP: {msg}");
                 return;
             }
         }
@@ -1475,6 +1488,14 @@ fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
 // A first-occurrence parser reads `n=0 reason=none window=99999s` —
 // D6's own abuse signal, blinded by the verb author. R8 also requires the
 // SAME escaped pattern on a landed `[guest <pattern> ...]` line.
+//
+// R12(1): this test pins the route escape with a SPACE-bearing pattern,
+// never a control-byte-bearing one — a pattern containing a raw control
+// byte (e.g. `\x01`) deploys fine (`201`, deploy validates only the verb
+// name) but is not INVOCABLE (the route matcher 404s on it), so there is
+// no live path to reach a marker or a guest line carrying a control byte
+// in the route field to assert against. The space/`=`-bearing pattern
+// above is both deployable and invocable, so it is what pins the escape.
 
 #[test]
 fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {

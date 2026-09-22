@@ -56,15 +56,26 @@
 //! never merged into one misattributed report; the next flush then emits
 //! BOTH the rolled-over window's closing marker and the fresh window's own
 //! opening marker. A window therefore yields AT MOST TWO markers, both of
-//! them accurate counts — up to four lines total per `(tenant, route)`
+//! them accurate TOTALS (fix round 3, Minor B7: "accurate counts" alone
+//! overstated it — a SECOND rollover before either marker is ever flushed
+//! merges the two closed windows' counts into one closing marker, whose
+//! `window=60s` field then implies a single window when it actually spans
+//! two; the total drop count is still exactly preserved, never
+//! under-reported, only the one-marker-per-window shape isn't) —
+//! up to four lines total per `(tenant, route)`
 //! (two reasons × two markers each). `flush_drops` also evicts every entry
-//! whose window has closed with nothing left to report, bounding the map's
-//! live size to (tenants that have ever dropped) × (deployed route
-//! patterns) × (2 reasons) — matching [`crate::quota::Quotas`]'s own
-//! never-evicted-by-idleness `usage` map — never by the count of concrete
-//! object ids a caller can invent (fix round, R2/B3; the "tenants active in
-//! one window" phrasing this replaced overstated it: an idle tenant's own
-//! entries are evicted only when ITS window closes, not when it goes idle).
+//! whose window has closed with nothing left to report — post-R9, THIS
+//! HAPPENS ON ANY TENANT'S FLUSH, not only the entry's own tenant's (fix
+//! round 3, Minor B5: the live set is therefore bounded by (tenants with a
+//! drop inside a window not yet closed-and-flushed) × (deployed route
+//! patterns) × (2 reasons), not "tenants that have ever dropped" — an
+//! entry from a tenant that goes quiet is evicted the next time ANY
+//! tenant's request root flushes past its expiry, matching
+//! [`crate::quota::Quotas`]'s own never-evicted-by-idleness `usage` map in
+//! spirit but not in this detail — never by the count of concrete object
+//! ids a caller can invent (fix round, R2/B3). Each flush clones every
+//! live key (`pending.keys()`) to iterate it, so the per-invocation
+//! allocation is O(live set) — bounded and cheap, but real.
 //!
 //! The clock is injectable ([`GuestLogLimiter::clock`]) so the carry-forward
 //! behaviour is unit-testable without sleeping 60 real seconds.
@@ -281,26 +292,28 @@ impl GuestLogLimiter {
     }
 
     /// For every `(tenant, route, reason)` key in the pending map — fix
-    /// round 2, R9/I1': every key, not only the ones the `tenant` argument
-    /// names (`tenant` is kept for the call site's own bookkeeping/logging
-    /// symmetry, and because it is still the identity whose request root
-    /// triggered this flush; it no longer selects which entries are
-    /// visited) — do, in order: (1) if a previous window's count was
-    /// ROLLED OVER (fix round 2, R10/I2', `record_drop`) into `remainder`,
-    /// emit its closing marker unconditionally and clear it, independent of
-    /// the current window's own state; (2) emit the OPENING marker for the
-    /// current window if none has been emitted yet for it (count-so-far,
-    /// never discarded); otherwise, once the current window has expired,
-    /// emit a CLOSING marker carrying the carried remainder (if any is
-    /// nonzero) and retire the entry so the next drop starts a fresh
-    /// window. An entry still inside an already-opened, not-yet-expired
-    /// window is left untouched — its count carries forward silently (fix
-    /// round R3/I1/I2). A single flush can therefore print up to two lines
-    /// for one key (the rolled-over closing marker plus the fresh window's
-    /// opening marker). Called once per request root, after its invocation
-    /// tree has finished running.
-    pub(crate) fn flush_drops(&self, tenant: &str) {
-        let _ = tenant;
+    /// round 2, R9/I1': every key, never scoped to the flushing request
+    /// root's own tenant (fix round 3, Minor B9: the `tenant` parameter
+    /// this used to take was dropped entirely rather than kept-but-inert —
+    /// it selected nothing once R9 landed, and inert-parameter-that-looks-
+    /// load-bearing is the exact shape that produced the I1' bug in the
+    /// first place; every call site still knows and logs its own tenant
+    /// independently, so nothing is lost) — do, in order: (1) if a
+    /// previous window's count was ROLLED OVER (fix round 2, R10/I2',
+    /// `record_drop`) into `remainder`, emit its closing marker
+    /// unconditionally and clear it, independent of the current window's
+    /// own state; (2) emit the OPENING marker for the current window if
+    /// none has been emitted yet for it (count-so-far, never discarded);
+    /// otherwise, once the current window has expired, emit a CLOSING
+    /// marker carrying the carried remainder (if any is nonzero) and
+    /// retire the entry so the next drop starts a fresh window. An entry
+    /// still inside an already-opened, not-yet-expired window is left
+    /// untouched — its count carries forward silently (fix round R3/I1/
+    /// I2). A single flush can therefore print up to two lines for one key
+    /// (the rolled-over closing marker plus the fresh window's opening
+    /// marker). Called once per request root, after its invocation tree
+    /// has finished running.
+    pub(crate) fn flush_drops(&self) {
         let now = (self.clock)();
         let window = Duration::from_secs(MARKER_WINDOW_SECS);
         let mut pending = self.pending.lock_safe();
@@ -410,7 +423,7 @@ mod tests {
             }
         }
         assert_eq!(admitted, 3);
-        limiter.flush_drops("t");
+        limiter.flush_drops();
     }
 
     #[test]
@@ -462,7 +475,7 @@ mod tests {
                 GuestLogAdmit::Dropped
             ));
         }
-        limiter.flush_drops("t");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending
@@ -486,7 +499,7 @@ mod tests {
                 GuestLogAdmit::Dropped
             ));
         }
-        limiter.flush_drops("t");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending
@@ -502,7 +515,7 @@ mod tests {
         // carried remainder (3) is reported as the closing marker, and the
         // entry is retired.
         *now.lock().unwrap() += Duration::from_secs(MARKER_WINDOW_SECS + 1);
-        limiter.flush_drops("t");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             assert!(
@@ -519,7 +532,7 @@ mod tests {
             limiter.admit("t", "r", "x"),
             GuestLogAdmit::Dropped
         ));
-        limiter.flush_drops("t");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending
@@ -604,7 +617,7 @@ mod tests {
                 GuestLogAdmit::Dropped
             ));
         }
-        limiter.flush_drops("A");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending
@@ -639,9 +652,9 @@ mod tests {
         *now.lock().unwrap() += Duration::from_secs(MARKER_WINDOW_SECS + 1);
 
         // A completely unrelated tenant, B, makes its own request; its own
-        // request root calls flush_drops("B") — B has no pending drops of
+        // request root calls flush_drops() — B has no pending drops of
         // its own at all.
-        limiter.flush_drops("B");
+        limiter.flush_drops();
 
         let pending = limiter.pending.lock_safe();
         assert!(
@@ -702,7 +715,66 @@ mod tests {
             ));
         }
 
-        limiter.flush_drops("t");
+        // Important 1 (review-A2A3-r3): before this drops' rollover is ever
+        // flushed, pin the rollover itself — the pre-expiry count (3) must
+        // have been ACCUMULATED into `remainder`, not discarded, and the
+        // fresh window's own count (the 2 post-expiry drops) must be
+        // exactly 2. MUT-F (deleting the `entry.remainder = ...` accumulate
+        // at `record_drop`, leaving the window reset) left every prior
+        // assertion in this test green while silently losing this window's
+        // 3 drops — this is the assertion that goes red under that mutant.
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending
+                .get(&("t".to_string(), "r".to_string(), "rate"))
+                .expect("R10: the rolled-over entry must still be pending before the flush");
+            assert_eq!(
+                entry.remainder,
+                Some(3),
+                "R10: the pre-expiry window's 3 drops must be rolled into `remainder`, not \
+                 discarded, when a later drop lands after the window has already expired"
+            );
+            assert_eq!(
+                entry.count, 2,
+                "sanity: the fresh window's own count is exactly the 2 post-expiry drops"
+            );
+        }
+
+        limiter.flush_drops();
+
+        // Important 1, second half: the flush must actually EMIT both
+        // halves — the rolled-over closing marker and the fresh window's
+        // opening marker — not merely leave the map looking plausible. The
+        // unit-test pattern here reads map state, not stderr, so this
+        // asserts the ONLY state an emission produces: `remainder` is
+        // cleared (the closing marker's `n=` came from it and it is taken,
+        // never merely inspected) AND the fresh window is reported (marked
+        // `opened` with its `count` reset to 0, exactly as
+        // `flush_drops`'s opening-marker arm does after calling
+        // `emit_marker`). Neither field moves on its own without going
+        // through the marker-emitting code paths, so this is equivalent to
+        // observing the two `eprintln!`s fired.
+        {
+            let pending = limiter.pending.lock_safe();
+            let entry = pending
+                .get(&("t".to_string(), "r".to_string(), "rate"))
+                .expect(
+                    "R10: the entry must survive its own flush (still inside the fresh window)",
+                );
+            assert_eq!(
+                entry.remainder, None,
+                "R10: the flush must emit the rolled-over closing marker and clear `remainder`"
+            );
+            assert!(
+                entry.opened,
+                "R10: the flush must emit the fresh window's opening marker (marking it opened)"
+            );
+            assert_eq!(
+                entry.count, 0,
+                "R10: the fresh window's count must be reset to 0 once its opening marker, \
+                 carrying that count, has been emitted"
+            );
+        }
 
         // Primary pin: a flush strictly INSIDE the fresh window (5s later,
         // window is 60s) must emit nothing and must not retire the entry —
@@ -710,7 +782,7 @@ mod tests {
         // bug, `window_start` is still t0, so `now - window_start` is
         // already >= window and this flush wrongly retires the entry.
         *now.lock().unwrap() += Duration::from_secs(5);
-        limiter.flush_drops("t");
+        limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending.get(&("t".to_string(), "r".to_string(), "rate"));
