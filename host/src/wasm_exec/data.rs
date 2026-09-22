@@ -4778,4 +4778,92 @@ mod tests {
         let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
     }
+
+    // ---- ADR-0100 D4: `restact.policy` at the two data-plane decisions the
+    // blob/meta/JSON pins in `spans_tests.rs` do not reach ----
+
+    fn capture_policy_spans(f: impl FnOnce()) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        f();
+        layer.spans_named("restact.policy")
+    }
+
+    /// The mediated secrets mount's delete pre-check is an authorizing decision
+    /// of its own (it refuses before any backend I/O), so a refused stranger
+    /// records exactly one `restact.policy{decision=deny}`.
+    #[test]
+    fn secret_mount_delete_refusal_records_one_policy_deny_span() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(
+            MOUNT_PATH,
+            &alice(),
+            Zeroizing::new(b"v1".to_vec()),
+            BTreeMap::new(),
+        )
+        .expect("create");
+        let policies = capture_policy_spans(|| {
+            let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
+            assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
+        });
+        assert_eq!(
+            policies.len(),
+            1,
+            "one restact.policy span per refused delete; got {policies:?}"
+        );
+        assert_eq!(
+            policies[0]
+                .fields
+                .get("restact.policy.decision")
+                .map(String::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            policies[0]
+                .fields
+                .get("restact.policy.reason")
+                .map(String::as_str),
+            Some("policy")
+        );
+    }
+
+    /// The verb-bound `object.set` on an UNDECLARED property of an OWNED object
+    /// is gated by the object-level write policy: one `restact.policy` span per
+    /// decision, `deny` for a stranger and `allow` for the owner.
+    #[test]
+    fn buffered_undeclared_write_records_one_policy_span_per_decision() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(
+            &exec,
+            "vault/1",
+            "alice",
+            r#"{"write":["owner"]}"#,
+            &[("body", "v")],
+        );
+        let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
+        let shared = BTreeMap::new();
+        for (who, want) in [(bob(), "deny"), (alice(), "allow")] {
+            let policies = capture_policy_spans(|| {
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &who, "x");
+                assert_eq!(r.is_ok(), want == "allow", "{want}: unexpected gate result");
+            });
+            assert_eq!(
+                policies.len(),
+                1,
+                "{want}: one restact.policy span; got {policies:?}"
+            );
+            assert_eq!(
+                policies[0]
+                    .fields
+                    .get("restact.policy.decision")
+                    .map(String::as_str),
+                Some(want)
+            );
+        }
+    }
 }
