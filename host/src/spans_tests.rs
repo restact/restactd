@@ -40,7 +40,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 
 use crate::store::MemStore;
 use crate::wasm_exec::WasmtimeExecutor;
@@ -237,22 +237,23 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 /// every test below binds it to a `_guard` local that lives to the end of
 /// the function.
 ///
-/// Floored at `INFO` (ADR-0100 B.5b): `telemetry.rs`'s `RESTACT_LOG` default
-/// is `info` (`TelemetryConfig::log_filter`'s doc comment), so this mirrors
-/// what a DEFAULT-posture host actually exports/captures. Without this
-/// floor, a third-party dependency's own DEBUG-level instrumentation (e.g.
-/// `rmcp::service`'s `tracing::debug!(%id, ?request, "received request")`,
-/// which is outside this crate's facade and carries a tool call's raw
-/// arguments) would be visible to every exfiltration-battery assertion below
-/// even though the default `info` filter would never export it — making the
-/// fixture assert against a stricter posture than the host actually ships.
-/// Every span this facade mints is `tracing::info_span!` (INFO), so this
-/// floor changes nothing any currently-pinned span/event assertion reads.
+/// Filtered by `telemetry::export_filter()` (ADR-0100 B.5b review round 2
+/// ruling), NOT a bare `LevelFilter::INFO` floor. An INFO floor would hide a
+/// REAL finding rather than pin it: `rmcp` (3.1.4, `service.rs:1535`) emits
+/// `tracing::debug!(%id, ?request, …)` carrying a tool call's raw
+/// arguments, which a level floor keeps out of every capture below at the
+/// default posture but would let straight through to stage C's future
+/// exporter the moment an operator raises `RESTACT_LOG` to `debug` — a level
+/// knob was never the guarantee this crate wants. `export_filter()` is the
+/// PRODUCTION target allowlist (also what stage C's OTel layer will wrap),
+/// so this harness exercises the real mechanism instead of a test-only
+/// stand-in. Every span this facade mints is `tracing::info_span!` (INFO)
+/// and targeted at the facade module, so this filter still changes nothing
+/// any currently-pinned span/event assertion reads.
 fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = CaptureLayer::new();
-    let subscriber = tracing_subscriber::registry()
-        .with(layer.clone())
-        .with(tracing_subscriber::filter::LevelFilter::INFO);
+    let filtered = layer.clone().with_filter(crate::telemetry::export_filter());
+    let subscriber = tracing_subscriber::registry().with(filtered);
     let guard = tracing::subscriber::set_default(subscriber);
     (layer, guard)
 }
@@ -944,7 +945,16 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
     let (layer, _guard) = install_capture();
     let limiter = Arc::new(tokio::sync::Semaphore::new(4));
 
-    let outer = tracing::info_span!("spans_tests.carry_over_probe");
+    // Explicit `restact.` target (never the module-path default): this
+    // probe span/event is synthetic test scaffolding, not a facade span, so
+    // without an explicit target its default (`restact_host::spans_tests`)
+    // would be REJECTED by `export_filter()` — the same production filter
+    // `install_capture()` now runs under (see its own doc comment) — and
+    // `outer.id()` below would be `None` (a fully-disabled span has no id),
+    // panicking at the `.expect(...)`. This crate's own test harness is not
+    // third-party instrumentation, so admitting it under the same prefix
+    // `restact.access` uses is honest, not a filter weakening.
+    let outer = tracing::info_span!(target: "restact.test_probe", "spans_tests.carry_over_probe");
     let outer_id = outer.id().expect("span id");
     {
         // Held across the `.await` below on purpose — `#[tokio::test]`'s
@@ -959,7 +969,11 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
             // entering — if it does not, this event lands with NO parent
             // (spawn_blocking's pooled thread starts with an empty span
             // stack), which is exactly the RED this test wants.
-            tracing::info!(marker = "carry_over_probe_event", "inside the blocking closure");
+            tracing::info!(
+                target: "restact.test_probe",
+                marker = "carry_over_probe_event",
+                "inside the blocking closure"
+            );
         })
         .await
         .expect("blocking task");
@@ -978,6 +992,57 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
          {:?}, expected {:?}",
         probe.parent_span,
         Some(outer_id.into_u64())
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// 5b. `export_filter()` (ADR-0100 D4, B.5b review round 2 ruling): the
+//     export-time target allowlist rejects third-party instrumentation
+//     regardless of level, and admits this crate's own facade spans. Paired:
+//     a facade span IS captured in the same request a third-party-targeted
+//     event is NOT.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_level() {
+    let (layer, _guard) = install_capture();
+
+    let span = crate::telemetry::facade::auth_span();
+    {
+        let _entered = span.enter();
+        // Stands in for `rmcp` (3.1.4, `service.rs:1535`)'s own
+        // `tracing::debug!(%id, ?request, …)` on target `rmcp::service` —
+        // exercised at BOTH DEBUG and INFO to prove the rejection is by
+        // TARGET, never by level (an operator raising `RESTACT_LOG` to
+        // `debug` must never surface a third-party crate's raw arguments to
+        // a future exporter).
+        tracing::debug!(target: "rmcp::service", probe = "rmcp_probe_debug", "received request");
+        tracing::info!(target: "rmcp::service", probe = "rmcp_probe_info", "received request");
+    }
+
+    let events = layer.events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_debug")),
+        "a target=\"rmcp::service\" event at DEBUG must never be captured (export_filter is a \
+         target allowlist, not a level floor): {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("rmcp_probe_info")),
+        "a target=\"rmcp::service\" event at INFO must ALSO never be captured — raising level \
+         alone must never admit third-party instrumentation: {events:?}"
+    );
+
+    let auth_spans = layer.spans_named("restact.auth");
+    assert_eq!(
+        auth_spans.len(),
+        1,
+        "a facade span (restact.auth) must be captured in the SAME request a third-party- \
+         targeted event is rejected from — captured: {:?}",
+        layer.spans()
     );
 }
 

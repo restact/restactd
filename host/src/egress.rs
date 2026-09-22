@@ -1341,18 +1341,6 @@ fn mediated_call_inner(
     Some(dispatch(state, &cfg, principal, &req))
 }
 
-/// `restact.egress.outcome` (ADR-0100 D4): `ok` on success, or the
-/// [`EgressError`]'s own reserved `code` — an already-closed taxonomy
-/// (ADR-0094 D9), never the free-text `detail`. Not part of the facade: it
-/// mints no `restact.`-prefixed literal, only reuses a `&'static str` this
-/// module already defines elsewhere.
-fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> &'static str {
-    match outcome {
-        Ok(_) => "ok",
-        Err(e) => e.code,
-    }
-}
-
 /// Validate + authorize one mediated call and hand it to the outbound seam.
 /// Split out of [`mediated_call_inner`] so the whole refusal matrix is
 /// unit-testable against a synthesized principal; the `&Principal` here is
@@ -1388,7 +1376,7 @@ fn dispatch(
             );
             crate::telemetry::facade::record_egress_outcome(
                 &span,
-                egress_outcome(&outcome),
+                crate::telemetry::facade::egress_outcome(&outcome),
             );
             return outcome;
         }
@@ -1411,7 +1399,10 @@ fn dispatch(
             &outcome,
         );
         meter(state, principal, &outcome);
-        crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
+        crate::telemetry::facade::record_egress_outcome(
+            &span,
+            crate::telemetry::facade::egress_outcome(&outcome),
+        );
         return outcome;
     }
     // D6: the process-wide in-flight bound, taken BEFORE the send and held for
@@ -1437,7 +1428,10 @@ fn dispatch(
                 &outcome,
             );
             meter(state, principal, &outcome);
-            crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
+            crate::telemetry::facade::record_egress_outcome(
+                &span,
+                crate::telemetry::facade::egress_outcome(&outcome),
+            );
             return outcome;
         }
     };
@@ -1488,7 +1482,10 @@ fn dispatch(
         &outcome,
     );
     meter(state, principal, &outcome);
-    crate::telemetry::facade::record_egress_outcome(&span, egress_outcome(&outcome));
+    crate::telemetry::facade::record_egress_outcome(
+        &span,
+        crate::telemetry::facade::egress_outcome(&outcome),
+    );
     outcome
 }
 

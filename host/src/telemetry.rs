@@ -208,6 +208,39 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
         .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))
 }
 
+/// ADR-0100 D4 — the EXPORT-time target allowlist (B.5b review round 2
+/// ruling): admits ONLY this crate's own instrumentation, rejecting every
+/// third-party crate's spans/events regardless of level. Two shapes are
+/// admitted: (1) every span the facade (`telemetry::facade`) mints — none of
+/// its `info_span!` invocations overrides `target:`, so each one's target is
+/// simply the module path of its call site, `concat!(module_path!(),
+/// "::facade")` evaluated here in the PARENT module, `restact_host::telemetry`
+/// — and (2) any event explicitly targeted at `restact.<area>` (today just
+/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`; B.6 will add more under the
+/// same prefix). Nothing else passes: `rmcp` (3.1.4, `service.rs:1535`)
+/// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
+/// carrying a tool call's raw arguments — under the OLD `install_capture()`
+/// `LevelFilter::INFO` floor (reverted by this same change) that line would
+/// have been silently absent from every capture at the default level, but a
+/// host run with `RESTACT_LOG=debug` would have hung it straight off stage
+/// C's future exporter. This filter closes that gap at the SOURCE (the
+/// target, not the level) rather than relying on an operator never raising
+/// `RESTACT_LOG`. Stage C's OTel layer will wrap this SAME filter
+/// (`.with_filter(export_filter())`) instead of inventing its own allowlist;
+/// today it is exercised only by `spans_tests.rs`'s `install_capture()`,
+/// which is why a third-party target unexpectedly showing up in a captured
+/// test would mean this allowlist — not a test assertion — is stale.
+pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
+    tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
+        let target = meta.target();
+        // `facade::EXPORT_TARGET_PREFIX`, never the literal spelled again
+        // here — this file is not the facade's one exemption from the
+        // dotted-literal structural pin.
+        target == FACADE_TARGET || target.starts_with(facade::EXPORT_TARGET_PREFIX)
+    })
+}
+
 /// The claim-only-on-success, race-serialized core of [`init`] (R-B4-2).
 /// Holding `state`'s lock across the WHOLE `install` call is the mechanism:
 /// it is what makes "claim after success" atomic with "no other caller can

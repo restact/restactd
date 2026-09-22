@@ -22,6 +22,7 @@
 //! open, next to this comment.
 
 use crate::auth::Principal;
+use crate::egress::{EgressError, MediatedResponse};
 use crate::wasm_exec::InvokeError;
 
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
@@ -251,10 +252,14 @@ pub(crate) fn server_address(host_header: &str) -> Option<&str> {
     } else {
         match host_header.matches(':').count() {
             0 => is_dns_or_ipv4_host(host_header),
-            1 => {
-                let (h, p) = host_header.split_once(':').expect("one colon present");
-                is_dns_or_ipv4_host(h) && is_valid_port(p)
-            }
+            // `matches(':').count() == 1` guarantees `split_once` finds one —
+            // `None` is unreachable, but `clippy::expect_used` (workspace
+            // `Cargo.toml`) still bans `.expect()`, so the unreachable arm
+            // falls back to `false` (refused, never a panic) instead.
+            1 => match host_header.split_once(':') {
+                Some((h, p)) => is_dns_or_ipv4_host(h) && is_valid_port(p),
+                None => false,
+            },
             // An unbracketed literal with more than one colon is ambiguous
             // (bare IPv6 must be bracketed per RFC 3986) — refused, never
             // guessed at.
@@ -349,21 +354,47 @@ pub(crate) fn record_auth_success(
 ) {
     // M9 (review-B5a.md): `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
-    // whatever span its caller passes as `current()` — today that is always
-    // either `restact.auth` (the `/v1/{*path}` dispatch path) or the
-    // disabled `Span::none()` (a static/custom route with no span current,
-    // where `.record` is a documented no-op). A FUTURE call site that
-    // authenticates while an `restact.invoke` span is current would silently
-    // overwrite THAT span's `restact.caller.kind` instead. This assertion
-    // only runs in debug builds (a `record` on the wrong span is a caller
-    // bug, not a runtime fault worth paying for in release).
+    // whatever span its caller passes as `current()` — today that is one of:
+    // `restact.auth` (the `/v1/{*path}` dispatch path and `upload_module`,
+    // each of which mints its own); `http.server` (B3 made it ROUTER-WIDE, so
+    // it is ambient-current for every embedder-registered custom/native
+    // route's `authenticate_request` call in `lib.rs`'s generic `on(...)`
+    // wrapper — a route with no dedicated `restact.auth` span, exactly the
+    // "static/custom route" case this comment originally described as
+    // `Span::none()`); `restact.mcp.call_tool` (`mcp_facet.rs`'s `call_tool`
+    // enters this span BEFORE `call_tool_impl` runs its own
+    // `authenticate_request` call — the MCP transport is owned by the `rmcp`
+    // SDK, which calls our `call_tool` trait method directly, so there is no
+    // seam to hoist auth out of the span the way `upload_module` was fixed
+    // to do); or the disabled `Span::none()` itself (recording off
+    // entirely). `http_server_span`/`mcp_call_tool_span` each declare NO
+    // auth-overlapping field, so `.record()`ing onto either is a documented
+    // no-op, same as `None` — widening this allowlist to include them does
+    // not weaken the guard. Found live: BEFORE `restact.mcp.call_tool` was
+    // added here, this assert fired inside a tokio task the `rmcp` SDK
+    // spawns per tool call; the panic never propagated to the test's own
+    // task, so the symptom was an indefinite HANG (the caller waiting on a
+    // response the panicked task never sent), not a `FAILED` — a
+    // `debug_assert!` panic's visibility depends on which task it unwinds.
+    // A FUTURE call site that authenticates while an `restact.invoke` (or
+    // `restact.verb.deploy`/`.property`/`.rollback`) span is current would
+    // silently overwrite THAT span's `restact.caller.kind` instead — this
+    // assertion still catches that. Debug builds only (a `record` on the
+    // wrong span is a caller bug, not a runtime fault worth paying for in
+    // release).
     debug_assert!(
         match span.metadata() {
             None => true,
-            Some(m) => m.name() == SPAN_AUTH,
+            Some(m) => {
+                m.name() == SPAN_AUTH
+                    || m.name() == SPAN_HTTP_SERVER
+                    || m.name() == SPAN_MCP_CALL_TOOL
+            }
         },
-        "record_auth_success must be called with either the restact.auth span current or no \
-         span current — got {:?} (M9, review-B5a.md)",
+        "record_auth_success must be called with the restact.auth span current, the router-wide \
+         http.server span current, the restact.mcp.call_tool span current (none of which declare \
+         an auth-overlapping field, so recording onto them is a no-op), or no span current — got \
+         {:?} (M9, review-B5a.md)",
         span.metadata().map(|m| m.name())
     );
     if let Some(m) = mechanism {
@@ -469,6 +500,19 @@ pub(crate) fn record_egress_outcome(span: &tracing::Span, outcome: &'static str)
     span.record(EGRESS_OUTCOME, outcome);
 }
 
+/// `restact.egress.outcome` (ADR-0100 D4): `ok` on success, or the
+/// [`EgressError`]'s own reserved `code` — an already-closed taxonomy
+/// (ADR-0094 D9), never the free-text `detail`. M6 (review-B5a.md): moved
+/// INTO the facade from `egress.rs` so `restact.invoke.outcome`'s twin
+/// (`invoke_outcome` above) and this one share one home, per D1's
+/// single-accessor discipline.
+pub(crate) fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> &'static str {
+    match outcome {
+        Ok(_) => "ok",
+        Err(e) => e.code,
+    }
+}
+
 // ── B.5b: restact.policy, restact.store.op, management + schedule + mcp ────
 
 /// `restact.policy` (D4, B.5b): ONE span per authorizing decision, at the
@@ -555,6 +599,20 @@ pub(crate) const LOG_READ_SET: &str = "restact.read_set";
 pub(crate) const LOG_PG_REGISTRATIONS: &str = "restact.pg.registrations";
 pub(crate) const LOG_READYZ: &str = "restact.readyz";
 pub(crate) const TARGET_ACCESS: &str = "restact.access";
+// B.5b additions, grouped here for the same reason as the constants above —
+// this file is the pin's ONE exemption, so every `restact.`-prefixed
+// literal a non-facade call site needs is minted here, once, and
+// interpolated everywhere else.
+/// `lib.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
+/// event … never a long-lived span" — a bare, static message, never the
+/// concrete topic).
+pub(crate) const TARGET_SSE: &str = "restact.sse";
+/// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
+/// are matched by name via the `SPAN_*` consts and `export_filter`'s own
+/// module-path check) is targeted under. `telemetry::export_filter()`'s
+/// target allowlist checks against this rather than spelling the literal a
+/// second time outside this file.
+pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
 // These four are read only from `pg/mod.rs` and `pg/shared.rs`, both under
 // `mod pg;`'s `#[cfg(feature = "postgres")]` — cfg'd the same way here so a
 // default (non-`postgres`) build doesn't see them as dead code.

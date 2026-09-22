@@ -1191,21 +1191,27 @@ impl HostState {
         // itself return `NotFound`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
-        let span = self.ctx.registry.resolve_def(vobject_path, vverb).map(|(dv, def_path)| {
-            crate::telemetry::facade::invoke_span(
-                &format!("{def_path}:{vverb}"),
-                dv.kind.as_str(),
-                // M3 (review-B5a.md): the SAME predicate `process_exec.rs`'s
-                // isolation path uses (`source_media_type != "application/wasm"`),
-                // not the sha256-presence proxy — `upload_module` always
-                // defaults `source_media_type`, so the two fields agreed by
-                // construction, but this reads the field the tier is actually
-                // ABOUT, on both backends.
-                crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
-                depth,
-                crate::telemetry::facade::caller_kind(&self.principal),
-            )
-        });
+        let span = self
+            .ctx
+            .registry
+            .resolve_def_route(vobject_path, vverb)
+            .map(|(dv, _def_path, route)| {
+                crate::telemetry::facade::invoke_span(
+                    // M2 (review-B5a.md): the registry's OWN rendering (`e.verb`),
+                    // never a re-splice of the caller's `vverb` token.
+                    &route,
+                    dv.kind.as_str(),
+                    // M3 (review-B5a.md): the SAME predicate `process_exec.rs`'s
+                    // isolation path uses (`source_media_type != "application/wasm"`),
+                    // not the sha256-presence proxy — `upload_module` always
+                    // defaults `source_media_type`, so the two fields agreed by
+                    // construction, but this reads the field the tier is actually
+                    // ABOUT, on both backends.
+                    crate::telemetry::facade::verb_tier(dv.source_media_type != "application/wasm"),
+                    depth,
+                    crate::telemetry::facade::caller_kind(&self.principal),
+                )
+            });
         let _entered = span.as_ref().map(tracing::Span::enter);
 
         // Runs-as-caller: the composed verb is checked against the SAME caller,
@@ -2181,11 +2187,14 @@ fn invoke_core(
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
-    // resolve_def also yields the DEFINITION path (the pattern, e.g. `counters/{id}`)
-    // — the object a `shared` data property's single value is stored against.
-    let (dv, def_path) = ctx
+    // resolve_def_route yields the DEFINITION path (the pattern, e.g.
+    // `counters/{id}` — the object a `shared` data property's single value
+    // is stored against) AND the full route, rendered from the registry
+    // entry's OWN verb field, never re-spliced from `verb` below (M2,
+    // review-B5a.md).
+    let (dv, def_path, route_pattern) = ctx
         .registry
-        .resolve_def(object_path, verb)
+        .resolve_def_route(object_path, verb)
         .ok_or(InvokeError::NotFound)?;
 
     // Representation-negotiation context (ADR-0052 Phase 4): only the ROOT frame (the
@@ -2252,8 +2261,20 @@ fn invoke_core(
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
         return invoke_native(
-            ctx, route, &dv, &def_path, input, pool, llm_calls, call_stack, principal, invoker,
-            effective, native_fn, request,
+            ctx,
+            route,
+            &dv,
+            &def_path,
+            &route_pattern,
+            input,
+            pool,
+            llm_calls,
+            call_stack,
+            principal,
+            invoker,
+            effective,
+            native_fn,
+            request,
         );
     }
 
@@ -2338,8 +2359,10 @@ fn invoke_core(
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
-                // pattern, never the caller's concrete route.
-                route_pattern: format!("{def_path}:{verb}"),
+                // pattern, never the caller's concrete route. M2
+                // (review-B5a.md): from `resolve_def_route`'s own rendering,
+                // never re-spliced from `verb`.
+                route_pattern,
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
@@ -2436,6 +2459,10 @@ fn invoke_native(
     route: &str,
     dv: &DeployedVerb,
     def_path: &str,
+    // M2 (review-B5a.md): the caller's already-resolved `resolve_def_route`
+    // rendering, never re-spliced here from `split_route(route)`'s verb
+    // component.
+    route_pattern: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
@@ -2446,7 +2473,7 @@ fn invoke_native(
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let (object_path, verb) = split_route(route);
+    let (object_path, _verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
     {
         let stack = call_stack.lock_safe();
@@ -2487,7 +2514,7 @@ fn invoke_native(
         // never the caller's concrete route. Native verbs never call
         // `host.log` themselves (no such export on `NativeCtx`), but the
         // field is populated uniformly for parity with the wasm path.
-        route_pattern: format!("{def_path}:{verb}"),
+        route_pattern: route_pattern.to_string(),
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
@@ -2692,14 +2719,15 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let tenant = principal.label().to_string();
         let (object_path, verb) = split_route(route);
-        // `resolve_def` (not `resolve`): the DEFINITION path is what the
+        // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
         // `restact.invoke` span below records as `restact.verb.route`
         // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
-        // `route`.
-        let (dv, def_path) = self
+        // `route`, rendered from the registry entry's own verb field, never
+        // re-spliced from the local `verb` token (M2, review-B5a.md).
+        let (dv, _def_path, route_pattern) = self
             .ctx
             .registry
-            .resolve_def(object_path, verb)
+            .resolve_def_route(object_path, verb)
             .ok_or(InvokeError::NotFound)?;
         // ADR-0100 D4/B.5b: the "verb arm" `restact.policy` span — the
         // request-root execute-policy decision, D4's tree parent of the root
@@ -2722,7 +2750,6 @@ impl WasmtimeExecutor {
             // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
             // seam — the request root, depth 0. Every early return below
             // records an outcome on it before leaving.
-            let route_pattern = format!("{def_path}:{verb}");
             crate::telemetry::facade::invoke_span(
                 &route_pattern,
                 dv.kind.as_str(),

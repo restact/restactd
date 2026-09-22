@@ -242,12 +242,26 @@ pub(crate) async fn upload_module(
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
-    // ADR-0100 D4 (B.5b): `restact.verb.deploy` wraps the whole handler and is
-    // a CHILD of `restact.auth` (created while `auth_span` is current, inside
-    // this instrumented block) — matches the tree D4 diagrams.
+    // ADR-0100 D4 (B.5b): `restact.verb.deploy` wraps the rest of the handler
+    // and is a CHILD of `restact.auth` — but `authenticate_request` (which
+    // records onto `Span::current()`, M9) must run BEFORE `restact.verb.deploy`
+    // is entered, not inside it: `.instrument()` makes the instrumented span
+    // current only for its own future, so nesting `authenticate_request` under
+    // `deploy_span` would make `restact.verb.deploy` — not `restact.auth` —
+    // current at the auth call, tripping M9's debug_assert (found live: a full
+    // `--lib` run panicked in `record_auth_success` reporting the WRONG span —
+    // deploy's, not auth's — as current). Authenticate here, still under
+    // `auth_span`, then enter `deploy_span` only for the post-auth work.
     async move {
+        // The uploader becomes the verb's owner (anonymous if unauthenticated).
+        let principal = match authenticate_request(&state, &headers).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
-        upload_module_inner(state, p, headers, body).instrument(deploy_span).await
+        upload_module_inner(state, p, body, principal)
+            .instrument(deploy_span)
+            .await
     }
     .instrument(auth_span)
     .await
@@ -256,14 +270,9 @@ pub(crate) async fn upload_module(
 async fn upload_module_inner(
     State(state): State<Arc<AppState>>,
     Query(p): Query<UploadParams>,
-    headers: HeaderMap,
     body: Bytes,
+    principal: Principal,
 ) -> Response {
-    // The uploader becomes the verb's owner (anonymous if unauthenticated).
-    let principal = match authenticate_request(&state, &headers).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
     // ADR-0092 D4: verb deployment is never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &p.verb) {
         return resp;
