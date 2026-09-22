@@ -29,9 +29,10 @@
 440b8a79 pin this host has:
 
 - **no `tracing` and no `log` crate at all** — `host/Cargo.toml` names neither, and `host/src`
-  carries **148 `eprintln!` occurrences** (19 in `lib.rs`, 15 in `wasm_exec.rs`, 12 each in
-  `process_exec.rs` and the two `pg/` modules, 9 in `secrets.rs`, …) as its only diagnostic
-  channel;
+  carries **148 `eprintln!` occurrences** — 19 in `lib.rs`, 15 in `wasm_exec.rs`, 12 in
+  `process_exec.rs`, 32 across `pg/`'s four modules (`shared.rs` 12, `events.rs` 12, `mod.rs` 5,
+  `coordinator.rs` 3), 9 in `secrets.rs`, 10 of them in the in-crate test module `http_tests.rs`,
+  and the rest scattered — as its only diagnostic channel;
 - **no request id and no `traceparent` handling** anywhere;
 - **no metrics of any kind**, so ADR-0015's "budgets are reported, not gated" posture reports into
   a CI log nobody graphs;
@@ -48,8 +49,13 @@
   `host/src/wasm_exec.rs:1022` — one unbounded, unescaped write per call. A verb can forge a
   `notice:`/`warning:`/`access `/`egress-audit:` line today, and can emit them without limit;
 - **two pinned audit grammars** that are the current system of record for outbound calls —
-  `egress-audit:` (`host/src/egress.rs:1563`) and `llm-audit:` (`host/src/llm.rs:775`), both
-  already newline-escaped through `escape_for_audit` (`host/src/egress.rs:1508`);
+  `egress-audit:` (`host/src/egress.rs:1563`) and `llm-audit:` (`host/src/llm.rs:775`), each of
+  which escapes its caller-influenced fields through `escape_for_audit`
+  (`host/src/egress.rs:1508`) — **but not the subject**: both interpolate `principal.label()` raw
+  (`host/src/egress.rs:1566`, `host/src/llm.rs:778`). D10 escapes `subject` on the access log, which
+  leaves the two planes asymmetric; the call is recorded there as a **residual, not a fix**, because
+  changing an audit grammar's bytes is its own change with its own downstream greps, and a subject
+  is not caller-chosen on any authenticated path;
 - **a worker re-exec path with no async runtime** (`host/src/lib.rs:888-889` returns
   `run_worker(&builder)` before the `tokio::runtime::Runtime::new()` at `:893`) whose spawn
   removes exactly four environment variables (`host/src/process_exec.rs:176-179`:
@@ -164,10 +170,15 @@ backend precedent (`host/src/secrets.rs:439,443,451,459,472`). The `TelemetryGua
 shuts the providers down **off** the runtime's main task (a shutdown on the runtime thread can
 deadlock).
 
-**What a test pins.** Structural pins in the `wake_tests.rs` single-accessor style: (i) `host/src/`
-contains exactly **two** reads of `RESTACT_WORKER` — the existing mode dispatch at
-`host/src/lib.rs:888` and `telemetry.rs`'s own accessor — and a third fails the pin; (ii) no
-`OTEL_`-prefixed string literal and no `env::var`/`env::var_os` call appears outside
+**What a test pins.** Structural pins in the single-accessor style the consumer uses downstream
+(`cognitivegears/tabularasa` `src/wake_tests.rs`: a source-shape test asserting that a named
+environment variable is read in exactly one place). Scoped to what this change introduces, because
+the existing tree is already wider than a naive pin would allow — `RESTACT_WORKER` is read at four
+sites today (`host/src/lib.rs:304`, `:888`, `host/src/wasm_exec.rs:1782`,
+`host/src/egress.rs:1307`), and `host/src/` holds 62 `env::var`/`env::var_os` calls: (i)
+`telemetry.rs` contains **exactly one** read of `RESTACT_WORKER`, and those four existing reads are
+named in the pin as unchanged, so a fifth telemetry-motivated read fails it; (ii) no `OTEL_`-prefixed
+string literal, and no `env::var`/`env::var_os` of an `OTEL_*` name, appears **outside**
 `telemetry.rs`; (iii) no `"restact."`-prefixed attribute-key or instrument-name literal appears
 outside the facade; (iv) `init` called twice yields one subscriber and one provider set; (v) the
 embedder's boot path, run in both the server and the worker process, installs a subscriber in both
@@ -313,8 +324,8 @@ site serves both postures.
 
 Other roots and subsystem spans: `restact.schedule.fire` (a root span per tick),
 `restact.mcp.call_tool`, `restact.verb.deploy` (`host/src/management.rs:200`, `upload_module`),
-`restact.verb.property` (`property_op`, `host/src/management.rs:567`, mutation predicate at
-`:622-625`), `restact.verb.rollback` (the `("rollback", &Method::POST)` arm at
+`restact.verb.property` (`property_op`, `host/src/management.rs:567`, whose `is_verb_mutation`
+predicate is `:616-623` with the ancestor-ownership gate at `:624-625`), `restact.verb.rollback` (the `("rollback", &Method::POST)` arm at
 `host/src/management.rs:947`), and `restact.object.delete` when the deleted object binds a verb.
 
 **SSE subscriptions get an event and a gauge, never a long-lived span.** A span open for hours is
@@ -337,10 +348,10 @@ closure captures `tracing::Span::current()` and enters it inside the task. It ge
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
 | `restact.isolation` | `in-process` / `process` | resource | |
 | `restact.caller.kind` | `anonymous`, `user`, `sub-token` | span, metric | Derived from the principal's **shape** — `Principal::is_anonymous()` (`host/src/auth.rs:77-79`) and `sub_scope` (`:47`) — never from its id. There is no `agent` value: see the citation correction above. |
-| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256`, `anonymous` | span, metric | Recorded **inside `authenticate_request`** (`host/src/lib.rs:2095`; branches at `:2099`, `:2102`, and the HS256 fall-through), because `Principal` carries no mechanism field. |
+| `restact.auth.mechanism` | `trusted-header`, `oidc`, `hs256` | span, metric | Recorded **inside `authenticate_request`** (`host/src/lib.rs:2095`; branches at `:2099`, `:2102`, and the HS256 fall-through), because `Principal` carries no mechanism field. **Absent when no credential was presented** — there is no `anonymous` mechanism, because `restact.caller.kind` already carries that fact and one value in two enums is one value too many. `restact.auth.decisions` is therefore incremented only for a presented credential; unauthenticated traffic is counted by `caller.kind` on the request metrics. |
 | `enduser.id` | the authenticated subject, **raw** | span, log **only** | Never on a metric. One named function in the facade produces it and every plane calls that one. |
 | `restact.trace.parent_source` | `local` / `remote` | span | Set on the `http.server` span whenever its parent was adopted from a caller, so a grafted span is a labelled assertion and never an invisible forgery (D8). |
-| `restact.agent.turn_id` | an opaque turn id, `^[A-Za-z0-9_-]{1,64}$` | span | Accepted from a request header **only when the request resolved to a non-anonymous principal**, grammar-checked and length-bounded at the recording site, never a metric label, never interpreted. The host attaches no meaning to it; it is a join key for a caller that runs its own agent plane. |
+| `restact.agent.turn_id` | an opaque turn id, `^[A-Za-z0-9_-]{1,64}$` | span | Accepted from a request header **only when the request resolved to a non-anonymous principal**, grammar-checked and length-bounded at the recording site, never a metric label, never interpreted. The host attaches no meaning to it; it is a join key for a caller that runs its own agent plane. **This is a widening of the adopted design**, which accepted the header "only from an agent principal, never from an arbitrary caller" — a predicate this host cannot express, because `Principal` has no agent class (see the correction above). Residual: any non-anonymous caller may therefore set it, including to another caller's value, so it joins spans and authorizes nothing (D8's standing rule). A maintainer who prefers the narrower predicate has only one option upstream — drop the attribute (open question 3). |
 | `restact.store.backend`, `restact.store.op` | `fs`/`pg`; `get`, `put`, `cas`, `delete`, `list` | span, metric | |
 | `restact.connector`, `restact.egress.outcome` | connector id (operator-configured); ADR-0094 D9's outcome taxonomy | span, metric | The `validate` refusal arm (`host/src/egress.rs:1359-1366`) records **`__unvalidated__`**, never the caller's bytes — that arm audits with the caller-supplied `req.connector`. |
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed` | span, metric | |
@@ -397,7 +408,7 @@ row here and a sentence saying why it is bounded.
 | `restact.egress.calls`, `restact.egress.duration` | counter, histogram | connector (`__unvalidated__` on the refusal arm), outcome class, status class | `dispatch` |
 | `restact.egress.bytes` | counter | connector, direction | `dispatch` |
 | `restact.llm.calls`, `restact.llm.tokens` | counter, counter | connector, provider, outcome; direction | `llm.rs` — **`model` struck** |
-| `restact.auth.decisions` | counter | mechanism, outcome | `authenticate_request` |
+| `restact.auth.decisions` | counter | mechanism (`trusted-header`/`oidc`/`hs256` — never `anonymous`; a request with no credential increments nothing here), outcome | `authenticate_request` |
 | `restact.policy.decisions` | counter | decision (`allow`, `deny`), reason class | `policy.rs` |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) — **and nothing else** | the D6 limiter |
 
@@ -443,9 +454,10 @@ it converges on the SDK default with no behavioural surprise and is a one-line c
 **`restact.guest.log.dropped` carries `reason` alone** and therefore needs no view. The adopted
 design's phrase "per-verb attribution in the counter only" cannot be honoured as a route **label**
 without making this a fourth view instrument; it is honoured instead as *attribution without a
-bucket* — there is no per-verb token bucket (D6), and the per-verb fact rides on the host-minted
-stderr marker's route prefix. A route label on an unviewed instrument is exactly what this decision
-forbids.
+bucket* — there is no per-verb token bucket (D6), and the per-verb fact rides on the **drop
+marker's own `route=` field** (D6 step 5), which exists precisely because the dropped line itself is
+never emitted and so cannot carry its own `[guest <route> …]` prefix. A route label on an unviewed
+instrument is exactly what this decision forbids.
 
 **No `/metrics` route is added to the host.** This is a push-only design: a scrape endpoint would
 be an operational route on the protocol surface, would need a discovery token (which this record
@@ -493,9 +505,11 @@ separable from every OTel concern (see "Sequencing").
 4. **Inside it, one token bucket per tenant**, keyed on **`invoker.label()`** —
    `RESTACT_GUEST_LOG_RATE_PER_SEC` default **20** lines/s with
    `RESTACT_GUEST_LOG_BURST` default **50**.
-5. **No third bucket.** Per-verb granularity is attribution, not allowance: a per-verb bucket would
-   let a tenant multiply its own allowance by deploying more verbs. The per-verb fact stays on the
-   host-minted `[guest <route> log <level>]` prefix the line already carries.
+5. **No third bucket, and attribution rides on the marker.** Per-verb granularity is attribution,
+   not allowance: a per-verb bucket would let a tenant multiply its own allowance by deploying more
+   verbs. But a dropped line is never emitted, so the `[guest <route> log <level>]` prefix cannot
+   carry the attribution either — it goes on the **drop marker**, which names the route pattern and
+   is emitted once per **(tenant, route)** window.
 6. **`RESTACT_GUEST_LOG_MAX_BYTES`**, default **4096**, is the per-line cap of step 2.
 
 **The key is `invoker`, never `principal`.** `HostState.principal` is *reassigned* to the owner's
@@ -508,9 +522,15 @@ own bucket by calling someone else's elevated verb. `WasmtimeExecutor::invoke` a
 per-tenant quota on the root principal's label (`host/src/wasm_exec.rs:2568`), so the limiter uses
 the key the quota already uses.
 
-**A drop is announced in band, once.** One host-minted stderr marker per drop window, itself
-rate-limited, opening `telemetry:` (never `notice:`), of the shape
-`telemetry: guest log dropped n=<count> reason=<rate|size> window=<secs>s` — no subject, no
+**A drop is announced in band, once per (tenant, route) window.** One host-minted stderr marker,
+itself rate-limited, opening `telemetry:` (never `notice:`):
+
+```
+telemetry: guest log dropped route=ws/{id}:noisyVerb n=<count> reason=<rate|size> window=<secs>s
+```
+
+`route=` is the host-minted deployed route pattern — the same value `[guest <route> …]` carries and
+the same one D4 admits as an attribute — so per-verb attribution survives a drop. No subject, no
 principal id, no guest bytes. The `restact.guest.log.dropped` counter carries `reason` alone (D5).
 
 **Guest text never becomes an OTLP record.** The OTLP log appender carries a **hard-coded target
@@ -554,8 +574,17 @@ invocation's output and the aggregate bound is the in-flight cap times the per-i
 allowance. A parent-side limiter is not a small change: the parent never sees those bytes, because
 the child's stderr is inherited rather than piped, so enforcing there means capturing and draining
 the child's stderr — a behaviour change with its own ordering and back-pressure cost, and a
-separate decision (it lives near D9 option B). Phase 1 states the limitation instead of implying a
-guarantee it does not have; the in-process posture gets the full three-layer bound.
+separate decision (it lives near D9 option B). **There is, however, a transitive bound, and it is
+worth stating because it is what makes the residual acceptable rather than open-ended:** the
+*parent* owns the per-tenant quota ledger — `RESTACT_QUOTA_CALLS` is removed from the child's
+environment at `host/src/process_exec.rs:178`, so the child cannot see or debit it and the parent
+debits it per request root — and with `RESTACT_QUOTA_WINDOW_SECS` the tally is windowed
+(ADR-0057, `host/src/quota.rs:8-11`). A tenant's guest-log output is therefore bounded by
+(calls admitted per window) × (the per-invocation ceiling). The caveat that keeps this honest:
+**both quota caps are unset by default and unset means unlimited** (`host/src/quota.rs:6`), so on a
+host with no quota configured the transitive bound is vacuous and the per-invocation ceiling is the
+only limit that binds. Phase 1 states the limitation instead of implying a guarantee it does not
+have; the in-process posture gets the full bound.
 
 ### D7 — Propagation crosses trusted hops only, carries `traceparent` only, and never leaves the perimeter
 
@@ -591,10 +620,14 @@ set; an inbound `tracestate` is absent from every exported span; adopted context
 every response.
 
 **Residual.** The OTLP exporter is a **second outbound HTTP channel from the host that is exempt
-from egress mediation, metering and audit by design**. Nothing about it is caller-influenced — its
-destination comes from process configuration through one accessor (D2), and the never-set list of
-D12 keeps vendor-fixed destinations out — but the exemption is real and is recorded here as a
-trust-boundary fact rather than left implicit. The consumer mirrors it as a trust-boundary row.
+from egress mediation, metering and audit by design**. Nothing about it is caller-influenced: its
+destination comes from process configuration through one accessor (D2), and no object, verb, request
+or response body reaches that accessor. (The named never-set list of variables that would select a
+*vendor-fixed* destination — `ENABLE_BETA_TRACING_DETAILED`, `BETA_TRACING_ENDPOINT` and the four
+content gates — is the **consumer's** design rule 8 about a child process this host does not spawn;
+it is not an upstream mechanism and is referenced here only so the two records are not read as one.)
+The exemption itself is real, and is recorded here as a trust-boundary fact rather than left
+implicit. The consumer mirrors it as a trust-boundary row.
 
 ### D8 — Inbound context: the sampling decision is always local; parent for a non-anonymous principal, link for an anonymous one
 
@@ -610,16 +643,23 @@ exactly the property that makes the paragraph above true. RA4's caveats are inhe
 `set_parent` is documented as an escape hatch for accepting remote context, intended to be called
 **at most once**, and a link added after creation is invisible to samplers.
 
-**Mechanism — which resolution decides.** Attachment happens once, after the resolution the handler
-**actually uses for authorization**. There are four `authenticate_request` call sites
-(`host/src/lib.rs:1634`, `:2199`, `:2616`, `:2805`) and the verb arm resolves twice:
+**Mechanism — which resolution decides.** The rule is per handler, not per request path: **each
+principal-resolving handler's own authorizing resolution decides parent-vs-link for the requests it
+serves**, and attachment happens once, there. The four `authenticate_request` call sites serve
+**disjoint** populations:
 
-- `:2199` — `GET /v1` collection listing; `:2616` — the data plane; `:2805` — the verb-invocation
-  and management arm. **These are the deciding resolutions**, one per request.
-- `:1634` — the sub-token middleware, which resolves with
-  `.unwrap_or_else(|_| Principal::anonymous())`. Its swallowed-error path **counts as anonymous**
-  for this decision and never decides on its own: the verb arm's second resolution at `:2805` is
-  the one that decides, so a middleware pass can never upgrade a link to a parent.
+- `host/src/lib.rs:1634` — inside `custom_route_handler` (`:1599`), the adapter for
+  embedder-registered custom routes (ADR-0052 Phase 2). Its comment states that *this ONE
+  resolution is also the principal `RouteContext::mediated_call` spends* (`:1627-1633`), so it is
+  the authorizing resolution for every custom route — including an embedder's chat or proxy route,
+  which never reaches any other site. It resolves with `.unwrap_or_else(|_| Principal::anonymous())`,
+  so an authentication **error** yields an anonymous principal and therefore a **link**, not a
+  parent — the error is not propagated, but it is also not upgraded.
+- `:2199` — `list_objects_handler`, the `GET /v1` collection listing.
+- `:2616` — the data plane (`handle_v1_inner`).
+- `:2805` — the verb-invocation and management arm.
+
+No request is decided twice: a custom route is served by `:1634` alone and never reaches `:2805`.
 
 **Mechanism — the rule.** A request whose deciding resolution yields a **non-anonymous** principal
 (`Principal::is_anonymous()` false, `host/src/auth.rs:77-79`) has its inbound `traceparent`
@@ -675,8 +715,9 @@ D11 re-examines this decision in the same change** — it does not inherit it.
 **What a test pins.** (i) An inbound `traceparent` with the `-01` flags byte, at
 `OTEL_TRACES_SAMPLER_ARG=0.01`, records nothing beyond what the local ratio would have recorded;
 (ii) an anonymous request's inbound context becomes a **link** and never a parent; (iii) a
-non-anonymous request's becomes a **parent**, with `parent_source=remote`; (iv) the `:1634`
-middleware path with an invalid token yields a link, not a parent; (v) no response on any arm
+non-anonymous request's becomes a **parent**, with `parent_source=remote`; (iv) a custom route
+(`:1634`) with a valid bearer yields a **parent**, and the same route with an invalid one yields a
+**link** — the pin that fails if the swallowed error is ever treated as authenticated; (v) no response on any arm
 carries adopted context; (vi) a malformed `traceparent` is ignored entirely — neither parent nor
 link, and never an error to the caller.
 
@@ -728,16 +769,36 @@ away, the "worker builds no exporter" pin reddens (and a negative control stays 
 
 ### D10 — The access log: escape first, then extend to verb invocations behind its own switch
 
+**The line's real current scope, enumerated** — because "data-plane + `GET /v1`"
+(`docs/configuration.md:170`) understates it, and because the escaping change and the downstream
+count-assertion audit both need the site list rather than the sentence. `access_log`
+(`host/src/lib.rs:2264-2270`, defined at `:2264`) is called from **eight** sites today:
+
+| Site | What it logs | `subject` from |
+|---|---|---|
+| `host/src/lib.rs:2237` | `GET /v1` collection listing (`list_objects_handler`), literal `path="/v1"` | `principal.label()` (`:2216`) |
+| `host/src/lib.rs:2662` | the SSE subscribe arm, with a **synthetic `method="GET-SSE"`** | `principal.label()` (`:2670`) |
+| `host/src/lib.rs:2698` | the `?meta=…` facet read (`meta_op`, inside `handle_v1_inner`) | `principal.label()` |
+| `host/src/lib.rs:2748` | the accessor-dispatch data-plane exit | `principal.label()` |
+| `host/src/lib.rs:2783` | the bare-object data-plane exit (`GET`/`PUT`/`DELETE`) | `principal.label()` |
+| `host/src/registrations.rs:423` | `POST /v1/{noun}` registration create | `rec.owner` |
+| `host/src/registrations.rs:527` | `DELETE /v1/{noun}/{id}` registration delete | `principal.label()` |
+| `host/src/sub_tokens.rs:328` | the sub-token mint, logged at path `/tokens/sub` (`:94`'s `ROUTE`, **without** the `/v1` prefix every other site writes) | `principal.label()` |
+
+So: the bare-object data plane, the `?meta=…` facet read, accessor dispatch, the `GET /v1` listing,
+SSE subscribe, registration create and delete, and the sub-token mint.
+
 **Mechanism, in order.**
 
-1. **Escape.** `access_log` (`host/src/lib.rs:2264-2270`) sends `path` and `subject` through
-   `escape_for_audit` before the line is built. This closes a live forgery primitive: today a
-   caller who can reach the data plane with a crafted object path writes raw bytes, newline
-   included, into an operator-facing stderr line — and `RESTACT_ACCESS_LOG=1` is set in shipped
-   deployments.
-2. **Take `path=` from the matched route parameter, never `req.uri()`.** The router's own extracted
-   path parameter is decoded exactly once and carries no query string; `req.uri()` carries whatever
-   the client sent. The concrete object path **stays** in this line — it is the line's entire
+1. **Escape — the one defect.** `access_log` sends `path` and `subject` through `escape_for_audit`
+   before the line is built. This closes a live forgery primitive: today a caller who can reach any
+   of those sites with a crafted object path writes raw bytes, newline included, into an
+   operator-facing stderr line — and `RESTACT_ACCESS_LOG=1` is set in shipped deployments.
+2. **`path=` already comes from the matched route parameter, and must keep doing so.** This is an
+   invariant to preserve, **not** a fix: no call site reads `req.uri()` today — every one passes a
+   literal or `format!("/v1/{path}")` built from the once-decoded matched parameter
+   (`host/src/lib.rs:2237`, `:2664`, `:2698`, `:2748`, `:2783`), so the line already carries no query
+   string and no doubly-decoded bytes. The concrete object path **stays** — it is the line's entire
    purpose (review SEC-F3/OPS-4: *"without it, bulk enumeration and object writes leave no
    trace"*) — and this is the **one** place a concrete path is admitted, precisely because it is a
    log line and not a telemetry attribute (D4's never-list, and the principle: this is the record,
@@ -751,23 +812,28 @@ away, the "worker builds no exporter" pin reddens (and a negative control stays 
    the deployed route *pattern* belongs on the span and the metric, not here.
 
 **Why a second switch rather than widening the first.** `RESTACT_ACCESS_LOG` ships today with a
-documented scope — *"data-plane + `GET /v1` access"*, `docs/configuration.md:170` — and downstream
-assertions count `access ` lines. Silently adding one line per verb invocation would change a
-shipped deployment's log volume and redden count-based assertions that are correct today. That
-makes this a **scope change to the line [ADR-0028](0028-object-collection-listing.md) defined**, so
-it carries: a dated ADR-0028 amendment (Appendix B), its own switch, a rewrite of
-`docs/configuration.md:170` (Appendix A), and a downstream audit of every count-based `access `
-assertion.
+scope that, whatever `docs/configuration.md:170` says, is the eight-site table above — and
+downstream assertions count `access ` lines. Silently adding one line per verb invocation would
+change a shipped deployment's log volume and redden count-based assertions that are correct today.
+That makes this a **scope change to the line [ADR-0028](0028-object-collection-listing.md)
+defined**, so it carries: a dated ADR-0028 amendment (Appendix B), its own switch, a rewrite of
+`docs/configuration.md:170` that states the real scope (Appendix A), and a downstream audit of every
+count-based `access ` assertion **against the site table above** — the audit's baseline is that
+list, not the one-line summary the docs used to carry.
 
 **What a test pins.** (i) **RED:** an object path containing `%0A` produces exactly one stderr line,
 with the newline escaped — the test that fails today; (ii) the same for a subject containing a
-control byte; (iii) `path=` is the matched parameter: a request whose URI carries a query string
-logs no query string; (iv) with `RESTACT_ACCESS_LOG=1` alone, a verb invocation logs **no** `access `
+control byte; (iii) the preserved invariant: a request whose URI carries a query
+string still logs no query string, from every one of the eight sites; (iv) with `RESTACT_ACCESS_LOG=1` alone, a verb invocation logs **no** `access `
 line (the count-preserving control); (v) with both switches on it logs exactly one; (vi) with
 `RESTACT_ACCESS_LOG` unset and `RESTACT_ACCESS_LOG_INVOCATIONS=1`, nothing is logged.
 
 **Residuals.** The line still carries the concrete path and the subject in plain text on stderr, by
-design; escaping makes it unforgeable, not private. And the invocation extension makes the access
+design; escaping makes **one event exactly one line**, which is all it makes — `escape_for_audit`
+escapes ASCII control bytes and deliberately passes `\t` through (`host/src/egress.rs:1509-1517`),
+so a crafted path can still inject *intra-line* text that looks like another field
+(`subject=` inside a path). A parser must key on the first occurrence of each field, and this ADR
+does not claim the line is unforgeable — only unsplittable. And the invocation extension makes the access
 log the **unsampled per-route record** that D5's overflow fold relies on — so if an operator leaves
 `RESTACT_ACCESS_LOG_INVOCATIONS` off, the compensating control D5 names is not actually armed. The
 `docs/configuration.md` text says so in as many words.
@@ -845,9 +911,9 @@ collector, stated here before any operator points a host at `https://`. When TLS
 `deny.toml:3-8` — the root run covers host + conformance, and the workspace-excluded js-runner
 scope is untouched because this feature does not reach it.
 
-**Mechanism — the reqwest 0.13 ruling.** `reqwest-blocking-client` brings **reqwest 0.13.1** into
-this workspace, **beside `mcp/`'s held 0.12.28** (`docs/dependency-majors-2026-09.md:43`, which
-records the hold and says it *"wants an ADR"*). The consumer's owner **accepted** that on
+**Mechanism — the reqwest 0.13 ruling.** `reqwest-blocking-client` brings **reqwest `^0.13`**
+(0.13.x — 0.13.5 at the time of that audit) into this workspace, **beside `mcp/`'s held 0.12.28**
+(`docs/dependency-majors-2026-09.md:43`, which records the hold and says it *"wants an ADR"*). The consumer's owner **accepted** that on
 2026-09-22 — "needs to happen at some point" — and this is the record:
 
 1. **Two reqwest majors live in one lockfile** until `mcp/` moves. They compile twice and must be
@@ -1021,8 +1087,8 @@ Beyond each decision's own pins, four properties hold across the whole program.
   embedder-visible contract.
 - The access log's scope becomes operator-selectable, which is a documented behaviour change to the
   line ADR-0028 defined (amendment in Appendix B).
-- reqwest 0.13.1 enters the workspace beside `mcp/`'s 0.12.28, with the TLS-posture consequences
-  recorded and inert until TLS is enabled on this channel.
+- reqwest `^0.13` (0.13.x) enters the workspace beside `mcp/`'s 0.12.28, with the TLS-posture
+  consequences recorded and inert until TLS is enabled on this channel.
 - The host acquires a second outbound HTTP channel that egress mediation does not see.
 
 ## Consequences if declined
@@ -1072,7 +1138,7 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 
 **A.1 — the rewritten `RESTACT_ACCESS_LOG` row:**
 
-> | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log data-plane + `GET /v1` access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). `path` and `subject` are escaped (one call is one line) and `path` is the matched route parameter, never the raw URI. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
+> | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped, so one event is exactly one line — note that escaping is not anti-forgery beyond that: a tab and any non-control byte pass through, so parse each field at its first occurrence. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
 > | `RESTACT_ACCESS_LOG_INVOCATIONS` | *(off)* | With `RESTACT_ACCESS_LOG` on, extends the same `access …` line to verb invocations (one line per invocation, same grammar, `path` including the `:verb` suffix). Inert unless `RESTACT_ACCESS_LOG` is set. This is the unsampled per-route record of last resort: metric route labels fold into an overflow series past their cardinality limit, and this line does not. |
 
 **A.2 — the new section:**
@@ -1091,8 +1157,10 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > | `RESTACT_GUEST_LOG_BURST` | `50` | Per-tenant burst. |
 > | `RESTACT_GUEST_LOG_MAX_BYTES` | `4096` | Per-line cap, measured on the **escaped** form. An over-cap line is dropped whole, never truncated. |
 >
-> A dropped line is announced on stderr at most once per window as
-> `telemetry: guest log dropped n=… reason=rate|size window=…s`, with no subject and no guest bytes.
+> A dropped line is announced on stderr at most once per window **per (tenant, route)** as
+> `telemetry: guest log dropped route=… n=… reason=rate|size window=…s`, where `route` is the
+> host-minted deployed route pattern — the dropped line itself never reaches stderr, so this marker
+> is where the attribution lives. No subject, no principal id, no guest bytes.
 >
 > **Export is off unless you configure an endpoint.** With `OTEL_EXPORTER_OTLP_ENDPOINT` unset, no
 > exporter is built and no socket is opened. Set it (and build the host with `--features otel`) and
@@ -1128,17 +1196,26 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 >
 > **Escaping, unconditionally.** `path` and `subject` pass through `escape_for_audit` before the line
 > is built, so one access event is exactly one stderr line. Until this change a caller who could
-> reach the data plane with a crafted object path could write a newline into an operator-facing line
-> and forge a second one. `path` is additionally taken from the **matched route parameter**, never
-> from `req.uri()`, so it carries no query string and is decoded exactly once. The grammar —
+> reach any emitting site with a crafted object path could write a newline into an operator-facing
+> line and forge a second one. Escaping buys exactly that and no more: control bytes are escaped, a
+> tab and every non-control byte pass through, so intra-line text that mimics a field is still
+> possible and a parser reads each field at its first occurrence. `path` continues to come from the
+> **matched route parameter** and never from `req.uri()` — that was already true at every call site
+> and is restated here as an invariant to preserve, not as a change. The grammar —
 > `access method=… path=… subject=… status=…` — is unchanged.
 >
-> **Scope, behind a second switch.** `RESTACT_ACCESS_LOG` keeps exactly the scope this ADR gave it:
-> the data plane and `GET /v1`. A new `RESTACT_ACCESS_LOG_INVOCATIONS` (default off, inert unless
-> `RESTACT_ACCESS_LOG` is on) extends the same line to verb invocations, one line per invocation,
-> with `path` including the `:verb` suffix and **no new field**. A second switch rather than a
-> widening, because this line's volume is deployed behaviour and count-based assertions exist
-> downstream.
+> **The scope this line actually had.** This ADR's own summary, and `docs/configuration.md`, said
+> "data-plane + `GET /v1`". The emitting sites are in fact eight: the bare-object data plane, the
+> `?meta=…` facet read, the accessor-dispatch exit, the `GET /v1` listing, the SSE subscribe arm
+> (with a synthetic `method=GET-SSE`), registration create and delete, and the sub-token mint (at
+> `/tokens/sub`, without the `/v1` prefix the others carry). Anything auditing this line's volume — including the
+> downstream count-based assertions — takes that list as its baseline.
+>
+> **Scope, behind a second switch.** `RESTACT_ACCESS_LOG` keeps exactly those sites. A new
+> `RESTACT_ACCESS_LOG_INVOCATIONS` (default off, inert unless `RESTACT_ACCESS_LOG` is on) extends
+> the same line to verb invocations, one line per invocation, with `path` including the `:verb`
+> suffix and **no new field**. A second switch rather than a widening, because this line's volume is
+> deployed behaviour and count-based assertions exist downstream.
 >
 > Nothing else about the line changes: it still never logs object values, and it remains the
 > unsampled record of record — ADR-0100's metric route labels fold into an overflow series past
@@ -1194,9 +1271,13 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
   `docs/configuration.md:170` (`RESTACT_ACCESS_LOG`); `wit/world.wit:46-52` (`host.log`, per-tenant
   at `:50`); `host/src/lib.rs` (`:888-889`/`:893` worker vs runtime, `:1364` `axum::serve` with no
   `ConnectInfo`, `:1379`/`:1408` `/readyz`, `:1838-1843` `expose_headers`, `:2095` +
-  `:2099`/`:2102` `authenticate_request` and its mechanism branches, `:2199`/`:2616`/`:2805` the
-  deciding resolutions, `:1634` the sub-token middleware's swallowed error, `:2255`
-  `access_log_enabled`, `:2264-2270` the unescaped access line);
+  `:2099`/`:2102` `authenticate_request` and its mechanism branches, `:1599`/`:1634` `custom_route_handler`'s single
+  resolution (the one `RouteContext::mediated_call` spends, `:1627-1633`) with its swallowed auth
+  error, `:2199`/`:2616`/`:2805` the other three handlers' authorizing resolutions, `:2255`
+  `access_log_enabled`, `:2264-2270` the unescaped access line and its eight callers at `:2237`,
+  `:2662`, `:2698`, `:2748`, `:2783`, `host/src/registrations.rs:423`/`:527` and
+  `host/src/sub_tokens.rs:328`/`:94`); `host/src/quota.rs:6`/`:8-11` (unset caps mean unlimited;
+  ADR-0057 windowing);
   `host/src/auth.rs:28-48`/`:47`/`:77-79`/`:81-83` (`Principal`, `SubScope`, `is_anonymous`,
   `label`); `host/src/wasm_exec.rs` (`:582-585` the reassigned principal, `:586-592` the invoker,
   `:1019-1024` the `host.log` impl with the unescaped `eprintln!` at `:1022`, `:2044` `invoke_core`,
