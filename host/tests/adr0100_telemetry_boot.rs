@@ -597,6 +597,15 @@ fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matche
         if line.starts_with("telemetry:") {
             continue;
         }
+        // ONE named exemption, removed when B.6 converts `bootstrap.rs`: the
+        // demo-bootstrap warning is a pre-conversion `eprintln!` that fires
+        // whenever `examples/demo`'s wasm is not built (it is not, in this
+        // test job), so it is still plain text in JSON mode. No other
+        // unconverted line is tolerated here — a new plain-text line is a
+        // regression this test must catch.
+        if line.starts_with("warning: could not bootstrap demo from ") {
+            continue;
+        }
         let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
             panic!("RESTACT_LOG_FORMAT=json: line did not parse as JSON ({e}): {line:?}")
         });
