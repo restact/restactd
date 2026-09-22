@@ -2298,9 +2298,25 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
-        eprintln!(
-            "access method={method} path={path} subject={subject} status={}",
-            status.as_u16()
+        let status_code = status.as_u16();
+        // ADR-0100 B.4 pilot conversion (orchestrator ruling 2026-09-22): the
+        // ONE `eprintln!` site converted to a `tracing` event this
+        // increment — `message` is byte-identical to the pre-conversion
+        // line (T3(i) pins this in `adr0100_telemetry_boot.rs`, and is the
+        // reason this must never drift from the literal grammar below), with
+        // the four values also carried as structured fields on target
+        // `restact.access` for `RESTACT_LOG_FORMAT=json` and (once stage C
+        // ships) the OTLP log plane. No other `eprintln!` site is converted
+        // in this increment (B.6's job) — `host/src/telemetry.rs`'s
+        // hand-written `FormatEvent` is what keeps stderr's TEXT-mode output
+        // unchanged despite the mechanism switch.
+        tracing::info!(
+            target: "restact.access",
+            method,
+            path = %path,
+            subject = %subject,
+            status = status_code,
+            "access method={method} path={path} subject={subject} status={status_code}"
         );
     }
 }
