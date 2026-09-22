@@ -70,7 +70,12 @@ tokens `401`).
 | `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under the default any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |
 | `RESTACT_ACCESSOR_DISPATCH` | on | `off`/`0`/`false` → bare-object CRUD always serves stored data (no accessor dispatch). |
 | `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
-| `RESTACT_ACCESS_LOG` | off | `1`/`true` → log data-plane + `GET /v1` access to stderr (never object values). |
+| `RESTACT_ACCESS_LOG` | off | `1`/`true` → one `access method=… path=… subject=… status=…` line per data-plane read/write, `?meta` read, `GET /v1` listing, SSE subscribe, registration create/delete and sub-token mint (never object values). Fields are escaped so one event is one line and one field is one token. Verb invocations are NOT logged without the switch below (ADR-0100 D10). |
+| `RESTACT_ACCESS_LOG_INVOCATIONS` | off | With `RESTACT_ACCESS_LOG` on, adds the same line for every verb invocation (`path=` carries the `:verb` suffix). Inert on its own. |
+| `RESTACT_GUEST_LOG_CEILING_PER_SEC` | 200 | Process-wide ceiling on verb `host.log` lines reaching stderr (ADR-0100 D6). |
+| `RESTACT_GUEST_LOG_RATE_PER_SEC` | 20 | Per-tenant sustained `host.log` rate inside that ceiling, keyed on the invoking root principal. |
+| `RESTACT_GUEST_LOG_BURST` | 50 | Per-tenant `host.log` burst. |
+| `RESTACT_GUEST_LOG_MAX_BYTES` | 4096 | Per-line cap on the whole escaped `[guest …]` line; over-cap lines are dropped whole. Drops are announced as `telemetry: guest log dropped route=… n=… reason=rate\|size window=60s`. Bad or zero values warn and fall back to the default. |
 
 ## Admin
 
