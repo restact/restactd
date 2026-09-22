@@ -200,12 +200,27 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
     }
 }
 
+/// I-A (review-B5-r3.md): the WORKER's tag computation, extracted to ONE
+/// function so the `RESTACT_WORKER` path (`lib.rs`'s `run_worker`) and the
+/// oracle pin (`b1_oracle_isolated_outcome_matches_in_process_for_every_
+/// native_class` below) call the SAME code, rather than the oracle
+/// re-implementing `invoke_outcome(&result).as_str()` as its own copy — a
+/// copy pins only that two independent implementations happen to agree
+/// today, never that the real worker call site keeps calling it.
+pub(crate) fn wire_tag_for(result: &Result<Vec<u8>, InvokeError>) -> String {
+    invoke_outcome(result).as_str().to_string()
+}
+
 /// `restact.worker.exit` (D4's closed enum): `ok`, `timeout`, `killed`,
 /// `decode-failed`, `spawn-failed` (I6, review-B5a.md: reserved for
-/// `Command::spawn`/stdin-write/stdout-take/`wait`/reader failures — a
-/// process that never ran, or one whose plumbing broke before it could
-/// produce ANY output — distinct from `decode-failed`, which means a process
-/// exited cleanly but its stdout was not valid `WireResponse` JSON).
+/// `Command::spawn`/stdout-take/`wait`/reader failures — a process that
+/// never ran, or one whose plumbing broke before the parent could observe
+/// ANY output from it — distinct from `decode-failed`, which means a process
+/// exited cleanly but its stdout was not valid `WireResponse` JSON). A
+/// stdin-write failure is deliberately NOT in that list (BL-1,
+/// review-B5-r3.md): by the time a write to the child can fail, the child
+/// already spawned, so its exit is classified from what it actually did,
+/// never folded into `spawn-failed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerExit {
     Ok,
@@ -837,6 +852,19 @@ pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
 /// wires it in.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TARGET_GUEST: &str = "restact.guest";
+/// Minor 2 (review-B5-r3.md): the exact-name exclusion above only matches
+/// `TARGET_GUEST` itself, so a future SUB-target under the guest-log
+/// namespace (e.g. D5's own metric is named `restact.guest.log.dropped` —
+/// a stage-C target called `restact.guest.log` is a plausible next choice)
+/// would fall through to the generic `EXPORT_TARGET_PREFIX` rule and be
+/// exported. These two prefixes close that gap STRUCTURALLY, ahead of any
+/// such sub-target ever being minted — the same "by name, not by hoping
+/// the prefix rule happens not to admit it" posture `TARGET_GUEST` itself
+/// documents.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const TARGET_GUEST_DOT_PREFIX: &str = "restact.guest.";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const TARGET_GUEST_UNDERSCORE_PREFIX: &str = "restact.guest_";
 // These four are read only from `pg/mod.rs` and `pg/shared.rs`, both under
 // `mod pg;`'s `#[cfg(feature = "postgres")]` — cfg'd the same way here so a
 // default (non-`postgres`) build doesn't see them as dead code.
@@ -888,13 +916,27 @@ mod tests {
         assert_eq!(invoke_outcome(&Ok(Vec::new())).as_str(), "ok");
     }
 
+    /// Minor 4 (review-B5-r3.md ruling): REPLACES the pin above (authorized —
+    /// the only rewrite this task may make to an existing assertion). B-1's
+    /// fix (I-A) means the worker tags `Err` NATIVELY, in-process, before it
+    /// is ever flattened to a `code` string — so the only `Remote` the
+    /// parent can ever re-derive a tag for (via this fallback, reached only
+    /// for host-side failures that never got a worker to classify anything)
+    /// is `host_err`'s own `"host-error"` sentinel. The old per-code
+    /// mapping (`"forbidden"` → policy-denied, `"cpu-budget"`/`"quota"` →
+    /// fuel-exhausted) is UNREACHABLE dead code today, and it encoded
+    /// exactly the classify-by-`code` mapping B-1 retired — every code,
+    /// including ones that used to steer, now classifies `WorkerFailed`.
     #[test]
-    fn remote_outcome_classifies_by_the_workers_closed_code_never_by_worker_failed_catch_all() {
-        assert_eq!(remote_outcome("forbidden"), InvokeOutcome::PolicyDenied);
-        assert_eq!(remote_outcome("cpu-budget"), InvokeOutcome::FuelExhausted);
-        assert_eq!(remote_outcome("quota"), InvokeOutcome::FuelExhausted);
-        assert_eq!(remote_outcome("host-error"), InvokeOutcome::WorkerFailed);
-        assert_eq!(remote_outcome("script-error"), InvokeOutcome::VerbError);
+    fn remote_outcome_always_classifies_worker_failed_now_that_b1_tags_at_the_worker() {
+        for code in ["forbidden", "cpu-budget", "quota", "host-error", "script-error", ""] {
+            assert_eq!(
+                remote_outcome(code),
+                InvokeOutcome::WorkerFailed,
+                "code={code:?}: Remote is reachable only via a host-side failure now, so it must \
+                 always classify worker-failed, regardless of `code`"
+            );
+        }
     }
 
     #[test]
@@ -950,11 +992,11 @@ mod tests {
         ];
 
         for (name, make) in native_cases {
-            // "compute it the way the worker does" (lib.rs's RESTACT_WORKER
-            // path): classify the fully-typed error, then take its wire tag.
+            // I-A (review-B5-r3.md): call `wire_tag_for` — the SAME function
+            // `run_worker` calls — rather than re-implementing its body here.
             let in_process = invoke_outcome(&Err(make()));
-            let wire_tag = in_process.as_str();
-            let round_tripped = InvokeOutcome::from_wire_tag(wire_tag);
+            let wire_tag = wire_tag_for(&Err(make()));
+            let round_tripped = InvokeOutcome::from_wire_tag(&wire_tag);
             assert_eq!(
                 round_tripped,
                 Some(in_process),
@@ -989,8 +1031,8 @@ mod tests {
                 InvokeOutcome::VerbError,
                 "sanity: in-process Guest{{..}} is ALWAYS verb-error, regardless of code"
             );
-            let wire_tag = in_process.as_str();
-            let round_tripped = InvokeOutcome::from_wire_tag(wire_tag);
+            let wire_tag = wire_tag_for(&Err(guest_err()));
+            let round_tripped = InvokeOutcome::from_wire_tag(&wire_tag);
             assert_eq!(
                 round_tripped,
                 Some(InvokeOutcome::VerbError),

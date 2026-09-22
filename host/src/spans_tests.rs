@@ -1342,6 +1342,64 @@ fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact
     );
 }
 
+/// Minor 2 (review-B5-r3.md): the by-name exclusion above matches the EXACT
+/// target only, so a future SUB-target under the guest-log namespace (e.g.
+/// D5's own metric is named `restact.guest.log.dropped` — a stage-C target
+/// called `restact.guest.log` is a plausible next choice) would fall
+/// through to the generic `"restact."`-prefix rule and be exported. Fixed:
+/// `export_filter` also excludes anything under a `restact.guest.`/
+/// `restact.guest_` prefix.
+#[test]
+fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
+    // `tracing`'s `target:` must be a string literal (it feeds a static
+    // callsite), so the two forms get their own literal blocks rather than
+    // a loop over a runtime `&str`.
+    {
+        let (layer, _guard) = install_capture();
+        let span = crate::telemetry::facade::auth_span();
+        {
+            let _entered = span.enter();
+            tracing::info!(
+                target: "restact.guest.log",
+                probe = "guest_log_sub_target_probe",
+                "sub-target (dot form)"
+            );
+        }
+        let events = layer.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
+            "Minor 2: an event targeted \"restact.guest.log\" (a guest-log SUB-target) must be \
+             excluded from export_filter, never admitted merely because it is \
+             \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
+             captured: {events:?}"
+        );
+    }
+    {
+        let (layer, _guard) = install_capture();
+        let span = crate::telemetry::facade::auth_span();
+        {
+            let _entered = span.enter();
+            tracing::info!(
+                target: "restact.guest_log",
+                probe = "guest_log_sub_target_probe",
+                "sub-target (underscore form)"
+            );
+        }
+        let events = layer.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
+            "Minor 2: an event targeted \"restact.guest_log\" (a guest-log SUB-target) must be \
+             excluded from export_filter, never admitted merely because it is \
+             \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
+             captured: {events:?}"
+        );
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // 6. Structural pin: no `"restact."` string literal exists anywhere under
 //    `host/src/` OUTSIDE the facade file (Minor 10, review-B5-final.md: the
@@ -1422,6 +1480,89 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
     assert!(
         offenders.is_empty(),
         "a \"restact.\"-prefixed literal was minted OUTSIDE the facade ({FACADE_PATH}):\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Minor 5 (review-B5-r3.md): a source-shape pin, alongside the literal scan
+/// above, for I-3's "by construction" claim — `authenticate_in_span`'s own
+/// doc comment used to say a new call site gets a `restact.auth` span "by
+/// construction", which was false (`crate::authenticate_request` is still
+/// callable directly, and MCP does exactly that). This is what actually
+/// makes that claim true going forward: the allowlist below is the CLOSED
+/// set of enclosing functions/files a direct `authenticate_request(` call
+/// may appear in TODAY — the helper's own body, MCP's `call_tool_impl`
+/// (which cannot use the helper — its call runs already-current under
+/// `restact.mcp.call_tool`, not `restact.auth`), and the seven named ad-hoc
+/// wrappers that predate the helper and mint their own `restact.auth` span
+/// by hand. A FUTURE authenticating call site belongs in
+/// `authenticate_in_span`; widening this allowlist instead of using it is
+/// the signal that it did not.
+#[test]
+fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp() {
+    let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    const ALLOWED_FNS: &[&str] = &[
+        "authenticate_in_span", // the helper's own body
+        "list_objects_handler_inner",
+        "handle_v1_inner",
+        "upload_module",
+        "list_operations_inner",
+        "get_operation_inner",
+        "cancel_operation_inner",
+    ];
+
+    fn fn_name_from_signature(line: &str) -> Option<String> {
+        let trimmed = line.trim_start();
+        let after_fn = trimmed
+            .strip_prefix("pub(crate) async fn ")
+            .or_else(|| trimmed.strip_prefix("pub async fn "))
+            .or_else(|| trimmed.strip_prefix("async fn "))
+            .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            .or_else(|| trimmed.strip_prefix("pub fn "))
+            .or_else(|| trimmed.strip_prefix("fn "))?;
+        let name_end = after_fn.find(|c: char| c == '(' || c.is_whitespace())?;
+        Some(after_fn[..name_end].to_string())
+    }
+
+    let mut offenders = Vec::new();
+    for entry in walk_rs_files(&host_src) {
+        if entry.ends_with("spans_tests.rs") || entry.to_string_lossy().contains("test_capture") {
+            continue;
+        }
+        // MCP's `call_tool_impl` is the ONE call site the ADR documents as
+        // unable to use the helper at all (D4) — excluded by FILE, since it
+        // is the only production call to `authenticate_request(` this file
+        // is expected to contain.
+        let is_mcp_file = entry.ends_with("mcp_facet.rs");
+        let text = std::fs::read_to_string(&entry).unwrap_or_default();
+        let mut current_fn: Option<String> = None;
+        for (lineno, line) in text.lines().enumerate() {
+            if let Some(name) = fn_name_from_signature(line) {
+                current_fn = Some(name);
+            }
+            let is_definition = line.contains("fn authenticate_request(");
+            if line.contains("authenticate_request(") && !is_definition {
+                if is_mcp_file {
+                    continue;
+                }
+                let allowed = current_fn.as_deref().is_some_and(|f| ALLOWED_FNS.contains(&f));
+                if !allowed {
+                    offenders.push(format!(
+                        "{}:{}: {} (enclosing fn: {:?})",
+                        entry.display(),
+                        lineno + 1,
+                        line.trim(),
+                        current_fn
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "Minor 5: a call to authenticate_request() was found outside authenticate_in_span, the \
+         named ad-hoc wrappers, and MCP's call_tool_impl — a new authenticating call site \
+         belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
     );
 }
@@ -1777,6 +1918,25 @@ async fn put_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (S
     send(state, req).await
 }
 
+/// I-B (review-B5-r3.md): a binary (non-JSON `Content-Type`) PUT — the data
+/// plane routes this to `object_put_blob`, never the JSON attrs path.
+async fn put_blob_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(bytes))
+        .unwrap();
+    send(state, req).await
+}
+
 async fn put_plain(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
     let req = Request::builder().method("PUT").uri(uri).body(Body::from(body.to_string())).unwrap();
     send(state, req).await
@@ -2086,6 +2246,142 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
         Some("deny"),
         "got {:?}",
         last.fields
+    );
+}
+
+/// I-B (review-B5-r3.md): I-4's fix only reached the JSON write gate
+/// (`check_object_write`) and the delete gate — a denied BLOB PUT
+/// (`data.rs:1253`, `object_put_blob`'s object-level write check) still
+/// minted no `restact.policy` span at all.
+#[tokio::test]
+async fn policy_span_is_recorded_for_a_denied_blob_put() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spans/policyBlobDeny",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, b) = put_blob_as(
+        &st,
+        "/v1/spans/policyBlobDeny",
+        &bob,
+        "image/png",
+        vec![0x89, b'P', b'N', b'G'],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(
+        !policies.is_empty(),
+        "I-B: a denied BLOB PUT must record a restact.policy span too, not just the JSON write \
+         gate; captured: {:?}",
+        layer.spans()
+    );
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("deny"),
+        "got {:?}",
+        last.fields
+    );
+}
+
+/// I-B (review-B5-r3.md): the raw `$policy` READ (`data.rs:278`,
+/// `object_policy`, gated on the SAME write/manage authority a `$policy`
+/// WRITE needs — "if you can change it, you can read it") minted no
+/// `restact.policy` span either. Bob may READ the object itself
+/// (`read:["public"]`) but may not MANAGE its `$policy` (`write:["owner"]`)
+/// — the manage-authority gate denies him even though the object is
+/// publicly readable.
+#[tokio::test]
+async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spans/policyMetaReadDeny",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (s, b) = get_as(&st, "/v1/spans/policyMetaReadDeny?meta=policy", &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}"); // absent-indistinguishable, per data.rs's own doc comment
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(
+        !policies.is_empty(),
+        "I-B: a denied `?meta=policy` manage-read must record a restact.policy span too; \
+         captured: {:?}",
+        layer.spans()
+    );
+    let last = policies.last().unwrap();
+    assert_eq!(
+        last.fields.get("restact.policy.decision").map(String::as_str),
+        Some("deny"),
+        "got {:?}",
+        last.fields
+    );
+}
+
+/// Minor 9 (review-B5-r3.md): `check_object_write`'s object-level write
+/// check sat INSIDE `for name in incoming.keys()`, so an ADMITTED write
+/// with N undeclared properties minted N identical `restact.policy` spans
+/// — the decision (`effective.allows_write(principal)`) does not depend on
+/// `name` at all. Fixed: exactly one span for the whole PUT, regardless of
+/// how many undeclared properties it carries.
+#[tokio::test]
+async fn one_policy_span_per_put_regardless_of_property_count() {
+    let (layer, _guard) = install_capture();
+    let st = js_auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spans/policyWriteAllowMulti",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // Three UNDECLARED properties in one PUT, all admitted (alice is owner).
+    let (s, b) = put_as(
+        &st,
+        "/v1/spans/policyWriteAllowMulti",
+        &alice,
+        r#"{"a":"1","b":"2","c":"3"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert_eq!(
+        policies.len(),
+        1,
+        "Minor 9: a PUT with 3 undeclared properties must mint exactly ONE restact.policy span \
+         (the object-level write decision doesn't depend on `name`), not one per property; \
+         captured: {:?}",
+        layer.spans()
     );
 }
 
@@ -2492,7 +2788,21 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         data: "{}".to_string(),
         ..Default::default()
     };
-    let fired = crate::registrations::deliver_event(&st, &ev).await;
+    // Minor 1 (review-B5-r3.md): the SAME defect the original Minor 1 fixed
+    // for `schedule_fire_span` — a bare `#[tokio::test]` body enters no span
+    // of its own, so a mutation that dropped `parent: None` from
+    // `subscription_deliver_span()` had NOTHING to inherit and stayed
+    // undetected. Enter a real, CAPTURABLE span first (the same
+    // `restact.test_probe` pattern `schedule_fire_span_is_a_root_span_per_
+    // tick` above uses), held across the `.await`, so that mutation becomes
+    // observable.
+    let ambient =
+        tracing::info_span!(target: "restact.test_probe", "subscription_deliver_ambient_probe");
+    let ambient_id = ambient.id().expect("span id");
+    let fired = {
+        let _entered = ambient.enter();
+        crate::registrations::deliver_event(&st, &ev).await
+    };
     assert_eq!(fired, 1, "expected exactly one matching subscription to fire");
 
     let delivers = layer.spans_named("restact.subscription.deliver");
@@ -2505,7 +2815,9 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     );
     assert_eq!(
         delivers[0].parent, None,
-        "restact.subscription.deliver must be a ROOT span; got parent {:?}",
+        "restact.subscription.deliver must be a ROOT span, EVEN WITH an ambient span current \
+         (id={}); got parent {:?}",
+        ambient_id.into_u64(),
         delivers[0].parent
     );
 }

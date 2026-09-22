@@ -327,9 +327,14 @@ impl ProcessExecutor {
         // apart from a clean exit with unparseable stdout
         // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
         // only the OS exit status distinguishes them. Every OTHER early
-        // return above this point (serialize/spawn/stdin/stdout/wait/reader)
-        // means the worker never produced ANY output and is classified
-        // `WorkerExit::SpawnFailed` instead.
+        // return above this point (serialize/spawn/stdout-take/wait/reader)
+        // means the worker never PRODUCED ANY OUTPUT AT ALL — it never
+        // started, or the parent lost its own handle to it — and is
+        // classified `WorkerExit::SpawnFailed` instead. A stdin-write
+        // failure is deliberately NOT in that list (BL-1, review-B5-r3.md):
+        // the child already spawned by the time a write to it can fail, so
+        // it falls through to this SAME wait/drain/decode path rather than
+        // returning early.
         let mut exit_status: Option<std::process::ExitStatus> = None;
         let timed_out = loop {
             match child.try_wait() {
@@ -806,9 +811,15 @@ impl Executor for ProcessExecutor {
             // classification when it sent one — computed in-process, on the
             // fully-typed error, before it was ever flattened to the `code`
             // string a guest could otherwise steer. Falls back to re-deriving
-            // one from the (possibly guest-chosen) `code` only for the
-            // host-side failure paths that never reached a worker to
-            // classify anything (spawn/decode/timeout/…).
+            // one from `code` only for the host-side failure paths that never
+            // reached a worker to classify anything (spawn/decode/timeout/…)
+            // — `code` there is always a HOST-minted sentinel
+            // (`host_err`'s `"host-error"`, or none at all for `Timeout`),
+            // never one a guest chose (Minor 4, review-B5-r3.md: the prior
+            // wording here — "the (possibly guest-chosen) `code`" — was
+            // false; a guest-chosen `code` only ever reaches THIS fallback
+            // through a `wire_outcome` that is already `Some(..)`, which
+            // means it never reaches this fallback at all).
             let outcome =
                 wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
@@ -1587,6 +1598,55 @@ mod tests {
         );
     }
 
+    /// BL-1 (review-B5-r3.md): `/bin/echo` ignores stdin and exits near-
+    /// instantly, so a request large enough to overflow the pipe's 64 KiB
+    /// buffer makes the parent's `stdin.write_all` fail with EPIPE
+    /// DETERMINISTICALLY — no timing race, unlike the small requests the
+    /// sibling tests above/below send (whose EPIPE depends on whether the
+    /// child has already exited by the time the parent writes, which is why
+    /// review-B5-r3.md found them flaky under load). A child that spawned
+    /// successfully and then exited/closed its pipe before or during the
+    /// write is NOT a spawn failure; it must still be classified from what
+    /// it actually did — here, `decode-failed` (echo's stdout is not a
+    /// `WireResponse`). RED at HEAD: the stdin-write-error arm reports
+    /// `spawn-failed` unconditionally, never looking at what the child did.
+    #[test]
+    fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
+        if !std::path::Path::new("/bin/echo").exists() {
+            eprintln!("  (skip) /bin/echo unavailable on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+        // > the pipe's 64 KiB capacity — guarantees the write blocks (or is
+        // refused) rather than completing before echo has any chance to exit.
+        let big_input = vec![b'x'; 1024 * 1024];
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), big_input)
+                .expect_err("garbage stdout must not decode as a WireResponse");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("decode-failed"),
+            "BL-1: an EPIPE on stdin after a successful spawn must classify from what the child \
+             actually did (decode-failed here, since the child ran and exited with garbage \
+             stdout), never spawn-failed (that means the worker never started, or the parent \
+             lost its own handle to it); got {:?}",
+            workers[0].fields
+        );
+    }
+
     /// I6 (review-B5a.md): D4's `restact.worker.exit` closed enum gains
     /// `spawn-failed`, reserved for `Command::spawn`/stdin-write/stdout-take/
     /// `wait` failures — a process that never ran, or one whose plumbing
@@ -1829,6 +1889,66 @@ mod tests {
         );
     }
 
+    /// Minor 12 (review-B5-r3.md): the pin above covers ALLOW only for the
+    /// process-isolation verb-arm `restact.policy` span — cheap to also pin
+    /// DENY. An owner-only verb, invoked by a non-owner, must still mint
+    /// exactly one `restact.policy{decision=deny}` span under process
+    /// isolation, mirroring the in-process backend's verb-arm gate.
+    #[test]
+    fn i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let owner_only = Policy {
+            owner: "alice".to_string(),
+            read: vec![crate::policy::Subject::Public],
+            execute: vec![crate::policy::Subject::Owner],
+            write: vec![crate::policy::Subject::Owner],
+        };
+        pe.deploy_source(
+            "wrk:policytreedeny",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(owner_only),
+        )
+        .expect("deploy js verb");
+
+        let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
+        let spans = capture_invoke_and_worker_spans(|| {
+            let err = pe
+                .invoke("wrk:policytreedeny", Some(VerbKind::Action), &mallory, Vec::new())
+                .expect_err("a non-owner must be refused execute");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                "got {err:?}"
+            );
+        });
+        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+        assert_eq!(
+            policies.len(),
+            1,
+            "Minor 12: a DENIED verb-arm execute check must mint exactly one restact.policy \
+             span under process isolation too; captured: {spans:?}"
+        );
+        assert_eq!(
+            policies[0].fields.get("restact.policy.decision").map(String::as_str),
+            Some("deny"),
+            "got {:?}",
+            policies[0].fields
+        );
+    }
+
     /// A JS-source `DeployOptions` with a caller-supplied policy and every
     /// grant off — none of the B1 scenarios need compose/data/event/llm.
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
@@ -2061,6 +2181,70 @@ mod tests {
             invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
             Some("worker-failed"),
             "got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// I-A (review-B5-r3.md): the four `b1_invoke_outcome_*` pins above only
+    /// exercise a NATIVE class or a plain script-error; none of them can
+    /// distinguish "classify natively, on the fully-typed error, before it
+    /// is flattened to `code`" (B-1's real fix) from "re-derive from the
+    /// FLATTENED `code` string" (B-1's original hole) for a code REUSED by
+    /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
+    /// policy_denied_for_an_execute_refusal_under_process_isolation` above
+    /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
+    /// re-deriving from `code` gives the SAME (correct) answer for it too.
+    /// This drives a GUEST that throws the exact tagged shape a real
+    /// host-capability error carries (`\u{1}restact-host-error\u{1}<code>
+    /// \u{1}<message>`, see `examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`/
+    /// `host_error_from`) WITHOUT calling anything that could produce a real
+    /// one — a guest forgery of a RESERVED code — and asserts the recorded
+    /// outcome is `verb-error`, never `policy-denied`.
+    #[test]
+    fn b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:forgedforbidden",
+            b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001x'); }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke(
+                    "wrk:forgedforbidden",
+                    Some(VerbKind::Action),
+                    &Principal::anonymous(),
+                    Vec::new(),
+                )
+                .expect_err("a guest-forged host error must still surface as an error");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("verb-error"),
+            "I-A: a GUEST-forged \"forbidden\" code must classify as verb-error — the worker \
+             tags its OWN Guest{{..}} natively, before flattening to `code` — never policy-denied, \
+             which is what re-deriving from the flattened `code` string would give; got {:?}",
             invokes[0].fields
         );
     }

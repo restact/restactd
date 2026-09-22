@@ -2156,10 +2156,13 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
         // guest could otherwise steer — via the SAME `facade::invoke_outcome`
         // the parent's in-process backend uses. Computed on `&result` so
-        // `result` is still available to move into the `match` below.
-        let outcome = telemetry::facade::invoke_outcome(&result)
-            .as_str()
-            .to_string();
+        // `result` is still available to move into the `match` below. I-A
+        // (review-B5-r3.md): this is now `facade::wire_tag_for`, the ONE
+        // function both this call site and the oracle pin
+        // (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_
+        // class`, `telemetry/facade.rs`) call, so the oracle actually pins
+        // THIS call site rather than a copy of its logic.
+        let outcome = telemetry::facade::wire_tag_for(&result);
         Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -2214,15 +2217,18 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
-/// CURRENT (a no-op if none is — e.g. a management-plane call site that
-/// authenticates but was never wrapped in one), rather than minting its
-/// own. The span itself is created exactly once per request, around the
-/// `/v1/{*path}` verb-dispatch handler ([`handle_v1`]) — not here — because
-/// this function is shared by every authenticated call site (deploy,
-/// schedules, the data-plane branches, …) and only the dispatch path is
-/// part of the D4 span tree in B.5; a second `restact.auth` per request
-/// (one for a management-plane call this function ALSO serves) would be a
-/// wrong span count, not just a wrong parent.
+/// CURRENT, rather than minting its own — this function is shared by every
+/// authenticated call site. Minor 5 (review-B5-r3.md): the span itself is
+/// NOT always minted by [`handle_v1`] specifically — most call sites mint
+/// theirs through [`authenticate_in_span`] below, and a handful that predate
+/// that helper (`handle_v1`, `upload_module`, and the async-operations
+/// listing/poll/cancel handlers) mint their own by hand around a direct call
+/// to this function instead; MCP's `call_tool` also calls this function
+/// directly, under `restact.mcp.call_tool` (never `restact.auth`). Either
+/// way, exactly one `restact.auth` span exists per request by the time this
+/// function records onto it — enforced by `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_
+/// and_mcp` structural pin, not by this doc comment.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 async fn authenticate_request(
     state: &AppState,
@@ -2251,14 +2257,22 @@ async fn authenticate_request(
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
 /// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
-/// embedder-registered custom route (seven of the eight I-3 found — the
-/// eighth is MCP's `call_tool`, which cannot: its `authenticate_request` call
-/// runs from inside the `rmcp` SDK's own tool-call dispatch, already current
-/// under `restact.mcp.call_tool`, so D4 documents that span as MCP's auth
-/// span instead of minting a second one) route through this instead of
-/// calling `authenticate_request` directly — so a new authenticating call
-/// site gets a `restact.auth` span child of `http.server` by construction,
-/// not by remembering to wrap it.
+/// embedder-registered custom route route through this instead of calling
+/// `authenticate_request` directly. Minor 5 (review-B5-r3.md): this is NOT
+/// the only path onto a `restact.auth` span, and getting one is not
+/// enforced "by construction" merely by this function existing — a call
+/// site may still mint its own span by hand and call `authenticate_request`
+/// directly instead. `handle_v1`, `upload_module`, and the async-operations
+/// listing/poll/cancel handlers do exactly that (they predate this helper);
+/// MCP's `call_tool` calls `authenticate_request` directly too, under
+/// `restact.mcp.call_tool` (it cannot use this helper — its call runs from
+/// inside the `rmcp` SDK's own tool-call dispatch, already current under
+/// that span, so D4 documents that span as MCP's auth span instead of
+/// minting a second one). What actually closes the gap is a structural pin,
+/// `spans_tests.rs`'s `no_authenticate_request_call_outside_the_helper_the_
+/// ad_hoc_wrappers_and_mcp`: any NEW direct call to `authenticate_request`
+/// outside its fixed allowlist fails that test, so a new authenticating
+/// call site belongs here instead.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 async fn authenticate_in_span(
     state: &AppState,
