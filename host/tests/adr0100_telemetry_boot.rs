@@ -287,11 +287,6 @@ fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
     (text, status)
 }
 
-/// Count exact, non-overlapping occurrences of `needle` in `haystack`.
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
-    haystack.matches(needle).count()
-}
-
 fn lines_starting_with<'a>(haystack: &'a str, prefix: &str) -> Vec<&'a str> {
     haystack.lines().filter(|l| l.starts_with(prefix)).collect()
 }
