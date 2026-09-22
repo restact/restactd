@@ -2977,8 +2977,24 @@ async fn handle_v1_inner(
                         .get("raw")
                         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                         .unwrap_or(false);
+                    // ADR-0100 D4 "the one non-obvious wiring step" (I-B,
+                    // review-B5-r3.md): `meta_op` now enters a `restact.policy`
+                    // span (the raw `$policy` read's manage-authority gate),
+                    // so this hop needs the SAME span+dispatch carry-over
+                    // `run_wasm_blocking` (`invoke.rs`) already does for the
+                    // data-plane's own blocking hop — a bare `spawn_blocking`
+                    // resolves the AMBIENT (global-or-none) dispatcher on the
+                    // blocking-pool's OS thread, silently dropping any span
+                    // minted inside a thread-local-scoped subscriber (a test's
+                    // `install_capture()`; unaffected in production, whose
+                    // subscriber is process-global).
+                    let span = tracing::Span::current();
+                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
                     let resp = tokio::task::spawn_blocking(move || {
-                        meta_op(&st, &p2, &facet2, &principal, raw)
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            let _entered = span.enter();
+                            meta_op(&st, &p2, &facet2, &principal, raw)
+                        })
                     })
                     .await
                     .unwrap_or_else(|j| {

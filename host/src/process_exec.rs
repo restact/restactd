@@ -275,16 +275,22 @@ impl ProcessExecutor {
         match child.stdin.take() {
             Some(mut stdin) => {
                 if let Err(e) = stdin.write_all(&req_json) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (
-                        Err(host_err(format!("write worker stdin: {e}"))),
-                        0,
-                        WorkerExit::SpawnFailed,
-                        None,
-                    );
+                    // BL-1 (review-B5-r3.md): `spawn()` already returned, so the
+                    // child EXISTS — an EPIPE (or any other write error) here
+                    // means it exited or closed its read end before reading,
+                    // never that it "never started". That is not a spawn
+                    // failure: drop `stdin` (closing the pipe, same as the
+                    // success path) and fall through to the wait/drain/decode
+                    // logic below unchanged, so the class comes from what the
+                    // child actually did (`killed`/`decode-failed`/`ok`), never
+                    // folded into `SpawnFailed`. Diagnostic only, stderr (never
+                    // stdout — worker stdout is sacred on the OTHER side of
+                    // this boundary too, but this is the PARENT's own stderr).
+                    eprintln!("write worker stdin: {e} (worker spawned; classifying from its exit)");
                 }
-                // `stdin` drops here, closing the pipe.
+                // `stdin` drops here on EITHER path (success or a write
+                // error), closing the pipe so the worker's `read_to_end`
+                // returns.
             }
             None => {
                 let _ = child.kill();

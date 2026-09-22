@@ -155,24 +155,23 @@ impl InvokeOutcome {
     }
 }
 
-/// B1 (review-B5a.md): a `Remote{code,..}` (returned by a process-isolated
-/// worker, `process_exec.rs`) is classified by the worker's own CLOSED
-/// `code` taxonomy — never by error text — the same way the in-process arms
-/// below classify the matching native `InvokeError` variant. `code ==
-/// "forbidden"` → `policy-denied` (matches `Forbidden` below); `"cpu-budget"`
-/// or `"quota"` → `fuel-exhausted` (matches `OutOfFuel`/`Quota` below);
-/// `"host-error"` → `worker-failed`, the one class this bucket legitimately
-/// covers (`process_exec.rs`'s own `host_err` sentinel, minted only for a
-/// host-side plumbing failure — see [`WorkerExit::SpawnFailed`] and
-/// `decode-failed`); anything else (a guest's own application code, e.g.
-/// `"script-error"`) → `verb-error`, matching `Guest{..}` below.
-fn remote_outcome(code: &str) -> InvokeOutcome {
-    match code {
-        "forbidden" => InvokeOutcome::PolicyDenied,
-        "cpu-budget" | "quota" => InvokeOutcome::FuelExhausted,
-        "host-error" => InvokeOutcome::WorkerFailed,
-        _ => InvokeOutcome::VerbError,
-    }
+/// Minor 4 (review-B5-r3.md): `Remote{code,..}` (returned by a
+/// process-isolated worker, `process_exec.rs`) is reachable ONLY through
+/// `host_err`'s `"host-error"` sentinel now — B-1's fix (I-A) means every
+/// OTHER case this used to classify by `code` (a guest's own chosen code, an
+/// execute refusal, a busy loop) is tagged NATIVELY, in-process, on the
+/// worker, via [`invoke_outcome`]/[`wire_tag_for`] and sent on the wire,
+/// before it is ever flattened to this `code` string — so the parent's own
+/// re-derivation from `code` (this function) never actually sees any of
+/// those cases; it only ever runs for a genuine HOST-side failure
+/// (`process_exec.rs`'s `host_err`, minted only for spawn/stdout/wait/
+/// reader-panic plumbing failures — see [`WorkerExit::SpawnFailed`] and
+/// `decode-failed`). `Remote` therefore always classifies `worker-failed`
+/// now; the prior per-code mapping this superseded (`"forbidden"` →
+/// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) was exactly
+/// the classify-by-`code` mapping B-1 retired.
+fn remote_outcome(_code: &str) -> InvokeOutcome {
+    InvokeOutcome::WorkerFailed
 }
 
 pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOutcome {

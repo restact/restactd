@@ -250,8 +250,15 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
         // D6/Minor 3 (review-B5-final.md): the reserved guest-log target is
         // excluded BY NAME, checked FIRST, before the generic prefix rule
         // below ever gets a chance to admit it — `facade::TARGET_GUEST`,
-        // never the literal spelled again here.
-        if target == facade::TARGET_GUEST {
+        // never the literal spelled again here. Minor 2 (review-B5-r3.md):
+        // widened to also exclude any SUB-target under the guest-log
+        // namespace, under either separator form — `facade::TARGET_GUEST_
+        // DOT_PREFIX`/`_UNDERSCORE_PREFIX`, never the literals spelled
+        // again here either.
+        if target == facade::TARGET_GUEST
+            || target.starts_with(facade::TARGET_GUEST_DOT_PREFIX)
+            || target.starts_with(facade::TARGET_GUEST_UNDERSCORE_PREFIX)
+        {
             return false;
         }
         // `facade::EXPORT_TARGET_PREFIX`, never the literal spelled again
