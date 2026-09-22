@@ -2138,9 +2138,22 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
 /// mints for that read never reaches this request's tree at all: it
 /// resolves the AMBIENT dispatcher on the blocking pool's own OS thread,
 /// which a thread-local-only subscriber (this test's `install_capture()`)
-/// never sees.
+/// never sees — and under a global (production) subscriber it becomes a
+/// second, orphaned ROOT (`parent: None`) instead of nesting anywhere under
+/// this request's `http.server`.
+///
+/// The mint authenticates through `authenticate_in_span`, which instruments
+/// only the authentication call itself (unlike `handle_v1`/
+/// `list_objects_handler`, which hold their own `restact.auth` span open
+/// around their WHOLE dispatch) — so by the time this attenuation check
+/// runs, the span that is actually ambient again is this request's
+/// `http.server`, not `restact.auth`. The pin below asserts against that
+/// real ambient parent rather than asserting `restact.auth`, which this
+/// call site's existing (pre-B.5, ADR-0092) span scope does not produce;
+/// widening that scope to make `restact.auth` the parent here too is a
+/// separate, larger change than carrying a `spawn_blocking` hop.
 #[tokio::test]
-async fn sub_token_mint_attenuation_read_gate_is_a_child_of_auth_span() {
+async fn sub_token_mint_attenuation_read_gate_is_not_an_orphan_root() {
     let (layer, _guard) = install_capture();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -2155,11 +2168,11 @@ async fn sub_token_mint_attenuation_read_gate_is_a_child_of_auth_span() {
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
-    // Two restact.auth spans are captured: one from the setup PUT above,
-    // one from the mint itself — the mint's is the LAST one, and it is the
-    // one the mint's own restact.policy span must nest under.
-    let auths = layer.spans_named("restact.auth");
-    let mint_auth = auths.last().expect("no restact.auth span captured at all");
+    // Two http.server spans are captured: one from the setup PUT above, one
+    // from the mint itself — the mint's is the LAST one, and it is the one
+    // the mint's own restact.policy span must nest under.
+    let servers = layer.spans_named("http.server");
+    let mint_server = servers.last().expect("no http.server span captured at all");
     let policies = layer.spans_named("restact.policy");
     assert!(
         !policies.is_empty(),
@@ -2169,9 +2182,10 @@ async fn sub_token_mint_attenuation_read_gate_is_a_child_of_auth_span() {
     );
     assert_eq!(
         policies.last().unwrap().parent,
-        Some(mint_auth.id),
-        "an uncarried spawn_blocking drops the span from the tree instead of nesting it under \
-         restact.auth; captured: {:?}",
+        Some(mint_server.id),
+        "an uncarried spawn_blocking either drops the span from the tree entirely or, under a \
+         global subscriber, records it as an orphaned second root (parent=None) instead of \
+         nesting it under this request's http.server; captured: {:?}",
         layer.spans()
     );
 }

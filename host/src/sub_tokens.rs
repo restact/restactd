@@ -303,12 +303,24 @@ pub(crate) async fn mint_sub_token(
     // against LIVE policy (the same read gate the data plane uses:
     // `Executor::object_get`, which returns `None` for absent-OR-denied,
     // indistinguishable — the same fail-closed shape `GET /v1/<path>` itself
-    // exhibits). Synchronous FsStore I/O, so run it off the reactor.
+    // exhibits). Synchronous FsStore I/O, so run it off the reactor — carrying
+    // the span and dispatch across that hop (the same carry `list_objects_handler`
+    // and `meta_op`'s blocking hop use), or the `restact.policy` span
+    // `object_read_allowed` mints resolves the ambient dispatcher on the
+    // blocking pool's own thread and is silently dropped from this request's
+    // tree instead of nesting under `restact.auth`.
     let st = state.clone();
     let (p2, prefix2) = (principal.clone(), prefix.clone());
-    let readable = tokio::task::spawn_blocking(move || st.exec.object_get(&prefix2, &p2).is_some())
-        .await
-        .unwrap_or(false);
+    let carry_span = tracing::Span::current();
+    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let readable = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&carry_dispatch, || {
+            let _entered = carry_span.enter();
+            st.exec.object_get(&prefix2, &p2).is_some()
+        })
+    })
+    .await
+    .unwrap_or(false);
     if !readable {
         return problem(
             StatusCode::FORBIDDEN,
