@@ -687,6 +687,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// only ever runs in the server process — never the `RESTACT_WORKER` re-exec
 /// path, which never serves the HTTP data plane).
 pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str) {
+    // `object_path` is the HTTP caller's own once-decoded route parameter and
+    // `principal` is the caller's subject -- both influenced by the caller as
+    // far as the identity authority/router permit (review-B6-c7a.md m-4, the
+    // one D8 audit line ADR-0100 D10's `access_log` escaping did not yet
+    // reach). Unescaped, a `%0A` splits this line into a truncated real
+    // record plus a caller-authored second `secrets-audit` line, and a `%20`
+    // lets a naive reader see a forged field ahead of the real one.
+    // `crate::egress::escape_field` is the SAME treatment `access_log` already
+    // applies to its own caller-influenced `subject` (`lib.rs:2517-2528`).
+    let object_path = crate::egress::escape_field(object_path);
+    let principal = crate::egress::escape_field(principal);
     tracing::info!(
         target: crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS,
         "secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}",

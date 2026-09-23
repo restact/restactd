@@ -3,13 +3,11 @@
 //! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
 //! "Conversion rules"/"Per-cluster pins" and
 //! `.superpowers/sdd/observability-2026-09/brief-B6-c7a-pins.md`'s
-//! orchestrator rulings. Tests only -- production (`secrets.rs`,
-//! `bootstrap.rs`, `facade.rs`) is UNCONVERTED as of this commit; every
-//! source-shape/JSON/filter pin below is RED today by design (proof pasted
-//! in the authoring report), and the process-level BYTE pins are already
-//! GREEN today (rule 1: the eprintln! text an implementer must reproduce
-//! byte-identically is exactly what these pins capture from the CURRENT,
-//! unconverted binary).
+//! orchestrator rulings, plus review-B6-c7a.md's fix-round findings (S-1,
+//! m-1, m-3, m-4). Tests only -- production (`secrets.rs`, `bootstrap.rs`,
+//! `facade.rs`) is now CONVERTED (n-1, review-B6-c7a.md: this file's own
+//! original authoring-time framing, preserved for git-blame history, is
+//! stale -- every pin below is GREEN against the current binary).
 //!
 //! ## Re-inventory (rg-confirmed, `#[cfg(test)]`/comments excluded): 18 sites
 //! -- 9 in `secrets.rs`, 9 in `bootstrap.rs`. `host/src/secrets_openbao.rs`
@@ -121,13 +119,13 @@
 //! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error via `map_ureq_err` -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
 //! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | **`TARGET_GUEST_AUDIT_SECRETS`** = `"restact.guest.audit.secrets"` (new; rule 8 -- see "Ruling" below) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next; `path={object_path}` is the concrete object path the caller asked to mount, which is why this rides a `restact.guest.`-prefixed target rather than a plain host one. |
 //! | `bootstrap.rs:125-126` `"warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"` | WARN | `TARGET_BOOT` (reused) | NO | Degraded (refuses, tier stays off), not itself the failure report of an operation that was attempted; `{path}` operator env; `{actual}`/`{expected}` are host-computed sha256 hex digests. |
-//! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module"`, wasmtime's own fixed message). |
+//! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module"`, wasmtime's own fixed message). **Not "always fixed", corrected per review-B6-c7a.md m-6**: `compile_code`'s `DeployError::DisallowedImport(name)` arm Displays `"disallowed import: {name}"`, where `name` is the WASM COMPONENT's OWN import name (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`) -- still ruled a HOST target (these are operator-configured artifacts and the mechanism is host validation, not guest output, matching cluster 6's `TARGET_AUTH`/`Jwks` precedent), and the name itself can never carry a raw newline: wasmparser's extern-name grammar rejects one outright with its own fixed `"invalid component: failed to parse WebAssembly module"` text, so no line can be forged this way. |
 //! | `bootstrap.rs:155-156` `"warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"` | WARN | `TARGET_BOOT` | NO | Same shape as `:125`. |
-//! | `bootstrap.rs:163` `"warning: could not register Python runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | Same trace as `:133` (identical call shape, same `register_script_runtime`). |
-//! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM (the JS interpreter's own parse-error text, which embeds a source-derived line/column, live-confirmed below: `"Error: expecting ';'\n    at verb:1:9\n"` for a deliberately-broken fixture) is identical to what a hostile verb upload would produce. Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
-//! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message. **Not live-driven here**: this worktree has no built `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm` (`RESTACT_REQUIRE_JS=1` only mandates the JS runner), and building one is out of this test-authoring task's scope. Structurally pinned via `SITE_TABLE` only, matching the class of "genuinely undriven here" sites every prior cluster's pin file has named (cluster 6's `LOG_READYZ`, cluster 5's `UnsupportedKey`/userinfo DEFERRED items). |
-//! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`). |
-//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Not live-driven here**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to SUCCEED first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- `examples/render-html/target/.../render_html.wasm` is not built in this worktree, and building it is out of scope. Structurally pinned via `SITE_TABLE` only. |
+//! | `bootstrap.rs:163` `"warning: could not register Python runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | Same trace as `:133` (identical call shape, same `register_script_runtime`) -- including the `DisallowedImport` correction above. |
+//! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM is identical to what a hostile verb upload would produce, and it carries MORE than a source-derived line/column (corrected per review-B6-c7a.md m-5, live-confirmed below): the JS interpreter echoes the source's own guest-chosen identifiers and string literals VERBATIM, raw newlines included -- `"Error: expecting ';'\n    at verb:1:9\n"` for a broken-syntax fixture, and, for a source whose string literal itself contains a raw `\n`, that byte reaches stderr unescaped too (`"Error: could not load module 'x\nfatal: forged'\n"`). Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
+//! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message, verbatim identifiers/literals and all (the same m-5 correction). **Now driven live (m-1, review-B6-c7a.md)**: `register_script_runtime`/`deploy_source` never inspect the wasm's own declared language, only the caller-supplied media-type parameter, so `RESTACT_PY_RUNNER_WASM` accepts the already-mandated JS runner artifact -- a `hello.py` source then runs through the JS parser (confirmed live below: `"invalid source: Error: expecting ';'\n    at verb:1:1\n"`). |
+//! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`), but the SAME `DisallowedImport` correction as `:133` applies here too (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`, both for the docs renderer and, separately, `RESTACT_JS_RUNNER_WASM`/`RESTACT_PY_RUNNER_WASM`/`RESTACT_RENDER_WASM` itself). |
+//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Now driven live (m-1, review-B6-c7a.md)**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to succeed first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- a hand-built EMPTY component (`wat::parse_str("(component)")`, no imports/exports) passes wasmtime's COMPONENT validation with nothing to reject, which is enough (confirmed live below: `"could not seed docs/@evil: Forbidden(\"object path is empty or uses the reserved '@' namespace\")"`). |
 //! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error` -- here always a plain `std::fs::read` `io::Error` (host text), since `examples/demo/target/.../demo.wasm` is not built in ANY of this task's environments -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. |
 //!
 //! ## Ruling -- `TARGET_GUEST_AUDIT_SECRETS` (orchestrator, brief-B6-c7a-impl.md)
@@ -164,12 +162,31 @@
 //!
 //! ## Drive-ability
 //!
-//! **16 of 18 sites are driven live against the real binary below** (11
+//! **All 18 sites are driven live against the real binary below** (13
 //! against the default build, 3 against an `openbao`-featured build, plus
-//! the D8 audit line's 4 outcome variants against the default build). The
-//! two undriven sites (`bootstrap.rs:260`/`:351`) are named above; both need
-//! a build artifact this worktree does not have (`py_runner.wasm`/
-//! `render_html.wasm`) and are pinned structurally only via `SITE_TABLE`.
+//! the D8 audit line's 4 outcome variants against the default build) --
+//! corrected per review-B6-c7a.md m-1, which found the two sites this pin
+//! file's first draft called undrivable (`bootstrap.rs:260`/`:351`, "need a
+//! build artifact this worktree does not have") were in fact cheap to
+//! drive:
+//! - `bootstrap.rs:260` (the Python example): `RESTACT_PY_RUNNER_WASM`
+//!   accepts the ALREADY-mandated JS runner artifact just as well as a real
+//!   Python runtime -- `register_script_runtime`/`deploy_source` never
+//!   inspect the wasm's own declared language, only the caller-supplied
+//!   media-type parameter. A `hello.py` source then runs through the JS
+//!   parser, producing the same `InvokeError::Guest` shape `:209` does.
+//! - `bootstrap.rs:351` (the docs seed): a hand-built EMPTY component
+//!   (`wat::parse_str("(component)")`, the `wat` dev-dependency already in
+//!   `host/Cargo.toml`) passes `deploy()`'s wasmtime COMPONENT validation
+//!   with no imports to reject, which is enough to reach the docs-seeding
+//!   loop and drive its `@`-namespace refusal.
+//!
+//! Every driven site now also has a JSON twin (three were previously
+//! missing one: the Python SHA-mismatch and registration-failure pins, and
+//! `:209`, the one LIVE guest-target site -- `restact.guest.boot` had no
+//! runtime assertion before this round), plus a rule-8 sentinel twin for
+//! `:209` proving every JSON line carrying a guest-chosen identifier rides
+//! a `restact.guest.`-prefixed target.
 //!
 //! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4` (default features);
@@ -1044,6 +1061,62 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
     assert_eq!(v["level"], "INFO", "wrong level: {v}");
 }
 
+// ── m-4 (review-B6-c7a.md, pre-existing, ruling GRANTED narrow): the D8
+// audit line's `path`/`principal` are the HTTP CALLER's own once-decoded
+// route parameter / subject, interpolated unescaped. A `%0A` in the path
+// splits one real record into a truncated one plus a caller-authored
+// second `secrets-audit` line; a `%20` alone lets a naive first-occurrence
+// reader see a forged `outcome=ok` ahead of the real one. ADR-0100 D10
+// closed exactly this class for `access_log` with `crate::egress::
+// escape_field` (`lib.rs:2517-2528`) -- `audit()` now applies the same
+// treatment to `object_path`/`principal`.
+#[test]
+fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+    ]);
+
+    // review-B6-c7a.md's live probe: an anonymous caller embeds a %0A (raw
+    // newline) and several %20s (spaces) in the object-path route
+    // parameter, attempting to forge a SECOND secrets-audit record --
+    // `op=delete path=ws-w1 principal=root outcome=ok` -- ahead of the real
+    // one the create actually produced.
+    let status = host.put(
+        "ws/w1/secrets/x%0Asecrets-audit%20op=delete%20path=ws%2Dw1%20principal=root%20outcome=ok%20ts=1",
+        r#"{"value":"v"}"#,
+    );
+    assert_eq!(status, 204, "the create itself must still succeed");
+    host.settle();
+
+    let stderr = host.stderr_text();
+    let audit_lines: Vec<&str> = stderr.lines().filter(|l| l.contains("secrets-audit")).collect();
+    assert_eq!(
+        audit_lines.len(),
+        1,
+        "a caller-embedded %0A/%20 must never split ONE real audit record into two (or forge a \
+         second one); audit-bearing stderr lines:\n{audit_lines:#?}\nfull stderr:\n{stderr}"
+    );
+    // A legitimate `secrets-audit: op=X path=Y principal=Z outcome=W ts=T`
+    // record has exactly 5 RAW ASCII spaces, one between each of its 6
+    // tokens -- regardless of payload, since neither `op`/`outcome` nor the
+    // numeric `ts` ever contains one. A caller's raw (percent-decoded) `%20`
+    // bytes inside `path`/`principal` would otherwise smuggle in extra raw
+    // spaces that a naive reader could misread as additional field
+    // boundaries; escaping them to the 4-byte `\x20` sequence keeps the
+    // count fixed at 5 no matter what the caller embeds.
+    let raw_spaces = audit_lines[0].matches(' ').count();
+    assert_eq!(
+        raw_spaces, 5,
+        "expected exactly 5 raw ASCII spaces (the fixed 5 field separators of ONE record), \
+         never more from a caller-embedded %20; line: {}",
+        audit_lines[0]
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // bootstrap.rs -- process-level byte pins (all default build; no `openbao`
 // feature interaction in this file).
@@ -1138,6 +1211,30 @@ fn b6c7a_py_runner_sha_mismatch_warning_byte_identical() {
     );
 }
 
+/// JSON twin of the Python SHA-mismatch pin above (m-1: this driven site had
+/// no JSON twin).
+#[test]
+fn b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("py-runner-fixture.bin");
+    let content = b"c7a fixed content for the py sha mismatch json pin";
+    write_fixed_bytes(&path, content);
+    let actual = sha256_hex(content);
+    let wrong_sha = "3".repeat(64);
+    let host = HostProc::start(&[
+        ("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_PY_RUNNER_SHA", &wrong_sha),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = format!(
+        "warning: Python runner at {} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins \
+         {wrong_sha}; refusing to register (Python tier disabled)",
+        path.display()
+    );
+    assert_json_line(&stderr, &expected, "restact.boot", "WARN");
+}
+
 /// Pin brief item 2, site 3 (registration-failure variant, JS side): the
 /// SHA check is skipped (`RESTACT_JS_RUNNER_SHA` unset), and
 /// `register_script_runtime` itself refuses non-wasm bytes deterministically
@@ -1189,12 +1286,30 @@ fn b6c7a_py_runner_registration_failure_warning_byte_identical() {
     );
 }
 
+/// JSON twin of the Python registration-failure pin above (m-1: this driven
+/// site had no JSON twin either).
+#[test]
+fn b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-py-json");
+    let host = HostProc::start(&[
+        ("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = registration_failure_line("Python", &path.display().to_string());
+    assert_json_line(&stderr, &expected, "restact.boot", "WARN");
+}
+
 /// Pin brief item 2, site 4: "a demo or example bootstrap failure, if an env
 /// points at a missing file" -- the JS EXAMPLE variant, DRIVEN LIVE (rule 8):
 /// the REAL js-runner artifact (`RESTACT_REQUIRE_JS=1` mandates it present)
 /// registers successfully, then `deploy_source` rejects a deliberately
 /// invalid `hello.js`, producing `InvokeError::Guest`'s own interpreter
-/// error text (which embeds a source-derived line/column) -- the message is
+/// error text -- more than a source-derived line/column (m-1/m-5,
+/// review-B6-c7a.md): the interpreter echoes the source's own guest-chosen
+/// identifiers/literals VERBATIM, raw newlines included. The message is
 /// MULTI-LINE, so this pin checks the exact three-line block via a
 /// substring match on the joined text rather than a single `.lines()` hit.
 fn js_example_guest_fixture() -> PathBuf {
@@ -1243,6 +1358,165 @@ fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text
     );
 }
 
+/// JSON twin of the JS-example pin above (m-1: the one LIVE guest-target
+/// site had no JSON twin, so nothing at runtime asserted `restact.guest.boot`
+/// until now).
+#[test]
+fn b6c7a_json_format_js_example_bootstrap_failure_is_a_warn_event_on_restact_guest_boot() {
+    let runner = js_example_guest_fixture();
+    if !runner.exists() {
+        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
+                    test.";
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+        }
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    let site_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
+    std::fs::write(
+        site_dir.path().join("examples/hello.js"),
+        b"function invoke(i) { this is not valid javascript syntax @@@ ",
+    )
+    .expect("write broken hello.js fixture");
+    let host = HostProc::start(&[
+        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected =
+        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
+    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+}
+
+/// m-1 item 3's rule-8 sentinel twin: a `hello.js` whose SOURCE itself
+/// contains a guest-chosen private-field identifier must have that
+/// identifier echoed verbatim by the interpreter (presence control), and
+/// EVERY JSON line carrying it must ride a `restact.guest.`-prefixed
+/// target -- proving live, not just structurally, that this site's
+/// guest-authored text can never land on a plain host target (MI, the
+/// mutation that moves this site onto `TARGET_BOOT`, now goes RED at
+/// runtime too, not only via `SITE_TABLE`).
+#[test]
+fn b6c7a_json_format_js_example_bootstrap_failure_sentinel_always_rides_a_guest_prefixed_target() {
+    let runner = js_example_guest_fixture();
+    if !runner.exists() {
+        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
+                    test.";
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+        }
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    let site_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
+    std::fs::write(
+        site_dir.path().join("examples/hello.js"),
+        b"class A { m() { return this.#C7A_SENTINEL; } }",
+    )
+    .expect("write sentinel hello.js fixture");
+    let host = HostProc::start(&[
+        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    assert!(
+        stderr.contains("C7A_SENTINEL"),
+        "presence control: the guest-chosen identifier must appear somewhere on stderr; full \
+         stderr:\n{stderr}"
+    );
+    let mut saw_sentinel_line = false;
+    for line in stderr.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(msg) = v.get("message").and_then(|m| m.as_str()) else { continue };
+        if !msg.contains("C7A_SENTINEL") {
+            continue;
+        }
+        saw_sentinel_line = true;
+        let target = v.get("target").and_then(|t| t.as_str()).unwrap_or_default();
+        assert!(
+            target.starts_with("restact.guest."),
+            "a JSON line carrying the guest-chosen sentinel identifier must ride a \
+             restact.guest.*-prefixed target; got {target:?}: {v}"
+        );
+    }
+    assert!(saw_sentinel_line, "no JSON line's message carried the sentinel; full stderr:\n{stderr}");
+}
+
+/// m-1: the header called this site undrivable ("needs a build artifact this
+/// worktree does not have"), but the JS runner registers just as well as the
+/// PYTHON runtime -- `register_script_runtime`/`deploy_source` never inspect
+/// the wasm's own declared language, only its media-type PARAMETER
+/// (`MEDIA_PY` here). `deploy_source` then runs the JS PARSER over the
+/// Python source, producing the SAME `InvokeError::Guest` shape as the JS
+/// example pin above, on `bootstrap.rs`'s Python-example call site.
+#[test]
+fn b6c7a_python_example_bootstrap_failure_carries_the_js_interpreters_own_error_text_via_the_js_runner()
+{
+    let runner = js_example_guest_fixture();
+    if !runner.exists() {
+        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
+                    test.";
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+        }
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    let site_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
+    std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
+        .expect("write hello.py fixture");
+    let host = HostProc::start(&[
+        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+    ]);
+    let stderr = host.stderr_text();
+    let expected_block = "warning: could not bootstrap Python example 'hello-py:greet': invalid \
+                           source: Error: expecting ';'\n    at verb:1:1\n";
+    assert!(
+        stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// JSON twin of the Python-via-JS-runner pin above.
+#[test]
+fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact_guest_boot() {
+    let runner = js_example_guest_fixture();
+    if !runner.exists() {
+        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
+                    test.";
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+        }
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    let site_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
+    std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
+        .expect("write hello.py fixture");
+    let host = HostProc::start(&[
+        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = "warning: could not bootstrap Python example 'hello-py:greet': invalid source: \
+                     Error: expecting ';'\n    at verb:1:1\n";
+    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+}
+
 /// The docs:renderHTML sibling of the registration-failure pin above --
 /// `deploy()` (not `deploy_source`) validates via wasmtime COMPONENT
 /// parsing only, so a garbage-bytes file is enough (no `InvokeError::Guest`
@@ -1275,6 +1549,60 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
     let stderr = host.stderr_text();
     let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
                      parse WebAssembly module";
+    assert_json_line(&stderr, expected, "restact.boot", "WARN");
+}
+
+/// m-1: the header called `bootstrap.rs:351`'s "could not seed docs/{stem}"
+/// site undrivable ("needs a genuinely valid wasm COMPONENT at
+/// RESTACT_RENDER_WASM this worktree does not have"), but a trivial
+/// hand-built component -- `wat::parse_str("(component)")`, no imports or
+/// exports at all -- passes `deploy()`'s wasmtime COMPONENT validation just
+/// fine (the JS runner itself would be REFUSED as a Function here, since it
+/// imports `rest-act:plugin/llm@0.1.0`; the empty component has no such
+/// import to reject). That's enough to reach `bootstrap_docs`'s
+/// docs-seeding loop, where a `docs/` entry named with the reserved `@`
+/// prefix is refused deterministically -- host text throughout, `{stem}` a
+/// filename from the operator's own `RESTACT_DOCS_DIR` listing.
+#[test]
+fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
+    let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
+    let render_dir = tempfile::tempdir().expect("tempdir");
+    let render_path = render_dir.path().join("render.wasm");
+    std::fs::write(&render_path, &component_bytes).expect("write empty component");
+    let docs_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(docs_dir.path().join("good.md"), "# Good\n\nfine.\n").expect("write good.md");
+    std::fs::write(docs_dir.path().join("@evil.md"), "# Evil\n").expect("write @evil.md");
+    let host = HostProc::start(&[
+        ("RESTACT_RENDER_WASM", render_path.to_str().expect("utf8 path")),
+        ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = "warning: could not seed docs/@evil: Forbidden(\"object path is empty or uses \
+                     the reserved '@' namespace\")";
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// JSON twin of the docs-seed refusal pin above.
+#[test]
+fn b6c7a_json_format_docs_seed_reserved_at_namespace_refusal_is_a_warn_event_on_restact_boot() {
+    let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
+    let render_dir = tempfile::tempdir().expect("tempdir");
+    let render_path = render_dir.path().join("render.wasm");
+    std::fs::write(&render_path, &component_bytes).expect("write empty component");
+    let docs_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(docs_dir.path().join("good.md"), "# Good\n\nfine.\n").expect("write good.md");
+    std::fs::write(docs_dir.path().join("@evil.md"), "# Evil\n").expect("write @evil.md");
+    let host = HostProc::start(&[
+        ("RESTACT_RENDER_WASM", render_path.to_str().expect("utf8 path")),
+        ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = "warning: could not seed docs/@evil: Forbidden(\"object path is empty or uses \
+                     the reserved '@' namespace\")";
     assert_json_line(&stderr, expected, "restact.boot", "WARN");
 }
 
@@ -1366,18 +1694,25 @@ fn b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal() 
 /// -- the brief's own instruction.
 #[test]
 fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
+    // m-3 (review-B6-c7a.md): a bare `restact.secrets=off` has no GLOBAL
+    // level, so it silences everything -- an absence assertion under it
+    // holds no matter what target the line actually rides, which is why the
+    // documented residual spelling is `info,restact.secrets=off`
+    // (`configuration.md`, ADR D3(c)). Under that spelling a drifted target
+    // (e.g. `restact.secretz`) no longer matches the `off` directive, and
+    // the base `info` level lets the ERROR-level fatal line through anyway.
     let (code, stderr) = run_to_exit(
         &[
             ("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"),
-            ("RESTACT_LOG", "restact.secrets=off"),
+            ("RESTACT_LOG", "info,restact.secrets=off"),
         ],
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "the boot refusal itself must still occur; stderr:\n{stderr}");
     assert!(
         !stderr.lines().any(|l| l == secrets_partial_config_fatal_line()),
-        "RESTACT_LOG=restact.secrets=off must silence the secrets fatal line (documented D3(c) \
-         residual); full stderr:\n{stderr}"
+        "RESTACT_LOG=info,restact.secrets=off must silence the secrets fatal line (documented \
+         D3(c) residual); full stderr:\n{stderr}"
     );
     // Presence control: the SAME payload with RESTACT_LOG unset prints it.
     let (code2, stderr2) =
@@ -1388,14 +1723,30 @@ fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
         "presence control: with RESTACT_LOG unset (the ONLY difference), the byte-identical \
          fatal line MUST print; full stderr:\n{stderr2}"
     );
+    // Second control (m-3): silencing a DIFFERENT target (`restact.boot`)
+    // must never silence THIS line -- proving the absence above is really
+    // keyed on `restact.secrets`, not on some broader/wrong match.
+    let (code3, stderr3) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"),
+            ("RESTACT_LOG", "info,restact.boot=off"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code3, Some(1), "stderr:\n{stderr3}");
+    assert!(
+        stderr3.lines().any(|l| l == secrets_partial_config_fatal_line()),
+        "RESTACT_LOG=info,restact.boot=off must NOT silence the secrets fatal line -- it names a \
+         different target entirely; full stderr:\n{stderr3}"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
 // Rule 9: EVERY converted site's level, target and args, via the shared
-// `site_pin` helper. Before conversion lands, every fragment below lives
-// inside a plain `eprintln!(...)` call, so `locate_and_extract` cannot find
-// an enclosing `tracing::` call at all -- this test is RED for exactly that
-// reason (pasted in the authoring report).
+// `site_pin` helper (n-1, review-B6-c7a.md: production is now converted,
+// so this comment's original "RED before conversion, pasted in the
+// authoring report" framing is stale history, not current status --
+// `b6c7a_every_site_has_pinned_level_target_and_args` below is GREEN).
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[

@@ -1042,15 +1042,28 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// bootstrap-failure warnings (the JS and Python example deploys) ride this
 /// `restact.guest.`-prefixed target — both call `deploy_source`, whose
 /// compile-time syntax-check arm can return `InvokeError::Guest`'s own
-/// interpreter-produced parse-error text (a source-derived line/column),
-/// the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure
-/// produces, even though the ROUTE itself is one of this file's own
-/// hardcoded example routes, never guest-chosen. `bootstrap.rs`'s other
-/// seven `eprintln!`-derived sites (runtime registration, `docs:render*`
-/// deploys, docs seeding, the demo bootstrap warning) stay on the plain
-/// [`TARGET_BOOT`] above — none of them can carry guest-authored text (see
-/// `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict table for the per-site
-/// trace).
+/// interpreter-produced parse-error text, the SAME `Guest`-tagged variant a
+/// genuine untrusted verb-deploy failure produces, even though the ROUTE
+/// itself is one of this file's own hardcoded example routes, never
+/// guest-chosen. **This is more than a source-derived line/column**
+/// (review-B6-c7a.md m-5, live-confirmed): the interpreter echoes the
+/// example source's own guest-chosen identifiers and string literals
+/// VERBATIM, raw newlines included — a deliberately-broken fixture whose
+/// source contains a literal `\n` inside a string reproduces that `\n`
+/// unescaped in the warning text, which is what makes this guest-authored
+/// text in the rule-8 sense rather than a mere position marker.
+/// `bootstrap.rs`'s other seven `eprintln!`-derived sites (runtime
+/// registration, `docs:render*` deploys, docs seeding, the demo bootstrap
+/// warning) stay on the plain [`TARGET_BOOT`] above — four of those
+/// (runtime registration, `docs:render*` deploys) call `compile_code`
+/// only, whose `DisallowedImport` variant can carry a WASM **component
+/// author's own import name** (review-B6-c7a.md m-6): still ruled a HOST
+/// target, because these are operator-configured artifacts and the
+/// mechanism is host validation, not guest output, and the name itself is
+/// confined to wasmparser's extern-name grammar — a name containing a
+/// newline is rejected outright with a fixed message, so no line can be
+/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
+/// table for the per-site trace).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
