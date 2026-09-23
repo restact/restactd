@@ -487,19 +487,21 @@ if it implements this contract, and renders it only under this contract, never a
   [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) with exactly these extensions: GFM
   tables, GFM strikethrough with a double tilde only, GFM task-list item markers, and literal
   autolinks for `http://`/`https://` only (no `www.`, no e-mail). Every other construct follows
-  the cut line (the **Renders** and **Renders as literal characters** items below).
-- **Renders.** Paragraphs; emphasis (`*em*`), strong (`**strong**`) and strikethrough
-  (`~~strike~~`); inline code; fenced and indented code blocks; ATX and setext headings; bullet and
-  ordered lists (with start number), including task-list markers; blockquotes; thematic breaks;
-  tables with alignment; links — inline `[t](dest)`, autolinks `<…>`, and bare `http(s)://` text;
-  backslash escapes; entity and numeric character references (decoded to characters, as text).
+  the cut line.
+- **The cut line.**
+  - **Renders.** Paragraphs; emphasis (`*em*`), strong (`**strong**`) and strikethrough
+    (`~~strike~~`); inline code; fenced and indented code blocks; ATX and setext headings; bullet
+    and ordered lists (with start number), including task-list markers; blockquotes; thematic
+    breaks; tables with alignment; links — inline `[t](dest)`, autolinks `<…>`, and bare
+    `http(s)://` text; backslash escapes; entity and numeric character references (decoded to
+    characters, as text).
+  - **Renders as literal characters.** Raw HTML (block and inline, including comments), images,
+    link reference definitions and reference-style links, footnotes and math render as their
+    literal characters, as do definition lists, attribute syntax, wiki-links, emoji shortcodes,
+    front matter, and any construct not listed under **Renders**.
 - **Line breaks.** Line breaks inside a paragraph render as line breaks.
 - **Closed element set.** The output is a closed element set, and **a client MUST NOT create any
   element or attribute from markdown content except through that set**.
-- **Renders as literal characters.** Raw HTML (block and inline, including comments), images, link
-  reference definitions and reference-style links, footnotes and math render as their literal
-  characters, as do definition lists, attribute syntax, wiki-links, emoji shortcodes, front
-  matter, and any construct not listed under **Renders**.
 - **Images.** An image's source is never fetched.
 - **Links.** A link destination follows the **external-href gate** (the external-link rule) or,
   failing it, the **route rule**; a destination that satisfies neither renders inert. A link's
@@ -517,8 +519,7 @@ if it implements this contract, and renders it only under this contract, never a
 - **Conformance means structure.** For any input within the author floor, conforming clients
   produce the same structure: the same element kinds from the closed set, the same nesting, the
   same text content and the same link classification. Class names, styling and the heading-level
-  offset are client choices. A shared fixture corpus — inputs and their expected structure,
-  including hostile inputs — is at [`fixtures/markdown/`](fixtures/markdown/) (non-normative).
+  offset are client choices.
 
 ## Registered node types
 
