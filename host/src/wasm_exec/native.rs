@@ -299,6 +299,10 @@ impl WasmtimeExecutor {
             source_media_type: "application/x-native".to_string(),
             source_sha256: None,
             produces: spec.produces,
+            // ADR-0102: native (host-registered) verbs carry no description —
+            // the ADR's declared-at-deploy surface is `?description=` on
+            // `POST /v1/modules`, which a native verb never goes through.
+            description: None,
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
             invoker_grant: spec.invoker_grant,

@@ -464,6 +464,27 @@ async fn put_code_as(state: &Arc<AppState>, uri: &str, token: &str, wasm: &[u8])
     send(state, req).await.0
 }
 
+/// `PUT :verb/code` with a SOURCE body (`replace_source` — management.rs's
+/// content-negotiation on `Content-Type`, ADR-0102 fix-forward S4), as a
+/// bearer principal. Returns (status, body).
+async fn put_source_code_as(
+    state: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    media: &str,
+    src: &str,
+) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, media)
+        .body(Body::from(src.as_bytes().to_vec()))
+        .unwrap();
+    let (s, _, b) = send(state, req).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
 /// `pub(crate)` (ADR-0100 D4) so `spans_tests.rs`'s own router-level tests can
 /// drive the strict/auto-create deploy gate and DELETE cascade under the
@@ -599,6 +620,210 @@ async fn discovery_lists_deployed_verb_descriptor() {
     // The declared call graph is surfaced with each callee's resolved kind.
     let cg = entry["verb"]["callGraph"].as_array().unwrap();
     assert!(cg.iter().any(|c| c["verb"] == "disc:other"));
+}
+
+// ---- ADR-0102: verb description declared at deploy, carried in discovery ---
+
+/// Percent-encode every byte of `s` as `%XX` — a dependency-free stand-in for a
+/// URL-encoding crate, exact enough for constructing a `description=` query
+/// value from arbitrary UTF-8 text (including multi-byte characters) in these
+/// tests.
+fn pct_encode_bytes(s: &str) -> String {
+    s.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// A SECOND, byte-DISTINCT minimal component, alongside `component_with_no_imports`
+/// below (an embedded empty core module — still zero COMPONENT-level
+/// imports/exports, so the deploy-time purity / import-allowlist checks are
+/// unaffected) — needed wherever a test PUTs new code or rolls back and must
+/// be able to tell "the code changed" from "the code didn't" (T5). Every other
+/// ADR-0102 test below uses `component_with_no_imports()` directly (defined
+/// later in this file — item order doesn't matter within a module) instead of
+/// requiring a built `examples/` artifact (fix-forward B2), so these tests run
+/// on a bare `cargo test` (fresh checkout, hosted CI's `clippy + unit tests +
+/// openapi` job) rather than silently `(skip)`-ing there.
+fn desc_component_b() -> Vec<u8> {
+    wat::parse_str("(component (core module))")
+        .expect("a component with one embedded empty core module must be valid WAT")
+}
+
+/// T1 — a declared description is reflected verbatim in `/.well-known/restact`,
+/// `…:verb/meta` and `/openapi.json`'s `x-restact-verb`, unredacted (the
+/// unauthenticated discovery document carries the SAME text as the
+/// authenticated `:meta` read — a description is public documentation of a
+/// route discovery already discloses, not a secret like a data-property
+/// `default`). `:meta`'s response nests the descriptor under `"verb"` (see
+/// `management.rs`'s `("meta", &Method::GET)` arm: `{"route":…,"verb":{…}}`) —
+/// read `mv["verb"]["description"]`, not `mv["description"]` (fix-forward B1;
+/// precedent: the existing `produces` assertions elsewhere in this file all
+/// read `v["verb"]["produces"]`).
+#[tokio::test]
+async fn deployed_description_reaches_discovery_meta_and_openapi() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    deploy_demo(
+        &st,
+        "verb=desc:withtext&description=Counts%20the%20words.",
+        &component,
+    )
+    .await;
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "desc:withtext")
+        .expect("desc:withtext in discovery");
+    assert_eq!(entry["verb"]["description"], "Counts the words.", "{disc}");
+
+    let (_, meta) = get(&st, "/v1/desc:withtext/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(mv["verb"]["description"], "Counts the words.", "{meta}");
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK);
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        doc["paths"]["/v1/desc:withtext"]["post"]["x-restact-verb"]["description"],
+        "Counts the words.",
+        "{doc}"
+    );
+}
+
+/// T2 — when undeclared, the `description` key is ABSENT from all three
+/// surfaces: never `null`, never `""`. `:meta` again read under `"verb"`
+/// (fix-forward B1).
+#[tokio::test]
+async fn undeclared_description_is_absent_not_null_or_empty() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    deploy_demo(&st, "verb=desc:notext", &component).await;
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let entry = dv["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["route"] == "desc:notext")
+        .expect("desc:notext in discovery");
+    assert!(
+        entry["verb"].get("description").is_none(),
+        "undeclared must OMIT the field, not carry null/empty: {disc}"
+    );
+
+    let (_, meta) = get(&st, "/v1/desc:notext/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert!(mv["verb"].get("description").is_none(), "{meta}");
+
+    let req = Request::builder().method("GET").uri("/openapi.json").body(Body::empty()).unwrap();
+    let (_, _, body) = send(&st, req).await;
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        doc["paths"]["/v1/desc:notext"]["post"]["x-restact-verb"]
+            .get("description")
+            .is_none(),
+        "{doc}"
+    );
+}
+
+/// T3 — the bound is counted on the STRICTLY UTF-8-decoded byte length
+/// (fix-forward S1/S2). Three cases, all against the ADR's own 512×`é` +
+/// trailing-`"a"` construction: exactly 1024 bytes (512 × `é`, each 2 UTF-8
+/// bytes) deploys; 1025 bytes (the same 512×`é` plus one trailing ASCII `"a"`
+/// — 513 CHARACTERS, not 513×`é`) is refused with 400 `invalid-input` and the
+/// EXACT detail string the ADR's own bound message produces, and the route
+/// never reaches discovery; and non-UTF-8 bytes in the query (`%FF%FE`, an
+/// invalid UTF-8 sequence with NO valid decoding at all) are refused rather
+/// than silently replaced with U+FFFD (S1 — `strict_decode_description`, not
+/// `Query<UploadParams>`'s lossy `serde_urlencoded` path). Also covers
+/// `+`/`%2B` form semantics (S1): a literal `+` in the query decodes to a
+/// space, and an escaped `%2B` decodes to a literal `+`.
+#[tokio::test]
+async fn description_bound_is_1024_bytes_after_utf8_decoding() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+
+    let exactly_1024 = "é".repeat(512); // 512 * 2 bytes = 1024 bytes, 512 chars
+    assert_eq!(exactly_1024.len(), 1024);
+    let query = format!(
+        "verb=desc:atbound&description={}",
+        pct_encode_bytes(&exactly_1024)
+    );
+    let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+
+    // The ADR's own over-bound construction: 512×`é` (1024 bytes) + one
+    // trailing ASCII `"a"` = 1025 bytes, 513 characters.
+    let over_bound = format!("{exactly_1024}a");
+    assert_eq!(over_bound.len(), 1025);
+    assert_eq!(over_bound.chars().count(), 513);
+    let query = format!(
+        "verb=desc:overbound&description={}",
+        pct_encode_bytes(&over_bound)
+    );
+    let (s, body) = upload(&st, &query, Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("description exceeds 1024 bytes (got 1025)"),
+        "{body}"
+    );
+
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(
+        !disc.contains("desc:overbound"),
+        "a refused deploy must not reach discovery: {disc}"
+    );
+
+    // S1: non-UTF-8 bytes (an invalid UTF-8 sequence, unrecoverable under ANY
+    // decoding) are refused, never silently replaced with U+FFFD.
+    let (s, body) =
+        upload(&st, "verb=desc:badutf8&description=%FF%FE", Some("application/wasm"), &component)
+            .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid-input"), "{body}");
+    assert!(
+        body.contains("not valid UTF-8"),
+        "must name the actual defect, not a generic 400: {body}"
+    );
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(
+        !disc.contains("desc:badutf8"),
+        "a refused deploy must not reach discovery: {disc}"
+    );
+
+    // S1: form semantics — `+` decodes to a space (applied BEFORE
+    // percent-decoding), and `%2B` decodes to a literal `+`.
+    deploy_demo(&st, "verb=desc:plus&description=a+b", &component).await;
+    let (_, meta) = get(&st, "/v1/desc:plus/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "a b",
+        "{meta}"
+    );
+    deploy_demo(&st, "verb=desc:pctplus&description=a%2Bb", &component).await;
+    let (_, meta) = get(&st, "/v1/desc:pctplus/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "a+b",
+        "{meta}"
+    );
+}
+
+/// T4 — `description=` (an explicit but empty value) means absent, exactly
+/// like a wholly-omitted parameter. `:meta` again read under `"verb"`
+/// (fix-forward B1).
+#[tokio::test]
+async fn empty_description_value_means_absent() {
+    let component = component_with_no_imports();
+    let st = fresh_state();
+    deploy_demo(&st, "verb=desc:empty&description=", &component).await;
+    let (_, meta) = get(&st, "/v1/desc:empty/meta").await;
+    let mv: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    assert!(mv["verb"].get("description").is_none(), "{meta}");
 }
 
 // The generated OpenAPI document (ADR-0054): served at the discovery-advertised
@@ -1580,6 +1805,249 @@ async fn redeploy_grantee_may_not_shape_policy_or_authority() {
     let (s, body) = upload_as(&st, "verb=grant:shape&runs_as=owner", &bob, &demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("\"restact_code\":\"forbidden\""), "{body}");
+}
+
+/// T5 — description lifecycle (ADR-0102 D3). A POST replacement without the
+/// parameter clears a previously-declared description (POST re-declares every
+/// deploy-time profile field, exactly like `produces`); `PUT :verb/code`
+/// preserves it (code-only paths take no query parameters); rollback keeps the
+/// CURRENT description, not the one that was current when the restored code
+/// was deployed; and a write-grantee's POST replacement may set it — unlike
+/// `exec`/`runs_as`/`invoker`, a description lends no authority.
+///
+/// Artifact-free (fix-forward B2): two byte-DISTINCT components,
+/// `component_with_no_imports()` ("comp A") and `desc_component_b()` ("comp
+/// B"), stand in for demo.wasm/word-count.wasm so PUT-`:code` and rollback
+/// have something to swap between without a built `examples/` tree. `:meta`'s
+/// descriptor is read under `"verb"` throughout (fix-forward B1).
+///
+/// The rollback target (fix-forward B1) is comp B's hash, not comp A's: by
+/// the time rollback is called, comp A bytes are LIVE (redeployed at the
+/// "third" step below) — rolling back to the CURRENTLY LIVE hash is not what
+/// history holds (history is superseded-version entries; the live triple is
+/// never itself in the ring), so `sha256_hex(&comp_a)` 409s there. Comp B's
+/// hash IS the right target: `PUT :code` moved live from A to B (pushing A's
+/// prior triple to history), then the next POST moved live from B back to A
+/// (pushing B's triple to history) — so B is what's actually rollback-able,
+/// and rolling to it is also the more informative version of the "keeps the
+/// CURRENT description" claim: B was live under desc="second" (the PUT :code
+/// step), so a naive implementation that resurrected the description live
+/// alongside the restored code would show "second" post-rollback; the fix
+/// asserts "third" (whatever is CURRENTLY registered) instead.
+#[tokio::test]
+async fn description_lifecycle_post_code_and_rollback() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+
+    // Declare, then POST-replace WITHOUT the parameter: cleared.
+    deploy_demo_as(&st, "verb=desc:lc&description=first", &alice, &comp_a).await;
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "first",
+        "{meta}"
+    );
+    deploy_demo_as(&st, "verb=desc:lc", &alice, &comp_a).await;
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]
+            .get("description")
+            .is_none(),
+        "an omitted description on POST replacement clears it: {meta}"
+    );
+
+    // Re-declare, then PUT :verb/code (no query params at all) swapping in
+    // comp B's DIFFERENT bytes: description preserved.
+    deploy_demo_as(&st, "verb=desc:lc&description=second", &alice, &comp_a).await;
+    assert_eq!(
+        put_code_as(&st, "/v1/desc:lc/code", &alice, &comp_b).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "second",
+        "PUT :verb/code takes no query params and must preserve the description: {meta}"
+    );
+    let comp_b_sha = crate::store::sha256_hex(&comp_b);
+
+    // Redeploy comp A with a THIRD description (the "current" one at rollback
+    // time), then roll back to comp B (the version actually superseded by
+    // THIS redeploy, and therefore the one in the history ring — see the
+    // fn-level doc comment for why comp A's own hash 409s here instead): the
+    // description stays the CURRENT one ("third"), not the one live when comp
+    // B was itself live ("second").
+    deploy_demo_as(&st, "verb=desc:lc&description=third", &alice, &comp_a).await;
+    let (s, body) =
+        rollback_as(&st, "/v1/desc:lc/rollback", &alice, &comp_b_sha, None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "third",
+        "rollback preserves the CURRENTLY REGISTERED description: {meta}"
+    );
+
+    // A write-grantee's POST replacement may declare/change the description —
+    // it lends no authority, unlike exec/runs_as/invoker.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/desc:lc/policy",
+            &alice,
+            br#"{"write":["owner","sub:bob"]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // S4: a `PUT :verb/policy` rewrite on a WASM-backed verb (comp A is
+    // currently live) goes through `set_policy`'s WASM branch
+    // (`manage.rs`'s branch below the source-sha check) — description
+    // preserved, the policy write alone changes nothing else.
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "third",
+        "a policy-only PUT (wasm-backed) must preserve the description: {meta}"
+    );
+    let (s, body) =
+        upload_as(&st, "verb=desc:lc&description=bob%27s%20words", &bob, &comp_a).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (_, meta) = get(&st, "/v1/desc:lc/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "bob's words",
+        "a write-grantee may set the description: {meta}"
+    );
+}
+
+/// S4 (fix-forward) — the description lifecycle over the SOURCE (JS) deploy
+/// path: the only one tabularasa actually uses, and — unlike the wasm path
+/// T5 above exercises — untouched by any test before this one, so every
+/// source-specific carry-forward site (`replace_source` and `set_policy`'s
+/// source branch in `manage.rs`, `deploy_source`'s own record/live
+/// construction in `deploy.rs`) survived mutation. POST sets a description;
+/// `PUT :verb/policy` (source branch) keeps it; `PUT :verb/code` with a
+/// text/javascript body (`replace_source`) keeps it; rollback (re-running
+/// `deploy_source` against the CURRENT runner, ADR-0089 D4) keeps the
+/// CURRENT one; a POST replacement without the parameter clears it.
+#[tokio::test]
+async fn description_lifecycle_over_the_js_source_path() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0102 fix-forward S4)");
+        return;
+    }
+    let st = js_auth_state().expect("js runner artifact present (checked above)");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+
+    // POST sets it.
+    let v1_src = r#"function invoke(i){ return "v1"; }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=desc:js&kind=action&lang=text/javascript&description=first",
+        &alice,
+        "text/javascript",
+        v1_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "first",
+        "{meta}"
+    );
+
+    // `PUT :verb/policy` (set_policy's SOURCE branch, manage.rs) keeps it.
+    assert_eq!(
+        put_json_as(&st, "/v1/desc:js/policy", &alice, br#"{"write":["owner"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "first",
+        "a policy-only PUT (source-backed) must preserve the description: {meta}"
+    );
+
+    // `PUT :verb/code` with a DIFFERENT text/javascript body (replace_source,
+    // manage.rs) keeps it.
+    let v2_src = r#"function invoke(i){ return "v2"; }"#;
+    let (s, b) =
+        put_source_code_as(&st, "/v1/desc:js/code", &alice, "text/javascript", v2_src).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "first",
+        "PUT :verb/code (source) takes no query params and must preserve the description: {meta}"
+    );
+
+    // Redeploy v1 again with a NEW ("current") description, then roll back to
+    // the v2 source (the one actually in history — v1 is currently LIVE, so
+    // its own hash is excluded from the ring by the same
+    // `dedupe_live_from_history` invariant T5 relies on): rollback keeps the
+    // CURRENT description ("second"), not the one live when v2 was itself
+    // live ("first").
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=desc:js&kind=action&lang=text/javascript&description=second",
+        &alice,
+        "text/javascript",
+        v1_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let v2_source_sha = crate::store::sha256_hex(v2_src.as_bytes());
+    // The history entry's `sha256` is the SHARED RUNNER's hash, not the
+    // source's own — read it back from `GET :verb/history` rather than
+    // computing it (mirrors `rollback_source_restores_behavior_via_current_runner`'s
+    // precedent above; `set_policy`'s doc comment: "a source-backed verb's
+    // `sha256` is the SHARED runner").
+    let (_, hist) = get_as(&st, "/v1/desc:js/history", &alice).await;
+    let hist: serde_json::Value = serde_json::from_str(&hist).unwrap();
+    let entry = hist["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["sourceSha256"] == v2_source_sha)
+        .expect("v2's source hash in the history ring");
+    let runner_sha = entry["sha256"].as_str().unwrap().to_string();
+    let (s, body) = rollback_as(
+        &st,
+        "/v1/desc:js/rollback",
+        &alice,
+        &runner_sha,
+        Some(&v2_source_sha),
+        Some("text/javascript"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (_, b) = post_as(&st, "/v1/desc:js", &alice, b"x").await;
+    assert_eq!(b, "v2", "rollback actually restored v2's behavior: {b}");
+    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
+        "second",
+        "source rollback preserves the CURRENTLY REGISTERED description: {meta}"
+    );
+
+    // A POST replacement WITHOUT the parameter clears it (deploy_source's own
+    // record/live construction, deploy.rs — POST re-declares every deploy-time
+    // profile field for a source verb exactly like a wasm one).
+    let (s, b) =
+        upload_src_as(&st, "verb=desc:js&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]
+            .get("description")
+            .is_none(),
+        "an omitted description on POST replacement clears it (source verb too): {meta}"
+    );
 }
 
 /// D2 — a verb deployed runs-as-owner is replaceable only by its OWNER: a
@@ -5613,6 +6081,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         grant_event: false,
         grant_llm: false,
         produces: None,
+        description: None,
         runs_as_owner: false,
         invoker_grant: false,
         deployed_by: None,

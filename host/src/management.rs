@@ -53,6 +53,55 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
+    // NOTE: `description` (ADR-0102) is deliberately NOT a field here. Axum's
+    // typed `Query<UploadParams>` extractor decodes every string field via
+    // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
+    // (`form_urlencoded`'s `decode_utf8_lossy`) — the ADR requires a
+    // deployer-authored description to be REFUSED, not silently mangled, when
+    // it isn't valid UTF-8. `upload_module` reads it from the raw query string
+    // instead (`RawQuery` + `strict_decode_description`), so it gets this
+    // host's own non-lossy decode.
+}
+
+/// The bound on a declared verb `description` (ADR-0102 D1): a constant, not a
+/// configuration knob — the schema itself carries no `maxLength` (another
+/// server may accept longer text and still validate), so this is purely this
+/// host's own deploy-time policy.
+const MAX_DESCRIPTION_BYTES: usize = 1024;
+
+/// Strictly decode the `description` upload param straight from the raw query
+/// string (ADR-0102 D1/S1) — bypassing `Query<UploadParams>`'s lossy UTF-8
+/// fallback for this one field (see the NOTE on `UploadParams` above). Applies
+/// form-encoding semantics — `+` decodes to a literal space, applied BEFORE
+/// percent-unescaping, the same order `form_urlencoded` uses for every other
+/// param — then a STRICT UTF-8 decode: `Err(())` means "invalid UTF-8", the
+/// caller's cue to refuse the request outright rather than silently substitute
+/// U+FFFD. No query string, `description` absent from it, or present with an
+/// empty value, all decode to `Ok(None)` — the ADR draws no distinction
+/// between "omitted" and "empty" ("Absent/empty = none declared"). The first
+/// `description=` pair wins if the param repeats (undefined by the ADR; this
+/// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
+/// for every OTHER param would need a second field on `UploadParams`, so
+/// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
+fn strict_decode_description(raw_query: Option<&str>) -> Result<Option<String>, ()> {
+    let Some(raw_query) = raw_query else {
+        return Ok(None);
+    };
+    for pair in raw_query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("");
+        if key != "description" {
+            continue;
+        }
+        let raw_value = parts.next().unwrap_or("");
+        let plus_decoded: String =
+            raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
+        let decoded = percent_encoding::percent_decode_str(&plus_decoded)
+            .decode_utf8()
+            .map_err(|_| ())?;
+        return Ok(if decoded.is_empty() { None } else { Some(decoded.into_owned()) });
+    }
+    Ok(None)
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -243,6 +292,10 @@ enum GateOrDeploy {
 pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
     p: Query<UploadParams>,
+    // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
+    // strictly (see `strict_decode_description`) instead of through
+    // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
+    raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -265,7 +318,7 @@ pub(crate) async fn upload_module(
             Err(resp) => return resp,
         };
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
-        upload_module_inner(state, p, body, principal)
+        upload_module_inner(state, p, raw_query, body, principal)
             .instrument(deploy_span)
             .await
     }
@@ -276,6 +329,7 @@ pub(crate) async fn upload_module(
 async fn upload_module_inner(
     State(state): State<Arc<AppState>>,
     Query(p): Query<UploadParams>,
+    RawQuery(raw_query): RawQuery,
     body: Bytes,
     principal: Principal,
 ) -> Response {
@@ -389,6 +443,37 @@ async fn upload_module_inner(
             )
         }
     };
+    // Verb description (ADR-0102 D1, S1 fix-forward): decoded strictly from
+    // the raw query string — invalid UTF-8 is REFUSED, never silently
+    // replaced with U+FFFD (see `strict_decode_description`'s doc comment for
+    // why this can't go through `Query<UploadParams>`). An empty value means
+    // absent — `description=` declares none, exactly like an omitted
+    // parameter. Over the bound: refuse rather than truncate (the deployer's
+    // own text, not the host's to trim); the bound is counted on the
+    // strictly-decoded `String`'s own byte length, i.e. after both the `+`
+    // and percent decoding steps.
+    let description = match strict_decode_description(raw_query.as_deref()) {
+        Err(()) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "description is not valid UTF-8".to_string(),
+                &p.verb,
+            )
+        }
+        Ok(None) => None,
+        Ok(Some(d)) => {
+            if d.len() > MAX_DESCRIPTION_BYTES {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!("description exceeds {MAX_DESCRIPTION_BYTES} bytes (got {})", d.len()),
+                    &p.verb,
+                );
+            }
+            Some(d)
+        }
+    };
 
     // ADR-0089: the deployer of record is the authenticated uploader (absent
     // for an anonymous deploy, never fabricated).
@@ -404,6 +489,7 @@ async fn upload_module_inner(
         grant_event,
         grant_llm,
         produces: p.produces.clone(),
+        description,
         runs_as_owner,
         invoker_grant,
         deployed_by,

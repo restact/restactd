@@ -378,6 +378,7 @@ impl WasmtimeExecutor {
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
+                description: rec.description.clone(),
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,

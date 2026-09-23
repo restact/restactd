@@ -201,6 +201,7 @@ impl WasmtimeExecutor {
             grant_event,
             grant_llm,
             produces,
+            description,
             runs_as_owner,
             invoker_grant,
             deployed_by,
@@ -293,6 +294,7 @@ impl WasmtimeExecutor {
             granted_event,
             granted_llm,
             produces: produces.clone(),
+            description: description.clone(),
             data_properties: prior_props.clone(),
             imports: imports.clone(),
             source_sha256: None,
@@ -334,6 +336,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
+                description,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -409,6 +412,7 @@ impl WasmtimeExecutor {
             grant_event,
             grant_llm,
             produces,
+            description,
             runs_as_owner,
             invoker_grant,
             deployed_by,
@@ -513,6 +517,7 @@ impl WasmtimeExecutor {
             granted_event,
             granted_llm,
             produces: produces.clone(),
+            description: description.clone(),
             data_properties: prior_props.clone(),
             imports: runtime.imports.clone(),
             runs_as_owner,
@@ -543,6 +548,7 @@ impl WasmtimeExecutor {
                 granted_llm,
                 source_media_type: source_media_type.clone(),
                 produces,
+                description,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
@@ -601,6 +607,7 @@ mod tests {
             grant_event: false,
             grant_llm,
             produces: None,
+            description: None,
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
@@ -795,6 +802,140 @@ mod tests {
             !rec.granted_llm,
             "an absent granted_llm must default to false, never true — a spend-bearing \
              capability is never granted by default"
+        );
+    }
+
+    /// ADR-0102 T6 (persistence, half 1): a `DeploymentRecord` JSON without the
+    /// `description` field — the exact shape every record persisted before this
+    /// ADR has — still deserializes, and reloads as none (not an error, not
+    /// `Some("")`).
+    #[test]
+    fn legacy_record_with_no_description_field_reloads_as_none() {
+        let json = serde_json::json!({
+            "route": "legacy:nodesc",
+            "kind": "action",
+            "sha256": "deadbeef",
+            "fuel": 1,
+            "memory_bytes": 1,
+            "wall_clock_ms": 1,
+            // `description` deliberately ABSENT.
+        });
+        let rec: DeploymentRecord = serde_json::from_value(json)
+            .expect("a pre-ADR-0102 record must still deserialize");
+        assert_eq!(
+            rec.description, None,
+            "an absent description must reload as none, as a pre-grant record reloads as \
+             not granted"
+        );
+    }
+
+    /// ADR-0102 T6 (persistence, half 2): a description survives a durable
+    /// restart. Two executors sharing ONE store stand in for a process
+    /// restart against the same durable manifest (the SAME technique
+    /// `reload_route_and_reload_all_converge_a_peer_change` uses for a cross-
+    /// node reload) — `WasmtimeExecutor::new` calls `load_from_store` at
+    /// construction, which is exactly the boot-time reload path.
+    #[test]
+    fn description_survives_a_reload_from_the_durable_store() {
+        // A shared `MemStore` (either a cloned `Arc`, or one handle passed to
+        // two executors) never actually leaves process memory, so it cannot
+        // distinguish "the field round-tripped through a real durable write"
+        // from "the field never left RAM" — it would stay green even if
+        // `description` carried `#[serde(skip)]` in `store.rs`'s
+        // `DeploymentRecord` (fix-forward S3). Use a REAL `FsStore` on a temp
+        // directory, drop node A, and open a fresh `FsStore` on the SAME
+        // directory for node B — a genuine simulated restart.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_a: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore (node A)"));
+        let node_a = WasmtimeExecutor::new(store_a).expect("node A");
+        let mut o = opts(VerbKind::Action, false);
+        o.description = Some("Counts the words.".to_string());
+        node_a
+            .deploy("persist:desc", &wat::parse_str("(component)").unwrap(), o)
+            .expect("deploy with description");
+        drop(node_a);
+
+        let store_b: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("reopen FsStore (node B)"));
+        let node_b = WasmtimeExecutor::new(store_b).expect("node B (simulated restart)");
+        let info = node_b
+            .verb_info("persist:desc")
+            .expect("persist:desc reloaded on node B");
+        assert_eq!(
+            info.description.as_deref(),
+            Some("Counts the words."),
+            "a description must survive a durable reload"
+        );
+    }
+
+    /// S4 (fix-forward) durable-restart coverage for the SOURCE/JS path's OWN
+    /// record construction (`deploy_source`'s `DeploymentRecord`,
+    /// `deploy.rs`'s line labeled ADR-0102 in that function) — the sibling
+    /// gap `http_tests.rs`'s `description_lifecycle_over_the_js_source_path`
+    /// cannot close on its own: that test drives ONE live process
+    /// throughout, so it can observe `deploy_source`'s LIVE `DeployedVerb`
+    /// construction but never its PERSISTED `DeploymentRecord` one — exactly
+    /// the gap the wasm-path test above needed a real restart to catch on
+    /// plain `deploy()`. Confirmed as a real gap (not a hypothetical one):
+    /// mutating `deploy_source`'s `DeploymentRecord` construction to drop the
+    /// description made `description_lifecycle_over_the_js_source_path`
+    /// still PASS; this test is what closes that hole.
+    ///
+    /// Requires the built js-runner artifact (`examples/js-runner`, `make
+    /// build-js-runner`); skips gracefully when absent UNLESS
+    /// `RESTACT_REQUIRE_JS=1` (mirrors `http_tests.rs`'s
+    /// `require_js_or_skip` idiom, duplicated here since that helper is
+    /// private to that module).
+    #[test]
+    fn description_survives_a_reload_for_a_source_backed_verb_too() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let runner_path =
+            repo_root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let runner_bytes = match std::fs::read(&runner_path) {
+            Ok(b) => b,
+            Err(_) => {
+                if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                    panic!(
+                        "RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}",
+                        runner_path.display()
+                    );
+                }
+                eprintln!("  (skip) js-runner unavailable");
+                return;
+            }
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_a: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore (node A)"));
+        let node_a = WasmtimeExecutor::new(store_a).expect("node A");
+        node_a
+            .register_script_runtime("text/javascript", &runner_bytes)
+            .expect("register js runtime");
+        let mut o = opts(VerbKind::Action, false);
+        o.source_media_type = "text/javascript".to_string();
+        o.description = Some("Counts the words (source).".to_string());
+        let src = br#"function invoke(i){ return "ok"; }"#;
+        node_a
+            .deploy_source("persist:jsdesc", src, o)
+            .expect("deploy_source with description");
+        drop(node_a);
+
+        // A source verb's runtime is re-affirmed from the persisted record
+        // itself on reload (`lifecycle.rs`'s `index_record`) — node B needs
+        // no explicit `register_script_runtime` call, exactly like a real
+        // boot's `bootstrap_js_runner` call is independent of this.
+        let store_b: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("reopen FsStore (node B)"));
+        let node_b = WasmtimeExecutor::new(store_b).expect("node B (simulated restart)");
+        let info = node_b
+            .verb_info("persist:jsdesc")
+            .expect("persist:jsdesc reloaded on node B");
+        assert_eq!(
+            info.description.as_deref(),
+            Some("Counts the words (source)."),
+            "a description must survive a durable reload for a SOURCE-backed verb too"
         );
     }
 

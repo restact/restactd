@@ -806,6 +806,46 @@ mod tests {
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
 
+    /// ADR-0102 T7 — the facet's `list_verbs` entry carries a declared
+    /// description (it passes the redacted descriptor through verbatim, but
+    /// this proves the wiring end to end rather than assuming it).
+    #[tokio::test]
+    async fn list_verbs_entry_carries_a_declared_description() {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let opts = crate::wasm_exec::DeployOptions {
+            kind: VerbKind::Function,
+            limits: crate::wasm_exec::Limits::default(),
+            allowed_calls: std::collections::HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: Some("Rolls a die.".to_string()),
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        };
+        exec.deploy("mcp:roll", &wat::parse_str("(component)").unwrap(), opts)
+            .expect("deploy mcp:roll with a description");
+        let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
+
+        let (status, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_verbs", json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let verbs = body["result"]["structuredContent"]["verbs"]
+            .as_array()
+            .expect("verbs array");
+        let entry = verbs
+            .iter()
+            .find(|e| e["route"] == "mcp:roll")
+            .expect("mcp:roll in list_verbs");
+        assert_eq!(entry["verb"]["description"], "Rolls a die.", "{body}");
+    }
+
     // ---- D4/D6.1: invoke_verb ------------------------------------------
 
     #[tokio::test]

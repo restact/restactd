@@ -12,6 +12,7 @@ Content-Type: application/wasm | text/javascript | text/x-python
 | `kind` | `function` \| `action` (default `action`) | taxonomy: function = GET, pure, cacheable; action = POST, side-effecting. The host ENFORCES purity: a function's `object.set`/`event.publish` → `403 forbidden-side-effect` |
 | `calls` | comma-separated verb list, e.g. `docs:wordCount,util:fmt` | the declared call graph for composition — an undeclared edge is `403` at runtime. Wildcards `*:<verbName>` need feature `compose-patterns` (actions only) |
 | `produces` | media type (default `application/octet-stream`) | the invocation response `Content-Type`. `text/html` output is hardened (nosniff + CSP) but the verb must still escape HTML itself |
+| `description` | UTF-8 prose, ≤ 1024 bytes (ADR-0102) | documentation, not a declaration of behavior — reflected verbatim (never redacted) in `:meta`, discovery, `/openapi.json` and the `/mcp` facet's `list_verbs`. Absent/empty = none declared; over the bound is `400 invalid-input` (never truncated). Decoded STRICTLY (never lossily) — invalid UTF-8 in the value is refused, not silently replaced. Standard form-encoding applies to the value: a literal `+` decodes to a space, so encode a literal `+` in the text as `%2B`. A replacement through this endpoint re-declares it (an omitted value clears it); `PUT :verb/code` and rollback preserve the currently-registered one |
 | `lang` | source media type | declares a non-wasm source language; must appear in `service.acceptedSourceLanguages` or the upload is `415` |
 | `fuel` | integer | requested per-invocation compute; **clamped** to the server ceiling |
 | `mem_mb` | integer MiB | requested memory; clamped; an overflowing value is `400` |
@@ -25,7 +26,7 @@ Success is `201 Created`. Deploying over an existing route you own replaces it.
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (unknown `kind`/`runs_as`, `mem_mb` overflow, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (unknown `kind`/`runs_as`, `mem_mb` overflow, `description` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list (`disallowed-import` — no `wasi:filesystem`/`wasi:sockets` in any world) |
 | `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |

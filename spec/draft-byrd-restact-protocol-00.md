@@ -648,6 +648,19 @@ granted import), `produces`, and the source `lang` — alongside the code body; 
 equivalent manifest form, but MUST document a profile through which every declaration above is
 expressible, so a verb's deployment is portable rather than reference-only.
 
+**Description (OPTIONAL).** A deployment MAY also declare a **description**: prose, for people and
+for models, stating what the verb does and what input it expects. It is documentation, not a
+declaration of behavior: it has no effect on invocation, authorization, or any other property, and a
+server does not interpret it. A server that accepts one MUST reflect it verbatim in the verb's
+discovery entry and `meta` ({{discovery}}, {{verb-properties}}), MAY bound its length, and MUST
+refuse a description over that bound rather than truncate it. A replacement of the verb's code alone
+(`PUT …:verb/code`, or a rollback, {{verb-history}}) preserves the description; a deployment through a
+profile that declares the verb's properties re-declares it. The reference profile carries it as the
+`description` query parameter of `POST /v1/modules`. A description is disclosed wherever discovery
+is, including to unauthenticated callers, and it is authored by whoever deployed the verb: a client
+that presents it to a model SHOULD attribute it to the verb's deployer and treat it as untrusted
+input, like any other deployer-authored data.
+
 **Replacement.** A route on which a verb is already defined (on the same path pattern)
 identifies an existing resource: registering a verb at it through any deployment interface
 **replaces** that verb, and a server MUST authorize the replacement against the existing
