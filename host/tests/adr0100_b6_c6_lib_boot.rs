@@ -3,11 +3,16 @@
 //! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
 //! "Per-cluster pins"/"Conversion rules" and
 //! `.superpowers/sdd/observability-2026-09/brief-B6-c6-pins.md`'s
-//! orchestrator rulings (P/S/Levels/Targets). Tests only -- production code
-//! is UNCHANGED at HEAD, so every "driven" and structural pin below is RED
-//! today for the expected reason (the site is still a raw `eprintln!`, or
-//! `facade.rs` mints no `TARGET_BOOT`/`TARGET_LIFECYCLE`/`TARGET_AUTH`
-//! constant yet).
+//! orchestrator rulings (P/S/Levels/Targets). Tests only -- the production
+//! conversion (`lib.rs`, `facade.rs`) landed at 27cb9b4 and is APPROVED
+//! (review-B6-c6.md); this fix round (test-only, per that review's B-1/B-2/
+//! m-1..m-5) does not touch it.
+//!
+//! (n-5, review-B6-c6.md: every `lib.rs:NNNN` citation in this header is
+//! from a7808b2/27cb9b4's own line numbers and drifts by a few lines with
+//! any later comment-only edit -- `SITE_TABLE` below is the byte-exact
+//! source of truth, matched by message-literal fragment, never by line
+//! number.)
 //!
 //! ## Re-inventory (rg-confirmed, `#[cfg(test)]`/comments excluded): 19 sites
 //!
@@ -20,8 +25,8 @@
 //! | `lib.rs:612` `"restact: register_route ignored -- invalid HTTP method {method:?}"` | **YES** | `HostBuilder::register_route` executes its body IMMEDIATELY when an embedder calls it while building the `HostBuilder` value -- e.g. tabularasa's own `main.rs::build_host_builder()` chains `.register_route(...)` calls BEFORE ever calling `restact_host::run(builder)`. `run()` is the ONLY place `telemetry::init` is called (`lib.rs:916`). So an embedder that passes an unparseable HTTP method string to `.register_route` before calling `run` hits this `eprintln!` with NO subscriber installed -- converting it to a `tracing` event would SILENTLY LOSE the diagnostic (a regression from today's always-printed `eprintln!`), exactly the failure mode ruling P warns about. |
 //! | `lib.rs:620` `"restact: register_route ignored -- unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)"` | **YES** | Same call site (`HostBuilder::register_route`), the sibling branch (`axum::routing::MethodFilter::try_from` fails). Identical pre-init reachability argument as `:612`. |
 //!
-//! **Recommendation applied by this pin file (pending the orchestrator's
-//! explicit confirmation):** both sites extend ruling P's own rationale --
+//! **Recommendation applied by this pin file, and BORNE OUT by the landed
+//! conversion:** both sites extend ruling P's own rationale --
 //! "the pre-subscriber boot path ... stays `eprintln!` by design" --
 //! because they are reachable BEFORE `run()`/`telemetry::init` for exactly
 //! the same structural reason as the P line itself (`lib.rs:917`), not
@@ -31,8 +36,7 @@
 //! `:917` (P) plus `:612`/`:620` -- not the brief's literal "the only
 //! `eprintln!` ... is the one allowlisted P line" (which this file's
 //! header table shows is not achievable without the regression rule P
-//! itself exists to prevent). **This is the finding the orchestrator must
-//! rule on before the implementer runs**; if the ruling differs (e.g. an
+//! itself exists to prevent). If a FUTURE ruling differs (e.g. an
 //! embedder-facing API change makes `register_route` lazy, or the
 //! subscriber is installed even earlier), this pin file's structural test
 //! needs a matching edit in the SAME change as that ruling.
@@ -62,7 +66,7 @@
 //! | `lib.rs:264` `"warning: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; falling back to the filesystem/in-memory store"` | WARN | `TARGET_BOOT` | Degraded (falls back), not a failure; no interpolation at all -- fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT (no `--features postgres`) build actually compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
 //! | `lib.rs:281` `"warning: cannot open RESTACT_DATA_DIR={dir}: {e}; using in-memory"` | WARN | `TARGET_BOOT` | Degraded fallback, not a failure; `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s `io::Result` error (host/library text -- `fs::create_dir_all`'s own `io::Error`, never guest-influenced). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin. |
 //! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
-//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function), but this branch (lock ESTABLISHMENT FAILURE) is not driven live here -- fault-injecting a lock-acquisition failure needs a second concurrent holder or a permissions trick on an already-open lock file, the same "expensive to fault-inject" class review B6-c34.md/B6-c5.md both name for their own undriven sites; pinned structurally only. |
+//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2, review-B6-c6.md): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
 //! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent `review-B6-c34.md`'s m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
 //! | `lib.rs:951-956` `"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) -- without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static (no interpolation at all -- the format string has no `{}`). Reachable ONLY from `serve` (parent-only, post-init, per its own doc comment: "never on the `RESTACT_WORKER` re-exec path"). This is the ERROR-level line this pin file drives for the filter-pair test (pin item 4): cheap, deterministic, needs no postgres feature. |
 //! | `lib.rs:1054-1057` `"warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to in-process execution), not a failure; fully static. |
@@ -73,7 +77,7 @@
 //! | `lib.rs:1997-1999` `"error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; OIDC verification stays OFF"` | ERROR | `TARGET_BOOT` | Same shape as `:1985`; `{header}` is the operator's `RESTACT_OIDC_JWT_HEADER` env value. |
 //! | `lib.rs:2014-2016` `"warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"` | WARN | `TARGET_BOOT` | Degraded fallback (`warning:`), not a failure; fully static. |
 //! | `lib.rs:2072` `"shutdown signal received; draining in-flight requests"` | INFO | `TARGET_LIFECYCLE` (new) | A lifecycle notice per the Levels ruling; fully static; reachable only via `shutdown_signal()`, awaited by `axum::serve(...).with_graceful_shutdown(...)` inside `serve` (parent-only, post-init). Pin brief item 2's named "shutdown notice" process-level byte pin -- driven via a real `kill -TERM <pid>` below, never `pkill`. |
-//! | `lib.rs:2322` `"auth: OIDC rejected token: {e}"` | WARN | `TARGET_AUTH` (new) | Per-request 401 (routine, handled, non-paging) rather than a host malfunction, so WARN rather than ERROR, matching the "warning:"-family semantics. Rule 8 trace for `{e}` (`auth::OidcError`'s `Display`, `oidc.rs:129-142`): `Malformed`/`MissingKid` never reach this line (the `is_benign_fallthrough` guard filters them out before this call). Of the remaining variants -- `UnknownKid`/`MissingSubject` are fixed strings; `UnsupportedKey(m)`/`Jwks(m)`/`Verify(m)`/`Time(m)` all wrap `jsonwebtoken` 11's OWN `Error` (or a fixed host string) -- and `jsonwebtoken::errors::Error`'s `Display` (`jsonwebtoken-11.0.0/src/errors.rs:122-149`) either prints a FIXED `{:?}` tag for every validation variant (`InvalidAudience`, `InvalidIssuer`, `ExpiredSignature`, ...), a CLAIM NAME (never a claim VALUE: `MissingRequiredClaim(c)`/`InvalidClaimFormat(c)`, where `c` is a fixed field name like `"aud"`, not the token's own `aud` value), or a library/codec error description (`Base64`/`Utf8`/`Json`/`Signing`/`Provider`) -- NONE of these echo the token's raw claims/`iss`/`aud`/`kid` bytes. So `{e}` is host/library text, never guest- or caller-supplied bytes, and this site does NOT ride `restact.guest.auth` -- it stays on the new host-only `TARGET_AUTH`. Not driven live here (constructing a real rejected-but-not-benign-fallthrough OIDC token needs a live JWKS fixture, out of this cluster's cheap-to-drive scope); pinned structurally only, plus the new `export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling` probe in `spans_tests.rs` re-confirms the general `restact.guest.` exclusion for the counterfactual target this trace rules OUT. |
+//! | `lib.rs:2322` `"auth: OIDC rejected token: {e}"` | WARN | `TARGET_AUTH` (new) | Per-request 401 (routine, handled, non-paging) rather than a host malfunction, so WARN rather than ERROR, matching the "warning:"-family semantics. Rule 8 trace for `{e}` (`auth::OidcError`'s `Display`, `oidc.rs:129-142`): `Malformed`/`MissingKid` never reach this line (the `is_benign_fallthrough` guard filters them out before this call). Of the remaining variants -- `UnknownKid`/`MissingSubject` are fixed strings; `UnsupportedKey(m)`/`Jwks(m)`/`Verify(m)`/`Time(m)` all wrap `jsonwebtoken` 11's OWN `Error` (or a fixed host string) -- and `jsonwebtoken::errors::Error`'s `Display` (`jsonwebtoken-11.0.0/src/errors.rs:122-149`) either prints a FIXED `{:?}` tag for every validation variant (`InvalidAudience`, `InvalidIssuer`, `ExpiredSignature`, ...), a CLAIM NAME (never a claim VALUE: `MissingRequiredClaim(c)`/`InvalidClaimFormat(c)`, where `c` is a fixed field name like `"aud"`, not the token's own `aud` value), or a library/codec error description (`Base64`/`Utf8`/`Json`/`Signing`/`Provider`) -- NONE of these echo the token's raw claims/`iss`/`aud`/`kid` bytes. So `{e}` is host/library text, never guest- or caller-supplied bytes, and this site does NOT ride `restact.guest.auth` -- it stays on the new host-only `TARGET_AUTH`. **Fix round 1 (m-1, review-B6-c6.md): this site IS cheaply drivable and now IS driven live** -- constructing a rejected-but-not-benign-fallthrough OIDC token needs no live JWKS SERVER, only a config naming an UNREACHABLE one: this file's own trusted-header fixture URL, `http://localhost:1/jwks` (nothing listening on loopback port 1), plus one bearer request whose header/payload carry a `c6-SENTINEL-*` marker in `kid`/`iss`/`aud`/`sub`, drives `OidcError::Jwks` and lets `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel` below assert the sentinel never reaches stderr -- the ONE executed guard for rule 8 on this site (a rule-8 regression, e.g. riding the caller's `kid` onto `{e}`, previously passed every pin in this file). The `export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling` probe in `spans_tests.rs` separately re-confirms the general `restact.guest.` exclusion for the counterfactual target this trace rules OUT. |
 //!
 //! ## Worker stdout (pin brief item 7)
 //!
@@ -97,29 +101,55 @@
 //!
 //! ## Drive-ability
 //!
-//! Six sites are driven end-to-end against the REAL binary: the RESTACT_DATA_DIR
-//! unwritable-dir warning (`:281`), the object-binding warning (`:1135`), the
-//! trusted-header-plus-OIDC auth WARNING (`:1110`), the
-//! RESTACT_DATABASE_URL fatal-or-fallback pair (`:257`/`:264`, feature-gated),
-//! the shutdown notice (`:2072`, via a real SIGTERM), and the
-//! RESTACT_GOVERNED_CREATION fatal interlock (`:951`, reused as this file's
-//! ERROR-level filter-pair fixture). The coordinator INFO line (`:333`) is
-//! driven separately for the worker-stdout pin above. The other nine sites
-//! (`:333`'s own byte-identical text is covered above, `:340`, `:341`,
-//! `:1054`, `:1419`, `:1985`, `:1997`, `:2014`, `:2322`) are pinned
-//! STRUCTURALLY only (message text + level/target/args via `SITE_TABLE`) --
-//! each would need either a live postgres/JWKS fixture, a mid-life store
-//! fault, or a concurrent-holder lock race, all out of this cluster's
-//! cheap-to-drive scope (the same class of undriven site every prior
-//! cluster's own pin file names).
+//! **Fix round 1 (B-2/m-1, review-B6-c6.md) corrects this section: the
+//! ORIGINAL pin round's "nine sites need a live fixture / fault / lock race"
+//! claim was wrong for seven of them, each drivable with one env line (or,
+//! for the lock pair, one env line plus a pre-seeded regular file).** Six
+//! sites were already driven end-to-end against the REAL binary from the
+//! first pin round: the RESTACT_DATA_DIR unwritable-dir warning (`:281`),
+//! the object-binding warning (`:1135`), the trusted-header-plus-OIDC auth
+//! WARNING (`:1110`), the RESTACT_DATABASE_URL fatal-or-fallback pair
+//! (`:257`/`:264`, feature-gated), the shutdown notice (`:2072`, via a real
+//! SIGTERM), and the RESTACT_GOVERNED_CREATION fatal interlock (`:951`,
+//! reused as this file's ERROR-level filter-pair fixture). The coordinator
+//! INFO line (`:333`) is driven separately for the worker-stdout pin above.
+//! This fix round adds SIX more, closing the D3 (i) gap B-2 named (a fatal
+//! refusal that exits with no reason on stderr previously passed every pin
+//! here -- M5 proved this live): the cross-process lock-establishment fatal
+//! PAIR (`:346`/`:350`; `RESTACT_ISOLATION=process` plus a regular FILE,
+//! not a directory, already at the `locks` subdirectory's own path --
+//! `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero`), the
+//! plaintext-JWKS-URL refusal (`:1997`;
+//! `b6c6_oidc_jwks_url_not_https_error_byte_identical`), the invalid
+//! `RESTACT_OIDC_JWT_HEADER` refusal (`:2008`;
+//! `b6c6_oidc_jwt_header_invalid_error_byte_identical`), the
+//! partially-configured-OIDC warning (`:2025`;
+//! `b6c6_oidc_partially_configured_warning_byte_identical`), the
+//! `RESTACT_ISOLATION=process`-without-`RESTACT_DATA_DIR` warning (`:1063`;
+//! `b6c6_isolation_process_without_data_dir_warning_byte_identical`, via a
+//! `HostProc` harness variant that omits the default `RESTACT_DATA_DIR`),
+//! and the per-request OIDC-token-rejection warning (`:2336`; m-1's
+//! `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_
+//! sentinel` -- the file's own trusted-header fixture URL,
+//! `http://localhost:1/jwks`, is unreachable on loopback, so no live JWKS
+//! SERVER is needed to drive `OidcError::Jwks`). **Exactly ONE site remains
+//! genuinely undriven and pinned STRUCTURALLY only** (message text +
+//! level/target/args via `SITE_TABLE`): the readiness-probe unreachable
+//! warning (`LOG_READYZ`, `:1432`), which needs the durable store to fail
+//! AFTER a successful boot -- a live postgres backend or a mid-life
+//! permissions fault on an already-open FS store, genuinely out of this
+//! cluster's cheap-to-drive scope (the same class of undriven site every
+//! prior cluster's own pin file names).
 //!
 //! Review B6-c34.md's B-1/B-2/R2-B1 lessons are applied FROM THE START:
 //! `SITE_TABLE` pins the WHOLE message literal (never a fragment shorter
 //! than it -- `site_pin::locate_and_extract`'s R2-B1(a) edge assertion
 //! already enforces this), every process-level byte pin uses FULL-LINE
-//! equality (masking ONLY the two genuinely OS/environment-dependent digit
-//! runs: the `(os error N)` code in the RESTACT_DATA_DIR pin, and NOTHING
-//! else -- every other driven line is fully deterministic, including every
+//! equality (masking ONLY the genuinely OS/environment-dependent digit runs
+//! inside an `(os error N)` code -- the RESTACT_DATA_DIR pin, this fix
+//! round's lock-establishment pin, and its OIDC-JWKS-unreachable sentinel
+//! pin -- via the shared `mask_os_error_code` helper, and NOTHING else --
+//! every other driven line is fully deterministic, including every
 //! `{}`-interpolated value, so it needs no masking at all), and every
 //! absence assertion (the filter-pair tests) carries a same-payload
 //! presence control (a second host differing ONLY in `RESTACT_LOG`, review
@@ -143,6 +173,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// m-1 (review-B6-c6.md): `.encode(...)` needs the `Engine` trait in scope --
+// matches this crate's own test convention (e.g.
+// `adr0100_guestlog_accesslog.rs`).
+use base64::Engine as _;
 
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
@@ -172,7 +207,10 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_OIDC_ISSUER")
         .env_remove("RESTACT_OIDC_JWKS_URL")
         .env_remove("RESTACT_OIDC_AUDIENCE")
-        .env_remove("RESTACT_JWT_SECRET");
+        .env_remove("RESTACT_OIDC_JWT_HEADER")
+        .env_remove("RESTACT_JWT_SECRET")
+        .env_remove("RESTACT_PG_CONNECT_ATTEMPTS")
+        .env_remove("RESTACT_PG_ACQUIRE_TIMEOUT_MS");
 }
 
 // ── Harness: spawn the real restact-host binary, capture its stderr/stdout ─
@@ -201,6 +239,60 @@ impl HostProc {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         strip_telemetry_env(&mut cmd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self { child, base, log, _data: data }
+    }
+
+    /// Like [`Self::start`], but does NOT set a default `RESTACT_DATA_DIR`
+    /// at all -- B-2 (review-B6-c6.md)'s `:1063` `RESTACT_ISOLATION=process`
+    /// -without-`RESTACT_DATA_DIR` warning needs the var to be GENUINELY
+    /// absent, not merely absent-from-`extra_env` (which [`Self::start`]
+    /// would still default). Explicitly `env_remove`s it after
+    /// `strip_telemetry_env` too, so no ambient `RESTACT_DATA_DIR` in the
+    /// invoking shell can leak through either. The `tempfile::TempDir` this
+    /// still creates is never referenced by the spawned host at all (kept
+    /// only so `Self`'s shape matches `start`'s, and so this process's own
+    /// `TempDir` guard still cleans up after itself the same way).
+    fn start_without_data_dir(extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let port = free_port();
+        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let mut cmd = Command::new(bin);
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env_remove("RESTACT_DATA_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        strip_telemetry_env(&mut cmd);
+        cmd.env_remove("RESTACT_DATA_DIR");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -346,9 +438,10 @@ fn mask_os_error_code(s: &str) -> String {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Pin 1 -- byte-identical stderr, GREEN TODAY (today's plain `eprintln!`
-// obviously prints this text; the implementer must keep it identical once
-// converted to a `tracing` event). Pin brief item 2's five named process-
+// Pin 1 -- byte-identical stderr (the pre-conversion `eprintln!` printed
+// this text; the converted `tracing` event, landed at 27cb9b4, keeps it
+// identical -- check 1 of review-B6-c6.md proved byte identity for every
+// converted site via `rustc` itself). Pin brief item 2's five named process-
 // level byte pins, plus the governed-creation fatal line reused for the
 // filter-pair tests (Pin 3 below).
 // ═════════════════════════════════════════════════════════════════════════
@@ -429,6 +522,15 @@ fn b6c6_trusted_header_plus_oidc_auth_warning_byte_identical() {
     );
 }
 
+/// The postgres-feature `RESTACT_DATABASE_URL`-bogus fatal line, full-line
+/// (B-1, review-B6-c6.md): deterministic and digit-free under
+/// `RESTACT_PG_CONNECT_ATTEMPTS=1` + `RESTACT_PG_ACQUIRE_TIMEOUT_MS=300`
+/// (measured: `rc=1 elapsed=0.3s`; sqlx's own `PoolTimedOut` Display).
+#[cfg(feature = "postgres")]
+fn database_url_bogus_fatal_line() -> &'static str {
+    "fatal: cannot connect to RESTACT_DATABASE_URL: pool timed out while waiting for an open connection"
+}
+
 /// Pin brief item 2, site 4: "fatal: cannot connect to RESTACT_DATABASE_URL
 /// (a bogus URL; this is a no-Postgres box, so an unreachable URL is fine,
 /// but check that the build has the postgres feature or skip with a named
@@ -439,20 +541,63 @@ fn b6c6_trusted_header_plus_oidc_auth_warning_byte_identical() {
 /// any given `cargo test` invocation -- a named reason, not a silent skip.
 /// `127.0.0.1:1` is loopback with nothing listening, so the OS refuses the
 /// TCP connect immediately (no live postgres needed, no hang).
+///
+/// B-1 (review-B6-c6.md): the DEFAULT connect-pool retry (5 attempts, 10s
+/// acquire timeout each, exponential backoff) makes this take ~57s against
+/// `127.0.0.1:1` -- past `run_to_exit`'s own 30s deadline, so the test
+/// PANICS rather than observing the fatal line (`run_to_exit`'s own
+/// "did not exit within 30s"), and CI's `postgres` job (`.github/workflows/
+/// ci.yml:389`, no path filter, no `if:`) goes red on it. Setting
+/// `RESTACT_PG_CONNECT_ATTEMPTS=1`/`RESTACT_PG_ACQUIRE_TIMEOUT_MS=300`
+/// (`pg/mod.rs`'s own tunables) makes the failure fast and deterministic.
+/// Layer 2: `build_and_locate_host_binary` (`process_exec.rs`, this crate's
+/// own `#[cfg(test)]` worker-spawn helper, run by the `--lib` suite) used to
+/// run `cargo build --bin restact-host` with NO `--features`, which -- in a
+/// single `cargo test --features postgres --lib --test
+/// adr0100_b6_c6_lib_boot` invocation -- relinks `target/debug/restact-host`
+/// as a NON-postgres binary (the SAME path `CARGO_BIN_EXE_restact-host`
+/// resolves to for this integration test) before this test spawns it,
+/// producing the `built without the \`postgres\` feature` warning instead of
+/// the fatal line. Fixed by making that helper forward the crate's own
+/// active features (`process_exec.rs`'s `build_and_locate_host_binary`).
 #[cfg(feature = "postgres")]
 #[test]
 fn b6c6_database_url_bogus_fatal_with_postgres_feature() {
     let (code, stderr) = run_to_exit(
-        &[("RESTACT_DATABASE_URL", "postgres://baduser:badpass@127.0.0.1:1/nosuchdb")],
+        &[
+            ("RESTACT_DATABASE_URL", "postgres://baduser:badpass@127.0.0.1:1/nosuchdb"),
+            ("RESTACT_PG_CONNECT_ATTEMPTS", "1"),
+            ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "300"),
+        ],
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "a bad RESTACT_DATABASE_URL must be a fatal boot refusal; stderr:\n{stderr}");
-    let expected_prefix = "fatal: cannot connect to RESTACT_DATABASE_URL: ";
     assert!(
-        stderr.lines().any(|l| l.starts_with(expected_prefix) && l.len() > expected_prefix.len()),
-        "expected a line starting with {expected_prefix:?} (the connection error's own text is \
-         sqlx/OS-dependent and is not pinned further); full stderr:\n{stderr}"
+        stderr.lines().any(|l| l == database_url_bogus_fatal_line()),
+        "expected the byte-identical line {:?} (a relinked non-postgres binary would print the \
+         `built without the \\`postgres\\` feature` warning instead -- see \
+         `build_and_locate_host_binary`'s feature-forwarding fix, review-B6-c6.md B-1 layer 2); \
+         full stderr:\n{stderr}",
+        database_url_bogus_fatal_line()
     );
+}
+
+/// The postgres-feature fatal line's JSON twin (B-1, review-B6-c6.md's fix
+/// item 3).
+#[cfg(feature = "postgres")]
+#[test]
+fn b6c6_json_format_database_url_bogus_fatal_is_an_error_event_on_restact_boot_with_postgres_feature() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_DATABASE_URL", "postgres://baduser:badpass@127.0.0.1:1/nosuchdb"),
+            ("RESTACT_PG_CONNECT_ATTEMPTS", "1"),
+            ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "300"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, database_url_bogus_fatal_line(), "restact.boot", "ERROR");
 }
 
 /// The `#[cfg(not(feature = "postgres"))]` sibling of the test above --
@@ -523,6 +668,305 @@ fn b6c6_governed_creation_fatal_byte_identical_and_exits_nonzero() {
         stderr.lines().any(|l| l == governed_creation_fatal_line()),
         "expected the byte-identical fatal line; full stderr:\n{stderr}"
     );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// B-2 (review-B6-c6.md): process-level pins for D3 `fatal:`/`error:`/
+// `warning:` grammars the first pin round called "needs a live fixture / a
+// mid-life fault / a concurrent-holder lock race" -- seven of nine were
+// false: each is drivable with one env line (the lock pair needs one env
+// line PLUS a pre-seeded regular file). Before this round, a fatal refusal
+// that exits with NO reason on stderr (M5: `exit(1)` moved ahead of both
+// `tracing::error!` calls in the lock-failure arm) passed all 16 structural
+// pins, since those read SOURCE TEXT and never observe emission, order, or
+// exit code.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// The lock-establishment fatal pair's first line (`:346`), masked only at
+/// the OS-dependent errno -- `data_dir` is the caller's own known path, so
+/// nothing else needs masking.
+fn lock_establishment_fatal_first_line(data_dir: &str) -> String {
+    format!(
+        "fatal: cannot establish cross-process object-write locks: cannot create the \
+         cross-process lock directory {data_dir}/locks: File exists (os error #)"
+    )
+}
+
+/// The lock-establishment fatal pair's SECOND line (`:350`) -- a distinct
+/// `tracing::error!` call immediately after the first, fully static (no
+/// masking needed).
+fn lock_establishment_fatal_second_line() -> &'static str {
+    "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write \
+     atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and \
+     the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on \
+     these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, \
+     or use RESTACT_DATABASE_URL, to run without them."
+}
+
+/// B-2 fix item 1: drives `select_fs_coordinator`'s lock-ESTABLISHMENT
+/// failure (`:346`/`:350`) with NO concurrent holder and NO permissions
+/// trick -- a plain regular FILE (not a directory) already sitting at the
+/// `locks` subdirectory's own path makes `FileLockCoordinator::open`'s own
+/// `fs::create_dir_all` fail with `File exists`. Asserts exit 1, BOTH lines
+/// present, and the first BEFORE the second (event-then-exit order) --
+/// proves M5 (the review's mutation moving `exit(1)` ahead of both
+/// `tracing::error!` calls, so the refusal exits with NO reason on stderr)
+/// RED: with that mutation neither line is ever emitted, so the
+/// `.position(...)` lookups below panic outright.
+#[test]
+fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
+    let data = tempfile::tempdir().expect("tempdir");
+    std::fs::write(data.path().join("locks"), b"not a directory").expect("seed a regular `locks` file");
+    let data_dir = data.path().display().to_string();
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data_dir.as_str())],
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "the lock-establishment failure must be a fatal boot refusal; stderr:\n{stderr}"
+    );
+    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
+    let expected_first = lock_establishment_fatal_first_line(&data_dir);
+    let expected_second = lock_establishment_fatal_second_line();
+    let first_idx = masked.iter().position(|l| *l == expected_first).unwrap_or_else(|| {
+        panic!(
+            "expected line {expected_first:?} (a mutation that exits before emitting it -- M5 \
+             -- would panic exactly here); masked stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
+        )
+    });
+    let second_idx = masked.iter().position(|l| l == expected_second).unwrap_or_else(|| {
+        panic!(
+            "expected the byte-identical second line {expected_second:?}; masked \
+             stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
+        )
+    });
+    assert!(
+        first_idx < second_idx,
+        "the two fatal lines must appear in EMISSION order (event-then-exit, not merely \
+         somewhere in stderr); masked stderr:\n{masked:#?}"
+    );
+}
+
+/// B-2 fix item 1's JSON twin: both lines, `ERROR`/`restact.boot`.
+#[test]
+fn b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_boot() {
+    let data = tempfile::tempdir().expect("tempdir");
+    std::fs::write(data.path().join("locks"), b"not a directory").expect("seed a regular `locks` file");
+    let data_dir = data.path().display().to_string();
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_ISOLATION", "process"),
+            ("RESTACT_DATA_DIR", data_dir.as_str()),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // The first line's message carries the OS-dependent errno, so it cannot
+    // be matched by `assert_json_line`'s exact-message equality; find it by
+    // prefix instead.
+    let expected_prefix = format!(
+        "fatal: cannot establish cross-process object-write locks: cannot create the \
+         cross-process lock directory {data_dir}/locks: File exists (os error "
+    );
+    let first = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| {
+            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix))
+        })
+        .unwrap_or_else(|| {
+            panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
+        });
+    assert_eq!(first["target"], "restact.boot", "wrong target for the lock-establishment line: {first}");
+    assert_eq!(first["level"], "ERROR", "wrong level for the lock-establishment line: {first}");
+    assert_json_line(&stderr, lock_establishment_fatal_second_line(), "restact.boot", "ERROR");
+}
+
+/// B-2 fix item 2, site `:1997`: the plaintext-JWKS-URL refusal, driven with
+/// a syntactically valid issuer/audience and a `http://` (non-loopback)
+/// JWKS URL -- no live JWKS server needed, the refusal fires before any
+/// fetch is attempted. Fully deterministic; no masking needed.
+#[test]
+fn b6c6_oidc_jwks_url_not_https_error_byte_identical() {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+        ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = oidc_jwks_url_not_https_error_line();
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+fn oidc_jwks_url_not_https_error_line() -> &'static str {
+    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a \
+     plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC \
+     verification stays OFF (got 'http://idp.example.test/jwks')"
+}
+
+/// B-2 fix item 2's one JSON twin (review's fix item 2: "one JSON twin for
+/// an `error:` line") -- this ERROR-level site.
+#[test]
+fn b6c6_json_format_oidc_jwks_url_not_https_error_is_an_error_event_on_restact_boot() {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+        ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    assert_json_line(&stderr, oidc_jwks_url_not_https_error_line(), "restact.boot", "ERROR");
+}
+
+/// B-2 fix item 2, site `:2008`: the invalid-`RESTACT_OIDC_JWT_HEADER`
+/// refusal -- a syntactically valid trio (including an explicit-loopback
+/// JWKS URL, since the https-check above runs FIRST and must pass for this
+/// branch to be reached at all) plus a header value that is not a legal
+/// HTTP header name.
+#[test]
+fn b6c6_oidc_jwt_header_invalid_error_byte_identical() {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+        ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
+        ("RESTACT_OIDC_JWT_HEADER", "bad header"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = "error: RESTACT_OIDC_JWT_HEADER 'bad header' is not a valid HTTP header name; \
+                     OIDC verification stays OFF";
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// B-2 fix item 2, site `:2025`: the partially-configured-OIDC warning --
+/// only `RESTACT_OIDC_ISSUER` set, `RESTACT_OIDC_JWKS_URL`/`_AUDIENCE`
+/// absent.
+#[test]
+fn b6c6_oidc_partially_configured_warning_byte_identical() {
+    let host = HostProc::start(&[("RESTACT_OIDC_ISSUER", "https://issuer.example.test")]);
+    let stderr = host.stderr_text();
+    let expected = "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + \
+                     RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF";
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// B-2 fix item 2, site `:1063`: `RESTACT_ISOLATION=process` with NO
+/// `RESTACT_DATA_DIR` (and no `RESTACT_DATABASE_URL`, so `pg_active` is also
+/// false) -- via [`HostProc::start_without_data_dir`], since
+/// [`HostProc::start`] always defaults one.
+#[test]
+fn b6c6_isolation_process_without_data_dir_warning_byte_identical() {
+    let host = HostProc::start_without_data_dir(&[("RESTACT_ISOLATION", "process")]);
+    let stderr = host.stderr_text();
+    let expected = "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or \
+                     RESTACT_DATABASE_URL; using in-process";
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// m-1 (review-B6-c6.md): the ONE executed guard for rule 8 on `:2336`'s
+// `auth: OIDC rejected token: {e}` line. The pin file's own header table
+// previously called this site "needs a live JWKS fixture, out of this
+// cluster's cheap-to-drive scope" -- false: an UNREACHABLE JWKS config (this
+// file's own trusted-header fixture URL, `http://localhost:1/jwks`, nothing
+// listening on loopback port 1) drives `OidcError::Jwks` with no live server
+// at all. Proves M8 (the review's mutation riding the caller's `kid` onto
+// `{e}`) RED.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// Build a JWT whose header `kid` and payload `iss`/`aud`/`sub` all carry
+/// the `c6-SENTINEL-*` marker (review's own Check 3/m-1 recipe) and send it
+/// as a bearer token against `host`'s `GET /v1`, returning the response
+/// status. The signature segment is left empty -- `decode_header` (the only
+/// thing this path reaches before the JWKS-unreachable rejection) never
+/// looks at it, matching this crate's own `oidc.rs` test convention
+/// (`alg_confusion_token_without_kid_rejected`).
+fn send_sentinel_oidc_bearer(host: &HostProc) -> u16 {
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"RS256","kid":"c6-SENTINEL-KID"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"iss":"c6-SENTINEL-ISS","aud":"c6-SENTINEL-AUD","sub":"c6-SENTINEL-SUB"}"#);
+    let token = format!("{header}.{payload}.");
+    match ureq::get(&format!("{}/v1", host.base)).set("Authorization", &format!("Bearer {token}")).call() {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    }
+}
+
+fn oidc_rejected_jwks_unavailable_line() -> &'static str {
+    "auth: OIDC rejected token: jwks unavailable: fetch: http://localhost:1/jwks: Connection \
+     Failed: Connect error: Connection refused (os error #)"
+}
+
+#[test]
+fn b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel() {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+        ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
+    ]);
+    let status = send_sentinel_oidc_bearer(&host);
+    assert_eq!(status, 401, "an OIDC token whose JWKS is unreachable must 401");
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains("c6-SENTINEL"),
+        "rule 8: the caller's kid/iss/aud/sub sentinel must NEVER reach stderr; full \
+         stderr:\n{stderr}"
+    );
+    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
+    let expected = oidc_rejected_jwks_unavailable_line();
+    let count = masked.iter().filter(|l| l.as_str() == expected).count();
+    assert_eq!(
+        count, 1,
+        "expected exactly one line equal to {expected:?}; masked stderr:\n{masked:#?}\nraw \
+         stderr:\n{stderr}"
+    );
+}
+
+/// m-1's JSON twin (review's fix: "a JSON twin at WARN / restact.auth").
+#[test]
+fn b6c6_json_format_oidc_rejected_token_sentinel_never_echoed_is_a_warn_event_on_restact_auth() {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+        ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let status = send_sentinel_oidc_bearer(&host);
+    assert_eq!(status, 401);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains("c6-SENTINEL"),
+        "rule 8 (JSON mode): the sentinel must never reach stderr; full stderr:\n{stderr}"
+    );
+    let expected_prefix = "auth: OIDC rejected token: jwks unavailable: fetch: \
+                            http://localhost:1/jwks: Connection Failed: Connect error: \
+                            Connection refused (os error ";
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(expected_prefix))
+    });
+    let v = found.unwrap_or_else(|| {
+        panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
+    });
+    assert_eq!(v["target"], "restact.auth", "wrong target: {v}");
+    assert_eq!(v["level"], "WARN", "wrong level: {v}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -896,10 +1340,12 @@ fn b6c6_restact_boot_off_hides_the_boot_warnings() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // Rule 9 (brief-B6-conversion.md): EVERY converted site's level, target and
-// args, via the shared `site_pin` helper. RED today -- every fragment below
-// still lives inside a plain `eprintln!(...)` call, not a
-// `tracing::<level>!(target: ..., ...)` one, so `locate_and_extract` cannot
-// find an enclosing `tracing::` call at all.
+// args, via the shared `site_pin` helper. Before the conversion landed,
+// every fragment below lived inside a plain `eprintln!(...)` call rather
+// than a `tracing::<level>!(target: ..., ...)` one, so `locate_and_extract`
+// could not find an enclosing `tracing::` call at all and this went RED for
+// exactly that reason; at HEAD (27cb9b4) every site has been converted, so
+// this is green.
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[
@@ -1039,9 +1485,9 @@ fn b6c6_every_site_has_pinned_level_target_and_args() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Facade constants -- a source-text check, no compile dependency. RED until
-// `facade.rs` mints all three. `LOG_READYZ` already exists (pre-dates B.6)
-// and is not re-asserted here.
+// Facade constants -- a source-text check, no compile dependency. Needed
+// `facade.rs` to mint all three (now does, at HEAD). `LOG_READYZ` already
+// exists (pre-dates B.6) and is not re-asserted here.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -1130,6 +1576,32 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
          to a `tracing` event (conversion rule 7); unexpected remaining eprintln! \
          sites:\n{unexpected:#?}"
     );
+    // n-1 (review-B6-c6.md): the checks above only assert TOTAL count == 3
+    // and that every surviving line matches SOME allowlisted substring --
+    // contrived but real: converting `:622` (the first register_route arm)
+    // while ALSO adding a second, unrelated P-style line would still pass
+    // (3 lines total, each still matching SOME allowlisted substring), even
+    // though one substring now matches twice and another zero times. A
+    // per-substring occurrence count makes this exact.
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for sub in allowlisted_substrings {
+        counts.insert(sub, 0);
+    }
+    for line in &offenders {
+        for sub in allowlisted_substrings {
+            if line.contains(sub) {
+                *counts.get_mut(sub).expect("every substring key was inserted above") += 1;
+            }
+        }
+    }
+    for sub in allowlisted_substrings {
+        assert_eq!(
+            counts[sub], 1,
+            "expected the allowlisted substring {sub:?} to match EXACTLY ONE surviving \
+             eprintln! line, not {} (n-1, review-B6-c6.md); offenders:\n{offenders:#?}",
+            counts[sub]
+        );
+    }
     assert_eq!(
         offenders.len(),
         3,

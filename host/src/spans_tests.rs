@@ -3640,13 +3640,20 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
 // not new — pre-dates B.6 (B.5-era), already admitted by the generic
 // `"restact."`-prefix rule, so it needs no new probe here.
 //
-// RED until `facade.rs` mints `TARGET_BOOT`/`TARGET_LIFECYCLE`/
-// `TARGET_AUTH` — `crate::telemetry::facade::TARGET_BOOT` etc. fail to
-// compile otherwise. Pin brief item 5: "Keep both styles: bare literal plus
-// constant" — the admission probe uses bare `"restact.boot"`/
-// `"restact.lifecycle"`/`"restact.auth"` literals (a VALUE-drift catch, the
-// `export_filter_rejects_the_reserved_guest_log_target…` precedent), the
-// rejection probe uses the real guest-prefixed constant styles to
+// `facade.rs` mints `TARGET_BOOT`/`TARGET_LIFECYCLE`/`TARGET_AUTH`; without
+// them `crate::telemetry::facade::TARGET_BOOT` etc. fail to compile. Pin
+// brief item 5: "Keep both styles: bare literal plus constant" — the
+// admission probe below uses bare `"restact.boot"`/`"restact.lifecycle"`/
+// `"restact.auth"` literals — a WIRING catch: it verifies
+// `export_filter()`'s own `"restact."`-prefix admission rule against the
+// literal strings these targets are SUPPOSED to be, independent of
+// whatever `facade.rs`'s constants currently hold
+// (`b6c6_facade_mints_the_new_target_constants`, in the pin file, already
+// pins those separately). Its constant-based sibling just below is the
+// VALUE-drift catch instead — see that test's own doc comment
+// (review-B6-c6.md m-3a corrects this section's earlier, inverted
+// labeling of which probe catches which). The rejection probe further
+// below uses the real guest-prefixed constant styles to
 // re-confirm the general `restact.guest.` exclusion still holds for a
 // target this cluster's own auth site COULD have needed had rule 8 applied
 // (it does not — see the header table) — matching cluster 5's own
@@ -3680,12 +3687,17 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
     );
 }
 
-/// The constant-based sibling of the probe above (review B6-c5.md's
-/// distinction: a value-drift catch vs. a wiring catch — see this section's
-/// header comment). RED until `facade.rs` mints the three constants; once
-/// minted, this re-verifies `export_filter()` against WHATEVER value each
-/// constant currently holds, so it stays green through a future value
-/// change the way the bare-literal probe above would not.
+/// The constant-based sibling of the probe above — the VALUE-drift catch
+/// (review B6-c5.md's distinction: a value-drift catch vs. a wiring catch;
+/// review-B6-c6.md m-3a corrects this section's earlier, inverted labeling
+/// of which probe is which — see the header comment above). Needs
+/// `facade.rs` to mint the three constants to compile at all; once minted,
+/// this re-verifies `export_filter()` against WHATEVER value each constant
+/// currently holds, so a future drift of one of these constants INTO the
+/// `restact.guest.` exclusion (e.g. `TARGET_BOOT` becoming
+/// `"restact.guest.boot"`) turns THIS probe RED, while the bare-literal
+/// probe above — which never reads the constant at all — stays green and
+/// misses it (measured live by review-B6-c6.md's M6 mutation).
 #[test]
 fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants() {
     let (layer, _guard) = install_capture();

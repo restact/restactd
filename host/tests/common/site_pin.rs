@@ -46,6 +46,26 @@
 //!   message literal is caught too) in one comparison, matching
 //!   [`check_sites`]'s existing fields-must-be-empty check but for a site
 //!   that has no message-literal substring to anchor on in the first place.
+//!
+//! **Layout constraint (ADR-0100 B.6 cluster 6, orchestrator ruling on
+//! review-B6-c6.md's Check 2): a [`SitePin::fragment`] matches RAW SOURCE
+//! TEXT, not an evaluated/unescaped string value.** [`locate_and_extract`]
+//! never unescapes anything — it slices `source` bytes directly — so a
+//! `fragment` must be written EXACTLY as the literal appears in the `.rs`
+//! file: a single-line, escape-free literal (rustfmt does not re-wrap a
+//! long string literal, so this stays stable), OR, when the message itself
+//! contains an unescaped `"` (which a normal string could only spell via a
+//! `\"` escape — a literal BACKSLASH byte no compiled-constant-derived
+//! `fragment` can ever byte-match), a hashed raw string (`r#"…"#`) written
+//! out in full, continuation included, in `fragment` itself. A production
+//! literal that instead wraps across lines with a `\`+newline continuation,
+//! or uses a `\"`/`\n`/etc. escape, has NO `fragment` spelling this helper
+//! can match — cluster 6 accepted this constraint outright rather than
+//! reverting its flattened literals (review-B6-c6.md's Check 2
+//! recommendation); a small EVALUATING helper (unescape-then-compare
+//! instead of match-raw-text) that would retire this constraint and let
+//! production keep idiomatic wrapping is queued for cluster 7 or its own
+//! follow-up, not built here.
 
 #![allow(dead_code)]
 
@@ -171,11 +191,14 @@ struct LocatedCall {
 const LEVEL_NAMES: &[&str] = &["error", "warn", "info", "debug", "trace"];
 
 /// If `bytes[i]` is `r` and it opens a raw string literal (`r`, then zero or
-/// more `#`, then `"`), returns the hash count; else `None`. Used by both
-/// [`locate_and_extract`]'s and [`locate_call_by_anchor`]'s quote-aware scans
-/// so a raw string (needed when a byte-identical message itself contains an
-/// unescaped `"`) is recognized rather than mis-parsed as a normal string
-/// whose first embedded `"` would end it early.
+/// more `#`, then `"`), returns the hash count; else `None`. Used by
+/// [`locate_and_extract`]'s quote-aware scan so a raw string (needed when a
+/// byte-identical message itself contains an unescaped `"`) is recognized
+/// rather than mis-parsed as a normal string whose first embedded `"` would
+/// end it early. [`locate_call_by_anchor`] does NOT call this — its own
+/// quote-aware scan has no raw-string state at all (review-B6-c6.md m-3e;
+/// every `AuditSitePin` anchor to date sits in the call's ARGUMENTS, never
+/// inside a raw-string message literal, so it has never needed one).
 fn raw_string_prefix_hashes(bytes: &[u8], i: usize) -> Option<usize> {
     if bytes.get(i) != Some(&b'r') {
         return None;
@@ -289,12 +312,18 @@ fn locate_and_extract(
     // state, never merged into the normal-string `in_string`/`escaped` handling
     // above (which would otherwise treat the first embedded `"` as the closer).
     let mut raw_hashes: Option<usize> = None;
-    // `(quote_open, quote_close, raw_hash_count)` — `raw_hash_count` is `0`
-    // for a normal string (no `r`/`#` prefix to skip) and `n` for a raw
-    // string, so the fields/args slicing below can step OUTSIDE the quote
-    // bytes to the true start (`r`) / end (trailing `#`s) of the literal,
-    // not just its quoted content.
-    let mut string_spans: Vec<(usize, usize, usize)> = Vec::new();
+    // `(quote_open, quote_close, raw_hash_count)` — `raw_hash_count` is
+    // `None` for a normal string (no `r`/`#` prefix to skip) and `Some(n)`
+    // for a raw string opened with `n` hashes, so the fields/args slicing
+    // below can step OUTSIDE the quote bytes to the true start (`r`) / end
+    // (trailing `#`s) of the literal, not just its quoted content. `n` MAY
+    // be `0` (a legal `r"…"` spelling, no `#` at all) — that is why this is
+    // `Option<usize>` and not a bare `usize` with `0` doing double duty as
+    // "not raw": a plain `usize` cannot distinguish "normal string" from
+    // "raw string opened with zero hashes", and conflating them is exactly
+    // what let `r"…"`'s own `r` prefix leak into the `fields` region below,
+    // a false RED on a legal spelling (review-B6-c6.md m-5).
+    let mut string_spans: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut string_open_at = 0usize;
     let mut i = open_paren;
     let close_paren = loop {
@@ -304,7 +333,7 @@ fn locate_and_extract(
         let c = bytes[i] as char;
         if let Some(n) = raw_hashes {
             if c == '"' && raw_string_closes_here(bytes, i, n) {
-                string_spans.push((string_open_at, i, n));
+                string_spans.push((string_open_at, i, Some(n)));
                 raw_hashes = None;
                 i += n;
             }
@@ -315,7 +344,7 @@ fn locate_and_extract(
                 escaped = true;
             } else if c == '"' {
                 in_string = false;
-                string_spans.push((string_open_at, i, 0));
+                string_spans.push((string_open_at, i, None));
             }
         } else {
             match c {
@@ -426,22 +455,32 @@ fn locate_and_extract(
     // For a RAW string literal, `msg_span.0` is the position of its opening
     // QUOTE byte — same convention as a normal string — but the literal's
     // own `r`/`#`* prefix sits BEFORE that quote and is not itself content;
-    // subtracting `1 + raw_hash_count` (the `r` plus the hashes) moves the
-    // boundary back to the prefix's own start, so that prefix is correctly
-    // excluded from `fields` rather than misread as a structured-field
-    // expression.
-    let literal_start = msg_span.0
-        - if raw_hash_count > 0 {
-            1 + raw_hash_count
-        } else {
-            0
-        };
+    // subtracting `1 + n` (the `r` plus the `n` hashes) moves the boundary
+    // back to the prefix's own start, so that prefix is correctly excluded
+    // from `fields` rather than misread as a structured-field expression.
+    // This branches on `raw_hash_count` being `Some`/`None`, NOT on it being
+    // nonzero — `Some(0)` (a raw string with ZERO hashes, `r"…"`) must still
+    // take the raw-string branch, since its `r` prefix is exactly as real as
+    // a `r#"…"#`'s. A `> 0` test here previously treated `Some(0)` the same
+    // as `None` (no such literal existed at the time, so it was
+    // indistinguishable from "not raw"), which left that `r` byte inside
+    // `fields` and falsely reddened a legal spelling (review-B6-c6.md m-5;
+    // regression-tested by `m5_zero_hash_raw_string_is_not_misread_as_a_
+    // field` below).
+    let literal_start = match raw_hash_count {
+        Some(n) => msg_span.0 - (1 + n),
+        None => msg_span.0,
+    };
     let fields = collapse_ws(source[target_comma_abs + 1..literal_start].trim());
 
     // Trailing args: everything after the message literal's closing quote —
     // and, for a raw string, its trailing `#`* closing sequence too — up to
-    // (excluding) the call's own closing paren.
-    let literal_end = msg_span.1 + 1 + raw_hash_count;
+    // (excluding) the call's own closing paren. (Unlike `literal_start`
+    // above, `+ raw_hash_count.unwrap_or(0)` was already correct for
+    // `Some(0)` under the old `usize`-with-`0` encoding, since it never
+    // needed to distinguish "no hashes" from "not raw" — only
+    // `literal_start`'s `r`-prefix subtraction did.)
+    let literal_end = msg_span.1 + 1 + raw_hash_count.unwrap_or(0);
     let args_raw = &source[literal_end..close_paren];
     let mut args_trimmed = args_raw.trim();
     if let Some(rest) = args_trimmed.strip_prefix(',') {
@@ -747,4 +786,99 @@ pub fn check_audit_sites(sites: &[AuditSitePin]) -> Vec<String> {
         }
     }
     failures
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 6 fix round 1 (review-B6-c6.md m-5): a synthetic
+// self-test for `locate_and_extract`'s raw-string handling — no live
+// `.rs` source or `facade.rs` file is needed, since `locate_and_extract`
+// takes both `source` and `facade` as plain arguments. This is compiled
+// (and run) once per integration-test binary that includes this file via
+// `#[path = "common/site_pin.rs"] mod site_pin;` — harmless duplication,
+// not a new test surface, matching this module's existing convention of
+// being included rather than a standalone crate.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_facade() -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        m.insert("TARGET_SYNTH".to_string(), "restact.synth".to_string());
+        m
+    }
+
+    /// The bug this regression-tests: a raw string literal opened with
+    /// ZERO hashes (`r"…"`, the legal minimal raw-string spelling — no `#`
+    /// at all) must be recognized as raw, not folded into "normal string"
+    /// the way a `usize`-typed `raw_hash_count` (where `0` meant BOTH
+    /// "zero hashes" and "not raw at all") did. Before the fix,
+    /// `literal_start`'s `if raw_hash_count > 0 { … } else { 0 }` guard
+    /// left this literal's own `r` prefix INSIDE the `fields` slice, so a
+    /// wholly legal, unchanged raw-string site falsely reddened as "found
+    /// a structured field ... (\"r\")" — review-B6-c6.md's Check 2 case C,
+    /// attacked live there and reproduced here as a standing test.
+    #[test]
+    fn m5_zero_hash_raw_string_is_not_misread_as_a_field() {
+        let facade = synthetic_facade();
+        let source = "tracing::error!(\n    target: TARGET_SYNTH,\n    r\"zero hash raw string\"\n);\n";
+        let located = locate_and_extract(source, "zero hash raw string", &facade);
+
+        assert_eq!(located.level, "error");
+        assert_eq!(located.target_value, "restact.synth");
+        assert_eq!(
+            located.fields, "",
+            "a zero-hash raw string's own `r` prefix must never appear in `fields` (m-5); got \
+             {:?}",
+            located.fields
+        );
+        assert_eq!(located.args, "");
+    }
+
+    /// Sibling control: the identical message spelled as an ORDINARY
+    /// (non-raw) string must behave the same way — proving the fix
+    /// distinguishes "raw with zero hashes" from "not raw at all" without
+    /// disturbing the ordinary-string path the two share code with.
+    #[test]
+    fn m5_ordinary_string_sibling_still_has_empty_fields() {
+        let facade = synthetic_facade();
+        let source = "tracing::error!(\n    target: TARGET_SYNTH,\n    \"zero hash raw string\"\n);\n";
+        let located = locate_and_extract(source, "zero hash raw string", &facade);
+
+        assert_eq!(located.target_value, "restact.synth");
+        assert_eq!(located.fields, "");
+    }
+
+    /// A multi-hash raw string (`r##"…"##`, review's Check 2 case A) was
+    /// already correct before the fix and must stay correct after
+    /// switching `raw_hash_count` from `usize` to `Option<usize>` — no
+    /// regression on the case the helper already handled.
+    #[test]
+    fn m5_multi_hash_raw_string_still_has_empty_fields() {
+        let facade = synthetic_facade();
+        let source = "tracing::error!(\n    target: TARGET_SYNTH,\n    r##\"alpha \"# beta\"##\n);\n";
+        let located = locate_and_extract(source, "alpha \"# beta", &facade);
+
+        assert_eq!(located.target_value, "restact.synth");
+        assert_eq!(located.fields, "");
+    }
+
+    /// A structured field genuinely present ahead of a zero-hash raw
+    /// string must still be caught (the false RED this fix removes must
+    /// not become a false GREEN that hides a real field).
+    #[test]
+    fn m5_zero_hash_raw_string_with_a_real_field_is_still_caught() {
+        let facade = synthetic_facade();
+        let source =
+            "tracing::error!(\n    target: TARGET_SYNTH,\n    detail = 1,\n    r\"zero hash raw string\"\n);\n";
+        let located = locate_and_extract(source, "zero hash raw string", &facade);
+
+        assert_eq!(
+            located.fields, "detail = 1,",
+            "a real structured field ahead of a zero-hash raw string must still be reported, \
+             not swallowed by the m-5 fix; got {:?}",
+            located.fields
+        );
+    }
 }

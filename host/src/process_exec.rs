@@ -1177,15 +1177,47 @@ mod tests {
 
     /// [`host_binary`]'s once-per-process worker: see that function's doc
     /// comment for why this rebuilds rather than just searching.
+    ///
+    /// B-1 layer 2 (review-B6-c6.md): this used to run `cargo build --bin
+    /// restact-host` with NO `--features`, unconditionally. In a single
+    /// `cargo test --features postgres --lib --test <some-integration-test>`
+    /// invocation, THIS `--lib` helper's own `cargo build` subprocess is a
+    /// SEPARATE cargo invocation from the outer one -- it does not inherit
+    /// `--features postgres` -- and it writes to the exact same
+    /// `target/debug/restact-host` path that `env!("CARGO_BIN_EXE_
+    /// restact-host")` resolves to for every integration test in this
+    /// invocation, relinking it as a non-postgres binary out from under any
+    /// `#[cfg(feature = "postgres")]`-gated integration test that spawns it
+    /// afterward (observed: a mid-run relink, the binary then printing
+    /// "built without the `postgres` feature" instead of attempting to
+    /// connect). Forwarding this crate's OWN currently-active features
+    /// closes that gap -- whatever `cargo test` was invoked with here is
+    /// what gets rebuilt, so the two invocations agree. `postgres`/`openbao`
+    /// are the only features that change `restact-host`'s own runtime
+    /// behavior (`Cargo.toml`'s `[features]`), so both are checked; every
+    /// future postgres/openbao-dependent process-level pin (this crate's or
+    /// a sibling cluster's) needs this to hold, not just this test.
     fn build_and_locate_host_binary() -> Option<std::path::PathBuf> {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .to_path_buf();
-        match std::process::Command::new(env!("CARGO"))
-            .args(["build", "--bin", "restact-host"])
-            .current_dir(&repo)
-            .status()
-        {
+        // `cfg!(...)` (a runtime-constant bool), not `#[cfg(...)]`, so `push`
+        // stays syntactically present under every feature combination and
+        // `features` doesn't spuriously read as unused-`mut` when neither
+        // feature is active.
+        let mut features: Vec<&str> = Vec::new();
+        if cfg!(feature = "postgres") {
+            features.push("postgres");
+        }
+        if cfg!(feature = "openbao") {
+            features.push("openbao");
+        }
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args(["build", "--bin", "restact-host"]);
+        if !features.is_empty() {
+            cmd.arg(format!("--features={}", features.join(",")));
+        }
+        match cmd.current_dir(&repo).status() {
             Ok(s) if s.success() => {}
             Ok(s) => {
                 eprintln!(

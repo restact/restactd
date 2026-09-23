@@ -616,9 +616,11 @@ impl HostBuilder {
                 // Stays `eprintln!` (ADR-0100 B.6 cluster 6 ruling P): this method
                 // executes IMMEDIATELY when an embedder chains `.register_route(...)`
                 // while building a `HostBuilder`, which happens BEFORE `run()` ever
-                // calls `telemetry::init` — no subscriber exists yet at this call
-                // site, so a `tracing` event here would be silently lost, not merely
-                // routed differently.
+                // calls `telemetry::init` — this call site may run before any
+                // subscriber exists, where an event would be lost, not merely
+                // routed differently (`telemetry` is `pub`, and an embedder MAY
+                // install its own subscriber first, so "no subscriber exists" is
+                // not always true — review-B6-c6.md m-3b).
                 eprintln!("restact: register_route ignored — invalid HTTP method {method:?}");
                 return self;
             }
@@ -628,7 +630,7 @@ impl HostBuilder {
         // different method at dispatch — a silent-wrong-method trap.
         if axum::routing::MethodFilter::try_from(parsed.clone()).is_err() {
             // Stays `eprintln!` for the same reason as the sibling arm above: reachable
-            // before `telemetry::init`, so a `tracing` event here would be lost.
+            // before `telemetry::init`, so a `tracing` event here could be lost.
             eprintln!("restact: register_route ignored — unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)");
             return self;
         }
@@ -951,9 +953,12 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // outage, so it never boots rather than run silently in that shape. This
     // check runs ONLY here, in the parent's `serve()` — never on the
     // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
-    // `serve` is ever called), matching the existing fatal-exit precedents below
-    // (`open_backends`'s bad `RESTACT_DATABASE_URL`, `select_fs_coordinator`'s
-    // lock-establishment failure) which are also parent-only for the same reason.
+    // `serve` is ever called), matching `open_backends`'s bad
+    // `RESTACT_DATABASE_URL` fatal-exit precedent below, itself parent-only
+    // for the same reason. (`select_fs_coordinator`'s own lock-establishment
+    // failure is NOT parent-only the same way — it is ALSO reachable from
+    // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
+    // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
     if crate::wasm_exec::governed_creation_from_env()
         && !crate::wasm_exec::policy_inheritance_from_env()
     {
@@ -2535,10 +2540,14 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
         // (`run`'s own `telemetry::init` failure, and `register_route`'s two
         // pre-init-reachable arms) — `host/src/telemetry.rs`'s hand-written
         // `FormatEvent` is what keeps stderr's TEXT-mode output unchanged
-        // despite the mechanism switch. This line prints to stderr only when
-        // `RESTACT_ACCESS_LOG` is on (`access_log_enabled()` above); every
-        // OTHER converted line's actual appearance on stderr is additionally
-        // conditional on `RESTACT_LOG` not filtering its level/target.
+        // despite the mechanism switch. This line's own appearance on stderr
+        // is, like every other converted line's, conditional on `RESTACT_LOG`
+        // not filtering `restact.access`'s level/target (D3(c)'s own example
+        // is `RESTACT_LOG=error` hiding this exact line) — it is NOT exempt
+        // from that; ON TOP OF that filter, this call only happens at all
+        // when `RESTACT_ACCESS_LOG` is itself on (`access_log_enabled()`
+        // above), which the other converted lines have no equivalent of
+        // (review-B6-c6.md m-3c).
         tracing::info!(
             target: telemetry::facade::TARGET_ACCESS,
             method,

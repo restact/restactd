@@ -955,16 +955,20 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// store/coordinator selection (`open_backends`, `select_fs_coordinator`),
 /// the governed-creation interlock, the isolation-fallback notice, the
 /// trusted-header-plus-OIDC warning, the `RESTACT_OBJECT_BINDING` warning,
-/// the OIDC configuration refusals/warning, and the readiness-probe
-/// unreachable warning (which reuses [`LOG_READYZ`] above, not this
-/// constant) — a `tracing` event target rather than a raw `eprintln!`, so
-/// each is subject to the SAME export-filter admission rule as every other
-/// diagnostic this crate emits (D1). Every interpolated value on this
-/// target is OPERATOR-supplied env (e.g. `RESTACT_DATA_DIR`,
+/// and the OIDC configuration refusals/warning — a `tracing` event target
+/// rather than a raw `eprintln!`, so each is subject to the SAME
+/// export-filter admission rule as every other diagnostic this crate emits
+/// (D1). (The readiness-probe unreachable warning reuses the pre-existing
+/// [`LOG_READYZ`] target above, not this constant — it is not one of this
+/// target's own sites; review-B6-c6.md n-6.) Every interpolated value on
+/// this target is OPERATOR-supplied env (e.g. `RESTACT_DATA_DIR`,
 /// `RESTACT_OBJECT_BINDING`, `RESTACT_OIDC_JWKS_URL`) or host/library error
-/// text (`sqlx`'s connection error, `io::Error`, `FileLockCoordinator`'s own
-/// `Display`) — never guest- or caller-authored bytes, so rule 8 never
-/// applies to this target.
+/// text — `sqlx`'s connection error, or an `io::Error` (including the
+/// lock-establishment failure, whose message `FileLockCoordinator::open`
+/// builds around the operator's own lock-dir path, `coordinator.rs:331-336`
+/// — NOT a `Display` of `FileLockCoordinator` itself; review-B6-c6.md n-6)
+/// — never guest- or caller-authored bytes, so rule 8 never applies to
+/// this target.
 pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
@@ -972,12 +976,27 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s per-request auth diagnostic — today,
 /// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
-/// {e}`). `{e}` is `auth::OidcError`'s own `Display` (`oidc.rs`): every
-/// variant this call site can see either wraps `jsonwebtoken`'s own
-/// fixed-tag or claim-NAME (never claim VALUE) error text, or is a fixed
-/// host string — never the rejected token's raw claims/`iss`/`aud`/`kid`
-/// bytes — so this target carries no guest- or caller-authored bytes and
-/// does not need the `restact.guest.` prefix (rule 8 does not apply).
+/// {e}`). `{e}` is `oidc::OidcError`'s own `Display` (`oidc.rs`) — MOST
+/// variants are fixed host strings or wrap `jsonwebtoken`'s own fixed-tag
+/// or claim-NAME (never claim VALUE) error text, but two carry more than
+/// that (review-B6-c6.md m-2, source-traced and live-probed there):
+/// `Jwks(m)` wraps `ureq`/`io`/`serde_json` text — the operator's OWN JWKS
+/// URL, including any userinfo credential in it (`ureq` 2.12's
+/// `Transport` `Display` prints the full URL), and, on a parse failure,
+/// `serde_json`'s quotation of values from the JWKS SERVER's own response
+/// body; `UnsupportedKey(m)` Debug-prints the JWKS-sourced JWK's own
+/// parameters (e.g. an `oct` JWK's `k`). The one CALLER-chosen content
+/// anywhere on this line is `Verify`'s base64 case, which renders one
+/// invalid signature byte as a DECIMAL NUMBER plus its offset (`base64`
+/// 0.22's own `Invalid symbol N, offset M` wording) — never the byte's own
+/// text/character form. So this line never echoes the rejected token's raw
+/// claims/`iss`/`aud`/`kid` bytes, or any other caller-chosen TEXT, and
+/// does not need the `restact.guest.` prefix (rule 8 does not apply) — but,
+/// unlike the rest of this crate's `restact.boot`-family diagnostics, it is
+/// not "host/library text only" either; see review-B6-c6.md m-2's full
+/// per-variant trace, and n-7 (DEFERRED, stage C) for the pre-existing
+/// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
+/// exportable.
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
