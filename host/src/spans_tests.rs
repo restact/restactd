@@ -3507,3 +3507,88 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
         "paired control: restact.egress must still pass export_filter: {events:?}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 5 (`wasm_exec.rs`/`guest_log.rs`): same shape as
+// cluster 3-4's history note immediately above — `export_filter()`'s
+// admission rule needs no per-target code for this cluster either, so both
+// pins below are GREEN BEFORE any conversion too. `TARGET_WASM`/
+// `TARGET_GUEST_WASM`/`TARGET_TELEMETRY` did not exist when this
+// test-engineer dispatch wrote these two tests, BEFORE the implementer ran,
+// so — matching cluster 3-4's own convention exactly, for the identical
+// reason (a missing `pub(crate) const` reference here would fail to compile
+// `mod spans_tests`, which is `#[cfg(test)]`-gated on the DECLARATION only
+// and so compiles under EVERY `cargo test` invocation, blocking every other
+// test in the tree) — these use bare string literals for the three NEW
+// constants. The genuinely RED gate for their names/values is
+// `adr0100_b6_c5_wasm_guest.rs`'s `b6c5_facade_mints_the_new_target_constants`
+// (a source-text check, no compile dependency).
+//
+// `TARGET_GUEST` itself already exists (D6, pre-dates this cluster) and is
+// referenced by its real constant below, not a bare literal — this is a
+// STRONGER pin than the pre-existing `export_filter_rejects_the_reserved_
+// guest_log_target_even_though_it_is_restact_prefixed` test above (which
+// used a bare `"restact.guest"` literal): if `TARGET_GUEST`'s VALUE ever
+// drifted from that literal independently, this test would immediately
+// re-verify the exclusion against whatever the constant actually holds,
+// where the older bare-literal test would not notice the drift at all.
+#[test]
+fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.wasm", probe = "wasm_probe", "probe");
+    tracing::warn!(target: "restact.telemetry", probe = "telemetry_probe", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("wasm_probe"),
+        "an event targeted restact.wasm must be admitted by export_filter's \"restact.\"-prefix \
+         rule: {events:?}"
+    );
+    assert!(
+        seen("telemetry_probe"),
+        "an event targeted restact.telemetry must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
+/// Rule 8 (ruling 2026-09-23): the one guest-authored-text site in this
+/// cluster (`wasm_exec.rs:479`'s `[hook …] not fired: {e}`, whose `e` may be
+/// an `InvokeError` carrying a guest message) targets `restact.guest.wasm`,
+/// which must be REJECTED (it rides the `restact.guest.` prefix D6/D4
+/// exclude wholesale), while its plain cluster-5 sibling target,
+/// `restact.wasm`, is still admitted. Also re-proves the ALREADY-reserved
+/// `restact.guest` target (the guest line's own target) is rejected — this
+/// time via the real `facade::TARGET_GUEST` constant, not a bare literal
+/// (see this section's header comment for why that is a strictly stronger
+/// pin than the pre-existing bare-literal test above).
+#[test]
+fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST,
+        probe = "guest_probe_via_const",
+        "probe"
+    );
+    tracing::warn!(target: "restact.guest.wasm", probe = "guest_wasm_probe", "probe");
+    tracing::warn!(target: "restact.wasm", probe = "host_wasm_probe", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_probe_via_const"),
+        "restact.guest (via the real facade::TARGET_GUEST constant) must never pass \
+         export_filter: {events:?}"
+    );
+    assert!(
+        !seen("guest_wasm_probe"),
+        "restact.guest.wasm carries guest-authored text and must never pass export_filter: \
+         {events:?}"
+    );
+    assert!(
+        seen("host_wasm_probe"),
+        "paired control: restact.wasm must still pass export_filter: {events:?}"
+    );
+}
