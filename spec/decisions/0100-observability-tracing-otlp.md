@@ -157,6 +157,56 @@ the dependency line above: D3's stderr JSON format is a hand-written `serde_json
 out the crate's built-in `.json()` layer), so the feature was never referenced anywhere in this
 tree and only compiled `tracing-serde` into every build for nothing.
 
+**Amendment (2026-09-22, logbridge credential-leak fix).** `tracing-subscriber`'s dependency line
+gains `default-features = false`, restated with `default`'s own feature set minus `tracing-log`:
+`env-filter` (D1's own addition, never a default), `ansi`, `fmt`, `smallvec`, `std`. The defect:
+`tracing-subscriber`'s `default` feature set includes `tracing-log`, and `try_init()`
+(`install_subscriber` below) installs a `LogTracer`
+(`tracing-subscriber-0.3.23` `src/util.rs:68-74`) that bridges **every** `log::` record — not just
+this crate's own instrumentation — into the process's one `tracing` subscriber, and therefore into
+D3's stderr formatter, gated only by `RESTACT_LOG`. `ureq` 2.12.1 logs the full outbound request
+prelude (method, path, and **every header**) at `debug` (`ureq/src/unit.rs:480-489`), redacting
+only `Authorization` and `Cookie` — a fixed, small allowlist that does not know about a connector's
+own header names. The mediated-egress path (`egress.rs`'s `send`, D5/D6) sends a connector's
+spliced headers through exactly that `ureq` call — so a resolved secret spliced into any
+OTHER header (the defect report's example: an `x-api-key`, the shape ADR-0095's typed `llm`
+connector uses) printed to stderr, verbatim, on any host with `RESTACT_LOG=debug` (or any
+`RESTACT_LOG` directive enabling the `ureq::unit` target) reaching a mediated-egress connector.
+Before this ADR's B.4 landed `tracing-subscriber` as an unconditional host dependency, there was no
+`log` backend in the host at all, so this could not happen — `RESTACT_LOG` is new, and turning it up
+must never turn on a channel that prints a resolved credential.
+
+The fix removes the bridge at its root rather than trying to widen `ureq`'s own redaction allowlist
+(a per-dependency denylist is unbounded — the NEXT `log`-based crate this host links against, or
+the next header name a connector splices into, would reopen the same hole) or filtering the
+`log`/`tracing-log` target downstream (D6's `export_filter` allowlist governs the OTLP *export*
+path only, stage C; it does not run in front of D3's stderr layer, and stage B has no OTLP export
+at all). With `tracing-log` absent from the build, `log::debug!` records are dropped exactly as
+they were in every host built before this ADR — the host's own `tracing` instrumentation, D3's
+stderr grammar, and `RESTACT_LOG_FORMAT` are all unaffected, verified byte-identical by the
+existing `adr0100_telemetry_boot.rs`/`adr0100_span_stderr_unchanged.rs`/
+`adr0100_guestlog_accesslog.rs` suites (all green, unmodified, after the feature-list change).
+`cargo tree -e features -p tracing-subscriber` (and, for completeness, `cargo tree -e features
+--all-features` over the whole workspace) confirms no other crate in this host's dependency tree
+re-enables `tracing-log` — Cargo features are additive across the graph, so a single re-enabler
+anywhere would defeat this fix silently; a future dependency bump that adds one must be caught by
+re-running that check, not assumed.
+
+**The rule going forward:** this host's `tracing` subscriber must never bridge `log` records while
+any dependency in the tree logs request headers (or any other potentially-credential-bearing
+material) through the `log` facade. A future increment that has a real use for `log`-record
+capture (e.g. stage C wanting a third-party crate's diagnostics in the OTLP log signal) must run
+`log` records through the SAME `export_filter` targeted allowlist D6 already applies to `tracing`
+events — never a bare `tracing_log::LogTracer::init()` — so a third-party crate's uncontrolled
+`log::debug!` call can never reach stderr (or an exporter) by dependency default.
+
+Regression coverage: `host/tests/adr0100_logbridge_credential_leak.rs`, a black-box test that
+spawns the real binary, drives a real governed connector + governed secret reference through the
+file secrets backend and ADR-0094's `POST /demo/egress` shim under `RESTACT_LOG=debug`, and asserts
+a canary secret spliced into a non-`Authorization`/`Cookie` header (i) is present at a real loopback
+upstream (the positive control — proof the reproduction exercises the real splice-and-send path)
+and (ii) never appears on stderr.
+
 Exactly **one module**, `host/src/telemetry.rs`, knows OpenTelemetry exists. Inside it, one facade
 is the only place a span-attribute key or a metric-instrument name is minted; no other file names
 one. `pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError>` is the
