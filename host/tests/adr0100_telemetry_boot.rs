@@ -1000,7 +1000,7 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
 // since B.4 installed the process's one subscriber, a bare `RESTACT_LOG`
 // default of `"info"` admits EVERY target at INFO, so a THIRD-PARTY crate's
 // own `tracing` events reach stderr too — e.g. `rmcp` (3.1.4,
-// `service.rs:1339`) unconditionally logs
+// `service.rs:1342`) unconditionally logs
 // `tracing::info!(?peer_info, "Service initialized as server")` on target
 // `rmcp::service` whenever a Streamable HTTP session is created. Before B.4
 // that line went nowhere (no subscriber existed at all) — D3's
