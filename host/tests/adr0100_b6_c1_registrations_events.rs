@@ -706,7 +706,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 /// line (WARN, per the 2026-09-22 refinement above) once it is a real
 /// `tracing` event.
 #[test]
-fn b6c1_restact_log_error_hides_the_info_level_quota_line() {
+fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     let runner = require_js_runner!();
     let host = HostProc::start(
         &runner,
@@ -737,7 +737,7 @@ fn b6c1_restact_log_error_hides_the_info_level_quota_line() {
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("not fired: registrant 'anonymous' over quota"),
-        "RESTACT_LOG=error must hide the INFO-level quota-exceeded line via a live EnvFilter; \
+        "RESTACT_LOG=error must hide the WARN-level quota-exceeded line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
 }
@@ -938,7 +938,7 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
     // either a very fast publish burst or a slow delivery target racing
     // against scheduler latency) — a real race, not a deterministic
     // fault-injection point like the chmod trick this file uses for
-    // `events.rs:388`. Level: INFO (a best-effort skip/resume, not itself
+    // `events.rs:388`. Level: WARN (lost work — a best-effort skip/resume, not itself
     // named a failure).
     let events =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/events.rs"))
