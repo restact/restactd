@@ -29,6 +29,9 @@
   [ADR-0069](0069-viewembed-block-facets.md) carrier-membership precedent, recorded in
   [ADR-0073](0073-component-facet-carriers.md). (Driven by the consumer's M13 "universal page"
   work; exact wording approved verbatim by Chris 2026-07-30.)
+- Amended 2026-09-23: The rejected alternative "client-side markdown rendering" is superseded for
+  *display* by [ADR-0103](0103-ui-catalog-v018-text-markdown.md); editing capture and shorthand
+  serialization remain as ruled. (Catalog v0.18, `text.markdown`; approved by Chris 2026-09-23.)
 
 ## Context
 

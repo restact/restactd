@@ -26,8 +26,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md),
 [ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md),
 [ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md),
-[ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md), and
-[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md).
+[ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md),
+[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md), and
+[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -84,7 +85,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   `treeItem.id` and `relationChoice.id`, which are required commit inputs on embedded shapes,
   not node fields, and are unchanged by this rule.
 - **Text rule (escaping).** Every string field is plain text and MUST reach the DOM only as text
-  content (text nodes) — there is no raw-HTML path for verb-supplied strings. Enumerated fields
+  content (text nodes) — **except `text.markdown`, rendered only under the markdown rendering
+  contract** (Since v0.18; see **Markdown rendering contract** below) — and there is no raw-HTML
+  path for verb-supplied strings. Enumerated fields
   (`text.style`, `callout.style`) are strictly whitelisted: any value outside the whitelist falls
   back to the documented default, and the raw value MUST never reach a class name, attribute, or
   markup.
@@ -96,7 +99,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   at every nesting depth), the board move contract's `verb` (`board.move.verb`, the `cardMove`
   shape — see the `board` entry), `viewEmbed.view`, and each pager affordance's `view`
   (`pagerNav.view` on a `pager`, at every member position — `prev`/`next`/`first`/`last` and
-  each `jump[]` entry; see the `dataGrid` and `page` entries)) is a
+  each `jump[]` entry; see the `dataGrid` and `page` entries), and (Since v0.18) each link
+  destination inside `text.markdown` that is not an external href (see **Markdown rendering
+  contract** below; validated before any navigation; unresolvable → inert)) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]*:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
   satisfy this rule). The path portion MAY be **empty**: `:verbName` is the protocol's **unbound**
@@ -133,9 +138,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   path is missing or fails validation renders inert per its entry (for `image`: an inert
   placeholder carrying the `alt` text, with no fetch). External URLs and `data:` URIs are
   unrepresentable by design — this closes exfiltration and tracking-pixel vectors.
-- **External-link rule (Since v0.5; generalized v0.10).** The catalog has exactly **two**
-  sanctioned external-href surfaces: a `gridCell` in a `url`-typed `gridColumn` (see
-  `dataGrid`; Since v0.5), and the `externalLink` node (Since v0.10). Both consume one shared
+- **External-link rule (Since v0.5; generalized v0.10; third surface v0.18).** The catalog has
+  exactly **three** sanctioned external-href surfaces: a `gridCell` in a `url`-typed `gridColumn`
+  (see `dataGrid`; Since v0.5), the `externalLink` node (Since v0.10), and a link inside
+  `text.markdown` (Since v0.18; see **Markdown rendering contract** below). All three consume one shared
   **external-href gate**: the candidate is a string of at most 2048 characters; it parses as an
   **absolute** URL under the URL implementation the client's rendering environment itself
   navigates with (for web clients, the WHATWG URL parser), with **no base URL supplied** — a
@@ -146,7 +152,8 @@ These rules apply to every node type; per-node entries reference them rather tha
   passing the gate renders as an external anchor whose `href` is the **parse's canonical
   serialization** — never the authored string — with `rel="noopener noreferrer"` and a new
   browsing context (`target="_blank"`); **any other value** renders per the consuming surface's
-  failure disposition (a url grid cell: inert plain text; an `externalLink`: inert label text),
+  failure disposition (a url grid cell: inert plain text; an `externalLink`: inert label text; a
+  link inside `text.markdown`: the markdown rendering contract's link rule),
   never truncated or repaired. The gate admits user-activated navigation only: no request is
   ever issued at render time on its account. It applies to no other node or field: these are
   the only exceptions to the route/path rules' "external URLs are unrepresentable."
@@ -460,6 +467,35 @@ two conforming clients in different locales legitimately render different text. 
 no format hint in this version — a formatted display over an editable cell is a second contract this
 registry has not needed.
 
+## Markdown rendering contract (Since v0.18)
+
+This section is normative. It governs every field this registry declares as **markdown source**
+— in this version, only `text.markdown` (see the `text` entry). A client consumes such a field only
+if it implements this contract, and renders it only under this contract, never as HTML.
+
+- **Renders.** Paragraphs; emphasis (`*em*`), strong (`**strong**`) and strikethrough
+  (`~~strike~~`); inline code; fenced and indented code blocks; ATX and setext headings; bullet and
+  ordered lists (with start number), including task-list markers; blockquotes; thematic breaks;
+  tables with alignment; links — inline `[t](dest)`, autolinks `<…>`, and bare `http(s)://` text;
+  backslash escapes; entity and numeric character references (decoded to characters, as text).
+- **Line breaks.** Line breaks inside a paragraph render as line breaks.
+- **Closed element set.** The output is a closed element set, and **a client MUST NOT create any
+  element or attribute from markdown content except through that set**.
+- **Renders as literal characters.** Raw HTML (block and inline, including comments), images, link
+  reference definitions and reference-style links, footnotes and math render as their literal
+  characters, as do definition lists, attribute syntax, wiki-links, emoji shortcodes, front
+  matter, and any construct not listed under **Renders**.
+- **Images.** An image's source is never fetched.
+- **Links.** A link destination follows the **external-href gate** (the external-link rule) or,
+  failing it, the **route rule**; a destination that satisfies neither renders inert. A link's
+  title is not rendered.
+- **Limits.** A client MUST bound the work it does per field and MUST render the source verbatim
+  as text (with `pre` whitespace semantics) rather than fail, hang or truncate when a field
+  exceeds its limits. **Author floor:** a field of at most 16,384 characters nesting no deeper
+  than 8 is rendered formatted by every consuming client.
+- **Approvals.** A consuming client that offers an approve-this-text action SHOULD offer the exact
+  source.
+
 ## Registered node types
 
 | Node | Since | Status |
@@ -651,14 +687,17 @@ A block of body text.
 | `value` | string | no | Rendered as text; nullish → empty text (malformed-input rule). |
 | `style` | `"body"` \| `"muted"` \| `"heading"` \| `"pre"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). Unchanged in v0.4: `heading` remains a presentation style; document headings are the dedicated `heading` node. `pre` (Since v0.16) is pre-formatted **prose**: a client that consumes it MUST preserve every line break and every run of whitespace in the displayed text as rendered whitespace (whitespace-only lines are content and MUST NOT be collapsed), MUST wrap a line that overflows its container — never a horizontal scroll, never an overflow that widens the page — **including a single unbroken run of non-whitespace characters longer than the container, which MUST also wrap** (a client that preserves whitespace without also breaking long unbroken runs — a 400-character URL, a base64 blob — has not satisfied this obligation; T3-F6's 1,659 px line was exactly that), and renders in the body register, the same face and size as `body`, **not** monospace (a verbatim monospace block is `code`). The style applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in it is ever parsed as markup. A pre-v0.16 client falls back to `body` by this same row: the words render, the line structure collapses — lost layout, never lost content. |
 | `runs` | entry[] | no | Inline rich text. Each entry is `{text, marks?, view?}`. Present and non-empty **after per-entry validation** → `runs` supersedes `value` for display; otherwise the node renders `value` as above. Per entry: `text` — the run's content, as text (text rule; a nullish `text` drops the entry); `marks` — array of mark tokens from the closed set `"b"` \| `"i"` \| `"code"` \| `"link"`, each consumed iff exactly a member (strict whitelist; unknown or non-string tokens are ignored individually and MUST never reach a class name, attribute, or markup; non-array → no marks); `view` — consumed iff the entry's marks include `link` **and** it passes the route rule, making the run an activation target exactly like a `link` node (pointer + keyboard activation, validated before any fetch); a `link` mark without a valid `view` renders the run as plain text (inert). Marks compose (a run may be bold **and** code). **Nothing in a run is ever parsed as markup** — a run's `text` containing `**` or `<b>` renders those characters literally. Non-array `runs` → absent (malformed-input rule). |
-| `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
+| `markdown` | string | no | Since v0.18. Markdown source, rendered only under the **Markdown rendering contract**. Consumed **iff** it is a non-empty string **and** the client implements the contract; when consumed it supersedes `runs` and `value` for display. `style` applies only as the `body`/`muted` register (`heading` and `pre` fall back to `body`). Nullish or non-string → absent (malformed-input rule). With `edit`, `edit.value` is the markdown source, and edit capture stays plain text. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand, except display rendering of `markdown` per the **Markdown rendering contract** — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Authoring guidance: a verb emitting `runs` SHOULD also emit `value` as the plain-text flattening —
 pre-v0.4 clients ignore `runs` and render `value`, so the words never disappear; a v0.4 client
-ignores `value` when `runs` is consumed.
+ignores `value` when `runs` is consumed. A verb emitting `markdown` (Since v0.18) SHOULD also emit
+`value`, preferably the raw source.
 
-Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4; `style: "pre"`: v0.16). Status: provisional.
+Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4; `style: "pre"`: v0.16; `markdown`: v0.18).
+Status: provisional.
 
 ### `badge`
 
