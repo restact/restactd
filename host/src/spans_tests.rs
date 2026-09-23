@@ -3364,7 +3364,12 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
 
 #[tokio::test]
 async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
-    let (layer, _guard) = install_capture();
+    // `install_capture()` must start AFTER the 50 seed PUTs (this file's own
+    // convention, `:275` above) — installing it first is only honest today
+    // because a first write to an unowned object mints no `restact.policy`
+    // span (`data.rs`'s `object_owner.is_some()` gate); a future change to
+    // that gate would silently inflate this count with seed-write spans that
+    // have nothing to do with the GET this test measures.
     let st = js_state();
     for i in 0..50u32 {
         let req = Request::builder()
@@ -3374,8 +3379,13 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
             .body(Body::from(r#"{"v":"1"}"#.to_string()))
             .unwrap();
         let (status, body) = send(&st, req).await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "seed PUT spanvol/{i:02} failed: {body}");
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "seed PUT spanvol/{i:02} failed: {body}"
+        );
     }
+    let (layer, _guard) = install_capture();
     let (status, body) = get(&st, "/v1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let policies = layer.spans_named("restact.policy");
@@ -3383,9 +3393,14 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
         "B.6 step 0 span-volume: {} restact.policy spans for a GET /v1 listing of 50 objects",
         policies.len()
     );
+    // Sanity floor only — never an exact-count regression pin (that is a
+    // per-cluster test-engineer job, not step 0's): a `>= 50` floor would pin
+    // today's one-span-per-row design and go red the moment a future change
+    // (the natural remedy for B.5 review Minor 12) collapses per-row spans
+    // into fewer, coarser ones.
     assert!(
-        policies.len() >= 50,
-        "sanity floor: a 50-object listing must scan (and gate) at least 50 rows — got {}; \
+        !policies.is_empty(),
+        "sanity floor: a 50-object listing must scan (and gate) at least one row — got {}; \
          captured: {:?}",
         policies.len(),
         layer.spans()

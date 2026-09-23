@@ -8,10 +8,16 @@ connection, three runs, median reported. See the script's own header comment for
 `RESTACT_ACCESS_LOG*` knobs are set and why the `[guest …]` line count is reported separately from
 the `access …` line count (ADR-0100 D6's guest-log rate limiter, not a bug).
 
+Stderr goes to a file under `${TMPDIR:-/tmp}` (a `mktemp` path) — on a typical Linux box that is
+tmpfs, so "includes the write" below means a write at memory speed, not disk speed; a box where
+`$TMPDIR` is disk-backed would see a different (likely slower) number for the same recipe.
+
 Two span-volume measurements (Rust tests, `--nocapture`, sanity-only assertions — never an
 exact-count regression pin at this stage):
 - `wasm_exec::data::tests::b6_step0_span_volume_secret_mount_delete_by_owner`
 - `spans_tests::b6_step0_span_volume_get_v1_listing_of_fifty_objects`
+
+Reproduce both counts with: `cargo test -p restact-host --lib b6_step0_span_volume -- --nocapture`
 
 ## Before B.6 conversion (2026-09-22, restact main b882f77 + this worktree's B.6 step 0 commits)
 

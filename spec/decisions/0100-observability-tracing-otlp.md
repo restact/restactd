@@ -157,6 +157,56 @@ the dependency line above: D3's stderr JSON format is a hand-written `serde_json
 out the crate's built-in `.json()` layer), so the feature was never referenced anywhere in this
 tree and only compiled `tracing-serde` into every build for nothing.
 
+**Amendment (2026-09-22, logbridge credential-leak fix).** `tracing-subscriber`'s dependency line
+gains `default-features = false`, restated with `default`'s own feature set minus `tracing-log`:
+`env-filter` (D1's own addition, never a default), `ansi`, `fmt`, `smallvec`, `std`. The defect:
+`tracing-subscriber`'s `default` feature set includes `tracing-log`, and `try_init()`
+(`install_subscriber` below) installs a `LogTracer`
+(`tracing-subscriber-0.3.23` `src/util.rs:68-74`) that bridges **every** `log::` record — not just
+this crate's own instrumentation — into the process's one `tracing` subscriber, and therefore into
+D3's stderr formatter, gated only by `RESTACT_LOG`. `ureq` 2.12.1 logs the full outbound request
+prelude (method, path, and **every header**) at `debug` (`ureq/src/unit.rs:480-489`), redacting
+only `Authorization` and `Cookie` — a fixed, small allowlist that does not know about a connector's
+own header names. The mediated-egress path (`egress.rs`'s `send`, D5/D6) sends a connector's
+spliced headers through exactly that `ureq` call — so a resolved secret spliced into any
+OTHER header (the defect report's example: an `x-api-key`, the shape ADR-0095's typed `llm`
+connector uses) printed to stderr, verbatim, on any host with `RESTACT_LOG=debug` (or any
+`RESTACT_LOG` directive enabling the `ureq::unit` target) reaching a mediated-egress connector.
+Before this ADR's B.4 landed `tracing-subscriber` as an unconditional host dependency, there was no
+`log` backend in the host at all, so this could not happen — `RESTACT_LOG` is new, and turning it up
+must never turn on a channel that prints a resolved credential.
+
+The fix removes the bridge at its root rather than trying to widen `ureq`'s own redaction allowlist
+(a per-dependency denylist is unbounded — the NEXT `log`-based crate this host links against, or
+the next header name a connector splices into, would reopen the same hole) or filtering the
+`log`/`tracing-log` target downstream (D6's `export_filter` allowlist governs the OTLP *export*
+path only, stage C; it does not run in front of D3's stderr layer, and stage B has no OTLP export
+at all). With `tracing-log` absent from the build, `log::debug!` records are dropped exactly as
+they were in every host built before this ADR — the host's own `tracing` instrumentation, D3's
+stderr grammar, and `RESTACT_LOG_FORMAT` are all unaffected, verified byte-identical by the
+existing `adr0100_telemetry_boot.rs`/`adr0100_span_stderr_unchanged.rs`/
+`adr0100_guestlog_accesslog.rs` suites (all green, unmodified, after the feature-list change).
+`cargo tree -e features -p tracing-subscriber` (and, for completeness, `cargo tree -e features
+--all-features` over the whole workspace) confirms no other crate in this host's dependency tree
+re-enables `tracing-log` — Cargo features are additive across the graph, so a single re-enabler
+anywhere would defeat this fix silently; a future dependency bump that adds one must be caught by
+re-running that check, not assumed.
+
+**The rule going forward:** this host's `tracing` subscriber must never bridge `log` records while
+any dependency in the tree logs request headers (or any other potentially-credential-bearing
+material) through the `log` facade. A future increment that has a real use for `log`-record
+capture (e.g. stage C wanting a third-party crate's diagnostics in the OTLP log signal) must run
+`log` records through the SAME `export_filter` targeted allowlist D6 already applies to `tracing`
+events — never a bare `tracing_log::LogTracer::init()` — so a third-party crate's uncontrolled
+`log::debug!` call can never reach stderr (or an exporter) by dependency default.
+
+Regression coverage: `host/tests/adr0100_logbridge_credential_leak.rs`, a black-box test that
+spawns the real binary, drives a real governed connector + governed secret reference through the
+file secrets backend and ADR-0094's `POST /demo/egress` shim under `RESTACT_LOG=debug`, and asserts
+a canary secret spliced into a non-`Authorization`/`Cookie` header (i) is present at a real loopback
+upstream (the positive control — proof the reproduction exercises the real splice-and-send path)
+and (ii) never appears on stderr.
+
 Exactly **one module**, `host/src/telemetry.rs`, knows OpenTelemetry exists. Inside it, one facade
 is the only place a span-attribute key or a metric-instrument name is minted; no other file names
 one. `pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError>` is the
@@ -168,7 +218,10 @@ binary at `src/main.rs:191,328,389`, with `run()` at `:393` — so a subscriber 
 initializes before its own boot path also initializes in the re-exec'd worker, whose entry is the
 same `main`.
 
-`init` builds a layered subscriber: (1) `EnvFilter` from `RESTACT_LOG`, default `info`; (2) the
+`init` builds a layered subscriber: (1) `EnvFilter` from `RESTACT_LOG`, default
+`warn,restact_host=info,restact.=info` (D3's 2026-09-22 B.6 step 0 amendment — narrowed from a
+bare `info` the moment the subscriber existed made that bare default itself a byte-identity
+regression); (2) the
 stderr layer of D3; (3) when and only when D2 admits it, the OTLP trace layer, a metrics reader
 carrying D5's views, and a log appender carrying D6's hard-coded target filter. No `unwrap`/`expect`
 in `init`; a failure surfaces as a `fatal:` stderr line and a refused boot, matching the secrets
@@ -291,13 +344,6 @@ exporter under **any** input; this cell exists purely so an operator who has hal
 export on a stage-B build gets an accurate diagnosis instead of a claim that no endpoint was set at
 all.
 
-**Amendment (2026-09-22, B.6 step 0).** The DEFAULT `RESTACT_LOG` (unset only; an explicit value is
-still taken verbatim) is narrowed from a bare `info` to `warn,restact=info,restact_host=info,
-http.server=info`, because a bare `info` default admitted third-party crates' own `tracing` events
-too (e.g. rmcp's "Service initialized as server") — events that reached nowhere before B.4 installed
-the subscriber, which made the bare default itself a D3 byte-identical regression the moment that
-subscriber existed.
-
 Grammar: `telemetry: off (<reason>)`, or `telemetry: otlp <endpoint> <signals> sampler=<ratio>
 enduser=raw export=<ok|failed(<class>)>`, with `<signals>` a comma-joined subset of the fixed
 sequence `traces,metrics,logs` and `<class>` a closed enum, never an error string. `enduser=raw`
@@ -311,6 +357,29 @@ with an endpoint set and unreachable, boot is up to 2 s slower and the line arri
 no endpoint, no flush is attempted and there is no delay. The bound is a constant in phase 1, not a
 knob. **The worker prints nothing.**
 
+**Amendment (2026-09-22, B.6 step 0; corrected in the same step's fix round).** The DEFAULT
+`RESTACT_LOG` (unset only; an explicit value is still taken verbatim) is narrowed from a bare
+`info` to `warn,restact_host=info,restact.=info` — mirroring `export_filter`'s (D4) own two
+admission shapes (this crate's `::`-separated module-path prefix, and its `.`-separated
+custom-target prefix), rather than a single bare `restact` prefix, which would ALSO admit any
+future `restact`-*named* third-party dependency with no boundary check at all. (The fix round
+also dropped a redundant third entry, `http.server=info`, from an earlier draft of this default:
+`http.server` is a facade SPAN NAME, not its target — no facade `info_span!` overrides `target:`,
+so that span's real target, `restact_host::telemetry::facade`, was already admitted by
+`restact_host=info`.) This narrowing exists because a bare `info` default admitted third-party
+crates' own `tracing` INFO events too (e.g. rmcp's "Service initialized as server") — events that
+reached nowhere before B.4 installed the subscriber, which made the bare default itself a D3
+byte-identical regression the moment that subscriber existed.
+
+**This narrows byte-identity for third-party INFO/DEBUG/TRACE events only — WARN and ERROR from
+anything else's own `tracing` instrumentation still reach stderr on the default. (`log`-crate
+records are a separate matter and never reach stderr: the host builds `tracing-subscriber` without
+`tracing-log`, per the log-bridge amendment above, so no `log` record is bridged at any level.) The
+ruling chose `warn` (an operator should keep seeing these) over `off` (which would have
+been byte-identical for this class too); either way, the default stderr is **not** byte-identical
+to pre-B.4 for third-party WARN/ERROR — only for INFO-and-below events from anything that is not
+this crate's own instrumentation.
+
 **What a test pins.** (i) **Process-level** stderr snapshot tests for every pinned grammar, before
 and after conversion — a new harness, because the existing audit tests assert the formatter's
 *return value* and not stderr at all (`host/src/egress.rs:5710` asserts
@@ -322,11 +391,21 @@ control: endpoint at a closed port, host boots, `/healthz` (`host/src/site.rs:28
 `export=failed(...)` — and breaking the flush check must redden that test.
 
 **Residuals.** (a) The snapshot harness spawns a process, so it is slower and load-sensitive, and
-belongs in a serial lane. (b) **`RESTACT_LOG` defaults to `info`, so a converted site that lands at
-`debug` silently disappears from stderr.** Every converted `eprintln!` therefore keeps a level of
-`info` or higher unless the same change states that the line is diagnostic-only and its
-disappearance is intended. This is the likeliest way the rolling conversion lane breaks an operator
-expectation while every snapshot test still passes. (c) `EnvFilter` gives an operator a way to
+belongs in a serial lane. (b) **The default `RESTACT_LOG` (`warn,restact_host=info,restact.=info`,
+B.6 step 0) admits only this crate's own targets at `info` — a converted site silently disappears
+from stderr at the default in EITHER of two ways, not just one.** The level case: a site that lands
+at `debug` (unchanged from the original wording of this residual). The target case, new with the
+B.6 step 0 narrowing: a site whose target does not start with `restact_host` or `restact.` also
+disappears at `info`, regardless of level — B.6's conversion rule 3 (every converted site's target
+is `restact.<area>`) is exactly what keeps every converted line inside the admitted set, so this
+trap is closed **by construction** for the rolling conversion lane itself, but it means a site that
+skipped rule 3 (a bare module-path target outside `restact_host::`, or a target borrowed from
+another crate's namespace) would vanish the same way a `debug`-level line does, with no error at
+boot. Every converted `eprintln!` therefore keeps BOTH a level of `info` or higher AND a
+`restact.<area>` (or `restact_host::`-module-path) target, unless the same change states that the
+line is diagnostic-only and its disappearance is intended. This is the likeliest way the rolling
+conversion lane breaks an operator expectation while every snapshot test still passes. (c)
+`EnvFilter` gives an operator a way to
 *silence* a pinned grammar (`RESTACT_LOG=error` hides the `access ` line); that is an operator
 choice, and the default filter keeps today's behaviour.
 
@@ -1121,7 +1200,10 @@ Collected from the decisions, in the order an operator meets them.
 - **Stderr byte-compatibility is a test-enforced property, not a structural one.** The snapshot
   harness is the only thing standing between the conversion lane and about fifty scripts that grep
   exact lines.
-- **`RESTACT_LOG=info` can silently delete a converted diagnostic** (D3 residual b).
+- **A converted diagnostic can vanish from stderr at the default with no error at boot** (D3
+  residual b) — either because it lands below `info` (e.g. an explicit `RESTACT_LOG=info` narrows
+  further to `RESTACT_LOG=debug`-only sites), or, since the B.6 step 0 default narrowing, because
+  its target skips conversion rule 3 (`restact.<area>` / `restact_host::`-module-path).
 
 ## Alternatives considered
 
@@ -1294,6 +1376,13 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped — every ASCII control byte (tab included), the space, and the backslash become a `\xNN` escape — so one event is exactly one line and each field is exactly one token: a value contains none of those bytes, so a parser may split the line on single ASCII spaces and read each field at its first occurrence and get the right answer. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
 > | `RESTACT_ACCESS_LOG_INVOCATIONS` | *(off)* | With `RESTACT_ACCESS_LOG` on, extends the same `access …` line to verb invocations (one line per invocation, same grammar, `path` including the `:verb` suffix). Inert unless `RESTACT_ACCESS_LOG` is set. This is the unsampled per-route record of last resort: metric route labels fold into an overflow series past their cardinality limit, and this line does not. |
 
+**Historical note (2026-09-22, B.6 step 0 fix round).** This appendix records the wording lifted
+into `docs/configuration.md` at ADR acceptance; `docs/configuration.md`'s own copy has since been
+corrected in place (D3's B.6 step 0 default-filter amendment above) and is authoritative for
+current wording — this appendix is the original proposal text, not a live mirror. The `RESTACT_LOG`
+row's `Default` cell below is updated to the CURRENT default only, so this ADR does not contradict
+itself a few hundred lines apart; its `Effect` prose is left as originally proposed.
+
 **A.2 — the new section:**
 
 > ### Observability
@@ -1303,7 +1392,7 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 >
 > | Variable | Default | Effect |
 > |---|---|---|
-> | `RESTACT_LOG` | `info` | `EnvFilter` directive (`info`, `debug`, `restact_host::egress=debug`, …). It cannot reach the guest-log target, which is excluded from OTLP export structurally. |
+> | `RESTACT_LOG` | `warn,restact_host=info,restact.=info` | `EnvFilter` directive (`info`, `debug`, `restact_host::egress=debug`, …). It cannot reach the guest-log target, which is excluded from OTLP export structurally. |
 > | `RESTACT_LOG_FORMAT` | *(unset)* | `json` switches stderr to one JSON object per line with `ts`, `level`, `target`, `trace_id`, `span_id` and the event's fields. **This is the only format in which a trace id appears on stderr** — including for isolation-worker children, which have no correlation handle in the default format. |
 > | `RESTACT_GUEST_LOG_CEILING_PER_SEC` | `200` | Process-wide ceiling on verb `host.log` lines reaching stderr. |
 > | `RESTACT_GUEST_LOG_RATE_PER_SEC` | `20` | Per-tenant sustained rate inside that ceiling, keyed on the invoking (root) principal — never on an elevated verb's switched owner. |
