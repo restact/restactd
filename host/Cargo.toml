@@ -80,8 +80,32 @@ serde_yaml_ng = "0.10"
 # `json` feature is never referenced anywhere in this tree (B.4 fix round 1,
 # M3) — dropped rather than carried as dead weight; its only unique addition,
 # `tracing-serde`, no longer compiles into any build.
+#
+# `default-features = false` (ADR-0100 amendment, 2026-09-22, the logbridge
+# credential-leak fix): the crate's `default` feature set includes
+# `tracing-log`, whose `LogTracer` (installed by `try_init()`) bridges every
+# `log::` record into this host's `tracing` subscriber — and therefore into
+# D3's stderr formatter, filtered only by `RESTACT_LOG`. `ureq` logs the full
+# outbound request prelude (method, path, every header) at `debug`, redacting
+# only `Authorization`/`Cookie` — so `RESTACT_LOG=debug` on any host reaching
+# a mediated-egress connector (ADR-0094) printed a resolved secret (e.g. an
+# `llm` connector's `x-api-key`, ADR-0095) to stderr. The feature list below
+# is `default`'s own set minus `tracing-log` — `ansi`, `fmt`, `smallvec`,
+# `std`, plus `env-filter` (never a default) — so `log` records are dropped
+# exactly as they were before ADR-0100 B.4 introduced a `log` backend at all,
+# and every other stage-B behavior (the stderr grammar, `RESTACT_LOG_FORMAT`)
+# is unchanged. Verified via `cargo tree -e features -p tracing-subscriber`:
+# no other crate in this host's dependency tree re-enables `tracing-log`
+# (Cargo features are additive, so a single re-enabler anywhere would defeat
+# this).
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "env-filter",
+    "ansi",
+    "fmt",
+    "smallvec",
+    "std",
+] }
 
 # WebAssembly execution + capability-scoped host + resource limits.
 wasmtime = "48"
