@@ -417,15 +417,19 @@ disables the `restact.egress` target (e.g. `off`, or `info,restact.egress=off`) 
 refusal too, so the process exits 1 with no reason on stderr; the default filter never does this.
 EnvFilter target directives are also **prefix** matches — `tracing-subscriber`'s own matching
 (`filter/env/directive.rs:246`), independent of `export_filter`'s own prefix rule (D6) — and this
-prefix rule is why `restact.guest=off` reaches `restact.guest.audit.*` at all; `Directive` ordering
+prefix rule is why `restact.guest=off` reaches `restact.guest.audit.*` (and, since B.6 cluster 5,
+`restact.guest.wasm`) at all; `Directive` ordering
 (most-specific-first) is a separate fact from prefix matching, and is why an explicit
 `restact.guest.audit=info` override still wins even though `restact.guest=off` also matches it (R2-m2,
 review B6-c34.md — fix round 1 conflated these two facts as one mechanism). So
 `RESTACT_LOG=info,restact.guest=off` silences every `restact.guest.audit.*` line
-(`egress-audit:`/`llm-audit:`) along with the `[guest …]` verb log it was aimed at — the spelling
+(`egress-audit:`/`llm-audit:`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
+diagnostics whose message can carry a guest-chosen path or property name, fix round 1, m-4, review
+B6-c5.md) along with the `[guest …]` verb log it was aimed at — the spelling
 that keeps the audit lines while quieting the guest log is
-`…,restact.guest=off,restact.guest.audit=info` (m-2, review B6-c34.md; see D6's own guest-target
-paragraph below).
+`…,restact.guest=off,restact.guest.audit=info`, and `…,restact.guest=off,restact.guest.wasm=warn`
+keeps the `restact.guest.wasm` lines too (m-2, review B6-c34.md; m-4, review B6-c5.md; see D6's own
+guest-target paragraph below).
 
 ### D4 — The span tree, the facade, and the attribute allowlist
 
@@ -544,9 +548,10 @@ hand it straight to stage C's exporter the moment an operator raised `RESTACT_LO
 Stage C's OTel layer wraps this same filter rather than inventing its own. The generic
 `restact.`-prefix admission rule is NOT sufficient on its own: `export_filter()` excludes the
 reserved guest-log target (`facade::TARGET_GUEST`, `"restact.guest"`) BY NAME, checked before the
-prefix rule ever runs, so a future guest-log event (D6 — still `eprintln!` today, not yet a
-`tracing` event) is excluded structurally from admission today, ahead of stage C ever minting it,
-rather than relying on someone remembering to add the exclusion when it ships.
+prefix rule ever runs — the exclusion pre-dated the guest log's own move off `eprintln!` onto
+`tracing` (B.6 cluster 5, `wasm_exec.rs`'s `HostState::log`, 2026-09-23) and now constrains the
+`tracing` event that move wired in, excluded structurally from admission ahead of stage C ever
+minting it, rather than relying on someone remembering to add the exclusion when it ships.
 
 `enduser.id` rides **raw**, in-network and off-box alike: the consumer's owner ruled on 2026-09-22
 that the authenticated subject is the same field the access log already records and needs no
@@ -735,10 +740,12 @@ discarded.
 **Guest text never becomes an OTLP record.** The OTLP log appender carries a **hard-coded target
 filter** excluding the guest-log target, unreachable from `RESTACT_LOG`: the exclusion is
 structural, not a filter directive an operator can widen. That filter is `export_filter()` (D4
-"Never exported"), and the exclusion ships in stage B, ahead of the guest log itself moving off
-`eprintln!` onto `tracing` — `facade::TARGET_GUEST` (`"restact.guest"`) reserves the name today so
-the by-name exclusion is already in place before any event uses it. This exclusion's own boundary is
-narrower than it looks: `export_filter()`'s check excludes an exact `restact.guest` match, or a
+"Never exported"), and the exclusion shipped in stage B, ahead of the guest log itself moving off
+`eprintln!` onto `tracing` — `facade::TARGET_GUEST` (`"restact.guest"`) reserved the name before any
+event used it, so the by-name exclusion was already in place when B.6 cluster 5 wired the guest log
+itself onto `tracing` (`wasm_exec.rs`'s `HostState::log`, 2026-09-23) — the exclusion needed no
+change to start covering a real emitter. This exclusion's own boundary is narrower than it looks:
+`export_filter()`'s check excludes an exact `restact.guest` match, or a
 target starting with `restact.guest.` (`TARGET_GUEST_DOT_PREFIX`), or one starting with
 `restact.guest_` (`TARGET_GUEST_UNDERSCORE_PREFIX`) — a hypothetical `restact.guestbook` target
 would fail all three and so would NOT be excluded from OTLP export. `RESTACT_LOG`'s own STDERR
@@ -749,8 +756,15 @@ with the literal characters `restact.guest`. These are two INDEPENDENT `starts_w
 different boundaries, not one mechanism reused (R2-m2, review B6-c34.md — fix round 1 called them
 "the same mechanism"): quieting the guest log with `restact.guest=off` still, as a consequence of
 EnvFilter's own (wider) rule, also silences `restact.guest.audit.egress`/`restact.guest.audit.llm`
-(the `egress-audit:`/`llm-audit:` lines minted under this cluster) unless the operator's directive
-also names the audit sub-target explicitly (D3 residual (c), m-2, review B6-c34.md). Separately,
+(the `egress-audit:`/`llm-audit:` lines minted under cluster 4) and, since B.6 cluster 5
+(2026-09-23), `restact.guest.wasm` too — `wasm_exec.rs`'s own hook-failure/racing-write/atomic-
+commit-discard diagnostics, whose message can carry a caller- or guest-chosen concrete object path
+or an undeclared property name (fix round 1, m-4, review B6-c5.md) — unless the operator's
+directive also names the relevant sub-target explicitly: the audit-preserving spelling is
+`…,restact.guest=off,restact.guest.audit=info` (D3 residual (c), m-2, review B6-c34.md); keeping
+`restact.guest.wasm`'s own host-side diagnostics while still quieting the verb log needs
+`…,restact.guest=off,restact.guest.wasm=warn` (both can be combined:
+`…,restact.guest=off,restact.guest.audit=info,restact.guest.wasm=warn`). Separately,
 `restact.invoke` (and `restact.worker`) name both an event TARGET (this facade's constant) and a
 SPAN NAME (`process_exec.rs`'s span macro) — `RESTACT_LOG` directives select event targets only, so
 `RESTACT_LOG=restact.invoke=debug` does not affect that span, whose own target is

@@ -7,10 +7,14 @@
 //! plus the drop marker, whose own route field [`emit_marker`] escapes the
 //! same way.
 //!
-//! Stage A only (see the ADR's "Sequencing"): no OpenTelemetry, no `tracing`
-//! dependency, no metric counter — every decision here is enforced with
-//! `Instant`/`Mutex` alone, exactly like [`crate::quota::Quotas`], which this
-//! module's shape deliberately mirrors.
+//! Rate/window ACCOUNTING stays Stage A shape (see the ADR's "Sequencing"):
+//! no OpenTelemetry, no metric counter — every admit/drop/window decision
+//! here is still enforced with `Instant`/`Mutex` alone, exactly like
+//! [`crate::quota::Quotas`], which this module's shape deliberately
+//! mirrors. ADR-0100 B.6 cluster 5 gives the two lines this module prints
+//! (the drop marker and the env-parse warning below) a `tracing` event each
+//! — this module now depends on `tracing` for THAT, but the limiter's own
+//! decision logic remains untouched by it.
 //!
 //! **Mechanism, in the ADR's own order.** (1) The byte cap is checked on the
 //! WHOLE escaped stderr line — `[guest <pattern> log <level>] <message>`,
@@ -138,8 +142,10 @@ impl TokenBucket {
 
 /// Result of [`GuestLogLimiter::admit`].
 pub(crate) enum GuestLogAdmit {
-    /// The line may be printed (by the caller, which still owns the actual
-    /// `eprintln!` — this module never prints a guest line itself).
+    /// The line may reach stderr (the caller, `wasm_exec.rs`'s `HostState::log`,
+    /// still owns the actual `tracing::info!` call and its live `RESTACT_LOG`
+    /// filter — this module never emits a guest line itself, and admission
+    /// here is no guarantee the filter keeps it).
     Admitted,
     /// The line must not reach stderr at all. The drop has already been
     /// recorded for the next [`GuestLogLimiter::flush_drops`].
@@ -357,7 +363,8 @@ impl GuestLogLimiter {
 /// route must be exactly one token, and `route=` is not this line's last
 /// field).
 fn emit_marker(route: &str, count: u64, reason: &str) {
-    eprintln!(
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_TELEMETRY,
         "telemetry: guest log dropped route={} n={count} reason={reason} window={MARKER_WINDOW_SECS}s",
         crate::egress::escape_field(route),
     );
@@ -379,7 +386,8 @@ fn parse_u64_warn(key: &str, default: u64) -> u64 {
         Ok(n) if n > 0 => n,
         _ => {
             let raw = crate::egress::escape_field(&raw);
-            eprintln!(
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
                 "warning: {key}='{raw}' must be a positive whole number; using default {default}"
             );
             default
@@ -753,7 +761,7 @@ mod tests {
         // `flush_drops`'s opening-marker arm does after calling
         // `emit_marker`). Neither field moves on its own without going
         // through the marker-emitting code paths, so this is equivalent to
-        // observing the two `eprintln!`s fired.
+        // observing the two `tracing::warn!` marker events fired.
         {
             let pending = limiter.pending.lock_safe();
             let entry = pending

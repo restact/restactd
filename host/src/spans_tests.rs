@@ -3507,3 +3507,119 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
         "paired control: restact.egress must still pass export_filter: {events:?}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 5 (`wasm_exec.rs`/`guest_log.rs`): same shape as
+// cluster 3-4's history note immediately above — `export_filter()`'s
+// admission rule needs no per-target code for this cluster either, so both
+// pins below were GREEN BEFORE any conversion too. `TARGET_WASM`/
+// `TARGET_GUEST_WASM`/`TARGET_TELEMETRY` now exist in `facade.rs` (the
+// implementer minted them alongside converting every site in this
+// cluster), so — unlike cluster 3-4's own bare-literal history note, whose
+// constants did not exist yet when ITS tests were written — every probe
+// below references the real facade constant, not a bare literal. The
+// genuinely RED gate for their names/values is
+// `adr0100_b6_c5_wasm_guest.rs`'s `b6c5_facade_mints_the_new_target_constants`
+// (a source-text check, no compile dependency).
+//
+// `TARGET_GUEST` itself already exists (D6, pre-dates this cluster) and is
+// referenced by its real constant below, not a bare literal — this is a
+// DIFFERENT pin than the pre-existing `export_filter_rejects_the_reserved_
+// guest_log_target_even_though_it_is_restact_prefixed` test above (which
+// used a bare `"restact.guest"` literal), not a strictly stronger one (fix
+// round 1, m-3, review B6-c5.md's G8 — the PRIOR form of this comment
+// inverted which test catches which drift). The two catch DIFFERENT
+// mistakes: the OLDER bare-literal test catches a VALUE drift — if
+// `TARGET_GUEST`'s value in `facade.rs` ever changed, that test keeps
+// asserting the literal `"restact.guest"` and goes RED, because the real
+// production call site no longer emits under that literal. The constant-
+// based test below catches a WIRING drift instead — it re-derives whatever
+// the constant currently holds and re-verifies `export_filter()` against
+// THAT value, so it stays GREEN through a value change (it is, by
+// construction, always testing the constant's CURRENT value) but goes RED
+// if `export_filter()` stops excluding the constant it is given. Deleting
+// either one narrows what a future change can be caught by; deleting the
+// bare-literal test in particular removes the ONLY test that would notice
+// `TARGET_GUEST`'s value drifting out from under every caller.
+#[test]
+fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_WASM,
+        probe = "wasm_probe",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_TELEMETRY,
+        probe = "telemetry_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("wasm_probe"),
+        "an event targeted restact.wasm must be admitted by export_filter's \"restact.\"-prefix \
+         rule: {events:?}"
+    );
+    assert!(
+        seen("telemetry_probe"),
+        "an event targeted restact.telemetry must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
+/// Rule 8 (ruling 2026-09-23, corrected by fix round 1's B-1 ruling — review
+/// B6-c5.md): `wasm_exec.rs:485`'s `[hook …] not fired: {e}`, whose `e` may
+/// be an `InvokeError` carrying a guest message, is ONE of eleven
+/// `TARGET_GUEST_WASM` sites in this cluster (fix round 1 moved ten more:
+/// every site whose interpolated value can carry a caller- or guest-chosen
+/// concrete object path or an undeclared property name) — this probe pins
+/// `:485` specifically, not the whole set (the structural `SITE_TABLE` pin
+/// in `adr0100_b6_c5_wasm_guest.rs` covers all eleven by target). Its
+/// message targets `restact.guest.wasm`, which must be REJECTED (it rides
+/// the `restact.guest.` prefix D6/D4 exclude wholesale), while its plain
+/// cluster-5 sibling target, `restact.wasm`, is still admitted. Also
+/// re-proves the ALREADY-reserved `restact.guest` target (the guest line's
+/// own target) is rejected — this time via the real `facade::TARGET_GUEST`
+/// constant, not a bare literal (see this section's header comment for why
+/// that is a DIFFERENT pin — a wiring check, not a value-drift check — than
+/// the pre-existing bare-literal test above, not a strictly stronger one).
+#[test]
+fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST,
+        probe = "guest_probe_via_const",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        probe = "guest_wasm_probe",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_WASM,
+        probe = "host_wasm_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_probe_via_const"),
+        "restact.guest (via the real facade::TARGET_GUEST constant) must never pass \
+         export_filter: {events:?}"
+    );
+    assert!(
+        !seen("guest_wasm_probe"),
+        "restact.guest.wasm carries guest-authored text and must never pass export_filter: \
+         {events:?}"
+    );
+    assert!(
+        seen("host_wasm_probe"),
+        "paired control: restact.wasm must still pass export_filter: {events:?}"
+    );
+}

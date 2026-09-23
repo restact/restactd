@@ -909,6 +909,48 @@ pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// verb-authored `requested_model` (D4 never-list: a guest-chosen
 /// model-name string).
 pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
+/// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s best-effort STORE-LAYER
+/// persist/reload diagnostics (the buffered-write merge closure's
+/// reload/`put_attrs` failures, and the atomic-invocation commit's final
+/// batch-persist failure) and `guest_log.rs`'s env-var misconfiguration
+/// warning — a `tracing` event target rather than a raw `eprintln!`, so
+/// each is subject to the SAME export-filter admission rule as every other
+/// diagnostic this crate emits (D1). Every interpolated value on this
+/// target is host/store-layer error text, a storage key built from an
+/// object/def path, or an operator-supplied env value — **never** a byte a
+/// caller or guest chose at runtime: fix round 1 (review B6-c5.md's B-1)
+/// moved the ten sites whose message could carry a caller- or
+/// guest-chosen concrete object path or property name onto
+/// [`TARGET_GUEST_WASM`] below instead, so this target's remaining
+/// occupants are narrower than the cluster's original brief.
+pub(crate) const TARGET_WASM: &str = "restact.wasm";
+/// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
+/// every `wasm_exec.rs` diagnostic whose message can carry a byte the
+/// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed
+/// target, so `export_filter`'s wholesale `restact.guest.` exclusion (D4
+/// never-list) keeps it off any exporter — even though every one of these
+/// sites is only WARN level (a best-effort hook/write/commit skipped,
+/// never a failure of the triggering request). That covers: the
+/// max-hook-depth and over-quota hook skips and `:485`'s hook `{e}` line
+/// (`object_path`/`owner` and the hook verb's own thrown/trapped text);
+/// the bound-`object.set` create/racing-write/racing-undeclared-write
+/// drops (`d.object_path`, and `:800`'s undeclared `name` — an ARBITRARY
+/// string a guest passed to `obj.set`, not a path segment); the
+/// bound-instance persist-failed/skipped diagnostics (`d.object_path`);
+/// and the atomic-invocation commit's reload-failed, inadmissible-under-
+/// the-lock and over-size-caps discards (`p.key`, and `:968`'s `{e}`,
+/// which can carry a guest's own foreign `setAt` property name via
+/// `check_object_write`). `d.object_path`/`p.key` are guest-chosen on a
+/// composed frame — the parent verb's own `compose()`/`setAt()` argument,
+/// proven live (the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin) — not merely
+/// caller-chosen, so "paths are host text" does not cover them.
+pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
+/// ADR-0100 B.6 cluster 5: `guest_log.rs`'s drop marker (`emit_marker`) —
+/// ruled a HOST target, not a guest one: `route` is the host-minted
+/// DEPLOYED ROUTE PATTERN (never the caller's concrete route),
+/// `count`/`reason` are host-computed, and `window` is a compile-time
+/// constant, so nothing on this line is guest-authored text.
+pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s
@@ -921,18 +963,14 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// matching allow on that fn.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
-/// D6: the RESERVED (not-yet-shipped) target
-/// name for the guest log once it moves off `eprintln!` onto `tracing`
-/// (stage C) — D6: "the OTLP log appender carries a hard-coded target
-/// filter excluding the guest-log target, unreachable from `RESTACT_LOG`."
-/// `telemetry::export_filter()` excludes this target BY NAME today, ahead
-/// of any event ever actually minting it, so stage C inherits the exclusion
-/// by construction rather than having to remember to add it.
-/// `#[cfg_attr(not(test), allow(dead_code))]` for the same reason as
-/// `EXPORT_TARGET_PREFIX` immediately above: its only reader,
-/// `export_filter()`, is itself unreachable outside tests until stage C
-/// wires it in.
-#[cfg_attr(not(test), allow(dead_code))]
+/// D6: the guest-log target. `telemetry::export_filter()` excluded this
+/// target BY NAME before any event ever minted it, so the exclusion
+/// pre-dated (and now constrains) the ADR-0100 B.6 cluster 5 conversion
+/// that wires it into production: `wasm_exec.rs`'s `HostState::log`
+/// (`host.log`, the guest line) is this target's live minter — the
+/// already-escaped `line` rides as the event's message verbatim (rule 1),
+/// D6: "the OTLP log appender carries a hard-coded target filter excluding
+/// the guest-log target, unreachable from `RESTACT_LOG`."
 pub(crate) const TARGET_GUEST: &str = "restact.guest";
 /// The exact-name exclusion above only matches
 /// `TARGET_GUEST` itself, so a future SUB-target under the guest-log
