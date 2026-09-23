@@ -433,7 +433,10 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     };
     let depth = HOOK_DEPTH.with(|d| d.get());
     if depth >= MAX_HOOK_DEPTH {
-        eprintln!("[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"
+        );
         return;
     }
     // Registrant authority: synthesize the owner's principal (the shared
@@ -442,7 +445,10 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
     if ctx.quotas.is_exceeded(&owner) {
-        eprintln!("[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"
+        );
         return;
     }
     let route = format!("{object_path}:{hook}");
@@ -476,7 +482,10 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // for a hook verb that logs — mirroring the quota debit just above).
     ctx.guest_log_limiter.flush_drops();
     if let Err(e) = result {
-        eprintln!("[hook {route}] not fired: {e}");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[hook {route}] not fired: {e}"
+        );
     }
 }
 
@@ -696,7 +705,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
                     );
                     return Ok(());
@@ -713,7 +723,10 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             let _op_entered = op_span.enter();
             if let Err(e) = ctx.store.put_attrs(key, &fresh) {
-                eprintln!("warning: object-data persist failed for '{key}': {e}");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: object-data persist failed for '{key}': {e}"
+                );
             }
             Ok(())
         });
@@ -738,7 +751,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // gate off / already owned.
                     if created {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            eprintln!(
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_WASM,
                                 "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
                                 d.object_path
                             );
@@ -757,7 +771,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         let final_already_set =
                             fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
                         if final_already_set {
-                            eprintln!(
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_WASM,
                                 "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
                                 d.object_path
                             );
@@ -782,7 +797,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             // the lock — if the object became write-protected (own
                             // `$policy` or a governing anchor) mid-invocation, drop
                             // the racing undeclared write.
-                            eprintln!(
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_WASM,
                                 "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
                                 d.object_path
                             );
@@ -799,13 +815,18 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
                 let _op_entered = op_span.enter();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
-                    eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
+                        "warning: object-data persist failed for '{}': {e}",
+                        d.object_path
+                    );
                 } else {
                     instance_change = Some(created);
                 }
             }
             Err(e) => {
-                eprintln!(
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     d.object_path
                 );
@@ -901,7 +922,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let fresh = match ctx.store.get_attrs(&p.key) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         p.key
                     );
@@ -943,7 +965,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     })
                 {
                     drop(effective);
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
                         p.key
                     );
@@ -957,7 +980,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
                         p.key
                     );
@@ -995,7 +1019,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
             // lifecycle hooks below must NOT fire for a write that isn't there.
-            eprintln!("warning: atomic-invocation persist failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "warning: atomic-invocation persist failed: {e}"
+            );
             return Err(InvokeError::Trap("atomic-invocation persist failed".into()));
         }
         Ok(())
@@ -1095,7 +1122,9 @@ impl rest_act::plugin::host::Host for HostState {
         let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
         let tenant = self.invoker.label();
         match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
-            crate::guest_log::GuestLogAdmit::Admitted => eprintln!("{line}"),
+            crate::guest_log::GuestLogAdmit::Admitted => {
+                tracing::info!(target: crate::telemetry::facade::TARGET_GUEST, "{line}");
+            }
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
     }

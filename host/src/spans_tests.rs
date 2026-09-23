@@ -3512,15 +3512,13 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
 // ADR-0100 B.6 cluster 5 (`wasm_exec.rs`/`guest_log.rs`): same shape as
 // cluster 3-4's history note immediately above — `export_filter()`'s
 // admission rule needs no per-target code for this cluster either, so both
-// pins below are GREEN BEFORE any conversion too. `TARGET_WASM`/
-// `TARGET_GUEST_WASM`/`TARGET_TELEMETRY` did not exist when this
-// test-engineer dispatch wrote these two tests, BEFORE the implementer ran,
-// so — matching cluster 3-4's own convention exactly, for the identical
-// reason (a missing `pub(crate) const` reference here would fail to compile
-// `mod spans_tests`, which is `#[cfg(test)]`-gated on the DECLARATION only
-// and so compiles under EVERY `cargo test` invocation, blocking every other
-// test in the tree) — these use bare string literals for the three NEW
-// constants. The genuinely RED gate for their names/values is
+// pins below were GREEN BEFORE any conversion too. `TARGET_WASM`/
+// `TARGET_GUEST_WASM`/`TARGET_TELEMETRY` now exist in `facade.rs` (the
+// implementer minted them alongside converting every site in this
+// cluster), so — unlike cluster 3-4's own bare-literal history note, whose
+// constants did not exist yet when ITS tests were written — every probe
+// below references the real facade constant, not a bare literal. The
+// genuinely RED gate for their names/values is
 // `adr0100_b6_c5_wasm_guest.rs`'s `b6c5_facade_mints_the_new_target_constants`
 // (a source-text check, no compile dependency).
 //
@@ -3536,8 +3534,16 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
 fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     let (layer, _guard) = install_capture();
 
-    tracing::warn!(target: "restact.wasm", probe = "wasm_probe", "probe");
-    tracing::warn!(target: "restact.telemetry", probe = "telemetry_probe", "probe");
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_WASM,
+        probe = "wasm_probe",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_TELEMETRY,
+        probe = "telemetry_probe",
+        "probe"
+    );
 
     let events = layer.events();
     let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
@@ -3572,8 +3578,16 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
         probe = "guest_probe_via_const",
         "probe"
     );
-    tracing::warn!(target: "restact.guest.wasm", probe = "guest_wasm_probe", "probe");
-    tracing::warn!(target: "restact.wasm", probe = "host_wasm_probe", "probe");
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        probe = "guest_wasm_probe",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_WASM,
+        probe = "host_wasm_probe",
+        "probe"
+    );
 
     let events = layer.events();
     let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
