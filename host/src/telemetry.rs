@@ -98,12 +98,12 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// regression the moment the subscriber existed. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
 /// **but stays byte-identical only for third-party INFO/DEBUG/TRACE events.
-/// Third-party WARN and ERROR events (including `log`-crate records
-/// forwarded by `tracing-log`'s `LogTracer`, which `try_init()` below
-/// installs because `tracing-subscriber`'s `tracing-log` feature is on) are
-/// STILL VISIBLE on the default**, deliberately (the fix-round ruling chose
-/// `warn`, not `off`, so an operator keeps seeing rustls/sqlx-core's own
-/// warnings) — see the ADR-0100 D3 amendment for the residual this leaves.
+/// Third-party `tracing` WARN and ERROR events are STILL VISIBLE on the
+/// default**, deliberately (`warn`, not `off`, so an operator keeps seeing a
+/// dependency's own warnings) — see the ADR-0100 D3 amendment for the
+/// residual this leaves. `log`-crate records never reach this subscriber at
+/// all: `tracing-subscriber` is built without `tracing-log` (the log-bridge
+/// credential-leak fix recorded in ADR-0100), so no `LogTracer` is installed.
 ///
 /// `EnvFilter`'s directive matching is a plain `str::starts_with` on the
 /// event's `target` — no separator boundary check

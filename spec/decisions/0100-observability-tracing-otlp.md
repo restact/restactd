@@ -372,11 +372,10 @@ reached nowhere before B.4 installed the subscriber, which made the bare default
 byte-identical regression the moment that subscriber existed.
 
 **This narrows byte-identity for third-party INFO/DEBUG/TRACE events only — WARN and ERROR from
-anything else still reach stderr on the default**, including `log`-crate records forwarded through
-`tracing-log`'s `LogTracer` (`tracing-subscriber`'s `tracing-log` feature is on by default), e.g.
-rustls's own peer-driven TLS-alert warnings on an outbound `ureq` egress call, or sqlx-core's
-"slow statement" warning under the `postgres` feature for any query over its threshold. The fix
-round's ruling chose `warn` (an operator should keep seeing these) over `off` (which would have
+anything else's own `tracing` instrumentation still reach stderr on the default. (`log`-crate
+records are a separate matter and never reach stderr: the host builds `tracing-subscriber` without
+`tracing-log`, per the log-bridge amendment above, so no `log` record is bridged at any level.) The
+ruling chose `warn` (an operator should keep seeing these) over `off` (which would have
 been byte-identical for this class too); either way, the default stderr is **not** byte-identical
 to pre-B.4 for third-party WARN/ERROR — only for INFO-and-below events from anything that is not
 this crate's own instrumentation.
