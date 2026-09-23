@@ -1339,14 +1339,13 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
     );
 }
 
-/// ADR-0100 B.6 cluster 2: `store.rs`'s converted diagnostics are targeted
-/// `restact.store` — confirms `export_filter()` admits it by the generic
-/// `"restact."`-prefix rule (D4), same as cluster 1's targets above. (The
-/// `pg/`-only sibling target, `restact.store.pg`, is `#[cfg(feature =
-/// "postgres")]` — see the test right below this one — and this cluster's
-/// one target-coherence exception, `pg/coordinator.rs`'s registration-NOTIFY
-/// failure targeting `restact.registrations`, is already covered by the
-/// test above.)
+/// Rule 8: the plain "firing failed" line's guest-authored-text target,
+/// [`TARGET_GUEST_REGISTRATIONS`](crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS),
+/// must be REJECTED by `export_filter()` (it rides the `restact.guest.`
+/// prefix, which the D6/D4 never-list excludes wholesale — see
+/// `TARGET_GUEST_DOT_PREFIX`), while its host-text sibling,
+/// `TARGET_REGISTRATIONS`, is still admitted by the generic `"restact."`
+/// prefix rule the same as every other cluster-1/2 target on this page.
 #[test]
 fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling() {
     let (layer, _guard) = install_capture();
@@ -1375,6 +1374,17 @@ fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibl
     );
 }
 
+/// ADR-0100 B.6 cluster 2: `store.rs`'s converted diagnostics are targeted
+/// `restact.store` — confirms `export_filter()` admits it by the generic
+/// `"restact."`-prefix rule (D4), same as cluster 1's targets above. (The
+/// `pg/`-only sibling target, `restact.store.pg`, is `#[cfg(feature =
+/// "postgres")]` — see the test right below this one — and this cluster's
+/// FOUR target-coherence exceptions — `pg/coordinator.rs`'s registration-
+/// NOTIFY failure (send side) and `pg/events.rs`'s
+/// `spawn_registration_listener`'s three lines (receive side), all
+/// targeting `restact.registrations` instead of `restact.store.pg` — are
+/// already covered by `export_filter_admits_the_cluster_1_registrations_and_events_targets`
+/// above, since they share that same target.)
 #[test]
 fn export_filter_admits_the_cluster_2_store_target() {
     let (layer, _guard) = install_capture();

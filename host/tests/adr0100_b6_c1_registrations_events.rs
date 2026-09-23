@@ -37,8 +37,8 @@
 //! an `InvokeError`'s Display, which for the dominant real-world case
 //! (`InvokeError::Guest{code,message}`, a verb's own `throw`) is
 //! GUEST-authored text — so `:613` alone targets the literal
-//! `restact.guest.registrations` (no facade constant mints this yet; RED
-//! today, `SITE_TABLE` below). Every OTHER c1 site was checked for
+//! `restact.guest.registrations`, minted as `TARGET_GUEST_REGISTRATIONS`
+//! since 8bd15bb, `SITE_TABLE` below. Every OTHER c1 site was checked for
 //! guest-derived args and found host-only: `:234`'s `{e}` is a local
 //! store-read/deserialize error, `:618`'s is a `JoinError` from the firing
 //! task's OWN panic (host text, not guest, per the 2026-09-23 ruling —
@@ -75,8 +75,11 @@
 //! lowered, a target retargeted, an arg swapped, or a reverted `eprintln!`
 //! turns the matching pin red), not a "this behavior does not exist yet"
 //! pin — with the ONE exception this task's rule 8 adds: `SITE_TABLE`'s
-//! `:613` row is RED TODAY, because the target it now requires
-//! (`restact.guest.registrations`) does not exist in source yet.
+//! `:613` row targets `restact.guest.registrations`, minted as
+//! `TARGET_GUEST_REGISTRATIONS` in `facade.rs` since 8bd15bb — green now,
+//! not red, but still the one site in this cluster whose target is a
+//! bare literal rather than a resolved facade constant name in the
+//! `SITE_TABLE` spec below (both resolve to the same string).
 //!
 //! Harness: copied from `adr0100_span_stderr_unchanged.rs` (each
 //! `tests/*.rs` file compiles as its own binary crate, so this is the
@@ -1073,9 +1076,9 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
 // Rule 8 (ruling 2026-09-23): `:613` ("firing failed") interpolates an
 // `InvokeError`'s Display, which for a verb's own thrown error IS
 // guest-authored text — its target must be the literal
-// `restact.guest.registrations` (no facade constant mints this yet, so this
-// ONE row is RED TODAY; `export_filter` will need to exclude the whole
-// `restact.guest.` prefix, per rule 8's text, before this can go green).
+// `restact.guest.registrations`, minted as `TARGET_GUEST_REGISTRATIONS`
+// (8bd15bb); `export_filter` already excludes the whole `restact.guest.`
+// prefix (`TARGET_GUEST_DOT_PREFIX`), so this row is green today.
 // `:618` ("firing task failed") is a `JoinError` from the firing task's OWN
 // panic — host text, not guest, by the same ruling — and keeps
 // `TARGET_REGISTRATIONS`. Every other site in this cluster carries no
@@ -1103,8 +1106,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         fragment: "firing failed: {e}",
         level: "error",
         // Rule 8: guest-authored text (a verb's own thrown error, via
-        // `InvokeError`'s Display) — RED today, no facade constant mints
-        // this target yet.
+        // `InvokeError`'s Display) — targets the guest-text literal,
+        // minted as `TARGET_GUEST_REGISTRATIONS` (8bd15bb).
         target: "restact.guest.registrations",
         args: "rec.kind, rec.id, rec.target",
     },

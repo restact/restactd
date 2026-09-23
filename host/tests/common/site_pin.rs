@@ -130,6 +130,11 @@ fn collapse_ws(s: &str) -> String {
 struct LocatedCall {
     level: String,
     target_value: String,
+    /// Whitespace-collapsed text between `target: <expr>,` and the message
+    /// literal's opening quote — empty for every site this helper covers
+    /// today (review-B6-c12.md I-1). A non-empty value means the site grew a
+    /// structured field this helper does not yet know how to check.
+    fields: String,
     args: String,
 }
 
@@ -264,6 +269,11 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     let target_expr = after_target[..comma_rel].trim();
     let target_value = resolve_target_expr(target_expr, facade);
 
+    // Absolute (whole-`source`) position of the comma that ends `target:
+    // <expr>,` — `call_body` is `source[open_paren + 1..close_paren]`, so
+    // its byte offsets are `open_paren + 1` off from `source`'s.
+    let target_comma_abs = open_paren + 1 + target_kw_rel + "target:".len() + comma_rel;
+
     // The message format-string literal: the first (and, in every site this
     // helper covers, only) string literal in the call whose bounds contain
     // `fragment_pos`.
@@ -276,6 +286,16 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
                  {fragment:?} at byte {fragment_pos}"
             )
         });
+
+    // review-B6-c12.md I-1: the text between `target: <expr>,` and the
+    // message literal's OPENING quote is where a structured field (e.g.
+    // `sub_body = ?e,`) would sit — rule 4 (never-list fields) governs
+    // exactly this region, and neither the level/target check above nor the
+    // trailing-args check below ever looks at it. Every pinned site today is
+    // `target: <expr>, "<message>"` with nothing in between, so this must be
+    // whitespace-only; a real future field site becomes a `SitePin.args`-style
+    // exact-text column here, not a silent pass.
+    let fields = collapse_ws(source[target_comma_abs + 1..msg_span.0].trim());
 
     // Trailing args: everything after the message literal's closing quote,
     // up to (excluding) the call's own closing paren.
@@ -292,6 +312,7 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     LocatedCall {
         level,
         target_value,
+        fields,
         args,
     }
 }
@@ -320,6 +341,13 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
             failures.push(format!(
                 "{}: fragment {:?}: target {:?}, expected {:?} (spec {:?})",
                 pin.file, pin.fragment, located.target_value, expected_target, pin.target
+            ));
+        }
+        if !located.fields.is_empty() {
+            failures.push(format!(
+                "{}: fragment {:?}: found a structured field between `target:` and the message \
+                 literal ({:?}), but this pin lists none — review-B6-c12.md I-1",
+                pin.file, pin.fragment, located.fields
             ));
         }
         let expected_args = collapse_ws(pin.args);

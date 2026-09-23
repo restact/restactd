@@ -814,4 +814,47 @@ mod tests {
             );
         }
     }
+
+    /// review-B6-c12.md B-1(a) — pin `from_env`'s defaults directly and
+    /// deterministically, independent of the process-level test's own
+    /// timing-tolerant bound. `parse_u64_warn` reads `std::env::var` with no
+    /// injectable lookup, so this test proves the claim the ONLY way
+    /// possible without adding a production seam: it asserts the ambient
+    /// process environment carries none of the four knobs (failing loudly,
+    /// not silently passing under a different value, if that assumption
+    /// ever breaks — this test does not itself set or restore any env var,
+    /// matching every other `RESTACT_GUEST_LOG_*` test in this tree, which
+    /// isolates env manipulation to a spawned `HostProc` subprocess rather
+    /// than this shared test binary's own process), then calls
+    /// `GuestLogLimiter::from_env()` and reads its PRIVATE fields directly
+    /// (this `mod tests` is a descendant module of `guest_log`, so it may).
+    #[test]
+    fn from_env_defaults_are_200_20_50_4096() {
+        for key in [
+            "RESTACT_GUEST_LOG_CEILING_PER_SEC",
+            "RESTACT_GUEST_LOG_RATE_PER_SEC",
+            "RESTACT_GUEST_LOG_BURST",
+            "RESTACT_GUEST_LOG_MAX_BYTES",
+        ] {
+            assert!(
+                std::env::var(key).is_err(),
+                "{key} is set in this test process's own environment — this test needs it \
+                 unset to prove `from_env`'s DEFAULT, not its env-override behaviour (which \
+                 `adr0100_guestlog_accesslog.rs`'s HostProc-subprocess tests already cover)"
+            );
+        }
+        let limiter = GuestLogLimiter::from_env();
+        assert_eq!(limiter.max_bytes, 4096, "default RESTACT_GUEST_LOG_MAX_BYTES");
+        assert_eq!(limiter.rate_per_sec, 20, "default RESTACT_GUEST_LOG_RATE_PER_SEC");
+        assert_eq!(limiter.burst, 50, "default RESTACT_GUEST_LOG_BURST");
+        let ceiling = limiter.ceiling.lock_safe();
+        assert_eq!(
+            ceiling.capacity, 200.0,
+            "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket capacity)"
+        );
+        assert_eq!(
+            ceiling.rate_per_sec, 200.0,
+            "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket refill rate)"
+        );
+    }
 }

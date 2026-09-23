@@ -825,11 +825,18 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
-/// diagnostics (a quota-exceeded skip, a firing/firing-task/claim-persist
-/// failure, a min-gap drop, a lagged subscription-delivery skip, and the
-/// `postgres`-feature reload failure) — a `tracing` event target rather
-/// than a raw `eprintln!`, so each is subject to the SAME export-filter
-/// admission rule as every other diagnostic this crate emits (D1).
+/// diagnostics (a quota-exceeded skip, a firing-task/claim-persist failure,
+/// a min-gap drop, a lagged subscription-delivery skip, and the `postgres`-
+/// feature reload failure) — a `tracing` event target rather than a raw
+/// `eprintln!`, so each is subject to the SAME export-filter admission rule
+/// as every other diagnostic this crate emits (D1). The plain "firing
+/// failed" line (`registrations.rs`'s own, not the task-panic one) targets
+/// [`TARGET_GUEST_REGISTRATIONS`] below instead, per rule 8. The `pg/`
+/// backend's registration-change NOTIFY failure (send side,
+/// `pg/coordinator.rs`) and its listener's three lines (receive side,
+/// `pg/events.rs`'s `spawn_registration_listener`) also target this
+/// constant, by the target-coherence ruling documented on
+/// [`TARGET_STORE_PG`] below.
 pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
 /// A registration firing's failure line interpolates the invocation's error,
 /// which can carry guest-authored text (a verb's thrown message). It rides the
@@ -837,7 +844,9 @@ pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
 /// excludes that whole prefix — never hands it to an exporter (D4 never-list).
 pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations";
 /// ADR-0100 B.6 cluster 1: `events.rs`'s durable event log persist-failure
-/// diagnostic — same reasoning as `TARGET_REGISTRATIONS` immediately above.
+/// diagnostic — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
+/// back; [`TARGET_GUEST_REGISTRATIONS`] sits between them for the unrelated,
+/// guest-text reason documented on it).
 pub(crate) const TARGET_EVENTS: &str = "restact.events";
 /// ADR-0100 B.6 cluster 2: `store.rs`'s `FsStore` diagnostics (the
 /// corrupt/unreadable `objects.json` warnings and the pre-stamp-adoption
@@ -850,14 +859,15 @@ pub(crate) const TARGET_STORE: &str = "restact.store";
 /// ADR-0100 B.6 cluster 2: the `pg/` backend's (ADR-0050) own diagnostics
 /// (NOTIFY/LISTEN loss, prune-tick failures, idempotency-ledger
 /// claim/commit/release failures, async-op and quota store failures) — same
-/// reasoning as `TARGET_STORE` immediately above. One site
-/// (`pg/coordinator.rs`'s registration-change NOTIFY failure) targets
+/// reasoning as `TARGET_STORE` immediately above. Four sites target
 /// `TARGET_REGISTRATIONS` instead, by target-coherence ruling (2026-09-23):
-/// it shares the `LOG_PG_REGISTRATIONS` message-text prefix with
-/// `registrations.rs`'s own postgres reload-failure site (cluster 1), so it
-/// belongs with that sibling rather than under `restact.store.pg`. Only
-/// reachable under `#[cfg(feature = "postgres")]` (same reasoning as the
-/// `LOG_PG_*` group just below).
+/// `pg/coordinator.rs`'s registration-change NOTIFY failure (the send side)
+/// and `pg/events.rs`'s `spawn_registration_listener`'s three lines (the
+/// receive side) all share the `LOG_PG_REGISTRATIONS` message-text prefix
+/// with `registrations.rs`'s own postgres reload-failure site (cluster 1),
+/// so they belong with that sibling rather than under `restact.store.pg`.
+/// Only reachable under `#[cfg(feature = "postgres")]` (same reasoning as
+/// the `LOG_PG_*` group just below).
 #[cfg(feature = "postgres")]
 pub(crate) const TARGET_STORE_PG: &str = "restact.store.pg";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans

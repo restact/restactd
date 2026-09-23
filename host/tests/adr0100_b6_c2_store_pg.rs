@@ -865,7 +865,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/pg/coordinator.rs",
-        fragment: "notify_failed err={e}",
+        fragment: "{} notify_failed err={e}",
         level: "warn",
         // m-6 target-coherence ruling: shares `LOG_PG_REGISTRATIONS`'s
         // message prefix with registrations.rs's own postgres reload-failure
@@ -961,21 +961,21 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // ---- pg/shared.rs (12) ----
     site_pin::SitePin {
         file: "src/pg/shared.rs",
-        fragment: "claim_failed fail_closed=true err={e}",
+        fragment: "{} claim_failed fail_closed=true err={e}",
         level: "error",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
     },
     site_pin::SitePin {
         file: "src/pg/shared.rs",
-        fragment: "commit_failed ck={ck_s} err={e}",
+        fragment: "{} commit_failed ck={ck_s} err={e}",
         level: "error",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
     },
     site_pin::SitePin {
         file: "src/pg/shared.rs",
-        fragment: "release_failed ck={ck_s} err={e}",
+        fragment: "{} release_failed ck={ck_s} err={e}",
         level: "error",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
@@ -1024,7 +1024,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/pg/shared.rs",
-        fragment: "read_failed fail_open=true tenant={tenant} err={e}",
+        fragment: "{} read_failed fail_open=true tenant={tenant} err={e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_QUOTA",
@@ -1046,35 +1046,35 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // ---- pg/mod.rs (5) ----
     site_pin::SitePin {
         file: "src/pg/mod.rs",
-        fragment: "acquire_failed err={e}",
+        fragment: "{} acquire_failed err={e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_PRUNE",
     },
     site_pin::SitePin {
         file: "src/pg/mod.rs",
-        fragment: "lock_failed err={e}",
+        fragment: "{} lock_failed err={e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_PRUNE",
     },
     site_pin::SitePin {
         file: "src/pg/mod.rs",
-        fragment: "delete_failed sql={sql:?} err={e}",
+        fragment: "{} delete_failed sql={sql:?} err={e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG_PRUNE",
     },
     site_pin::SitePin {
         file: "src/pg/mod.rs",
-        fragment: "attempt {i}/{attempts} failed",
+        fragment: "{} connect {label} attempt {i}/{attempts} failed ({last}); \\\n                         retrying in {delay:?}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "crate::telemetry::facade::LOG_PG",
     },
     site_pin::SitePin {
         file: "src/pg/mod.rs",
-        fragment: "warning: postgresql sslmode=require encrypts but does NOT verify the server",
+        fragment: "warning: postgresql sslmode=require encrypts but does NOT verify the server \\\n             certificate; use sslmode=verify-full with a CA for MITM protection",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "",
