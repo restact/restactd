@@ -291,6 +291,13 @@ exporter under **any** input; this cell exists purely so an operator who has hal
 export on a stage-B build gets an accurate diagnosis instead of a claim that no endpoint was set at
 all.
 
+**Amendment (2026-09-22, B.6 step 0).** The DEFAULT `RESTACT_LOG` (unset only; an explicit value is
+still taken verbatim) is narrowed from a bare `info` to `warn,restact=info,restact_host=info,
+http.server=info`, because a bare `info` default admitted third-party crates' own `tracing` events
+too (e.g. rmcp's "Service initialized as server") — events that reached nowhere before B.4 installed
+the subscriber, which made the bare default itself a D3 byte-identical regression the moment that
+subscriber existed.
+
 Grammar: `telemetry: off (<reason>)`, or `telemetry: otlp <endpoint> <signals> sampler=<ratio>
 enduser=raw export=<ok|failed(<class>)>`, with `<signals>` a comma-joined subset of the fixed
 sequence `traces,metrics,logs` and `<class>` a closed enum, never an error string. `enduser=raw`
