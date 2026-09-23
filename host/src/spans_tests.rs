@@ -1339,6 +1339,57 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
     );
 }
 
+/// ADR-0100 B.6 cluster 2: `store.rs`'s converted diagnostics are targeted
+/// `restact.store` — confirms `export_filter()` admits it by the generic
+/// `"restact."`-prefix rule (D4), same as cluster 1's targets above. (The
+/// `pg/`-only sibling target, `restact.store.pg`, is `#[cfg(feature =
+/// "postgres")]` — see the test right below this one — and this cluster's
+/// one target-coherence exception, `pg/coordinator.rs`'s registration-NOTIFY
+/// failure targeting `restact.registrations`, is already covered by the
+/// test above.)
+#[test]
+fn export_filter_admits_the_cluster_2_store_target() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE,
+        probe = "store_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    assert!(
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("store_probe")),
+        "an event targeted restact.store must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
+/// ADR-0100 B.6 cluster 2: the `pg/` backend's converted diagnostics are
+/// targeted `restact.store.pg` — same reasoning as
+/// `export_filter_admits_the_cluster_2_store_target` immediately above.
+/// `#[cfg(feature = "postgres")]`: `TARGET_STORE_PG` is only defined (and
+/// this cluster's `pg/` call sites only compiled) under that feature, same
+/// as the `LOG_PG_*` group it sits beside in the facade.
+#[cfg(feature = "postgres")]
+#[test]
+fn export_filter_admits_the_cluster_2_store_pg_target() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE_PG,
+        probe = "store_pg_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    assert!(
+        events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("store_pg_probe")),
+        "an event targeted restact.store.pg must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
 /// D6 requires the (not-yet-shipped) guest-log
 /// target to be excluded from `export_filter` STRUCTURALLY, by name — never
 /// merely by the `"restact."`-prefix rule, which admits any future

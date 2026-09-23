@@ -96,7 +96,8 @@ impl SharedState for PgSharedState {
             // actions run. Return InProgress → the HTTP layer 409s and the client retries,
             // matching the fail-closed posture `claim_subscription_fire` takes for the same
             // duplicate-side-effect risk (a refusal beats a double-execute).
-            eprintln!(
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} claim_failed fail_closed=true err={e}",
                 crate::telemetry::facade::LOG_PG_IDEMPOTENCY
             );
@@ -119,7 +120,8 @@ impl SharedState for PgSharedState {
         });
         if let Err(e) = r {
             // Log the hash, not the raw ck (it embeds the principal + client key; SEC-L1).
-            eprintln!(
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} commit_failed ck={ck_s} err={e}",
                 crate::telemetry::facade::LOG_PG_IDEMPOTENCY
             );
@@ -140,7 +142,8 @@ impl SharedState for PgSharedState {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!(
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} release_failed ck={ck_s} err={e}",
                 crate::telemetry::facade::LOG_PG_IDEMPOTENCY
             );
@@ -179,7 +182,10 @@ impl SharedState for PgSharedState {
             Ok(true) => OpCreate::Created(id),
             Ok(false) => OpCreate::Saturated,
             Err(e) => {
-                eprintln!("warning: async-op create failed ({e})");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "warning: async-op create failed ({e})"
+                );
                 OpCreate::Saturated
             }
         }
@@ -201,7 +207,10 @@ impl SharedState for PgSharedState {
             Ok(row.map(|(done, result, error)| OperationView { done, result, error }))
         });
         r.unwrap_or_else(|e| {
-            eprintln!("warning: async-op get failed for '{id}': {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: async-op get failed for '{id}': {e}"
+            );
             None
         })
     }
@@ -229,7 +238,10 @@ impl SharedState for PgSharedState {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!("warning: async-op settle failed for '{id}': {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: async-op settle failed for '{id}': {e}"
+            );
         }
     }
 
@@ -270,7 +282,10 @@ impl SharedState for PgSharedState {
             Ok(existing.map(|(done, result, error)| OperationView { done, result, error }))
         });
         r.unwrap_or_else(|e| {
-            eprintln!("warning: async-op cancel failed for '{id}': {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: async-op cancel failed for '{id}': {e}"
+            );
             None
         })
     }
@@ -299,7 +314,10 @@ impl SharedState for PgSharedState {
                 .collect())
         });
         r.unwrap_or_else(|e| {
-            eprintln!("warning: async-op list failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: async-op list failed: {e}"
+            );
             Vec::new()
         })
     }
@@ -312,7 +330,10 @@ impl SharedState for PgSharedState {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!("warning: shared-state reset failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: shared-state reset failed: {e}"
+            );
         }
     }
 }
@@ -361,7 +382,8 @@ impl QuotaStore for PgQuotaStore {
             // Fail open: a DB blip opens the breaker rather than blocking everyone. A
             // structured, greppable marker so an operator can alert on degraded quota
             // enforcement (review 4B-M2): a sustained stream means the soft cap is off.
-            eprintln!(
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
                 "{} read_failed fail_open=true tenant={tenant} err={e}",
                 crate::telemetry::facade::LOG_PG_QUOTA
             );
@@ -407,7 +429,10 @@ impl QuotaStore for PgQuotaStore {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!("warning: quota debit failed for '{tenant}': {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: quota debit failed for '{tenant}': {e}"
+            );
         }
     }
 
@@ -440,7 +465,10 @@ impl QuotaStore for PgQuotaStore {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!("warning: quota reset failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: quota reset failed: {e}"
+            );
         }
     }
 }

@@ -336,7 +336,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
             let mut conn = match pool.acquire().await {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE_PG,
                         "{} acquire_failed err={e}",
                         crate::telemetry::facade::LOG_PG_PRUNE
                     );
@@ -351,7 +352,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
                 Ok(true) => {}
                 Ok(false) => continue, // another node is the pruner this tick
                 Err(e) => {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE_PG,
                         "{} lock_failed err={e}",
                         crate::telemetry::facade::LOG_PG_PRUNE
                     );
@@ -384,7 +386,8 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// handing this helper a runtime-built string without noticing.
 async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: i64) {
     if let Err(e) = sqlx::query(sql).bind(bound).execute(&mut *conn).await {
-        eprintln!(
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
             "{} delete_failed sql={sql:?} err={e}",
             crate::telemetry::facade::LOG_PG_PRUNE
         );
@@ -454,7 +457,8 @@ async fn connect_pool_with_retry(
             Err(e) => {
                 last = to_io(e);
                 if i < attempts {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE_PG,
                         "{} connect {label} attempt {i}/{attempts} failed ({last}); \
                          retrying in {delay:?}",
                         crate::telemetry::facade::LOG_PG
@@ -498,7 +502,8 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
         ));
     }
     if matches!(mode, PgSslMode::Require) {
-        eprintln!(
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
             "warning: postgresql sslmode=require encrypts but does NOT verify the server \
              certificate; use sslmode=verify-full with a CA for MITM protection"
         );
