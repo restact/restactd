@@ -71,6 +71,14 @@ mod mcp_facet;
 mod object_list;
 mod oidc;
 mod openapi_doc;
+/// ADR-0104 U-1 — the admission core (pure). `#[cfg_attr(not(test),
+/// allow(dead_code))]` (the `telemetry::export_filter` precedent, narrowed
+/// from a blanket `#[allow(dead_code)]`): every item here is exercised by
+/// `outbound::tests` today, and gains its real (non-test) caller once U-2
+/// (origin threading) and U-3 (the WIT interface / `wasm_exec` wiring) land —
+/// not dead scaffolding to trim.
+#[cfg_attr(not(test), allow(dead_code))]
+mod outbound;
 #[cfg(feature = "postgres")]
 mod pg;
 mod policy;

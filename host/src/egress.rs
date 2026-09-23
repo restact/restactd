@@ -2580,7 +2580,12 @@ struct ConnectorRecord {
 /// splicer walks. Shape only — which references a template may name is D4.1's
 /// business (checked by the caller against `secretRefs`), and the substitution
 /// itself happens only in the send path, after every refusal.
-fn parse_splice(raw: &str) -> Result<Splice, String> {
+///
+/// `pub(crate)` since ADR-0104 U-1 (`outbound.rs`): a connector carrying
+/// `verbAccess` cross-checks its OWN `splice` member against D1's typed-field
+/// name list and the "`splice.body` needs a body method" rule — reusing this
+/// parser rather than a second, divergent one.
+pub(crate) fn parse_splice(raw: &str) -> Result<Splice, String> {
     let v: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| "`splice` is not JSON".to_string())?;
     let obj = v
@@ -2767,7 +2772,12 @@ fn well_formed_escapes(s: &str) -> Result<(), String> {
 /// The path half of [`request_path`], also used to validate each
 /// `pathPrefixes` entry so a prefix and a target can never be judged by
 /// different rules.
-fn request_path_ok(path: &str) -> Result<(), String> {
+///
+/// `pub(crate)` since ADR-0104 U-1 (`outbound.rs`): `verbAccess.methods`
+/// entries and a verb's call-time `target` are validated by this SAME rule set
+/// — never a second implementation of "is this a usable path" for the typed
+/// surface.
+pub(crate) fn request_path_ok(path: &str) -> Result<(), String> {
     if !path.starts_with('/') {
         return Err("it does not begin with '/'".into());
     }
@@ -2812,7 +2822,11 @@ fn request_path_ok(path: &str) -> Result<(), String> {
 /// Segment-boundary containment for URL paths: `path` is under `prefix` when it
 /// equals it or continues it at a `/`. A byte `starts_with` would let `/v1/x`
 /// admit `/v1/xyz` — the ADR-0092 M4 lesson, in the other address space.
-fn url_path_under(path: &str, prefix: &str) -> bool {
+///
+/// `pub(crate)` since ADR-0104 U-1 (`outbound.rs`): the SAME segment-wise
+/// containment gates a `verbAccess.methods` prefix list against a call-time
+/// target, so `/pointsx` is refused against `/points` there too.
+pub(crate) fn url_path_under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
     if prefix.is_empty() {
         return true;
