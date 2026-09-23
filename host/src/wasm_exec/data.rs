@@ -275,7 +275,7 @@ impl WasmtimeExecutor {
         // inheritance (ADR-0062) the effective policy may come from a governing
         // anchor, so a workspace owner can read the policy of a governed child.
         let eff = self.ctx.effective_object_policy(object_path, &attrs);
-        // ADR-0100 I-B (review-B5-r3.md): `restact.policy` — the raw
+        // ADR-0100 D4: `restact.policy` — the raw
         // `$policy` READ's manage-authority gate, mirroring
         // `check_object_write`'s span for the SAME authority ("if you can
         // change it, you can read it") — previously ungated by any span.
@@ -389,7 +389,7 @@ impl WasmtimeExecutor {
             // else a governing anchor's (ADR-0062 full governance — a workspace
             // owner's `delete=[owner]` reaches editor-created descendants), else the
             // owner-only default.
-            // ADR-0100 D4/I-4 (review-B5-final.md): `restact.policy` — the
+            // ADR-0100 D4: `restact.policy` — the
             // data-plane arm's object-level `$policy.delete` decision,
             // mirroring `object_read_allowed`'s span (previously only a
             // denied READ minted one; a denied DELETE minted none).
@@ -649,7 +649,7 @@ impl WasmtimeExecutor {
             return Err(InvokeError::NotFound);
         }
         let eff = self.ctx.effective_object_policy(object_path, &attrs);
-        // ADR-0100 I-B (review-B5-r3.md): `restact.policy` — the mediated
+        // ADR-0100 D4: `restact.policy` — the mediated
         // secrets mount's delete pre-check gate (the oracle-avoidance
         // shaping below, ahead of `object_delete`'s own gate), previously
         // ungated by any span.
@@ -1281,7 +1281,7 @@ impl ExecCtx {
             // Object-level write gate on the EFFECTIVE policy (own, inherited, or
             // default) for an already-owned object; an unowned object's first
             // writer owns it (the creation gate above governs the tree case).
-            // ADR-0100 I-B (review-B5-r3.md): `restact.policy` — the BLOB
+            // ADR-0100 D4: `restact.policy` — the BLOB
             // PUT's object-level write decision, mirroring
             // `check_object_write`'s span for the JSON path (previously only
             // the JSON write gate and the delete gate minted one; the binary
@@ -1712,7 +1712,7 @@ impl ExecCtx {
                 // allowed (first-writer-owns); the governed-tree first-write
                 // admission is enforced at commit (`check_creation_gate`), the same
                 // point the data plane stamps `$owner`.
-                // ADR-0100 I-B (review-B5-r3.md): `restact.policy` — the
+                // ADR-0100 D4: `restact.policy` — the
                 // verb-bound `object.set` write gate on an undeclared
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
@@ -2246,7 +2246,7 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let caller = principal.label();
     let object_owner = current.get("$owner").cloned();
-    // Minor 9 (review-B5-r3.md): `effective.allows_write(principal)` does
+    // `effective.allows_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
     // so a PUT with N undeclared properties mints exactly ONE
     // `restact.policy` span for the whole call, not one per property.
@@ -2313,11 +2313,11 @@ pub(crate) fn check_object_write(
                         // embedded in `effective`). Owner-only until owned —
                         // first-writer-owns; a governed-tree first write is
                         // admission-gated separately (`check_creation_gate`).
-                        // ADR-0100 D4/I-4 (review-B5-final.md): `restact.policy`
+                        // ADR-0100 D4: `restact.policy`
                         // — the data-plane arm's object-level `$policy.write`
                         // decision, mirroring `object_read_allowed`'s span
                         // (previously only a denied READ minted one, never a
-                        // denied WRITE). Minor 9 (review-B5-r3.md): computed
+                        // denied WRITE). Computed
                         // and spanned ONCE per call (cached above), not once
                         // per property that reaches this branch.
                         let write_allowed = *object_write_allowed.get_or_insert_with(|| {

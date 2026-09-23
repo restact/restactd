@@ -231,7 +231,7 @@ impl Registry {
     /// Like `resolve_def`, but ALSO returns the full deployed **route**
     /// (`{def_path}:{verb}`) rendered by [`render_route`] from the registry
     /// entry's OWN `verb` field, never re-spliced from the caller's verb
-    /// token (M2, review-B5a.md). `resolve_def`'s `e.verb == verb` filter
+    /// token. `resolve_def`'s `e.verb == verb` filter
     /// guarantees the two strings are byte-identical today, but a
     /// hand-spliced `format!("{def_path}:{verb}")` at the call site is sound
     /// only BECAUSE of that filter — this method sources the verb component

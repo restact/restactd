@@ -303,7 +303,7 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
-    // ADR-0100 D4/I-5 (review-B5-final.md): the spawned continuation carries
+    // ADR-0100 D4: the spawned continuation carries
     // the KICKOFF request's span forward — without `.instrument()`, a tokio
     // task starts with no ambient tracing context, so the continuation's own
     // `restact.policy`/`restact.invoke` spans would start a disconnected

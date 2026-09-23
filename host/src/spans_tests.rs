@@ -1,6 +1,5 @@
-//! ADR-0100 B.5 — RED tests for the `tracing` span tree and the attribute
-//! facade, written BEFORE `host/src/telemetry/facade.rs` (or any span
-//! instrumentation) exists (test-engineer brief `brief-B5-spans.md`).
+//! ADR-0100 B.5 — tests for the `tracing` span tree and the attribute
+//! facade.
 //!
 //! Router-level: drives the REAL axum router (`crate::build_router`) over a
 //! real in-process `WasmtimeExecutor` + `MemStore`, exactly like
@@ -61,7 +60,7 @@ fn js_runner_path() -> PathBuf {
 macro_rules! require_js_runner {
     () => {
         if !js_runner_path().exists() {
-            // I3 (review-B5a.md): mirror the sibling harnesses'
+            // Mirror the sibling harnesses'
             // `RESTACT_REQUIRE_JS=1` escape hatch (`adr0100_guestlog_accesslog.rs`,
             // `adr0100_telemetry_boot.rs`) — without it, every span pin in this
             // file passes VACUOUSLY on any lane missing the js-runner artifact.
@@ -266,16 +265,14 @@ fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
 
 #[tokio::test]
 async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route() {
-    // NOTE for the implementer (I1 interaction, review-B5a.md): this request
-    // sends no Host header, so once I1 lands (server.address ABSENT for a
-    // Host that doesn't parse as host[:port]) this test's "exactly five
-    // keys, all present" assertion will need a `get_hdr` + a valid Host
-    // header — an empty Host is not a *valid* one. Left as-is here
-    // (unrelated to this brief's own scope) so it stays a faithful,
-    // un-pre-empted trip wire for whoever implements I1.
+    // A request with no Host header would leave `server.address` ABSENT
+    // (grammar-checked: an empty Host is not a *valid* host[:port]), which
+    // would break this test's "exactly five keys, all present" assertion
+    // for a reason unrelated to what's under test — so this drives a valid
+    // Host header via `get_hdr` below instead of a bare request.
     require_js_runner!();
     let st = js_state();
-    // B3 (review-B5a.md): `install_capture()` must start AFTER the deploy —
+    // `install_capture()` must start AFTER the deploy —
     // once `http.server` becomes router-wide (this file's new
     // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
     // request` pin below), a management deploy (`POST /v1/modules`) under
@@ -286,12 +283,9 @@ async fn http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route()
     deploy_js(&st, "verb=spans:echo&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
-    // I1 (review-B5a.md, this test's own implementer note above): once
-    // `server.address` is grammar-checked, an absent Host header no longer
-    // yields a present-and-empty field — it's simply ABSENT, which would
-    // break this test's "all five keys present" assertion for a reason
-    // unrelated to what's under test. A valid Host header keeps the field
-    // present, as the comment above anticipated.
+    // `server.address` is grammar-checked, so an absent Host header would
+    // leave the field simply ABSENT rather than present-and-empty — a valid
+    // Host header keeps the field present, as the comment above explains.
     let (s, b) = get_hdr(&st, "/v1/spans:echo?input=hi", ("host", "example.test")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 
@@ -330,7 +324,7 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
     let (layer, _guard) = install_capture();
     let st = js_state();
 
-    // I1 (review-B5a.md): a valid Host header, so the "paired presence" loop
+    // A valid Host header, so the "paired presence" loop
     // below (the other four semconv keys, incl. server.address) stays
     // meaningful once an absent/empty Host leaves server.address ABSENT
     // rather than present-and-empty — same fix as the sibling "exactly five
@@ -354,14 +348,12 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 1b. B3 (review-B5a.md; ADR-0100 D4 "one trace per inbound HTTP request"):
+// 1b. ADR-0100 D4 "one trace per inbound HTTP request":
 //     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
-//     doc-site fallback only. Today `lib.rs`'s router applies
-//     `http_server_span_middleware` per-route to those two only (see its
-//     comment above `.route("/v1/{*path}", …)`), so `GET /v1`, `GET
-//     /operations/{id}`, and every static management route (`/v1/modules`,
-//     `/v1/schedules`, …) get NO http.server span at all. RED until the
-//     middleware (or an equivalent) covers the whole router.
+//     doc-site fallback only — `lib.rs`'s router applies
+//     `http_server_span_middleware` at the outermost router layer, so
+//     `GET /v1`, `GET /operations/{id}`, and every static management route
+//     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
@@ -431,25 +423,26 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     );
 }
 
-/// I-5 (review-B5-final.md): the async invocation runs on a bare
-/// `tokio::spawn` (`invoke.rs:306`) that carries NO span, so its
-/// continuation's spans (`restact.policy`/`restact.invoke`) start a
-/// SEPARATE, disconnected trace instead of staying nested under the request
-/// that created them — the whole point of "one trace per inbound HTTP
-/// request" (D4).
+/// The async invocation's spawned continuation (`invoke.rs`'s
+/// `tokio::spawn`) carries the kickoff request's span forward via
+/// `.instrument(kickoff_span)` — without that carry, a tokio task starts
+/// with no ambient tracing context, so the continuation's own spans
+/// (`restact.policy`/`restact.invoke`) would start a SEPARATE, disconnected
+/// trace instead of staying nested under the request that created them —
+/// the whole point of "one trace per inbound HTTP request" (D4).
 ///
-/// Part A item 2 (brief-B5-fix-final-2.md): the PRIOR form of this test
-/// counted every root span in the whole capture window and demanded exactly
-/// one, `http.server` — but each poll `GET /operations/{id}` is its OWN
-/// inbound request, so it mints its OWN `http.server` root BY DESIGN (D4:
-/// "one trace per inbound HTTP request" — a poll is a request). That made
-/// the old assertion fail on green code too, the moment more than one poll
-/// was needed. The REAL invariant: the async CONTINUATION's spans
-/// (`restact.invoke`, and whatever it parents) must roll up to the KICKOFF
-/// request's `http.server` span specifically — not to a fresh root, and not
-/// to a poll's root. This identifies the kickoff span by its own identity
-/// (the POST to the dispatch route, i.e. `/v1/{*path}` — see `check 6`,
-/// review-B5-final.md: `http.route` is the `MatchedPath` TEMPLATE), walks
+/// A prior form of this test counted every root span in the whole capture
+/// window and demanded exactly one, `http.server` — but each poll `GET
+/// /operations/{id}` is its OWN inbound request, so it mints its OWN
+/// `http.server` root BY DESIGN (D4: "one trace per inbound HTTP request" —
+/// a poll is a request). That made the old assertion fail on green code
+/// too, the moment more than one poll was needed. The REAL invariant: the
+/// async CONTINUATION's spans (`restact.invoke`, and whatever it parents)
+/// must roll up to the KICKOFF request's `http.server` span specifically —
+/// not to a fresh root, and not to a poll's root. This identifies the
+/// kickoff span by its own identity (the POST to the dispatch route, i.e.
+/// `/v1/{*path}` — see `check 6`: `http.route` is the `MatchedPath`
+/// TEMPLATE), walks
 /// every captured `restact.invoke` span's parent chain up to its root, and
 /// asserts that root IS the kickoff span — while separately confirming the
 /// poll requests still got their own (unrelated) `http.server` roots, so
@@ -610,7 +603,7 @@ async fn http_server_and_auth_spans_are_router_wide_for_a_management_deploy_requ
     );
 }
 
-/// I4 (review-B5a.md): the same http.server → restact.auth parent-chain
+/// The same http.server → restact.auth parent-chain
 /// pin as the management-deploy test above, for the ORDINARY (`/v1/{*path}`)
 /// dispatch path — a `CapturedSpan.parent` id comparison, not just a name
 /// match (two spans can share a name; only the id proves parentage). This
@@ -642,12 +635,13 @@ async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 1b'. I-1 (review-B5-final.md): `http.request.method`/`url.scheme` are
-//     recorded VERBATIM off caller-controlled bytes today
-//     (`http_server_span_middleware`, `lib.rs`) — semconv requires an
-//     unknown method to fall back to `_OTHER`, and D4 marks both attributes
-//     "span, metric" (an unbounded, attacker-chosen metric label otherwise
-//     — the same class of hole I1 already closed for `server.address`).
+// 1b'. `http.request.method`/`url.scheme` (`http_server_span_middleware`,
+//     `lib.rs`) are derived onto their closed sets via the facade
+//     (`http_method`/`url_scheme`) before ever reaching a span field —
+//     semconv requires an unknown method to fall back to `_OTHER`, and D4
+//     marks both attributes "span, metric" (an unbounded, attacker-chosen
+//     metric label otherwise — the same class of hole closed for
+//     `server.address`).
 // ═════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
@@ -712,14 +706,13 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 1b''. I-3 (review-B5-final.md): `authenticate_request` used to run,
+// 1b''. `authenticate_request` used to run,
 //     uninstrumented, at eight call sites that never entered a `restact.auth`
 //     span — seven of them undocumented (sub-token mint, schedule/
 //     subscription create/list/item, /admin/reset, checkpoint). These three
-//     drive the brief's own named examples: a sub-token mint, a schedule
+//     drive named examples: a sub-token mint, a schedule
 //     create, and a subscription create must each produce EXACTLY ONE
-//     restact.auth span, a child of that request's http.server. Minor 10:
-//     stale "RED today" note removed — green since I-3's fix.
+//     restact.auth span, a child of that request's http.server.
 // ═════════════════════════════════════════════════════════════════════════
 
 fn assert_auth_span_is_a_child_of_http_server(layer: &CaptureLayer, what: &str) {
@@ -771,12 +764,12 @@ async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 1c. I1 (review-B5a.md ruling): `server.address` is recorded ONLY when the
+// 1c. `server.address` is recorded ONLY when the
 //     Host header parses as `host[:port]`, ≤ 253 bytes total; otherwise the
-//     FIELD IS ABSENT (never a truncated or malformed value). Today
-//     `http_server_span_middleware` (`lib.rs`) records the raw Host header
-//     verbatim with no validation at all, so the two "absent" pins below are
-//     RED until that gate exists; the "present" pin is a paired control.
+//     FIELD IS ABSENT (never a truncated or malformed value), validated by
+//     `http_server_span_middleware` (`lib.rs`) via the facade's
+//     `server_address` before it ever reaches a span field; the "present"
+//     pin below is a paired control for the two "absent" pins.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
@@ -855,7 +848,7 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
     require_js_runner!();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    // B3 (review-B5a.md): capture starts AFTER the deploy for the same
+    // Capture starts AFTER the deploy for the same
     // reason as the http.server rewrite above — once management requests
     // get their own restact.auth span too (this file's
     // `http_server_and_auth_spans_are_router_wide_for_a_management_deploy_
@@ -893,7 +886,7 @@ async fn auth_span_records_hs256_mechanism_when_a_bearer_is_presented() {
 async fn auth_span_records_trusted_header_mechanism_when_presented() {
     require_js_runner!();
     let st = js_trusted_header_state();
-    // B3 (review-B5a.md): capture starts AFTER the deploy — same rationale as
+    // Capture starts AFTER the deploy — same rationale as
     // `auth_span_records_hs256_mechanism_when_a_bearer_is_presented` above;
     // now that a management deploy mints its own `restact.auth` span too, an
     // in-window `deploy_js_hdr` would add a second one here.
@@ -923,7 +916,7 @@ async fn auth_span_records_trusted_header_mechanism_when_presented() {
 async fn auth_span_has_no_mechanism_field_for_an_anonymous_caller() {
     require_js_runner!();
     let st = js_state();
-    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as
+    // Capture starts AFTER the deploy, same rationale as
     // the sibling fixes above.
     deploy_js(&st, "verb=spans:auth3&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
@@ -1108,7 +1101,7 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
         "no restact.invoke span recorded depth=1 for the composed call; got {depths:?}"
     );
 
-    // I4 (review-B5a.md): the TREE, not just the field set — the depth=1
+    // The TREE, not just the field set — the depth=1
     // composed invoke must be a child of the depth=0 root invoke (D4's span
     // tree diagram), not merely a sibling span that happens to carry
     // depth=1. `parent_name` alone can't distinguish (both spans share the
@@ -1309,16 +1302,14 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
     );
 }
 
-/// Minor 3 (review-B5-final.md): D6 requires the (not-yet-shipped) guest-log
+/// D6 requires the (not-yet-shipped) guest-log
 /// target to be excluded from `export_filter` STRUCTURALLY, by name — never
 /// merely by the `"restact."`-prefix rule, which admits any future
 /// `restact.`-targeted event by default, including one a not-yet-written
 /// guest-log integration might mint. The guest log is still a plain
 /// `eprintln!` today (no such event exists to drive this for real), so this
 /// synthesizes the future shape (the reserved target name D6 reserves for
-/// it) to pin the exclusion ahead of stage C ever minting it. Minor 10:
-/// stale "RED today" note removed — green since `export_filter`'s by-name
-/// exclusion landed.
+/// it) to pin the exclusion ahead of stage C ever minting it.
 #[test]
 fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed() {
     let (layer, _guard) = install_capture();
@@ -1336,13 +1327,13 @@ fn export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact
     let events = layer.events();
     assert!(
         !events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_probe")),
-        "Minor 3: an event targeted \"restact.guest\" (D6's reserved guest-log target) must be \
+        "an event targeted \"restact.guest\" (D6's reserved guest-log target) must be \
          excluded from export_filter by NAME, never admitted merely because it is \
          \"restact.\"-prefixed; captured: {events:?}"
     );
 }
 
-/// Minor 2 (review-B5-r3.md): the by-name exclusion above matches the EXACT
+/// The by-name exclusion above matches the EXACT
 /// target only, so a future SUB-target under the guest-log namespace (e.g.
 /// D5's own metric is named `restact.guest.log.dropped` — a stage-C target
 /// called `restact.guest.log` is a plausible next choice) would fall
@@ -1364,13 +1355,30 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
                 probe = "guest_log_sub_target_probe",
                 "sub-target (dot form)"
             );
+            // Positive control: a SIBLING `restact.`-targeted event, not
+            // under the guest-log sub-target, must still be captured — so
+            // the negative assertion below is proof the sub-target was
+            // specifically excluded, never an artifact of nothing at all
+            // getting through `export_filter` in this test.
+            tracing::info!(
+                target: "restact.spans_tests_positive_control",
+                probe = "sibling_control_probe",
+                "an ordinary restact.-prefixed sibling event"
+            );
         }
         let events = layer.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
+            "positive control: a sibling restact.-targeted event must be captured, or this \
+             test's negative assertion below would be vacuous; captured: {events:?}"
+        );
         assert!(
             !events
                 .iter()
                 .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
-            "Minor 2: an event targeted \"restact.guest.log\" (a guest-log SUB-target) must be \
+            "an event targeted \"restact.guest.log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
              captured: {events:?}"
@@ -1386,13 +1394,26 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
                 probe = "guest_log_sub_target_probe",
                 "sub-target (underscore form)"
             );
+            // Positive control — see the dot-form block above.
+            tracing::info!(
+                target: "restact.spans_tests_positive_control",
+                probe = "sibling_control_probe",
+                "an ordinary restact.-prefixed sibling event"
+            );
         }
         let events = layer.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.fields.get("probe").map(String::as_str) == Some("sibling_control_probe")),
+            "positive control: a sibling restact.-targeted event must be captured, or this \
+             test's negative assertion below would be vacuous; captured: {events:?}"
+        );
         assert!(
             !events
                 .iter()
                 .any(|e| e.fields.get("probe").map(String::as_str) == Some("guest_log_sub_target_probe")),
-            "Minor 2: an event targeted \"restact.guest_log\" (a guest-log SUB-target) must be \
+            "an event targeted \"restact.guest_log\" (a guest-log SUB-target) must be \
              excluded from export_filter, never admitted merely because it is \
              \"restact.\"-prefixed and not an EXACT match for the reserved guest-log target; \
              captured: {events:?}"
@@ -1402,9 +1423,7 @@ fn export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 6. Structural pin: no `"restact."` string literal exists anywhere under
-//    `host/src/` OUTSIDE the facade file (Minor 10, review-B5-final.md: the
-//    stale "RED today because the facade file itself does not exist yet"
-//    note removed — the facade has existed since early B.5).
+//    `host/src/` OUTSIDE the facade file.
 // ═════════════════════════════════════════════════════════════════════════
 
 /// The facade's path, per the brief's first-named option
@@ -1484,20 +1503,24 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
     );
 }
 
-/// Minor 5 (review-B5-r3.md): a source-shape pin, alongside the literal scan
+/// A source-shape pin, alongside the literal scan
 /// above, for I-3's "by construction" claim — `authenticate_in_span`'s own
 /// doc comment used to say a new call site gets a `restact.auth` span "by
 /// construction", which was false (`crate::authenticate_request` is still
 /// callable directly, and MCP does exactly that). This is what actually
 /// makes that claim true going forward: the allowlist below is the CLOSED
-/// set of enclosing functions/files a direct `authenticate_request(` call
-/// may appear in TODAY — the helper's own body, MCP's `call_tool_impl`
-/// (which cannot use the helper — its call runs already-current under
-/// `restact.mcp.call_tool`, not `restact.auth`), and the seven named ad-hoc
-/// wrappers that predate the helper and mint their own `restact.auth` span
-/// by hand. A FUTURE authenticating call site belongs in
-/// `authenticate_in_span`; widening this allowlist instead of using it is
-/// the signal that it did not.
+/// set of enclosing functions a direct `authenticate_request(` call may
+/// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
+/// that predate the helper and mint their own `restact.auth` span by hand
+/// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
+/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`),
+/// and MCP's `call_tool_impl` BY NAME (not by file — a second, unrelated
+/// direct call anywhere else in `mcp_facet.rs` is not exempt merely for
+/// living in that file), which cannot use the helper at all — its call
+/// runs already-current under `restact.mcp.call_tool`, not `restact.auth`.
+/// A FUTURE authenticating call site belongs in `authenticate_in_span`;
+/// widening this allowlist instead of using it is the signal that it did
+/// not.
 #[test]
 fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp() {
     let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1509,31 +1532,14 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
         "list_operations_inner",
         "get_operation_inner",
         "cancel_operation_inner",
+        "call_tool_impl", // MCP — exempt by NAME, not by file (see doc comment above)
     ];
-
-    fn fn_name_from_signature(line: &str) -> Option<String> {
-        let trimmed = line.trim_start();
-        let after_fn = trimmed
-            .strip_prefix("pub(crate) async fn ")
-            .or_else(|| trimmed.strip_prefix("pub async fn "))
-            .or_else(|| trimmed.strip_prefix("async fn "))
-            .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
-            .or_else(|| trimmed.strip_prefix("pub fn "))
-            .or_else(|| trimmed.strip_prefix("fn "))?;
-        let name_end = after_fn.find(|c: char| c == '(' || c.is_whitespace())?;
-        Some(after_fn[..name_end].to_string())
-    }
 
     let mut offenders = Vec::new();
     for entry in walk_rs_files(&host_src) {
         if entry.ends_with("spans_tests.rs") || entry.to_string_lossy().contains("test_capture") {
             continue;
         }
-        // MCP's `call_tool_impl` is the ONE call site the ADR documents as
-        // unable to use the helper at all (D4) — excluded by FILE, since it
-        // is the only production call to `authenticate_request(` this file
-        // is expected to contain.
-        let is_mcp_file = entry.ends_with("mcp_facet.rs");
         let text = std::fs::read_to_string(&entry).unwrap_or_default();
         let mut current_fn: Option<String> = None;
         for (lineno, line) in text.lines().enumerate() {
@@ -1542,9 +1548,6 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
             }
             let is_definition = line.contains("fn authenticate_request(");
             if line.contains("authenticate_request(") && !is_definition {
-                if is_mcp_file {
-                    continue;
-                }
                 let allowed = current_fn.as_deref().is_some_and(|f| ALLOWED_FNS.contains(&f));
                 if !allowed {
                     offenders.push(format!(
@@ -1560,26 +1563,88 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
     }
     assert!(
         offenders.is_empty(),
-        "Minor 5: a call to authenticate_request() was found outside authenticate_in_span, the \
+        "a call to authenticate_request() was found outside authenticate_in_span, the \
          named ad-hoc wrappers, and MCP's call_tool_impl — a new authenticating call site \
          belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
     );
 }
 
-/// Minor 2 (review-B5-final.md): the structural pin's skip-detection above
-/// resets `in_test_mod` only on a line EQUAL to `"}"` — a `#[cfg(test)] mod
-/// …` block whose closing line instead reads `} // mod …` (a common,
+/// Parses a Rust function signature LINE down to its bare name, tolerating
+/// any combination of a visibility clause (`pub`, `pub(crate)`,
+/// `pub(super)`, `pub(in some::path)`) and the qualifier keywords `const`,
+/// `async`, `unsafe` (in any order/subset) before `fn`. Shared by the
+/// structural pin above and its own selftest below, so the two can never
+/// silently drift.
+fn fn_name_from_signature(line: &str) -> Option<String> {
+    let mut s = line.trim_start();
+    // `strip_prefix("pub")` alone would also match an identifier merely
+    // STARTING with those letters (e.g. a hypothetical `pubsub_fn`) — check
+    // for the `pub(` / `pub ` word-boundary forms explicitly instead.
+    if let Some(after_paren) = s.strip_prefix("pub(") {
+        let close = after_paren.find(')')?;
+        s = after_paren[close + 1..].trim_start();
+    } else if let Some(rest) = s.strip_prefix("pub ") {
+        s = rest.trim_start();
+    }
+    loop {
+        if let Some(rest) = s.strip_prefix("const ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("async ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("unsafe ") {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let after_fn = s.strip_prefix("fn ")?;
+    let name_end = after_fn.find(|c: char| c == '(' || c.is_whitespace())?;
+    Some(after_fn[..name_end].to_string())
+}
+
+/// A selftest for [`fn_name_from_signature`] over every visibility/qualifier
+/// shape a real function signature in this crate uses — an allowed
+/// predecessor hiding behind an unrecognized shape would silently attribute
+/// a direct `authenticate_request(` call to the WRONG enclosing function in
+/// the structural pin above (or to none at all), defeating it.
+#[test]
+fn fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape() {
+    let cases: &[(&str, &str)] = &[
+        ("fn plain_fn(a: u32) {", "plain_fn"),
+        ("pub fn pub_fn() {", "pub_fn"),
+        ("pub(crate) fn crate_fn() {", "crate_fn"),
+        ("pub(super) fn super_fn() {", "super_fn"),
+        ("pub(in crate::foo) fn in_path_fn() {", "in_path_fn"),
+        ("const fn const_fn() -> u32 {", "const_fn"),
+        ("async fn async_fn() {", "async_fn"),
+        ("unsafe fn unsafe_fn() {", "unsafe_fn"),
+        ("pub(crate) async fn crate_async_fn() {", "crate_async_fn"),
+        ("pub(crate) const unsafe fn combo_fn() {", "combo_fn"),
+    ];
+    for (line, expected) in cases {
+        assert_eq!(
+            fn_name_from_signature(line).as_deref(),
+            Some(*expected),
+            "line {line:?} must parse to function name {expected:?}"
+        );
+    }
+}
+
+/// The structural pin's skip-detection above must reset `in_test_mod` on
+/// ANY column-0 line starting with `}` (`"} // mod …"` included, a common,
 /// unformatted shape; `.github/workflows/ci.yml:16` says this codebase is
-/// intentionally NOT rustfmt'd) never resets it, so every line after that
-/// point — through EOF — is silently skipped. The reviewer's own mutation
-/// (b2) proved this: putting the literal `"restact."` into a PRODUCTION
-/// function right after such a block went undetected. This drives the
+/// intentionally NOT rustfmt'd), not only a line EQUAL to `"}"` — resetting
+/// on an exact match only would leave every line after such a commented
+/// close silently skipped through EOF, so a `"restact."` literal minted in
+/// PRODUCTION code right after one would go undetected. This drives the
 /// walker's OWN algorithm (byte-for-byte copied from the test above — it
 /// has no standalone callable form today) over an in-memory fixture
-/// reproducing exactly that shape, and asserts the offender IS found. RED
-/// today; green only once the skip condition is broadened to
-/// `line.starts_with('}')` at column 0 (Minor 2's ruling).
+/// reproducing exactly that shape, and asserts the offender IS found.
 #[test]
 fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
     let fixture = concat!(
@@ -1619,7 +1684,7 @@ fn structural_pin_detects_a_restact_literal_after_a_commented_mod_close() {
 
     assert!(
         !offenders.is_empty(),
-        "Minor 2: the structural pin's skip must end at ANY column-0 line starting with '}}' \
+        "the structural pin's skip must end at ANY column-0 line starting with '}}' \
          (\"}} // mod …\" included), not only an EXACT \"}}\" match — a \"restact.\" literal minted \
          in PRODUCTION code immediately after such a commented module close must be caught; the \
          walker's current exact-match skip silently swallowed it instead. offenders={offenders:?}"
@@ -1898,12 +1963,8 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// B.5b — RED tests for policy / store / management / schedule / mcp spans,
-// the turn_id header, and SSE-subscribe-is-an-event (brief `brief-B5b-pins.md`).
-// Written against B.5a HEAD (facade + http.server/auth/invoke/worker/egress
-// spans already exist and are green) — none of this section's span names are
-// implemented yet, so every span-presence/field assertion below is RED at
-// the assertion, not at compile.
+// B.5b — tests for policy / store / management / schedule / mcp spans, the
+// turn_id header, and SSE-subscribe-is-an-event.
 // ═════════════════════════════════════════════════════════════════════════
 
 // ── extra request plumbing (PUT-as-bearer, plain PUT, DELETE, rollback) ────
@@ -1918,7 +1979,7 @@ async fn put_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (S
     send(state, req).await
 }
 
-/// I-B (review-B5-r3.md): a binary (non-JSON `Content-Type`) PUT — the data
+/// A binary (non-JSON `Content-Type`) PUT — the data
 /// plane routes this to `object_put_blob`, never the JSON attrs path.
 async fn put_blob_as(
     state: &Arc<AppState>,
@@ -1957,7 +2018,7 @@ async fn delete(state: &Arc<AppState>, uri: &str) -> StatusCode {
     send(state, req).await.0
 }
 
-/// I-4 (review-B5-final.md): an AUTHENTICATED DELETE — `delete` above is
+/// An AUTHENTICATED DELETE — `delete` above is
 /// always anonymous, which can't drive a non-owner-denied delete.
 async fn delete_as(state: &Arc<AppState>, uri: &str, token: &str) -> StatusCode {
     let req = Request::builder()
@@ -2227,11 +2288,10 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
     );
 }
 
-/// I-4 (review-B5-final.md): the object-level WRITE gate (`data.rs:1241`,
-/// "'{caller}' may not write '{path}'") now mints a restact.policy span too
-/// — every deny-reason pin above previously only ever drove a READ gate (or
-/// the object-binding deploy gate). Minor 10: stale "RED today" note
-/// removed — green since I-4's fix.
+/// The object-level WRITE gate (`data.rs:1241`,
+/// "'{caller}' may not write '{path}'") mints a restact.policy span too —
+/// every deny-reason pin above only ever drove a READ gate (or the
+/// object-binding deploy gate).
 #[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     let (layer, _guard) = install_capture();
@@ -2269,9 +2329,8 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     );
 }
 
-/// I-4 (review-B5-final.md): the object-level DELETE gate (`data.rs:379`,
-/// "may not delete object") now mints a restact.policy span too. Minor 10:
-/// stale "RED today" note removed — green since I-4's fix.
+/// The object-level DELETE gate (`data.rs:379`,
+/// "may not delete object") mints a restact.policy span too.
 #[tokio::test]
 async fn policy_span_is_recorded_for_a_denied_delete() {
     let (layer, _guard) = install_capture();
@@ -2308,7 +2367,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
     );
 }
 
-/// I-B (review-B5-r3.md): I-4's fix only reached the JSON write gate
+/// The earlier data-plane write-gate fix only reached the JSON write gate
 /// (`check_object_write`) and the delete gate — a denied BLOB PUT
 /// (`data.rs:1253`, `object_put_blob`'s object-level write check) still
 /// minted no `restact.policy` span at all.
@@ -2356,7 +2415,7 @@ async fn policy_span_is_recorded_for_a_denied_blob_put() {
     );
 }
 
-/// I-B (review-B5-r3.md): the raw `$policy` READ (`data.rs:278`,
+/// The raw `$policy` READ (`data.rs:278`,
 /// `object_policy`, gated on the SAME write/manage authority a `$policy`
 /// WRITE needs — "if you can change it, you can read it") minted no
 /// `restact.policy` span either. Bob may READ the object itself
@@ -2400,7 +2459,7 @@ async fn policy_span_is_recorded_for_a_denied_policy_meta_read() {
     );
 }
 
-/// Minor 9 (review-B5-r3.md): `check_object_write`'s object-level write
+/// `check_object_write`'s object-level write
 /// check sat INSIDE `for name in incoming.keys()`, so an ADMITTED write
 /// with N undeclared properties minted N identical `restact.policy` spans
 /// — the decision (`effective.allows_write(principal)`) does not depend on
@@ -2444,10 +2503,10 @@ async fn one_policy_span_per_put_regardless_of_property_count() {
     );
 }
 
-/// I4 (review-B5a.md): D4's chain continues http.server → restact.auth →
+/// D4's chain continues http.server → restact.auth →
 /// restact.policy → restact.invoke — the tests above only exercise the
 /// DATA-PLANE arm ($policy reads); a plain (public) verb execute check is
-/// the "verb arm" the brief's own ruling names ("ONE span per authorizing
+/// the "verb arm" D4's own ruling names ("ONE span per authorizing
 /// decision … at the data-plane arm AND the verb arm"), and this drives
 /// that arm, then checks `restact.invoke`'s parent BY ID against it (not
 /// just by name — `parent_name` alone can't tell a policy span for this
@@ -2628,9 +2687,9 @@ async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
     );
 }
 
-/// Minor 10 (review-B5-final.md): the GET/PUT/CAS/DELETE/LIST store.op pins
-/// above now also use the every-form battery
-/// (`assert_sentinel_absent_every_form`) `brief-B5b-pins.md` asked for, but
+/// The GET/PUT/CAS/DELETE/LIST store.op pins
+/// above also use the every-form battery
+/// (`assert_sentinel_absent_every_form`), but
 /// this dedicated test is kept as its own standalone regression guard for
 /// the encoded forms specifically (base64/percent-encoded/prefix), separate
 /// from each op's own paired-presence assertions.
@@ -2757,7 +2816,7 @@ async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
          restact.object.delete span; captured: {:?}",
         layer.spans()
     );
-    // Minor 10 (review-B5-final.md): the negative control above had no
+    // The negative control above had no
     // PAIRED PRESENCE assertion — nothing proved the capture mechanism
     // itself was even working for this request (a silently-broken
     // `install_capture()` would also show `dels.is_empty()`). http.server is
@@ -2789,7 +2848,7 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
 
     let (layer, _guard) = install_capture();
     let t0 = crate::store::now_unix();
-    // Minor 1 (review-B5-final.md): a bare `#[tokio::test]` body enters no
+    // A bare `#[tokio::test]` body enters no
     // span of its own, so a mutation that dropped `parent: None` from
     // `schedule_fire_span()` (letting it inherit ambient-current instead)
     // had NOTHING to inherit and stayed undetected. Enter a real,
@@ -2816,11 +2875,10 @@ async fn schedule_fire_span_is_a_root_span_per_tick() {
     );
 }
 
-/// I-5 (review-B5-final.md): subscription delivery (`deliver_event` ->
-/// `fire`, `registrations.rs`) now mints its own root span too, alongside
+/// Subscription delivery (`deliver_event` ->
+/// `fire`, `registrations.rs`) mints its own root span too, alongside
 /// its schedule sibling directly above — the ADR's D4 lists both under
-/// "Other roots" (Minor 10: stale "RED today" note removed — green since
-/// I-5's fix).
+/// "Other roots".
 #[tokio::test]
 async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     require_js_runner!();
@@ -2847,8 +2905,8 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
         data: "{}".to_string(),
         ..Default::default()
     };
-    // Minor 1 (review-B5-r3.md): the SAME defect the original Minor 1 fixed
-    // for `schedule_fire_span` — a bare `#[tokio::test]` body enters no span
+    // The SAME defect the schedule_fire_span pin above fixed — a bare
+    // `#[tokio::test]` body enters no span
     // of its own, so a mutation that dropped `parent: None` from
     // `subscription_deliver_span()` had NOTHING to inherit and stayed
     // undetected. Enter a real, CAPTURABLE span first (the same
@@ -2925,7 +2983,7 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
     assert_sentinel_absent_every_form(&haystack, RESULT_SENTINEL, "mcp tool result");
 }
 
-/// Minor 10 (review-B5-final.md): the MCP pin above never checks the PARENT
+/// The MCP pin above never checks the PARENT
 /// of `restact.mcp.call_tool`, so D4's claim that it is a "child of
 /// http.server ONLY" (no intervening restact.auth span — auth records onto
 /// the mcp_call_tool span itself, per the M9 comment on
@@ -3019,11 +3077,10 @@ async fn sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscr
     assert_sentinel_absent_every_form(&layer.all_text(), TOPIC_SENTINEL, "SSE topic/object path");
 }
 
-/// Minor 10 (review-B5-final.md): kept as its own standalone regression
+/// Kept as its own standalone regression
 /// guard for the encoded forms specifically (base64/percent-encoded/
-/// prefix), separate from the pin above — the pin above now also uses the
-/// every-form battery (`assert_sentinel_absent_every_form`)
-/// `brief-B5b-pins.md` asked for.
+/// prefix), separate from the pin above — the pin above also uses the
+/// every-form battery (`assert_sentinel_absent_every_form`).
 #[tokio::test]
 async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     const TOPIC_SENTINEL: &str = "sse-topic-battery-SENTINEL-2244";
@@ -3059,7 +3116,7 @@ async fn turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller() {
     require_js_runner!();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as
+    // Capture starts AFTER the deploy, same rationale as
     // the http.server/auth_span sibling fixes above — a management deploy
     // now mints its own restact.auth span too.
     deploy_js_as(&st, "verb=spans:turnId1&kind=function", &alice, "function invoke(i){ return i; }").await;
@@ -3091,7 +3148,7 @@ async fn turn_id_is_absent_for_a_value_that_fails_the_grammar() {
     require_js_runner!();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
+    // Capture starts AFTER the deploy, same rationale as above.
     deploy_js_as(&st, "verb=spans:turnId2&kind=function", &alice, "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 
@@ -3121,7 +3178,7 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
     require_js_runner!();
     let st = js_auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
+    // Capture starts AFTER the deploy, same rationale as above.
     deploy_js_as(&st, "verb=spans:turnId3&kind=function", &alice, "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
     let too_long = "a".repeat(65);
@@ -3154,7 +3211,7 @@ async fn turn_id_is_absent_for_a_value_over_64_characters() {
 async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present() {
     require_js_runner!();
     let st = js_state();
-    // B3 (review-B5a.md): capture starts AFTER the deploy, same rationale as above.
+    // Capture starts AFTER the deploy, same rationale as above.
     deploy_js(&st, "verb=spans:turnId4&kind=function", "function invoke(i){ return i; }").await;
     let (layer, _guard) = install_capture();
 

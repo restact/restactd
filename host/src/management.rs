@@ -235,7 +235,7 @@ enum GateOrDeploy {
 
 /// Management plane: upload + register a verb component.
 ///
-/// ADR-0100 B3 (review-B5a.md): `POST /v1/modules` is a standalone route (not
+/// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
 /// nested under `handle_v1`), so — now that `http.server` is router-wide — it
 /// mints its OWN `restact.auth` span here, entered around the whole handler,
 /// matching `handle_v1`'s pattern exactly (one span per authenticating

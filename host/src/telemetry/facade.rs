@@ -102,8 +102,8 @@ pub(crate) fn caller_kind(principal: &Principal) -> &'static str {
 
 /// `restact.invoke.outcome` (D4's closed enum): `ok`, `verb-error`,
 /// `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`,
-/// `precondition-failed` — never the error message. M1 (review-B5a.md):
-/// symmetric with [`WorkerExit`] rather than a bare `&'static str`.
+/// `precondition-failed` — never the error message. Symmetric with
+/// [`WorkerExit`] rather than a bare `&'static str`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InvokeOutcome {
     Ok,
@@ -130,16 +130,15 @@ impl InvokeOutcome {
         }
     }
 
-    /// B-1 (review-B5-final.md): the inverse of [`Self::as_str`] — parses the
-    /// wire-carried tag a worker sends when it classifies its OWN failure
-    /// natively (`process_exec.rs`'s `WireResponse.outcome`), so the parent
-    /// records the SAME [`InvokeOutcome`] the worker's in-process
-    /// `invoke_outcome` call already computed, rather than re-deriving one
-    /// from the `code` string (B-1's hole: a guest can choose a reserved
-    /// `code`, but it cannot make the WORKER's own `invoke_outcome` call
-    /// classify its `Guest{..}` as anything but `VerbError` — that
-    /// classification happens before serialization, on the fully-typed
-    /// error, not after, on a string a guest controls).
+    /// The inverse of [`Self::as_str`]: parses a tag string back into the
+    /// enum, `None` for anything not in the closed set. `WireResponse.outcome`
+    /// (`process_exec.rs`) is typed as [`crate::process_exec::WireOutcomeTag`],
+    /// the wire twin of this enum, which does its own `#[serde(other)]`
+    /// unknown-tag handling at deserialize time rather than going through
+    /// this string parser — production code no longer calls this directly;
+    /// it is kept `#[cfg(test)]` as the plain str↔enum mapping the
+    /// closed-set tests below exercise.
+    #[cfg(test)]
     pub(crate) fn from_wire_tag(s: &str) -> Option<Self> {
         match s {
             "ok" => Some(InvokeOutcome::Ok),
@@ -155,25 +154,6 @@ impl InvokeOutcome {
     }
 }
 
-/// Minor 4 (review-B5-r3.md): `Remote{code,..}` (returned by a
-/// process-isolated worker, `process_exec.rs`) is reachable ONLY through
-/// `host_err`'s `"host-error"` sentinel now — B-1's fix (I-A) means every
-/// OTHER case this used to classify by `code` (a guest's own chosen code, an
-/// execute refusal, a busy loop) is tagged NATIVELY, in-process, on the
-/// worker, via [`invoke_outcome`]/[`wire_tag_for`] and sent on the wire,
-/// before it is ever flattened to this `code` string — so the parent's own
-/// re-derivation from `code` (this function) never actually sees any of
-/// those cases; it only ever runs for a genuine HOST-side failure
-/// (`process_exec.rs`'s `host_err`, minted only for spawn/stdout/wait/
-/// reader-panic plumbing failures — see [`WorkerExit::SpawnFailed`] and
-/// `decode-failed`). `Remote` therefore always classifies `worker-failed`
-/// now; the prior per-code mapping this superseded (`"forbidden"` →
-/// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) was exactly
-/// the classify-by-`code` mapping B-1 retired.
-fn remote_outcome(_code: &str) -> InvokeOutcome {
-    InvokeOutcome::WorkerFailed
-}
-
 pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOutcome {
     match result {
         Ok(_) => InvokeOutcome::Ok,
@@ -186,7 +166,19 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         | Err(InvokeError::Forbidden(_))
         | Err(InvokeError::FunctionSideEffect(_)) => InvokeOutcome::PolicyDenied,
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
-        Err(InvokeError::Remote { code, .. }) => remote_outcome(code),
+        // `Remote{code,..}` (returned by a process-isolated worker,
+        // `process_exec.rs`) is reachable ONLY through `host_err`'s
+        // `"host-error"` sentinel now — every OTHER case this used to
+        // classify by `code` (a guest's own chosen code, an execute
+        // refusal, a busy loop) is tagged NATIVELY, in-process, on the
+        // worker, via `invoke_outcome`/`wire_tag_for` and sent on the wire,
+        // before it is ever flattened to this `code` string — so this arm
+        // never actually sees any of those cases; it only ever runs for a
+        // genuine HOST-side failure (`process_exec.rs`'s `host_err`, minted
+        // only for spawn/stdout/wait/reader-panic plumbing failures — see
+        // `WorkerExit::SpawnFailed` and `decode-failed`). `code` itself
+        // carries no information this arm still needs, so it is not bound.
+        Err(InvokeError::Remote { .. }) => InvokeOutcome::WorkerFailed,
         Err(InvokeError::Guest { .. })
         | Err(InvokeError::MethodMismatch(_))
         | Err(InvokeError::Composition(_))
@@ -199,27 +191,29 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
     }
 }
 
-/// I-A (review-B5-r3.md): the WORKER's tag computation, extracted to ONE
-/// function so the `RESTACT_WORKER` path (`lib.rs`'s `run_worker`) and the
-/// oracle pin (`b1_oracle_isolated_outcome_matches_in_process_for_every_
-/// native_class` below) call the SAME code, rather than the oracle
-/// re-implementing `invoke_outcome(&result).as_str()` as its own copy — a
-/// copy pins only that two independent implementations happen to agree
-/// today, never that the real worker call site keeps calling it.
-pub(crate) fn wire_tag_for(result: &Result<Vec<u8>, InvokeError>) -> String {
-    invoke_outcome(result).as_str().to_string()
+/// The WORKER's tag computation, extracted to ONE function so the
+/// `RESTACT_WORKER` path (`lib.rs`'s `run_worker`) and the oracle pin
+/// (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_class`
+/// below) call the SAME code, rather than the oracle re-implementing
+/// `invoke_outcome(&result)` as its own copy — a copy pins only that two
+/// independent implementations happen to agree today, never that the real
+/// worker call site keeps calling it. Returns the WIRE type directly
+/// (`WireResponse.outcome`'s serde enum), not a bare string: the worker's
+/// `run_worker` stores this straight onto the wire struct, so the tag can
+/// only ever be one of the closed set `WireOutcomeTag` declares.
+pub(crate) fn wire_tag_for(result: &Result<Vec<u8>, InvokeError>) -> crate::process_exec::WireOutcomeTag {
+    crate::process_exec::WireOutcomeTag::from_invoke_outcome(invoke_outcome(result))
 }
 
 /// `restact.worker.exit` (D4's closed enum): `ok`, `timeout`, `killed`,
-/// `decode-failed`, `spawn-failed` (I6, review-B5a.md: reserved for
+/// `decode-failed`, `spawn-failed` (reserved for
 /// `Command::spawn`/stdout-take/`wait`/reader failures — a process that
 /// never ran, or one whose plumbing broke before the parent could observe
 /// ANY output from it — distinct from `decode-failed`, which means a process
 /// exited cleanly but its stdout was not valid `WireResponse` JSON). A
-/// stdin-write failure is deliberately NOT in that list (BL-1,
-/// review-B5-r3.md): by the time a write to the child can fail, the child
-/// already spawned, so its exit is classified from what it actually did,
-/// never folded into `spawn-failed`.
+/// stdin-write failure is deliberately NOT in that list: by the time a
+/// write to the child can fail, the child already spawned, so its exit is
+/// classified from what it actually did, never folded into `spawn-failed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerExit {
     Ok,
@@ -245,8 +239,8 @@ impl WorkerExit {
 /// `tier` is derived from the deployed verb's `source_media_type`
 /// (ADR-0024's interpreted path): `js` for anything other than
 /// `"application/wasm"` — the only interpreted tier this host runs today —
-/// `wasm` for `"application/wasm"` itself. Minor 8 (review-B5-final.md):
-/// the predicate lives HERE, in the facade, not spelled out at each call
+/// `wasm` for `"application/wasm"` itself. The predicate lives HERE, in
+/// the facade, not spelled out at each call
 /// site — every telemetry call site passes the raw `source_media_type`
 /// straight through.
 pub(crate) fn verb_tier(source_media_type: &str) -> &'static str {
@@ -265,7 +259,7 @@ pub(crate) fn verb_tier(source_media_type: &str) -> &'static str {
 // `record_*` below can only ever set a value for a key this module already
 // declared.
 
-/// I1 (review-B5a.md): `server.address` is recorded ONLY when the raw `Host`
+/// `server.address` is recorded ONLY when the raw `Host`
 /// header VALUE parses as `host[:port]` — host is DNS-label characters
 /// (alnum + hyphen per label, dot-separated) or a bracketed IPv6 literal,
 /// total length ≤ 253 bytes; otherwise the field is ABSENT (never truncated,
@@ -332,7 +326,7 @@ fn is_dns_or_ipv4_host(s: &str) -> bool {
     })
 }
 
-/// I-1 (review-B5-final.md): `http.request.method` onto semconv's closed set
+/// `http.request.method` onto semconv's closed set
 /// of the nine standard HTTP methods verbatim, else `_OTHER` — never the
 /// caller's raw bytes (semconv: an unknown method **MUST** be recorded as
 /// `_OTHER`).
@@ -351,7 +345,7 @@ fn http_method(method: &str) -> &'static str {
     }
 }
 
-/// I-1 (review-B5-final.md): `url.scheme` is `http`/`https` only — any other
+/// `url.scheme` is `http`/`https` only — any other
 /// value (a bogus/attacker-chosen scheme) is `None`, meaning the field is
 /// left ABSENT rather than recorded verbatim (never a metric-label-unsafe,
 /// unbounded string).
@@ -369,8 +363,8 @@ fn url_scheme(scheme: &str) -> Option<&'static str> {
 /// call [`record_server_address`] with the ALREADY I1-validated value (see
 /// [`server_address`] above); the middleware never has a validated value
 /// before the span exists, so recording is a separate step, matching
-/// `http.route`'s own creation-then-record shape below. I-1
-/// (review-B5-final.md): `method`/`scheme` are derived onto their closed
+/// `http.route`'s own creation-then-record shape below. `method`/`scheme`
+/// are derived onto their closed
 /// sets HERE, in the facade, before either ever reaches a span field —
 /// `method` is always recorded (falling back to `_OTHER`); `scheme` starts
 /// EMPTY and is recorded only when it validates to `http`/`https`, the same
@@ -409,7 +403,7 @@ pub(crate) fn record_http_status(span: &tracing::Span, status: u16) {
     span.record(HTTP_RESPONSE_STATUS_CODE, status);
 }
 
-/// The `restact.auth` span (D4). `restact.auth.outcome` (M8, review-B5a.md):
+/// The `restact.auth` span (D4). `restact.auth.outcome`:
 /// `ok`/`rejected` — recorded on EVERY path (unlike `mechanism`/`caller.kind`/
 /// `enduser.id`, which stay empty on a failed authentication), so a rejected
 /// auth is no longer an empty span. `restact.agent.turn_id` (D4/D8,
@@ -437,7 +431,7 @@ pub(crate) fn record_auth_success(
     principal: &Principal,
     mechanism: Option<&'static str>,
 ) {
-    // M9 (review-B5a.md): `restact.caller.kind` is ALSO a declared field of
+    // `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
     // whatever span its caller passes as `current()` — today that is one of:
     // `restact.auth` (the `/v1/{*path}` dispatch path and `upload_module`,
@@ -479,7 +473,7 @@ pub(crate) fn record_auth_success(
         "record_auth_success must be called with the restact.auth span current, the router-wide \
          http.server span current, the restact.mcp.call_tool span current (none of which declare \
          an auth-overlapping field, so recording onto them is a no-op), or no span current — got \
-         {:?} (M9, review-B5a.md)",
+         {:?}",
         span.metadata().map(|m| m.name())
     );
     if let Some(m) = mechanism {
@@ -492,7 +486,7 @@ pub(crate) fn record_auth_success(
     span.record(AUTH_OUTCOME, "ok");
 }
 
-/// Record a REJECTED authentication (M8, review-B5a.md): a failed auth
+/// Record a REJECTED authentication: a failed auth
 /// attempt still gets `restact.auth.outcome=rejected` — no other field is
 /// filled in (there is no successfully-resolved principal to derive
 /// `caller.kind`/`enduser.id`/`mechanism` from).
@@ -582,15 +576,14 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
 }
 
 /// `restact.egress.outcome` (ADR-0100 D4, ADR-0094 D9's outcome taxonomy): a
-/// closed enum — M1's pattern (`InvokeOutcome`/`WorkerExit`) applied here
-/// too (Minor 11, review-B5-final.md: `record_egress_outcome` took a bare
-/// `&'static str` before this, so any string could reach the field
-/// type-unchecked). Every `EgressError::code` is already a fixed
-/// `&'static str` constant `egress.rs` alone defines — this is a type
-/// layer over an already-closed taxonomy, never a new source of truth, and
-/// `Other` is a defensive catch-all (never expected to be hit; `egress.rs`
-/// mints no code outside this list) rather than a panic, matching
-/// `InvokeOutcome::from_wire_tag`'s `None` fallback for the same reason: a
+/// closed enum — the same pattern `InvokeOutcome`/`WorkerExit` use
+/// (`record_egress_outcome` took a bare `&'static str` before this, so any
+/// string could reach the field type-unchecked). Every `EgressError::code`
+/// is already a fixed `&'static str` constant `egress.rs` alone defines —
+/// this is a type layer over an already-closed taxonomy, never a new source
+/// of truth, and `Other` is a defensive catch-all (never expected to be
+/// hit; `egress.rs` mints no code outside this list) rather than a panic,
+/// the same reasoning behind `WireOutcomeTag`'s `Unknown` fallback variant: a
 /// `&'static str` origin can't be proven exhaustive at compile time the way
 /// a native Rust enum (`InvokeError`) can.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,8 +686,8 @@ pub(crate) fn record_egress_outcome(span: &tracing::Span, outcome: EgressOutcome
 
 /// `restact.egress.outcome` (ADR-0100 D4): `ok` on success, or the
 /// [`EgressError`]'s own reserved `code`, classified onto the closed
-/// [`EgressOutcome`] enum above (Minor 11, review-B5-final.md) — never the
-/// free-text `detail`. M6 (review-B5a.md): moved INTO the facade from
+/// [`EgressOutcome`] enum above — never the
+/// free-text `detail`. Moved INTO the facade from
 /// `egress.rs` so `restact.invoke.outcome`'s twin (`invoke_outcome` above)
 /// and this one share one home, per D1's single-accessor discipline.
 pub(crate) fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) -> EgressOutcome {
@@ -725,7 +718,7 @@ pub(crate) fn record_policy_allow(span: &tracing::Span) {
 }
 
 /// `restact.policy.reason` (D4/B.5b ruling): a closed enum — M1's pattern
-/// applied here too (Minor 11, review-B5-final.md: `record_policy_deny`
+/// applied here too (`record_policy_deny`
 /// took a bare `&'static str` before this).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PolicyDenyReason {
@@ -789,7 +782,7 @@ pub(crate) fn schedule_fire_span() -> tracing::Span {
     tracing::info_span!(parent: None, SPAN_SCHEDULE_FIRE)
 }
 
-/// `restact.subscription.deliver` (D4/I-5, review-B5-final.md): a ROOT span
+/// `restact.subscription.deliver` (D4): a ROOT span
 /// per delivery — `parent: None`, `restact.schedule.fire`'s sibling on D4's
 /// "Other roots" list (previously subscription delivery minted no span at
 /// all).
@@ -826,19 +819,24 @@ pub(crate) const TARGET_ACCESS: &str = "restact.access";
 /// event … never a long-lived span" — a bare, static message, never the
 /// concrete topic).
 pub(crate) const TARGET_SSE: &str = "restact.sse";
+/// `process_exec.rs`'s worker-plumbing diagnostics (e.g. a stdin-write
+/// EPIPE after a successful spawn) — a `tracing` event target rather than a
+/// raw `eprintln!`, so it is subject to the SAME export-filter admission
+/// rule as every other diagnostic this crate emits (D1).
+pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s
 /// target allowlist checks against this rather than spelling the literal a
 /// second time outside this file.
 /// `#[cfg_attr(not(test), allow(dead_code))]` (narrowed from a blanket
-/// `#[allow(dead_code)]`, Minor 3, review-B5-final.md): `export_filter()`'s
+/// `#[allow(dead_code)]`): `export_filter()`'s
 /// only caller today is `spans_tests.rs` (cfg(test)), so a non-test build
 /// sees no reachable use — not dead scaffolding, see `telemetry.rs`'s
 /// matching allow on that fn.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
-/// D6/Minor 3 (review-B5-final.md): the RESERVED (not-yet-shipped) target
+/// D6: the RESERVED (not-yet-shipped) target
 /// name for the guest log once it moves off `eprintln!` onto `tracing`
 /// (stage C) — D6: "the OTLP log appender carries a hard-coded target
 /// filter excluding the guest-log target, unreachable from `RESTACT_LOG`."
@@ -851,7 +849,7 @@ pub(crate) const EXPORT_TARGET_PREFIX: &str = "restact.";
 /// wires it in.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TARGET_GUEST: &str = "restact.guest";
-/// Minor 2 (review-B5-r3.md): the exact-name exclusion above only matches
+/// The exact-name exclusion above only matches
 /// `TARGET_GUEST` itself, so a future SUB-target under the guest-log
 /// namespace (e.g. D5's own metric is named `restact.guest.log.dropped` —
 /// a stage-C target called `restact.guest.log` is a plausible next choice)
@@ -915,22 +913,28 @@ mod tests {
         assert_eq!(invoke_outcome(&Ok(Vec::new())).as_str(), "ok");
     }
 
-    /// Minor 4 (review-B5-r3.md ruling): REPLACES the pin above (authorized —
-    /// the only rewrite this task may make to an existing assertion). B-1's
-    /// fix (I-A) means the worker tags `Err` NATIVELY, in-process, before it
+    /// The worker tags `Err` NATIVELY, in-process, before it
     /// is ever flattened to a `code` string — so the only `Remote` the
-    /// parent can ever re-derive a tag for (via this fallback, reached only
-    /// for host-side failures that never got a worker to classify anything)
-    /// is `host_err`'s own `"host-error"` sentinel. The old per-code
-    /// mapping (`"forbidden"` → policy-denied, `"cpu-budget"`/`"quota"` →
-    /// fuel-exhausted) is UNREACHABLE dead code today, and it encoded
-    /// exactly the classify-by-`code` mapping B-1 retired — every code,
-    /// including ones that used to steer, now classifies `WorkerFailed`.
+    /// parent's `invoke_outcome` ever sees (reached only for host-side
+    /// failures that never got a worker to classify anything) is
+    /// `host_err`'s own `"host-error"` sentinel. An earlier design
+    /// re-derived a tag from `Remote`'s `code` (`"forbidden"` →
+    /// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) — retired,
+    /// because `code` can be a guest's own chosen string, so classifying by
+    /// it let a guest steer its own outcome; the dedicated `remote_outcome`
+    /// helper that implemented that mapping is gone, folded into
+    /// `invoke_outcome`'s `Remote` arm directly. Every code, including ones
+    /// that used to steer, now classifies `WorkerFailed`.
     #[test]
-    fn remote_outcome_always_classifies_worker_failed_now_that_b1_tags_at_the_worker() {
+    fn remote_always_classifies_worker_failed_regardless_of_code() {
         for code in ["forbidden", "cpu-budget", "quota", "host-error", "script-error", ""] {
+            let err = InvokeError::Remote {
+                status: 500,
+                code: code.to_string(),
+                detail: String::new(),
+            };
             assert_eq!(
-                remote_outcome(code),
+                invoke_outcome(&Err(err)),
                 InvokeOutcome::WorkerFailed,
                 "code={code:?}: Remote is reachable only via a host-side failure now, so it must \
                  always classify worker-failed, regardless of `code`"
@@ -944,11 +948,11 @@ mod tests {
         assert_eq!(WorkerExit::Timeout.as_str(), "timeout");
         assert_eq!(WorkerExit::Killed.as_str(), "killed");
         assert_eq!(WorkerExit::DecodeFailed.as_str(), "decode-failed");
-        // Minor 11 (review-B5-final.md): the enum test omitted `SpawnFailed`.
+        // An earlier form of this enum test omitted `SpawnFailed`.
         assert_eq!(WorkerExit::SpawnFailed.as_str(), "spawn-failed");
     }
 
-    /// B-1 Part A item 1 (brief-B5-fix-final-2.md): the PRIOR form of this
+    /// The PRIOR form of this
     /// oracle was unsatisfiable — it fed the SAME `Remote{code}` value
     /// through `invoke_outcome` twice, once standing in for a NATIVE class
     /// (whose `code` came from `invoke_error_parts`) and once standing in
@@ -960,22 +964,24 @@ mod tests {
     /// The REAL mechanism: under isolation the worker never leaves the
     /// parent to re-interpret a bare `code`. It classifies its OWN failure
     /// natively, in-process, on the fully-typed `InvokeError`, via
-    /// `invoke_outcome(&result).as_str()` — the exact call `lib.rs`'s
+    /// `invoke_outcome(&result)` — the exact call `lib.rs`'s
     /// `RESTACT_WORKER` path makes before flattening to `code`/`detail` —
-    /// and sends that tag on `WireResponse.outcome`. (a) below reproduces
-    /// that computation for every native class AND, separately, for a
-    /// `Guest{code}` carrying each of the eight reserved codes, and asserts
-    /// the tag round-trips through `InvokeOutcome::from_wire_tag` back to
-    /// the SAME `InvokeOutcome` `invoke_outcome` gave it — trivially true by
-    /// construction for `as_str`/`from_wire_tag` themselves, but it pins
-    /// that pair against ever drifting (a renamed or added variant missing
-    /// from one side) AND pins that `Guest{..}`'s catch-all never inspects
-    /// `code` — every reserved code a guest could choose still classifies
-    /// (and therefore tags) as `verb-error`, because `invoke_outcome`
-    /// decides the tag BEFORE the guest's `code` string even exists on the
-    /// wire, not after. (c): an unrecognized wire tag decodes to `None`
-    /// (`process_exec.rs` then falls back to `worker-failed` for it — Part A
-    /// item 1(b), pinned in `process_exec.rs`, not here).
+    /// and sends that tag (as a `WireOutcomeTag`) on `WireResponse.outcome`.
+    /// (a) below reproduces that computation for every native class AND,
+    /// separately, for a `Guest{code}` carrying each of the eight reserved
+    /// codes, and asserts the tag round-trips through
+    /// `WireOutcomeTag::to_invoke_outcome` back to the SAME `InvokeOutcome`
+    /// `invoke_outcome` gave it — trivially true by construction for
+    /// `wire_tag_for`/`to_invoke_outcome` themselves, but it pins that pair
+    /// against ever drifting (a renamed or added variant missing from one
+    /// side) AND pins that `Guest{..}`'s catch-all never inspects `code` —
+    /// every reserved code a guest could choose still classifies (and
+    /// therefore tags) as `verb-error`, because `invoke_outcome` decides the
+    /// tag BEFORE the guest's `code` string even exists on the wire, not
+    /// after. An unrecognized/foreign wire tag's own decode-to-fallback pin
+    /// (`WireOutcomeTag`'s `#[serde(other)]` catch-all over real JSON) lives
+    /// in `process_exec.rs`, alongside `WireResponse`'s other wire-shape
+    /// tests, not here.
     #[test]
     fn b1_oracle_isolated_outcome_matches_in_process_for_every_native_class() {
         type Ctor = fn() -> InvokeError;
@@ -991,11 +997,11 @@ mod tests {
         ];
 
         for (name, make) in native_cases {
-            // I-A (review-B5-r3.md): call `wire_tag_for` — the SAME function
-            // `run_worker` calls — rather than re-implementing its body here.
+            // Call `wire_tag_for` — the SAME function `run_worker` calls —
+            // rather than re-implementing its body here.
             let in_process = invoke_outcome(&Err(make()));
             let wire_tag = wire_tag_for(&Err(make()));
-            let round_tripped = InvokeOutcome::from_wire_tag(&wire_tag);
+            let round_tripped = wire_tag.to_invoke_outcome();
             assert_eq!(
                 round_tripped,
                 Some(in_process),
@@ -1031,7 +1037,7 @@ mod tests {
                 "sanity: in-process Guest{{..}} is ALWAYS verb-error, regardless of code"
             );
             let wire_tag = wire_tag_for(&Err(guest_err()));
-            let round_tripped = InvokeOutcome::from_wire_tag(&wire_tag);
+            let round_tripped = wire_tag.to_invoke_outcome();
             assert_eq!(
                 round_tripped,
                 Some(InvokeOutcome::VerbError),
@@ -1041,9 +1047,12 @@ mod tests {
             );
         }
 
-        // (c): an unrecognized/corrupted wire tag — never a value
-        // `InvokeOutcome::as_str` itself produces — decodes to `None`, so
-        // the caller falls back rather than trusting an unparseable string.
+        // An unrecognized/corrupted wire tag — never a value `as_str` itself
+        // produces — decodes to `None`, so the caller falls back rather than
+        // trusting an unparseable string. This is the plain str↔enum mapping
+        // `InvokeOutcome::as_str`/`from_wire_tag` provide directly; the
+        // `WireOutcomeTag` serde type's own real-JSON version of this same
+        // guarantee is pinned in `process_exec.rs`.
         assert_eq!(InvokeOutcome::from_wire_tag("not-a-real-outcome"), None);
         assert_eq!(InvokeOutcome::from_wire_tag(""), None);
     }

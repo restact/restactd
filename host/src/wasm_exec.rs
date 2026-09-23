@@ -1197,11 +1197,11 @@ impl HostState {
             .resolve_def_route(vobject_path, vverb)
             .map(|(dv, _def_path, route)| {
                 crate::telemetry::facade::invoke_span(
-                    // M2 (review-B5a.md): the registry's OWN rendering (`e.verb`),
+                    // The registry's OWN rendering (`e.verb`),
                     // never a re-splice of the caller's `vverb` token.
                     &route,
                     dv.kind.as_str(),
-                    // M3/Minor 8 (review-B5a.md/review-B5-final.md): the SAME field
+                    // The SAME field
                     // `process_exec.rs`'s isolation path uses, not the sha256-presence
                     // proxy — `upload_module` always defaults `source_media_type`, so
                     // the two fields agreed by construction, but this reads the field
@@ -2190,8 +2190,7 @@ fn invoke_core(
     // resolve_def_route yields the DEFINITION path (the pattern, e.g.
     // `counters/{id}` — the object a `shared` data property's single value
     // is stored against) AND the full route, rendered from the registry
-    // entry's OWN verb field, never re-spliced from `verb` below (M2,
-    // review-B5a.md).
+    // entry's OWN verb field, never re-spliced from `verb` below.
     let (dv, def_path, route_pattern) = ctx
         .registry
         .resolve_def_route(object_path, verb)
@@ -2359,9 +2358,9 @@ fn invoke_core(
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
-                // pattern, never the caller's concrete route. M2
-                // (review-B5a.md): from `resolve_def_route`'s own rendering,
-                // never re-spliced from `verb`.
+                // pattern, never the caller's concrete route — from
+                // `resolve_def_route`'s own rendering, never re-spliced from
+                // `verb`.
                 route_pattern,
                 kind: dv.kind,
                 principal: principal.clone(),
@@ -2459,7 +2458,7 @@ fn invoke_native(
     route: &str,
     dv: &DeployedVerb,
     def_path: &str,
-    // M2 (review-B5a.md): the caller's already-resolved `resolve_def_route`
+    // The caller's already-resolved `resolve_def_route`
     // rendering, never re-spliced here from `split_route(route)`'s verb
     // component.
     route_pattern: &str,
@@ -2723,7 +2722,7 @@ impl WasmtimeExecutor {
         // `restact.invoke` span below records as `restact.verb.route`
         // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
         // `route`, rendered from the registry entry's own verb field, never
-        // re-spliced from the local `verb` token (M2, review-B5a.md).
+        // re-spliced from the local `verb` token.
         let (dv, _def_path, route_pattern) = self
             .ctx
             .registry

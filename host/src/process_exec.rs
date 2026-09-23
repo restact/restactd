@@ -43,6 +43,65 @@ pub struct WireRequest {
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
+/// The wire twin of `restact.invoke.outcome`'s closed
+/// [`crate::telemetry::facade::InvokeOutcome`] enum, for
+/// `WireResponse.outcome`: the worker's own native classification of its
+/// failure, sent as a typed tag rather than a bare string. An unrecognized
+/// or foreign tag (worker and parent are the same binary, so this would mean
+/// a decode bug or a version skew, never trusted blindly either way)
+/// deserializes to `Unknown` instead of failing the whole `WireResponse`
+/// decode — `Unknown` carries no data and [`Self::to_invoke_outcome`] maps
+/// it to `None`, exactly like an absent tag, so the caller's existing
+/// fallback (always `WorkerFailed`) covers it without a separate branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireOutcomeTag {
+    Ok,
+    VerbError,
+    PolicyDenied,
+    FuelExhausted,
+    Timeout,
+    Memory,
+    WorkerFailed,
+    PreconditionFailed,
+    /// Anything the sender's `Serialize` impl would never produce today —
+    /// an old/foreign binary's tag, or plain corruption — is not a decode
+    /// error, it is this variant.
+    #[serde(other)]
+    Unknown,
+}
+
+impl WireOutcomeTag {
+    pub(crate) fn from_invoke_outcome(o: crate::telemetry::facade::InvokeOutcome) -> Self {
+        use crate::telemetry::facade::InvokeOutcome as IO;
+        match o {
+            IO::Ok => WireOutcomeTag::Ok,
+            IO::VerbError => WireOutcomeTag::VerbError,
+            IO::PolicyDenied => WireOutcomeTag::PolicyDenied,
+            IO::FuelExhausted => WireOutcomeTag::FuelExhausted,
+            IO::Timeout => WireOutcomeTag::Timeout,
+            IO::Memory => WireOutcomeTag::Memory,
+            IO::WorkerFailed => WireOutcomeTag::WorkerFailed,
+            IO::PreconditionFailed => WireOutcomeTag::PreconditionFailed,
+        }
+    }
+
+    pub(crate) fn to_invoke_outcome(self) -> Option<crate::telemetry::facade::InvokeOutcome> {
+        use crate::telemetry::facade::InvokeOutcome as IO;
+        match self {
+            WireOutcomeTag::Ok => Some(IO::Ok),
+            WireOutcomeTag::VerbError => Some(IO::VerbError),
+            WireOutcomeTag::PolicyDenied => Some(IO::PolicyDenied),
+            WireOutcomeTag::FuelExhausted => Some(IO::FuelExhausted),
+            WireOutcomeTag::Timeout => Some(IO::Timeout),
+            WireOutcomeTag::Memory => Some(IO::Memory),
+            WireOutcomeTag::WorkerFailed => Some(IO::WorkerFailed),
+            WireOutcomeTag::PreconditionFailed => Some(IO::PreconditionFailed),
+            WireOutcomeTag::Unknown => None,
+        }
+    }
+}
+
 /// The worker's reply over stdout: the output, or a pre-mapped error. Carries
 /// the fuel the whole composition tree consumed so the parent — which owns the
 /// quota ledger — can debit the tenant (the worker's own quota state is
@@ -62,19 +121,18 @@ pub struct WireResponse {
     /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
     #[serde(default)]
     pub events: Vec<(String, String, String)>,
-    /// B-1 (review-B5-final.md): the worker's OWN `restact.invoke.outcome`
-    /// classification of `code`/`detail` above — computed in-process, on the
-    /// fully-typed `InvokeError`, via the SAME `facade::invoke_outcome` the
-    /// parent uses, before the failure is ever flattened to a string. A
-    /// closed tag (`InvokeOutcome::as_str`/`from_wire_tag`), never derived
-    /// from the `code` a GUEST could choose to steer — the parent records
-    /// THIS value directly instead of re-guessing one from `code`. `None`
-    /// on success (there is nothing to classify) and, defensively, treated
-    /// as absent by the parent for any tag it doesn't recognize (worker and
-    /// parent are the same binary, so a mismatch here would mean a decode
-    /// bug, not a version skew — never trusted blindly either way).
+    /// The worker's OWN `restact.invoke.outcome` classification of
+    /// `code`/`detail` above — computed in-process, on the fully-typed
+    /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
+    /// before the failure is ever flattened to a string. Typed as
+    /// [`WireOutcomeTag`], never derived from the `code` a GUEST could
+    /// choose to steer — the parent records THIS value directly instead of
+    /// re-guessing one from `code`. `None` on success (there is nothing to
+    /// classify); an unrecognized tag decodes to `Some(WireOutcomeTag::
+    /// Unknown)` rather than failing decode, and the parent treats that the
+    /// same as absent.
     #[serde(default)]
-    pub outcome: Option<String>,
+    pub outcome: Option<WireOutcomeTag>,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -196,7 +254,7 @@ impl ProcessExecutor {
         Result<Vec<u8>, InvokeError>,
         u64,
         crate::telemetry::facade::WorkerExit,
-        // B-1 (review-B5-final.md): the worker's OWN native classification of
+        // The worker's OWN native classification of
         // its failure (`WireResponse.outcome`), `None` for every HOST-side
         // failure this function classifies itself (serialize/spawn/stdin/
         // stdout/wait/reader/timeout/decode) — those never reached a worker
@@ -275,18 +333,25 @@ impl ProcessExecutor {
         match child.stdin.take() {
             Some(mut stdin) => {
                 if let Err(e) = stdin.write_all(&req_json) {
-                    // BL-1 (review-B5-r3.md): `spawn()` already returned, so the
-                    // child EXISTS — an EPIPE (or any other write error) here
-                    // means it exited or closed its read end before reading,
-                    // never that it "never started". That is not a spawn
-                    // failure: drop `stdin` (closing the pipe, same as the
-                    // success path) and fall through to the wait/drain/decode
-                    // logic below unchanged, so the class comes from what the
-                    // child actually did (`killed`/`decode-failed`/`ok`), never
-                    // folded into `SpawnFailed`. Diagnostic only, stderr (never
-                    // stdout — worker stdout is sacred on the OTHER side of
-                    // this boundary too, but this is the PARENT's own stderr).
-                    eprintln!("write worker stdin: {e} (worker spawned; classifying from its exit)");
+                    // `spawn()` already returned, so the child EXISTS — an
+                    // EPIPE (or any other write error) here means it exited
+                    // or closed its read end before reading, never that it
+                    // "never started". That is not a spawn failure: drop
+                    // `stdin` (closing the pipe, same as the success path)
+                    // and fall through to the wait/drain/decode logic below
+                    // unchanged, so the class comes from what the child
+                    // actually did (`killed`/`decode-failed`/`ok`), never
+                    // folded into `SpawnFailed`. Diagnostic only, and never
+                    // on stdout (worker stdout is sacred on the OTHER side of
+                    // this boundary too, but this is the PARENT's own
+                    // diagnostic channel) — a `tracing` event on target
+                    // `restact.worker` rather than a raw `eprintln!`, so it
+                    // is subject to the same export-filter admission rule
+                    // (D1) as every other diagnostic this crate emits.
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WORKER,
+                        "write worker stdin: {e} (worker spawned; classifying from its exit)"
+                    );
                 }
                 // `stdin` drops here on EITHER path (success or a write
                 // error), closing the pipe so the worker's `read_to_end`
@@ -328,7 +393,7 @@ impl ProcessExecutor {
         // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
         let deadline = Duration::from_millis(self.worker_timeout_ms);
         let start = Instant::now();
-        // ADR-0100 D4 / I6 (review-B5a.md): captured so the decode-failure
+        // ADR-0100 D4: captured so the decode-failure
         // arm below can tell a SIGNAL-killed child (`WorkerExit::Killed`)
         // apart from a clean exit with unparseable stdout
         // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
@@ -337,10 +402,9 @@ impl ProcessExecutor {
         // means the worker never PRODUCED ANY OUTPUT AT ALL — it never
         // started, or the parent lost its own handle to it — and is
         // classified `WorkerExit::SpawnFailed` instead. A stdin-write
-        // failure is deliberately NOT in that list (BL-1, review-B5-r3.md):
-        // the child already spawned by the time a write to it can fail, so
-        // it falls through to this SAME wait/drain/decode path rather than
-        // returning early.
+        // failure is deliberately NOT in that list: the child already
+        // spawned by the time a write to it can fail, so it falls through
+        // to this SAME wait/drain/decode path rather than returning early.
         let mut exit_status: Option<std::process::ExitStatus> = None;
         let timed_out = loop {
             match child.try_wait() {
@@ -426,26 +490,26 @@ impl ProcessExecutor {
                 None,
             )
         } else {
-            // B-1 (review-B5-final.md, Part A item 1(b) ruling): the worker's
-            // OWN native classification, parsed from its wire tag. A worker
-            // that produced a DECODABLE `WireResponse` (we are past the
-            // decode-failure arm above — the process spoke the protocol) but
-            // sent no recognized `outcome` tag is NOT given a second chance
-            // to steer the outcome via `code`/`detail` (those can carry a
+            // The worker's OWN native classification, decoded from its typed
+            // wire tag (`WireOutcomeTag`). A worker that produced a
+            // DECODABLE `WireResponse` (we are past the decode-failure arm
+            // above — the process spoke the protocol) but sent no
+            // recognized `outcome` tag is NOT given a second chance to steer
+            // the outcome via `code`/`detail` (those can carry a
             // guest-chosen string, e.g. `Guest{code:"forbidden"}` flattened
             // by `invoke_error_parts` — re-deriving from `code` here would
-            // reopen exactly the steering hole B-1 closed). Ruling: a worker
-            // that answered `ok:false` without tagging its own failure is
-            // itself a worker failure — always `WorkerFailed`, regardless of
-            // `code`. This is `Some(..)` unconditionally, so the `invoke()`
-            // call site's `unwrap_or_else` fallback (which still classifies
-            // genuine HOST-side failures — spawn/decode/timeout, all of which
-            // pass `None` here explicitly, never reaching this arm — from
+            // reopen exactly the steering hole this classification closes).
+            // Ruling: a worker that answered `ok:false` without tagging its
+            // own failure is itself a worker failure — always
+            // `WorkerFailed`, regardless of `code`. This is `Some(..)`
+            // unconditionally, so the `invoke()` call site's
+            // `unwrap_or_else` fallback (which still classifies genuine
+            // HOST-side failures — spawn/decode/timeout, all of which pass
+            // `None` here explicitly, never reaching this arm — from
             // `result` directly) is never reached for this arm.
             let wire_outcome = Some(
                 resp.outcome
-                    .as_deref()
-                    .and_then(crate::telemetry::facade::InvokeOutcome::from_wire_tag)
+                    .and_then(WireOutcomeTag::to_invoke_outcome)
                     .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
             );
             (
@@ -749,7 +813,7 @@ impl Executor for ProcessExecutor {
         // call unspanned — `run_in_worker` still runs and reports its own
         // `restact.worker` span; the eventual `NotFound`-equivalent
         // `Remote{status:404,..}` needs no route/kind/tier fields to report.
-        // Minor 5 (review-B5-final.md): a code fix that short-circuits here
+        // A code fix that short-circuits here
         // (mirroring `WasmtimeExecutor::invoke`'s `resolve_def_route(...)
         // .ok_or(..)?`) was considered and REJECTED — it would change this
         // call's returned error from `Remote{status:404,..}` (today's real,
@@ -762,7 +826,7 @@ impl Executor for ProcessExecutor {
         // undeployed route today, and its own `restact.worker{exit=ok}`
         // span sits under `restact.auth` with no `restact.invoke` sibling.
         let info = self.inner.verb_info(route);
-        // ADR-0100 D4/I-4 (review-B5-final.md): mirror
+        // ADR-0100 D4: mirror
         // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
         // under process isolation too — the SAME observability-only
         // re-evaluation of the SAME route/principal (real enforcement still
@@ -813,7 +877,7 @@ impl Executor for ProcessExecutor {
             self.run_in_worker(route, required, principal, input);
         self.inner.quota_debit(&label, consumed_fuel);
         if let Some(span) = &span {
-            // B-1 (review-B5-final.md): record the WORKER's own native
+            // Record the WORKER's own native
             // classification when it sent one — computed in-process, on the
             // fully-typed error, before it was ever flattened to the `code`
             // string a guest could otherwise steer. Falls back to re-deriving
@@ -821,11 +885,9 @@ impl Executor for ProcessExecutor {
             // reached a worker to classify anything (spawn/decode/timeout/…)
             // — `code` there is always a HOST-minted sentinel
             // (`host_err`'s `"host-error"`, or none at all for `Timeout`),
-            // never one a guest chose (Minor 4, review-B5-r3.md: the prior
-            // wording here — "the (possibly guest-chosen) `code`" — was
-            // false; a guest-chosen `code` only ever reaches THIS fallback
-            // through a `wire_outcome` that is already `Some(..)`, which
-            // means it never reaches this fallback at all).
+            // never one a guest chose: a guest-chosen `code` only ever
+            // reaches THIS fallback through a `wire_outcome` that is already
+            // `Some(..)`, which means it never reaches this fallback at all.
             let outcome =
                 wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
@@ -871,6 +933,62 @@ mod tests {
             "scopes":[],"roles":[],"claims":{}}"#;
         let back: WireRequest = serde_json::from_str(legacy).unwrap();
         assert!(back.groups.is_empty());
+    }
+
+    /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
+    /// binary never sends (an old/foreign binary's, or plain corruption)
+    /// must decode successfully to `Unknown` rather than fail the whole
+    /// `WireResponse` decode, and `Unknown` must map onto the SAME
+    /// `WorkerFailed` fallback an absent tag gets.
+    #[test]
+    fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
+        let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"host-error",
+            "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
+        let resp: WireResponse = serde_json::from_str(json).expect(
+            "an unrecognized outcome tag must decode via #[serde(other)], never fail the whole \
+             WireResponse",
+        );
+        assert_eq!(resp.outcome, Some(WireOutcomeTag::Unknown));
+        assert_eq!(
+            resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+            None,
+            "Unknown must fall through exactly like an absent tag"
+        );
+
+        // Every KNOWN tag still round-trips through real JSON, not just the
+        // direct enum conversion — this is the actual wire mechanism `run_worker`
+        // and its parent-side reader depend on.
+        for (tag_str, expected) in [
+            ("ok", crate::telemetry::facade::InvokeOutcome::Ok),
+            ("verb-error", crate::telemetry::facade::InvokeOutcome::VerbError),
+            ("policy-denied", crate::telemetry::facade::InvokeOutcome::PolicyDenied),
+            ("fuel-exhausted", crate::telemetry::facade::InvokeOutcome::FuelExhausted),
+            ("timeout", crate::telemetry::facade::InvokeOutcome::Timeout),
+            ("memory", crate::telemetry::facade::InvokeOutcome::Memory),
+            ("worker-failed", crate::telemetry::facade::InvokeOutcome::WorkerFailed),
+            (
+                "precondition-failed",
+                crate::telemetry::facade::InvokeOutcome::PreconditionFailed,
+            ),
+        ] {
+            let json = format!(
+                r#"{{"ok":false,"output_b64":null,"status":500,"code":null,"detail":null,
+                "outcome":"{tag_str}"}}"#
+            );
+            let resp: WireResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+                Some(expected),
+                "wire tag {tag_str:?} must round-trip to {expected:?}"
+            );
+        }
+
+        // An absent `outcome` field (the success case) defaults to `None`,
+        // not an error and not `Unknown`.
+        let success_json = r#"{"ok":true,"output_b64":"aGk=","status":null,"code":null,
+            "detail":null}"#;
+        let resp: WireResponse = serde_json::from_str(success_json).unwrap();
+        assert_eq!(resp.outcome, None);
     }
 
     fn demo_bytes() -> Option<Vec<u8>> {
@@ -1494,7 +1612,7 @@ mod tests {
 
     #[test]
     fn worker_span_records_ok_exit_class() {
-        // I3 (review-B5a.md): this was a bare `eprintln!`/`return`, so a lane
+        // This was a bare `eprintln!`/`return`, so a lane
         // missing the js-runner artifact or built host binary passed
         // vacuously with no `RESTACT_REQUIRE_JS=1` escape hatch, unlike
         // every sibling "required artifact" convention in this repo.
@@ -1533,7 +1651,7 @@ mod tests {
 
     #[test]
     fn worker_span_records_timeout_exit_class() {
-        // I3 (review-B5a.md): same fix as `worker_span_records_ok_exit_class`
+        // Same fix as `worker_span_records_ok_exit_class`
         // above.
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
@@ -1604,18 +1722,16 @@ mod tests {
         );
     }
 
-    /// BL-1 (review-B5-r3.md): `/bin/echo` ignores stdin and exits near-
-    /// instantly, so a request large enough to overflow the pipe's 64 KiB
-    /// buffer makes the parent's `stdin.write_all` fail with EPIPE
-    /// DETERMINISTICALLY — no timing race, unlike the small requests the
-    /// sibling tests above/below send (whose EPIPE depends on whether the
-    /// child has already exited by the time the parent writes, which is why
-    /// review-B5-r3.md found them flaky under load). A child that spawned
-    /// successfully and then exited/closed its pipe before or during the
-    /// write is NOT a spawn failure; it must still be classified from what
-    /// it actually did — here, `decode-failed` (echo's stdout is not a
-    /// `WireResponse`). RED at HEAD: the stdin-write-error arm reports
-    /// `spawn-failed` unconditionally, never looking at what the child did.
+    /// `/bin/echo` ignores stdin and exits near-instantly, so a request
+    /// large enough to overflow the pipe's 64 KiB buffer makes the parent's
+    /// `stdin.write_all` fail with EPIPE DETERMINISTICALLY — no timing race,
+    /// unlike the small requests the sibling tests above/below send (whose
+    /// EPIPE depends on whether the child has already exited by the time
+    /// the parent writes, which is why those were found flaky under load).
+    /// A child that spawned successfully and then exited/closed its pipe
+    /// before or during the write is NOT a spawn failure; it must still be
+    /// classified from what it actually did — here, `decode-failed` (echo's
+    /// stdout is not a `WireResponse`).
     #[test]
     fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
         if !std::path::Path::new("/bin/echo").exists() {
@@ -1653,13 +1769,16 @@ mod tests {
         );
     }
 
-    /// I6 (review-B5a.md): D4's `restact.worker.exit` closed enum gains
-    /// `spawn-failed`, reserved for `Command::spawn`/stdin-write/stdout-take/
-    /// `wait` failures — a process that never ran, or one whose plumbing
-    /// broke before it could produce ANY output — distinct from
-    /// `decode-failed`, which means a process exited cleanly but its stdout
-    /// was not valid `WireResponse` JSON (`worker_span_records_decode_failed_
-    /// exit_class` above, via `/bin/echo`). `set_exe` at a nonexistent path
+    /// D4's `restact.worker.exit` closed enum gains `spawn-failed`, reserved
+    /// for `Command::spawn`/stdout-take/`wait`/reader-panic failures — a
+    /// process that never ran, or one whose plumbing broke before it could
+    /// produce ANY output — distinct from `decode-failed`, which means a
+    /// process exited cleanly but its stdout was not valid `WireResponse`
+    /// JSON (`worker_span_records_decode_failed_exit_class` above, via
+    /// `/bin/echo`). A stdin-write failure is NOT in `spawn-failed`'s list:
+    /// by the time a write to the child can fail, it has already spawned,
+    /// so it falls through to the wait/drain/decode path and is classified
+    /// from what it actually did instead. `set_exe` at a nonexistent path
     /// makes `cmd.spawn()` itself fail (ENOENT) — today that arm (this file,
     /// the `Err(e) => return (…, WorkerExit::DecodeFailed)` right after
     /// `cmd.spawn()`) is misclassified as `decode-failed` too. RED until the
@@ -1738,21 +1857,22 @@ mod tests {
     }
 
     // ═════════════════════════════════════════════════════════════════════
-    // B1 (review-B5a.md, ADR-0100 B.5b scope addition): `ProcessExecutor::
-    // invoke`'s `restact.invoke` span (added in B.5a, see the doc comment on
-    // `invoke` above) records `restact.invoke.outcome` via
-    // `facade::invoke_outcome(&result)`. That function's `Remote { .. } =>
-    // "worker-failed"` arm is unconditional — it never looks at `Remote`'s
-    // own `code`, so a guest exception, a policy denial, and a busy loop all
-    // collapse to the SAME bucket a genuine host-side failure (garbage
-    // stdout, a killed child) belongs in. Fixed behavior: the facade must
-    // classify a `Remote{code,..}` the same way the in-process arms already
-    // classify the matching native variant — `code == "forbidden"` →
-    // `policy-denied`, `code == "cpu-budget"` (or `"quota"`) →
-    // `fuel-exhausted`, `code == "host-error"` → stays `worker-failed`,
-    // anything else (a guest's own application code, e.g. `"script-error"`)
-    // → `verb-error`. `capture_invoke_span` mirrors `capture_worker_span`
-    // above but selects `restact.invoke` instead of `restact.worker`.
+    // `ProcessExecutor::invoke`'s `restact.invoke` span (see the doc comment
+    // on `invoke` above) records `restact.invoke.outcome` via
+    // `facade::invoke_outcome(&result)`. An earlier design classified
+    // `Remote{code,..}` by re-deriving from `code` (`"forbidden"` →
+    // `policy-denied`, `"cpu-budget"`/`"quota"` → `fuel-exhausted`,
+    // anything else → `verb-error`) — retired, because `code` can be a
+    // guest's own chosen string (`Guest{code:"forbidden"}` flattened by
+    // `invoke_error_parts`), so classifying by it let a guest steer its own
+    // outcome tag. Current behavior: every `Remote{..}` classifies
+    // `worker-failed` unconditionally (`facade::invoke_outcome`'s `Remote`
+    // arm); the worker's OWN native classification (computed in-process, on
+    // the fully-typed error, before any guest-visible string exists) is
+    // what actually reaches the parent, via `WireResponse.outcome`/
+    // `wire_outcome` above — never a re-derivation from `code`.
+    // `capture_invoke_span` mirrors `capture_worker_span` above but selects
+    // `restact.invoke` instead of `restact.worker`.
     // ═════════════════════════════════════════════════════════════════════
 
     fn capture_invoke_span(
@@ -1766,12 +1886,11 @@ mod tests {
         layer.spans_named("restact.invoke")
     }
 
-    /// I4 (review-B5a.md): "there is also no `RESTACT_ISOLATION=process`
-    /// test at the HTTP seam [i.e. the `Executor::invoke` seam this whole
-    /// module drives], which is why B1 is invisible" — and, per the
-    /// coordinator's ruling, the PROCESS-ISOLATION variant of D4's tree pin
+    /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.
+    /// the `Executor::invoke` seam this whole module drives), so the
+    /// PROCESS-ISOLATION variant of D4's tree — pinning that
     /// `restact.worker`/`restact.store.op`/`restact.egress.call` are
-    /// children of `restact.invoke`. This captures BOTH span names from one
+    /// children of `restact.invoke` — had no coverage. This captures BOTH span names from one
     /// window (unlike `capture_invoke_span`/`capture_worker_span` above,
     /// which each select one name) so the parent-by-id comparison below can
     /// be made.
@@ -1834,17 +1953,16 @@ mod tests {
         );
     }
 
-    /// I-4 (review-B5-final.md): the verb-arm `restact.policy` pre-check
-    /// (D4's documented parent of the root `restact.invoke` — see
-    /// `WasmtimeExecutor::invoke`, `wasm_exec.rs:2742-2759`, the execute-
-    /// policy re-evaluation entered just long enough for `invoke_span` to
-    /// pick it up as parent) exists ONLY in the in-process backend.
-    /// `ProcessExecutor::invoke` (this file, just above) mints
-    /// `restact.invoke` directly, with no `restact.policy` wrapping it at
-    /// all — so under `RESTACT_ISOLATION=process` (the ADR's own tree
-    /// diagram is explicitly captioned "under process isolation") the
-    /// documented parent is simply ABSENT. RED today: no restact.policy
-    /// span is captured in this window at all.
+    /// The verb-arm `restact.policy` pre-check (D4's documented parent of
+    /// the root `restact.invoke` — see `WasmtimeExecutor::invoke`,
+    /// `wasm_exec.rs:2742-2759`, the execute-policy re-evaluation entered
+    /// just long enough for `invoke_span` to pick it up as parent) must
+    /// exist under process isolation too, not only in the in-process
+    /// backend — `ProcessExecutor::invoke` (this file, just above) mints its
+    /// OWN `restact.policy` span for the same reason, so under
+    /// `RESTACT_ISOLATION=process` (the ADR's own tree diagram is explicitly
+    /// captioned "under process isolation") the documented parent is
+    /// present too.
     #[test]
     fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
         let js_runner = match js_runner_bytes() {
@@ -1895,9 +2013,9 @@ mod tests {
         );
     }
 
-    /// Minor 12 (review-B5-r3.md): the pin above covers ALLOW only for the
-    /// process-isolation verb-arm `restact.policy` span — cheap to also pin
-    /// DENY. An owner-only verb, invoked by a non-owner, must still mint
+    /// The pin above covers ALLOW only for the process-isolation verb-arm
+    /// `restact.policy` span — cheap to also pin DENY. An owner-only verb,
+    /// invoked by a non-owner, must still mint
     /// exactly one `restact.policy{decision=deny}` span under process
     /// isolation, mirroring the in-process backend's verb-arm gate.
     #[test]
@@ -2191,7 +2309,7 @@ mod tests {
         );
     }
 
-    /// I-A (review-B5-r3.md): the four `b1_invoke_outcome_*` pins above only
+    /// The four `b1_invoke_outcome_*` pins above only
     /// exercise a NATIVE class or a plain script-error; none of them can
     /// distinguish "classify natively, on the fully-typed error, before it
     /// is flattened to `code`" (B-1's real fix) from "re-derive from the
@@ -2255,20 +2373,20 @@ mod tests {
         );
     }
 
-    /// B-1 Part A item 1(b) (brief-B5-fix-final-2.md ruling): a worker that
-    /// produced a DECODABLE `WireResponse` — it spoke the wire protocol,
-    /// unlike the decode-failure/spawn-failure/timeout paths above, all of
-    /// which never reach a worker able to classify anything — but sent no
-    /// recognized `outcome` tag is NOT given a second chance to steer the
-    /// outcome via `code`. Ruling: such a response is itself a worker
-    /// failure, classified `worker-failed` REGARDLESS of `code` — covering
-    /// both a value that `remote_outcome` would otherwise map to
-    /// `policy-denied` (`"forbidden"`) and one it would otherwise map to
-    /// `fuel-exhausted` (`"quota"`), the two codes review-B5-final.md's B-1
-    /// named as exploitable. Mutation: revert `run_in_worker_inner`'s
-    /// no-tag arm to fall back to `code`/`detail` (i.e. `None` instead of
-    /// `Some(WorkerFailed)`) → RED (both codes land back on their
-    /// `remote_outcome` bucket).
+    /// A worker that produced a DECODABLE `WireResponse` — it spoke the wire
+    /// protocol, unlike the decode-failure/spawn-failure/timeout paths
+    /// above, all of which never reach a worker able to classify anything —
+    /// but sent no recognized `outcome` tag is NOT given a second chance to
+    /// steer the outcome via `code`. Ruling: such a response is itself a
+    /// worker failure, classified `worker-failed` REGARDLESS of `code` —
+    /// covering both a value the old per-code fallback would have mapped to
+    /// `policy-denied` (`"forbidden"`) and one it would have mapped to
+    /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
+    /// that design (a guest could choose either string for its OWN failure
+    /// and land on a more favorable classification). Mutation: revert
+    /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
+    /// (i.e. `None` instead of `Some(WorkerFailed)`) → RED (both codes land
+    /// back on the retired per-code bucket).
     #[test]
     fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
         let demo = match demo_bytes() {

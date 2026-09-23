@@ -736,7 +736,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             "seq": ev.seq,
             "subscription": rec.id,
         });
-        // ADR-0100 D4/I-5 (review-B5-final.md): `restact.subscription.deliver`
+        // ADR-0100 D4: `restact.subscription.deliver`
         // is a ROOT span (`parent: None`, facade.rs's own doc comment) per
         // delivery — this loop iterates one row per matching, claimed
         // subscription, so one span wraps exactly one `fire` call.
