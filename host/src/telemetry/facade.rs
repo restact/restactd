@@ -909,24 +909,41 @@ pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// verb-authored `requested_model` (D4 never-list: a guest-chosen
 /// model-name string).
 pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
-/// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s object-data-plane diagnostics
-/// (a lifecycle hook skipped for depth/quota, a best-effort persist/reload
-/// failure, a racing write dropped by design, an atomic-invocation commit
-/// discarded) and `guest_log.rs`'s env-var misconfiguration warning — a
-/// `tracing` event target rather than a raw `eprintln!`, so each is subject
-/// to the SAME export-filter admission rule as every other diagnostic this
-/// crate emits (D1). Every interpolated value on this target is host/
-/// store-layer text or a concrete object/storage-key PATH (never
-/// guest-authored code output) — `wasm_exec.rs`'s own per-site doc comments
-/// state which.
+/// ADR-0100 B.6 cluster 5: `wasm_exec.rs`'s best-effort STORE-LAYER
+/// persist/reload diagnostics (the buffered-write merge closure's
+/// reload/`put_attrs` failures, and the atomic-invocation commit's final
+/// batch-persist failure) and `guest_log.rs`'s env-var misconfiguration
+/// warning — a `tracing` event target rather than a raw `eprintln!`, so
+/// each is subject to the SAME export-filter admission rule as every other
+/// diagnostic this crate emits (D1). Every interpolated value on this
+/// target is host/store-layer error text, a storage key built from an
+/// object/def path, or an operator-supplied env value — **never** a byte a
+/// caller or guest chose at runtime: fix round 1 (review B6-c5.md's B-1)
+/// moved the ten sites whose message could carry a caller- or
+/// guest-chosen concrete object path or property name onto
+/// [`TARGET_GUEST_WASM`] below instead, so this target's remaining
+/// occupants are narrower than the cluster's original brief.
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
-/// ADR-0100 B.6 cluster 5, rule 8: `wasm_exec.rs:479`'s `[hook …] not
-/// fired: {e}` rides this `restact.guest.`-prefixed target — `run_tree`'s
-/// own result can carry a hook verb's own thrown/trapped text via
-/// `InvokeError`, so `export_filter`'s wholesale `restact.guest.`
-/// exclusion (D4 never-list) must keep this off any exporter even though
-/// the record itself (a best-effort hook skipped, not a failure of the
-/// triggering write that fired it) is only WARN level.
+/// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
+/// every `wasm_exec.rs` diagnostic whose message can carry a byte the
+/// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed
+/// target, so `export_filter`'s wholesale `restact.guest.` exclusion (D4
+/// never-list) keeps it off any exporter — even though every one of these
+/// sites is only WARN level (a best-effort hook/write/commit skipped,
+/// never a failure of the triggering request). That covers: the
+/// max-hook-depth and over-quota hook skips and `:485`'s hook `{e}` line
+/// (`object_path`/`owner` and the hook verb's own thrown/trapped text);
+/// the bound-`object.set` create/racing-write/racing-undeclared-write
+/// drops (`d.object_path`, and `:800`'s undeclared `name` — an ARBITRARY
+/// string a guest passed to `obj.set`, not a path segment); the
+/// bound-instance persist-failed/skipped diagnostics (`d.object_path`);
+/// and the atomic-invocation commit's reload-failed, inadmissible-under-
+/// the-lock and over-size-caps discards (`p.key`, and `:968`'s `{e}`,
+/// which can carry a guest's own foreign `setAt` property name via
+/// `check_object_write`). `d.object_path`/`p.key` are guest-chosen on a
+/// composed frame — the parent verb's own `compose()`/`setAt()` argument,
+/// proven live (review B6-c5.md's `probe-c5r-751.sh`) — not merely
+/// caller-chosen, so "paths are host text" does not cover them.
 pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// ADR-0100 B.6 cluster 5: `guest_log.rs`'s drop marker (`emit_marker`) —
 /// ruled a HOST target, not a guest one: `route` is the host-minted

@@ -3,71 +3,92 @@
 //! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
 //! "Per-cluster pins"/"Conversion rules" and
 //! `.superpowers/sdd/observability-2026-09/brief-B6-c5-pins.md`'s
-//! orchestrator rulings. Written BEFORE the implementer converts any of
-//! these seventeen sites (fifteen in `wasm_exec.rs`, two in
-//! `guest_log.rs`) — every RED below is "the behavior doesn't exist yet",
-//! never an incidental fixture bug: `locate_and_extract`/`locate_call_by_
-//! anchor` (`common/site_pin.rs`) panic with "no `tracing::<level>!(` call
-//! precedes fragment …" for every site today, because every one of them is
-//! still a plain `eprintln!` — that panic IS the expected RED.
+//! orchestrator rulings, as CORRECTED by fix round 1
+//! (`.superpowers/sdd/observability-2026-09/review-B6-c5.md`'s Blocking
+//! B-1, orchestrator ruling option (a)): ten sites whose interpolated
+//! value can carry a byte the CALLER or GUEST chose at runtime — a
+//! concrete object path from a composed frame's own `compose()`/`setAt()`
+//! argument, or an undeclared property name a guest passed to `obj.set` —
+//! moved from `TARGET_WASM` to `TARGET_GUEST_WASM`, proven live by
+//! `probe-c5r-751.sh` (review B6-c5.md) and pinned below as
+//! `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`.
+//! The conversion itself (byte identity, levels, zero remaining
+//! `eprintln!`) is no longer RED — 0ca8676 already converted all
+//! seventeen sites; this fix round only reclassifies ten of their
+//! targets and adds the presence/leak controls B-1's review found
+//! missing (m-1, m-2).
 //!
 //! ## Sites and verdicts (orchestrator rulings applied to each `{e}`/`{key}`/`{name}`/`{route}`)
 //!
-//! `TARGET_WASM` (new, `restact.wasm`) is this cluster's "one target per
-//! file cluster" default (conversion rule 3) for every site whose
-//! interpolated values are host/store-layer text or a concrete
-//! object/storage-key PATH — the brief's own worked example: "Paths are not
-//! guest-authored text." `TARGET_GUEST_WASM` (new, `restact.guest.wasm`,
-//! rule 8) is used ONLY where an interpolated `{e}` can carry a GUEST
-//! MESSAGE (a hook verb's own thrown/trapped text via `InvokeError`).
-//! `TARGET_GUEST` (already minted, D6) is the guest line itself.
-//! `TARGET_TELEMETRY` (new, `restact.telemetry`) is the drop marker's own
-//! target — ruled a HOST target, not a guest one (see the marker row below).
+//! `TARGET_WASM` (`restact.wasm`) is this cluster's "one target per file
+//! cluster" default (conversion rule 3) for a site whose interpolated
+//! values are host/store-layer text ONLY — never a byte a caller or guest
+//! chose at runtime. `TARGET_GUEST_WASM` (`restact.guest.wasm`, rule 8) is
+//! used wherever ANY interpolated value can carry a caller- or
+//! guest-chosen concrete object path (`d.object_path`/`p.key`, whose
+//! guest-composed form is proven live — a caller-chosen path is NOT "host
+//! text" either, contra this table's original wording), an undeclared
+//! property `name` a guest passed to `obj.set` (an arbitrary string, not a
+//! path segment), or a hook verb's own thrown/trapped text via
+//! `InvokeError`. `TARGET_GUEST` (already minted, D6) is the guest line
+//! itself. `TARGET_TELEMETRY` (`restact.telemetry`) is the drop marker's
+//! own target — ruled a HOST target, not a guest one (see the marker row
+//! below).
 //!
 //! | Site | Level | Target | Why |
 //! |---|---|---|---|
-//! | `wasm_exec.rs:436` `"[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"` | WARN | `TARGET_WASM` | The triggering write already succeeded (fired from `on_object_write`/`on_object_delete` AFTER the data write); only the best-effort lifecycle hook's side effect is skipped — lost work, not a failure of the request (rule 2). `object_path` is a concrete object path (not guest-authored text, brief's own example), `hook` is one of the fixed `onCreate`/`onChange`/`onDelete` kind strings, `MAX_HOOK_DEPTH` is a compile-time constant — nothing here is guest- or caller-authored free text. |
-//! | `wasm_exec.rs:445` `"[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"` | WARN | `TARGET_WASM` | Same "hook not fired, triggering write already succeeded" shape as `:436`. `owner` is the verb's registered `$owner` principal label (an identifier the DEPLOYER chose at deploy time, same category as `management.rs:663`'s `{obj}` in review B6-c34.md's m-3 — a caller-chosen identifier, never guest CODE output), not guest-authored text. |
-//! | `wasm_exec.rs:479` `"[hook {route}] not fired: {e}"` | WARN | `TARGET_GUEST_WASM` | Same "hook not fired" shape, but `e` is `run_tree`'s own result — literally the brief's own worked example ("`e` may be an `InvokeError` carrying a guest message"): a hook trap/authorization failure can surface the HOOK VERB'S OWN thrown/trapped text (own doc comment: "a hook trap / quota / authorization failure is logged … and swallowed"). `route` is `{object_path}:{hook}`, not guest text on its own, but the whole message-literal's `TARGET_GUEST_WASM` is decided by whether ANY interpolated value can carry guest bytes (rule 8), and `{e}` can. |
-//! | `wasm_exec.rs:699-701` `"warning: object-data persist skipped for '{key}' (reload failed: {e})"` (the `merge` closure) | WARN | `TARGET_WASM` | Explicit "warning:" text; own doc comment: "logged (stderr; worker-stdout is sacred) rather than silently dropped" — a best-effort commit's reload step failed, lost work not request failure. `key` is a storage key built from an object/def path (not guest text); `e` is `ctx.store.get_attrs`'s own STORE-LAYER I/O error (host text, e.g. filesystem/Postgres), never guest-thrown. |
-//! | `wasm_exec.rs:716` `"warning: object-data persist failed for '{key}': {e}"` (same `merge` closure, the `put_attrs` arm) | WARN | `TARGET_WASM` | Same shape as `:699`, the write half instead of the reload half; `e` is `ctx.store.put_attrs`'s own store-layer error, host text. |
-//! | `wasm_exec.rs:741-744` `"warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})"` | WARN | `TARGET_WASM` | "Drop the whole write if denied (best-effort commit)" (own doc comment) — lost work. `e` is `check_creation_gate`'s own `InvokeError::Forbidden`/`NotFound`, built ENTIRELY from a fixed host message template (`data.rs:2059-2081`) with an interpolated object path / principal label — a host template, never guest CODE output (same "caller-chosen identifier inside a host template" category as `management.rs:663`'s `{obj}`, m-3). `d.object_path` is a path. |
-//! | `wasm_exec.rs:760-763` `"warning: dropped a racing write to final property '{name}' on '{}' (already set)"` | WARN | `TARGET_WASM` | A racing write to an already-set `final` property is silently dropped by design ("do NOT overwrite it", own doc comment) — lost work, not a failure. No `{e}` at all; `name` is a property NAME (an identifier the write targets, structurally the same category as a path segment — not free-form guest-chosen prose) and `d.object_path` is a path. |
-//! | `wasm_exec.rs:785-788` `"warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)"` | WARN | `TARGET_WASM` | Same "racing write dropped by design" shape as `:760`; same `name`/`d.object_path` categories. |
-//! | `wasm_exec.rs:802` `"warning: object-data persist failed for '{}': {e}"` (the bound-instance write path) | WARN | `TARGET_WASM` | Same "best-effort persist failed, logged not silently dropped" shape as `:716`; `e` is the same store-layer `put_attrs` error class, host text; `d.object_path` is a path. |
-//! | `wasm_exec.rs:808-811` `"warning: object-data persist skipped for '{}' (reload failed: {e})"` (the bound-instance reload-failure arm) | WARN | `TARGET_WASM` | Same "reload failed, best-effort skip" shape as `:699`; `e` is the same store-layer `get_attrs` error class, host text; `d.object_path` is a path. |
-//! | `wasm_exec.rs:904-907` `"warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})"` | WARN | `TARGET_WASM` | Called only after the triggering invocation already succeeded from the caller's point of view (`persist_atomic`'s own doc: "called only on a successful invocation") — the WHOLE buffered write set is discarded silently, which is lost work, not a visible request failure. `p.key` is a storage key (path-shaped); `e` is the same store-layer `get_attrs` error class, host text. |
-//! | `wasm_exec.rs:946-949` `"warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})"` | WARN | `TARGET_WASM` | Same "commit discarded, lost work" shape as `:904`. `e` chains `check_creation_gate` and `check_object_write` (`data.rs:2238`), both fixed host message templates (`InvokeError::Forbidden`/`PropertyFinal` built from format strings with an interpolated property name / principal label) — host text, never guest CODE output. `p.key` is a path. |
-//! | `wasm_exec.rs:960-963` `"warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})"` | WARN | `TARGET_WASM` | Same "commit discarded" shape; `e` is `data::check_object_size`'s own host-templated size-limit error. `p.key` is a path. |
-//! | `wasm_exec.rs:998` `"warning: atomic-invocation persist failed: {e}"` (Phase B's `put_attrs_batch` failure) | WARN | `TARGET_WASM` | Same "commit discarded, lost work" shape; `e` is the store's own batch-write error, host text. |
-//! | `wasm_exec.rs:1098` `eprintln!("{line}")`, the GUEST LINE | INFO | `TARGET_GUEST` (already minted, reused per the brief) | ADR-0100 D6's own exclusion target: an audit-style record of a guest's own `host.log` call, neither a failure nor lost work (rule 2's "everything else"); `line` is `[guest {escaped_route} log {level:?}] {escaped_message}`, ALREADY escaped by the caller (`escape_for_audit`/`escape_field`) before this call, so the byte-identical rule (rule 1) holds trivially — this call only ever adds `target:`/`level`, never touches the message text. |
-//! | `guest_log.rs:360-363` `emit_marker`, `"telemetry: guest log dropped route={} n={count} reason={reason} window={MARKER_WINDOW_SECS}s"` (THE drop marker) | WARN (orchestrator ruling: lost work) | `TARGET_TELEMETRY` (new, `restact.telemetry`) | Ruled a HOST target, not `restact.guest.*`: `route` is the HOST-MINTED DEPLOYED ROUTE PATTERN (never the caller's concrete route — `wasm_exec.rs`'s own extensive doc comment at `:1066-1090`: "is ALSO escaped and, more importantly, is the HOST-MINTED DEPLOYED PATTERN … never the caller-supplied concrete route", reinforced by `guest_log.rs:27-30`'s own module doc), escaped defensively but not because it is guest-authored TEXT — the same "caller-chosen identifier inside a host-built line" category the brief's own precedent (`management.rs:663`'s `{obj}`, m-3) already accepted on a host target; `count` and `reason` (`"rate"`/`"size"`, a closed enum) are host-computed; `window` is a compile-time constant. Matches the ruling's own phrasing exactly: "If it carries only host-computed counts or route, use `restact.telemetry` or an existing host target." |
-//! | `guest_log.rs:382-384` `parse_u64_warn`, `"warning: {key}='{raw}' must be a positive whole number; using default {default}"` | WARN | `TARGET_WASM` | A misconfigured `RESTACT_GUEST_LOG_*` knob silently falls back to its default — degraded, not a failure (own doc comment: "only a SET-but-unusable value … warns"). `key` is one of the four fixed env-var names; `raw` is the OPERATOR-supplied env value (own doc comment: "the raw value is operator-controlled, not caller-controlled"), escaped defensively but not guest text; `default` is a constant. Grouped on the SAME `TARGET_WASM` as the rest of the cluster's ordinary diagnostics rather than a bespoke target — this line is not "the drop marker" (it carries no `telemetry:` text and is not keyed on `(tenant, route, reason)`), it is an ordinary boot-time config diagnostic that happens to live in the same file. |
+//! | `wasm_exec.rs:436` `"[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): the triggering write already succeeded — only the best-effort lifecycle hook's side effect is skipped (lost work, not a request failure, rule 2) — but `object_path` is guest-chosen on a composed frame (whatever the parent verb passed to `compose()` under a declared `*:<verb>` edge, review B6-c5.md's live probe), not merely a caller-chosen path; `hook` is one of the fixed `onCreate`/`onChange`/`onDelete` kind strings, `MAX_HOOK_DEPTH` is a compile-time constant. |
+//! | `wasm_exec.rs:448` `"[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "hook not fired, triggering write already succeeded" shape as `:436`, and the same guest-chosen `object_path`. `owner` is the verb's registered `$owner` — the deployer's own principal label (subject), not an identifier the deployer "chose". |
+//! | `wasm_exec.rs:485` `"[hook {route}] not fired: {e}"` | WARN | `TARGET_GUEST_WASM` | Same "hook not fired" shape, but `e` is `run_tree`'s own result — literally the brief's own worked example ("`e` may be an `InvokeError` carrying a guest message"): a hook trap/authorization failure can surface the HOOK VERB'S OWN thrown/trapped text (own doc comment: "a hook trap / quota / authorization failure is logged … and swallowed"). `route` is `{object_path}:{hook}`, not guest text on its own, but the whole message-literal's `TARGET_GUEST_WASM` is decided by whether ANY interpolated value can carry guest bytes (rule 8), and `{e}` can. |
+//! | `wasm_exec.rs:708-710` `"warning: object-data persist skipped for '{key}' (reload failed: {e})"` (the `merge` closure) | WARN | `TARGET_WASM` | Explicit "warning:" text; own doc comment: "logged (stderr; worker-stdout is sacred) rather than silently dropped" — a best-effort commit's reload step failed, lost work not request failure. `key` is a storage key built from an object/def path — the `@shared/<def_path>` form only, a DEPLOYER-authored def path, never a caller- or guest-chosen instance path (unlike `d.object_path`/`p.key` below); `e` is `ctx.store.get_attrs`'s own STORE-LAYER I/O error (host text, e.g. filesystem/Postgres), never guest-thrown. |
+//! | `wasm_exec.rs:726` `"warning: object-data persist failed for '{key}': {e}"` (same `merge` closure, the `put_attrs` arm) | WARN | `TARGET_WASM` | Same shape as `:708`, the write half instead of the reload half; `key` is the same `@shared/<def_path>` deployer-authored key; `e` is `ctx.store.put_attrs`'s own store-layer error, host text. |
+//! | `wasm_exec.rs:754-757` `"warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1), PROVEN LIVE (`probe-c5r-751.sh`, pinned below as the JSON governed-creation test): `d.object_path` is the bound instance's own object path — on a composed frame, guest-chosen via `compose()` — and `{e}` (`check_creation_gate`'s `InvokeError::Forbidden`) interpolates that SAME `object_path` a second time. "Drop the whole write if denied" (own doc comment) is still true — this is lost work, not a request failure — but the bytes it discards are guest-authored, not a host template's own text. |
+//! | `wasm_exec.rs:774-777` `"warning: dropped a racing write to final property '{name}' on '{}' (already set)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): a racing write to an already-set `final` property is silently dropped by design ("do NOT overwrite it", own doc comment) — lost work, not a failure. No `{e}`, but `name` is a DECLARED property (this branch only runs when `resolve_property` returns `Some` with `final_`), so it is deployer-authored; `d.object_path` is guest-chosen on a composed frame, same as `:754`. |
+//! | `wasm_exec.rs:800-803` `"warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "racing write dropped by design" shape as `:774`, but `name` here is UNDECLARED — an ARBITRARY string a guest passed to `obj.set(name, …)` (`wasm_exec/props.rs`/`data.rs` refuse only `$`-prefixed names and secrets-mount members; no charset or length check), never a path segment; `d.object_path` is guest-chosen, same as `:754`. |
+//! | `wasm_exec.rs:818-822` `"warning: object-data persist failed for '{}': {e}"` (the bound-instance write path) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "best-effort persist failed, logged not silently dropped" shape as `:726`, but `d.object_path` here is the bound INSTANCE path, guest-chosen on a composed frame (unlike `:726`'s deployer-authored `@shared/<def_path>` key); `e` is the same store-layer `put_attrs` error class, host text. |
+//! | `wasm_exec.rs:828-832` `"warning: object-data persist skipped for '{}' (reload failed: {e})"` (the bound-instance reload-failure arm) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "reload failed, best-effort skip" shape as `:708`, but `d.object_path` is the guest-chosen instance path, same as `:818`; `e` is the same store-layer `get_attrs` error class, host text. |
+//! | `wasm_exec.rs:925-929` `"warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): called only after the triggering invocation already succeeded (`persist_atomic`'s own doc: "called only on a successful invocation") — the WHOLE buffered write set is discarded silently, lost work not a visible request failure — but `p.key` can be a FOREIGN `obj.setAt(path, …)` target, the guest's own string argument (`buffer_foreign_set`), not only the bound instance's own path; `e` is the same store-layer `get_attrs` error class, host text. |
+//! | `wasm_exec.rs:968-972` `"warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "commit discarded, lost work" shape as `:925`, and same guest-chosen `p.key`. `e` chains `check_creation_gate` and `check_object_write` (`data.rs:2238`); `check_object_write`'s own `PropertyFinal`/`Forbidden` text interpolates `{name}` — the GUEST's own foreign `setAt` property name (`'{caller}' may not write property '{name}'`), not a fixed host template alone. |
+//! | `wasm_exec.rs:983-987` `"warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "commit discarded" shape and same guest-chosen `p.key` as `:925`/`:968`; `e` is `data::check_object_size`'s own host-templated size-limit error (counts only, no guest text), but the whole message's target is decided by `p.key` (rule 8: ANY interpolated value can carry guest bytes). |
+//! | `wasm_exec.rs:1022-1025` `"warning: atomic-invocation persist failed: {e}"` (Phase B's `put_attrs_batch` failure) | WARN | `TARGET_WASM` | Same "commit discarded, lost work" shape as the DISCARDED sites above, but this one interpolates ONLY `e` — the store's own batch-write error, host text — never `p.key` or any guest-chosen value, so it stays on the host target. |
+//! | `wasm_exec.rs:1126` `eprintln!("{line}")`, the GUEST LINE | INFO | `TARGET_GUEST` (already minted, reused per the brief) | ADR-0100 D6's own exclusion target: an audit-style record of a guest's own `host.log` call, neither a failure nor lost work (rule 2's "everything else"); `line` is `[guest {escaped_route} log {level:?}] {escaped_message}`, ALREADY escaped by the caller (`escape_for_audit`/`escape_field`) before this call, so the byte-identical rule (rule 1) holds trivially — this call only ever adds `target:`/`level`, never touches the message text. |
+//! | `guest_log.rs:366-370` `emit_marker`, `"telemetry: guest log dropped route={} n={count} reason={reason} window={MARKER_WINDOW_SECS}s"` (THE drop marker) | WARN (orchestrator ruling: lost work) | `TARGET_TELEMETRY` (`restact.telemetry`) | Ruled a HOST target, not `restact.guest.*`: `route` is the HOST-MINTED DEPLOYED ROUTE PATTERN (never the caller's concrete route — `wasm_exec.rs`'s own extensive doc comment: "is ALSO escaped and, more importantly, is the HOST-MINTED DEPLOYED PATTERN … never the caller-supplied concrete route", reinforced by `guest_log.rs`'s own module doc), escaped defensively but not because it is guest-authored TEXT; `count` and `reason` (`"rate"`/`"size"`, a closed enum) are host-computed; `window` is a compile-time constant. Matches the ruling's own phrasing exactly: "If it carries only host-computed counts or route, use `restact.telemetry` or an existing host target." |
+//! | `guest_log.rs:387-390` `parse_u64_warn`, `"warning: {key}='{raw}' must be a positive whole number; using default {default}"` | WARN | `TARGET_WASM` | A misconfigured `RESTACT_GUEST_LOG_*` knob silently falls back to its default — degraded, not a failure (own doc comment: "only a SET-but-unusable value … warns"). `key` is one of the four fixed env-var names; `raw` is the OPERATOR-supplied env value (own doc comment: "the raw value is operator-controlled, not caller-controlled"), escaped defensively but not guest text; `default` is a constant. |
 //!
 //! ## Drive-ability
 //!
-//! Three sites are driven end-to-end against the REAL binary, all as PURE,
-//! deterministic boot/invocation decisions needing no fault injection:
-//! - the GUEST LINE (`:1098`) — GREEN TODAY (the escaping this pin's byte
-//!   identity depends on already exists; only `target:`/`level` are new);
-//! - the DROP MARKER (`guest_log.rs:360`) — GREEN TODAY, driven past its
-//!   byte cap with a single oversized message so the marker's `n=`/`reason=`
+//! Four sites are driven end-to-end against the REAL binary — no fault
+//! injection or multi-object race needed for any of them, contra this
+//! section's original overclaim that the fourteen structurally-pinned
+//! sites uniformly need one:
+//! - the GUEST LINE (`:1126`) — GREEN, the escaping this pin's byte
+//!   identity depends on already exists; only `target:`/`level` are new;
+//! - the DROP MARKER (`guest_log.rs:366`) — GREEN, driven past its byte
+//!   cap with a single oversized message so the marker's `n=`/`reason=`
 //!   fields are DETERMINISTIC (`n=1 reason=size`), avoiding review
 //!   B6-c34.md's R2-B1(b) masking trap entirely (this grammar carries no
 //!   `ts=`/timestamp field to mask in the first place);
-//! - `guest_log.rs:382`'s env-var warning — the "at least one host
+//! - `guest_log.rs:389`'s env-var warning — the "at least one host
 //!   `warning:` site that is drivable" pin brief item 2 asks for; a pure env
 //!   var decision at boot, exactly like `egress.rs:1196`/`:1201` in cluster
-//!   3-4's own file, needing no JS runner at all.
+//!   3-4's own file, needing no JS runner at all;
+//! - `:754` — fix round 1 adds
+//!   `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`,
+//!   needing only `RESTACT_GOVERNED_CREATION=1` plus a composing relay verb
+//!   (`probe-c5r-751.sh`'s recipe, review B6-c5.md) — no fault injection.
 //!
-//! The other fourteen sites are pinned STRUCTURALLY (message text +
-//! level/target/args via `SITE_TABLE`) because driving them independently
-//! needs fault injection or multi-object races this task's scope does not
-//! include (store I/O failures via `chmod`-style tricks that would also
-//! break the PRECEDING write on the same store, exactly the
-//! `management.rs:663` precedent from review B6-c34.md; racing/concurrent
-//! writes; `MAX_HOOK_DEPTH`-deep hook chains; quota exhaustion) — test-
-//! engineer, pins only, per this cluster's own brief.
+//! The other thirteen sites are pinned STRUCTURALLY (message text +
+//! level/target/args via `SITE_TABLE`) — driving every one of them
+//! independently would still need fault injection or a race (store I/O
+//! failures via `chmod`-style tricks that would also break the PRECEDING
+//! write on the same store, exactly the `management.rs:663` precedent from
+//! review B6-c34.md; concurrent writes for the two racing-write sites), but
+//! two of them are cheaper than that description implies and are named here
+//! rather than left to look uniformly expensive: `:485` needs only a
+//! throwing `onChange` hook plus one PUT (a single-object, non-racing
+//! setup), and `:448` needs only `RESTACT_QUOTA_CALLS` set low enough to
+//! trip on the hook's own registrant. Neither is driven in this file —
+//! recorded here as a scope note, not a claim that they are undrivable.
 //!
 //! Review B6-c34.md's B-1/B-2/R2-B1 lessons are applied FROM THE START here
 //! (not discovered by a review round): `SITE_TABLE` pins the WHOLE message
@@ -486,13 +507,93 @@ fn b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry() {
     );
 }
 
+/// Fix round 1 (B-1), the process-level pin for `:754`, driven exactly the
+/// way review B6-c5.md's `probe-c5r-751.sh` does: a `things/{id}:touch`
+/// action that writes an object, and a `relay:go` action (deployed with
+/// `&calls=*:touch`) that composes into `"things/" + i + ":touch"` — the
+/// GUEST'S OWN `compose()` argument names the concrete object path this
+/// site's `d.object_path`/`{e}` interpolate, not the HTTP caller or the
+/// deployer. Under `RESTACT_GOVERNED_CREATION=1` (which requires
+/// `RESTACT_POLICY_INHERITANCE=1`, ADR-0085 — the host refuses to boot
+/// otherwise) with no anchor and no `$policy` in the creating write,
+/// `check_creation_gate` refuses the create and `:754` fires with the
+/// message this test pins byte-for-byte.
+/// Cheap and deterministic — no fault injection, unlike the other twelve
+/// `TARGET_GUEST_WASM`/`TARGET_WASM` sites this file pins only structurally.
+#[test]
+fn b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        Some(&runner),
+        &[
+            ("RESTACT_GOVERNED_CREATION", "1"),
+            ("RESTACT_POLICY_INHERITANCE", "1"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+    );
+    assert_eq!(
+        host.deploy_js(
+            "things/{id}:touch",
+            "action",
+            r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#,
+        ),
+        201,
+        "deploy of the bound-write fixture verb should succeed"
+    );
+    // `relay:go` needs the `calls=*:touch` grant to compose into `:touch` —
+    // `HostProc::deploy_js` has no extra-query-param hook, so this one
+    // deploy is inlined rather than adding a fourth harness parameter for
+    // a single call site.
+    let modules_url = format!("{}/v1/modules", host.base);
+    let status = status_of(
+        ureq::post(&modules_url)
+            .set("Content-Type", "text/javascript")
+            .query("verb", "relay:go")
+            .query("kind", "action")
+            .query("lang", "text/javascript")
+            .query("calls", "*:touch")
+            .send_string(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
+    );
+    assert_eq!(
+        status, 201,
+        "deploy of the composing relay verb should succeed"
+    );
+
+    // The GUEST chooses this id (via `relay:go`'s own request body, which
+    // becomes the `compose()` argument) — a control byte plus recognizable
+    // text proves the path landing in the pinned message is the GUEST'S,
+    // not a fixed host template's own words.
+    let guest_id = "b\nguest-chose-this-754";
+    let (status, _body) = host.post_route_body("relay:go", guest_id);
+    assert_eq!(
+        status, 200,
+        "the relay invocation itself must succeed — the denied create is a best-effort, \
+         swallowed side effect (rule 2), never a request failure"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let object_path = format!("things/{guest_id}");
+    let expected_message = format!(
+        "warning: dropped bound object.set create of '{object_path}' (governed-tree admission \
+         denied: forbidden: creating '{object_path}' requires a governing anchor or a '$policy' \
+         in the creating write)"
+    );
+    assert_json_line(&stderr, &expected_message, "restact.guest.wasm", "WARN");
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 3 — filter: default RESTACT_LOG prints both; RESTACT_LOG=error hides
-// the INFO guest line (and, incidentally, the WARN env-parse line), each
-// absence assertion paired with a presence control on the SAME config
-// (review B6-c34.md m-4's pattern — this cluster has no ERROR-level site to
-// use as the brief's own suggested control, so the control here is the
-// invocation's own response body).
+// the INFO guest line (and, incidentally, the WARN env-parse line). Each
+// absence test carries TWO presence controls (fix round 1, m-1, review
+// B6-c5.md's G5/G6): the invocation's own response body (this cluster has
+// no ERROR-level site to use as review B6-c34.md m-4's own suggested
+// control instead) proves the call site was reached AT ALL under this
+// config, and a SECOND host differing ONLY in the filter (RESTACT_LOG
+// unset) proves the SAME byte-identical line prints when nothing else
+// changed — without the second control, a mutation that stops the line
+// being emitted for an unrelated reason (the env knob never read; the
+// guest line never emitted) leaves the absence assertion vacuously green.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -543,6 +644,23 @@ fn b6c5_restact_log_error_hides_the_info_guest_line() {
         body, "ok",
         "LOG_PASSTHROUGH's response proves `log()` (and therefore the guest-line call site) ran"
     );
+    // Fix round 1 (m-1): a SAME-PAYLOAD presence control — a second host
+    // differing from the one above ONLY in the filter (`RESTACT_LOG`
+    // unset) must print the byte-identical line. Without this, the
+    // absence assertion above is vacuously green for a reason that has
+    // nothing to do with `RESTACT_LOG` at all (review B6-c5.md's G6: the
+    // line could simply never be emitted, and this test would still pass).
+    let host2 = HostProc::start(Some(&runner), &[]);
+    assert_eq!(host2.deploy_js("c5filter:t6", "action", LOG_PASSTHROUGH), 201);
+    assert_eq!(host2.post_route("c5filter:t6", "hi"), 200);
+    host2.settle();
+    let stderr2 = host2.stderr_text();
+    assert!(
+        stderr2.contains("[guest c5filter:t6 log LogLevel::Info] hi"),
+        "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
+         the byte-identical guest line MUST print — proving the absence above is the filter's \
+         doing, not a fixture that never emits the line; full stderr:\n{stderr2}"
+    );
 }
 
 #[test]
@@ -560,21 +678,23 @@ fn b6c5_restact_log_error_hides_the_warn_env_parse_line() {
         "RESTACT_LOG=error must hide the WARN-level env-parse line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
-    // Presence control: the host still boots healthy with the (defaulted)
-    // limiter functioning normally, proving this is a live filter decision
-    // and not a boot failure that happens to also produce no output.
-    let runner = require_js_runner!();
-    let host2 = HostProc::start(
-        Some(&runner),
-        &[
-            ("RESTACT_GUEST_LOG_MAX_BYTES", "notanumber"),
-            ("RESTACT_LOG", "error"),
-        ],
+    let expected =
+        "warning: RESTACT_GUEST_LOG_MAX_BYTES='notanumber' must be a positive whole number; \
+         using default 4096";
+    // Fix round 1 (m-1): a SAME-PAYLOAD presence control — a second host
+    // differing from the one above ONLY in the filter (`RESTACT_LOG`
+    // unset, dropped here — the PRIOR form of this control also set
+    // `RESTACT_LOG=error`, so it could never observe the line either;
+    // review B6-c5.md's G5) must print the byte-identical line, proving
+    // the absence above is the filter's doing and not, say, the env knob
+    // silently never being read at all.
+    let host2 = HostProc::start(None, &[("RESTACT_GUEST_LOG_MAX_BYTES", "notanumber")]);
+    let stderr2 = host2.stderr_text();
+    assert!(
+        stderr2.lines().any(|l| l == expected),
+        "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
+         the byte-identical env-parse warning MUST print; full stderr:\n{stderr2}"
     );
-    assert_eq!(host2.deploy_js("c5envctrl:t7", "action", LOG_PASSTHROUGH), 201);
-    let (status, body) = host2.post_route_body("c5envctrl:t7", "hi");
-    assert_eq!(status, 200, "body: {body:?}");
-    assert_eq!(body, "ok");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -634,24 +754,29 @@ fn b6c5_zero_eprintln_remains_in_wasm_exec_and_guest_log_production_code() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // Rule 9 (brief-B6-conversion.md): EVERY converted site gets its LEVEL,
-// TARGET and exact trailing ARGS checked structurally, via `site_pin`. RED
-// today: every site is still `eprintln!`, so no enclosing
-// `tracing::<level>!(` exists yet for `locate_and_extract` to find.
+// TARGET and exact trailing ARGS checked structurally, via `site_pin`.
+// GREEN since 0ca8676's conversion; fix round 1 (m-3, this comment
+// previously said "RED today" — written BEFORE the implementer ran and
+// stale now that it has) reclassified ten of these seventeen entries'
+// TARGET per B-1 (review B6-c5.md).
 // ═════════════════════════════════════════════════════════════════════════
 
 const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): `object_path` is guest-chosen on a composed
+        // frame (proven live, `probe-c5r-751.sh`), not merely a caller path.
         fragment: "[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): same guest-chosen `object_path` as `:436`.
         fragment: "[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "",
     },
     site_pin::SitePin {
@@ -680,58 +805,73 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1), PROVEN LIVE: `d.object_path` is guest-chosen
+        // on a composed frame (`probe-c5r-751.sh`, review B6-c5.md).
         fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "d.object_path",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): `d.object_path` is guest-chosen, same as `:754`.
         fragment: "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "d.object_path",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): `name` here is UNDECLARED — an arbitrary
+        // string a guest passed to `obj.set`, not a path segment; plus the
+        // same guest-chosen `d.object_path`.
         fragment: "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "d.object_path",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): `d.object_path` is the guest-chosen instance
+        // path (unlike the merge closure's deployer-authored `@shared/…`).
         fragment: "warning: object-data persist failed for '{}': {e}",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "d.object_path",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): same guest-chosen `d.object_path`.
         fragment: "warning: object-data persist skipped for '{}' (reload failed: {e})",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "d.object_path",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): `p.key` can be a FOREIGN `obj.setAt(path, …)`
+        // target — the guest's own string argument.
         fragment: "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "p.key",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): same guest-chosen `p.key`; `{e}` can also
+        // carry a guest's own foreign `setAt` property name
+        // (`check_object_write`'s `PropertyFinal`/`Forbidden` text).
         fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "p.key",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
+        // Fix round 1 (B-1): same guest-chosen `p.key`.
         fragment: "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
         level: "warn",
-        target: "TARGET_WASM",
+        target: "TARGET_GUEST_WASM",
         args: "p.key",
     },
     site_pin::SitePin {
@@ -786,10 +926,17 @@ fn b6c5_every_site_has_pinned_level_target_and_args() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Facade constants — RED today (source-text check, no compile dependency;
-// see `src/spans_tests.rs`'s cluster-5 additions for why the BEHAVIORAL
-// export-filter half uses bare string literals instead, matching cluster
-// 3-4's own convention/history note).
+// Facade constants — a source-text check, no compile dependency. GREEN
+// since 0ca8676 minted the three constants alongside converting this
+// cluster's seventeen sites (fix round 1, m-3: this comment previously said
+// "RED today" and that `src/spans_tests.rs`'s BEHAVIORAL export-filter half
+// "uses bare string literals instead" — both were written BEFORE the
+// implementer ran and are stale now; `spans_tests.rs`'s cluster-5 probes
+// reference the real `facade::TARGET_WASM`/`TARGET_GUEST_WASM`/
+// `TARGET_TELEMETRY`/`TARGET_GUEST` constants directly, not bare literals —
+// see that file's own header comment for the one bare-literal probe that
+// remains, and why it is kept alongside the constant-based ones rather than
+// replaced by them).
 // ═════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -824,7 +971,15 @@ fn b6c5_facade_mints_the_new_target_constants() {
 // the parent's stderr fd — `adr0100_telemetry_boot.rs`'s own T2 pin already
 // establishes this sharing for the `telemetry:` boot line), and must NEVER
 // leak onto the PARENT's own stdout, which normal server operation never
-// writes application content to at all.
+// writes application content to at all. Fix round 1 (m-2, review B6-c5.md's
+// G4b): the `RESTACT_ISOLATION=process` test below drives the ONLY posture
+// this rule is actually ABOUT, but under that isolation mode the worker's
+// stdout is a pipe the parent decodes as `WireResponse` JSON and never
+// touches its OWN stdout — so that test's own stdout assertion cannot fail
+// no matter what the guest-line call site does. The second test below
+// drives the SAME call site with NO isolation env set (in-process), the one
+// posture where a leak onto the harness's own captured stdout would
+// actually be observable.
 // ═════════════════════════════════════════════════════════════════════════
 
 struct PipedHostProc {
@@ -981,5 +1136,55 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
     assert_eq!(
         guest_lines[0], expected,
         "byte-identical even under process isolation; full stderr:\n{stderr}"
+    );
+}
+
+/// Fix round 1 (m-2): the ONLY posture in which a guest line could EVER
+/// reach the parent's own stdout is IN-PROCESS (`RESTACT_ISOLATION` unset
+/// — the default). Under `RESTACT_ISOLATION=process` (the sibling test
+/// above), the worker's stdout is a PIPE the parent reads and discards as
+/// `WireResponse` JSON — it structurally never touches the parent's own
+/// stdout fd, so that test's stdout assertion, while correct, has no
+/// reachable failure mode (review B6-c5.md's G4b: a parent-only stdout
+/// leak reached every one of that test's 12 assertions and none caught
+/// it). This test drives the same guest-log call site with NO isolation
+/// env set at all, so `HostState::log` runs in the SAME process that owns
+/// the harness's own captured stdout — the one posture where a stray
+/// `println!`/stdout write in the guest-line call site would actually
+/// show up here.
+#[test]
+fn b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout() {
+    let runner = require_js_runner!();
+    let host = PipedHostProc::start(&runner, &[]);
+    assert_eq!(
+        host.deploy_js("c5worker:t9", "action", LOG_PASSTHROUGH),
+        201,
+        "deploy of the passthrough fixture verb should succeed"
+    );
+    let msg = "in-process guest message";
+    let (status, body) = host.post_route_body("c5worker:t9", msg);
+    assert_eq!(status, 200, "the invocation itself should succeed");
+    assert_eq!(body, "ok", "the invocation's response must be intact, not corrupted");
+    host.settle();
+
+    let stdout = host.stdout_text();
+    assert!(
+        !stdout.contains(msg) && !stdout.contains("[guest "),
+        "worker stdout is sacred (rule 6): no guest bytes may EVER reach the parent's own \
+         stdout, in-process or otherwise; captured stdout:\n{stdout:?}"
+    );
+
+    let stderr = host.stderr_text();
+    let expected = format!("[guest c5worker:t9 log LogLevel::Info] {msg}");
+    let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
+    assert_eq!(
+        guest_lines.len(),
+        1,
+        "the guest line must still print exactly once, on stderr; got {}:\n{stderr}",
+        guest_lines.len()
+    );
+    assert_eq!(
+        guest_lines[0], expected,
+        "byte-identical in-process too; full stderr:\n{stderr}"
     );
 }

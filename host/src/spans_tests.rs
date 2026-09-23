@@ -3524,12 +3524,23 @@ fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling()
 //
 // `TARGET_GUEST` itself already exists (D6, pre-dates this cluster) and is
 // referenced by its real constant below, not a bare literal — this is a
-// STRONGER pin than the pre-existing `export_filter_rejects_the_reserved_
+// DIFFERENT pin than the pre-existing `export_filter_rejects_the_reserved_
 // guest_log_target_even_though_it_is_restact_prefixed` test above (which
-// used a bare `"restact.guest"` literal): if `TARGET_GUEST`'s VALUE ever
-// drifted from that literal independently, this test would immediately
-// re-verify the exclusion against whatever the constant actually holds,
-// where the older bare-literal test would not notice the drift at all.
+// used a bare `"restact.guest"` literal), not a strictly stronger one (fix
+// round 1, m-3, review B6-c5.md's G8 — the PRIOR form of this comment
+// inverted which test catches which drift). The two catch DIFFERENT
+// mistakes: the OLDER bare-literal test catches a VALUE drift — if
+// `TARGET_GUEST`'s value in `facade.rs` ever changed, that test keeps
+// asserting the literal `"restact.guest"` and goes RED, because the real
+// production call site no longer emits under that literal. The constant-
+// based test below catches a WIRING drift instead — it re-derives whatever
+// the constant currently holds and re-verifies `export_filter()` against
+// THAT value, so it stays GREEN through a value change (it is, by
+// construction, always testing the constant's CURRENT value) but goes RED
+// if `export_filter()` stops excluding the constant it is given. Deleting
+// either one narrows what a future change can be caught by; deleting the
+// bare-literal test in particular removes the ONLY test that would notice
+// `TARGET_GUEST`'s value drifting out from under every caller.
 #[test]
 fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     let (layer, _guard) = install_capture();
@@ -3559,16 +3570,22 @@ fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     );
 }
 
-/// Rule 8 (ruling 2026-09-23): the one guest-authored-text site in this
-/// cluster (`wasm_exec.rs:479`'s `[hook …] not fired: {e}`, whose `e` may be
-/// an `InvokeError` carrying a guest message) targets `restact.guest.wasm`,
-/// which must be REJECTED (it rides the `restact.guest.` prefix D6/D4
-/// exclude wholesale), while its plain cluster-5 sibling target,
-/// `restact.wasm`, is still admitted. Also re-proves the ALREADY-reserved
-/// `restact.guest` target (the guest line's own target) is rejected — this
-/// time via the real `facade::TARGET_GUEST` constant, not a bare literal
-/// (see this section's header comment for why that is a strictly stronger
-/// pin than the pre-existing bare-literal test above).
+/// Rule 8 (ruling 2026-09-23, corrected by fix round 1's B-1 ruling — review
+/// B6-c5.md): `wasm_exec.rs:485`'s `[hook …] not fired: {e}`, whose `e` may
+/// be an `InvokeError` carrying a guest message, is ONE of eleven
+/// `TARGET_GUEST_WASM` sites in this cluster (fix round 1 moved ten more:
+/// every site whose interpolated value can carry a caller- or guest-chosen
+/// concrete object path or an undeclared property name) — this probe pins
+/// `:485` specifically, not the whole set (the structural `SITE_TABLE` pin
+/// in `adr0100_b6_c5_wasm_guest.rs` covers all eleven by target). Its
+/// message targets `restact.guest.wasm`, which must be REJECTED (it rides
+/// the `restact.guest.` prefix D6/D4 exclude wholesale), while its plain
+/// cluster-5 sibling target, `restact.wasm`, is still admitted. Also
+/// re-proves the ALREADY-reserved `restact.guest` target (the guest line's
+/// own target) is rejected — this time via the real `facade::TARGET_GUEST`
+/// constant, not a bare literal (see this section's header comment for why
+/// that is a DIFFERENT pin — a wiring check, not a value-drift check — than
+/// the pre-existing bare-literal test above, not a strictly stronger one).
 #[test]
 fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling() {
     let (layer, _guard) = install_capture();

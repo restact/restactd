@@ -421,8 +421,11 @@ impl Drop for HookDepthGuard {
 /// `payload` for information only, granting no authority.
 ///
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
-/// is logged to stderr (worker-stdout is sacred) and swallowed, so it never fails
-/// the triggering write. Bounded by [`MAX_HOOK_DEPTH`].
+/// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
+/// the triggering write — conditional on `RESTACT_LOG`, which can silence this
+/// line via an explicit `error`, `restact.wasm=off` (the depth/quota skips) or
+/// `restact.guest=off` (the `:485` hook-`{e}` line, `TARGET_GUEST_WASM`).
+/// Bounded by [`MAX_HOOK_DEPTH`].
 fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
     if !ctx.hooks_enabled {
         return;
@@ -434,7 +437,7 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     let depth = HOOK_DEPTH.with(|d| d.get());
     if depth >= MAX_HOOK_DEPTH {
         tracing::warn!(
-            target: crate::telemetry::facade::TARGET_WASM,
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"
         );
         return;
@@ -446,7 +449,7 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // Cost is charged to the registrant; fail-closed if they are over quota.
     if ctx.quotas.is_exceeded(&owner) {
         tracing::warn!(
-            target: crate::telemetry::facade::TARGET_WASM,
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"
         );
         return;
@@ -699,7 +702,9 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     // A reload I/O error must NOT default to an empty map — that would make the
     // write-back erase every other key on the object (review M-int1). Bail and
     // log instead; a `put_attrs` failure after a successful invocation is logged
-    // (stderr; worker-stdout is sacred) rather than silently dropped.
+    // (stderr; worker-stdout is sacred) rather than silently dropped — conditional
+    // on `RESTACT_LOG`, which can silence this `TARGET_WASM` line via an explicit
+    // `error` or `restact.wasm=off`.
     let merge = |key: &str, written: &HashSet<String>, src: &BTreeMap<String, String>| {
         let _ = ctx.coordinator.with_locks(&[key], &mut || {
             let mut fresh = match ctx.store.get_attrs(key) {
@@ -752,7 +757,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     if created {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
                             tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_WASM,
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
                                 d.object_path
                             );
@@ -772,7 +777,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
                         if final_already_set {
                             tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_WASM,
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
                                 d.object_path
                             );
@@ -798,7 +803,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             // `$policy` or a governing anchor) mid-invocation, drop
                             // the racing undeclared write.
                             tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_WASM,
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
                                 d.object_path
                             );
@@ -816,7 +821,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 let _op_entered = op_span.enter();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
                     tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_WASM,
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: object-data persist failed for '{}': {e}",
                         d.object_path
                     );
@@ -826,7 +831,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             }
             Err(e) => {
                 tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_WASM,
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
                     d.object_path
                 );
@@ -923,7 +928,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_WASM,
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
                         p.key
                     );
@@ -966,7 +971,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 {
                     drop(effective);
                     tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_WASM,
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
                         p.key
                     );
@@ -981,7 +986,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_WASM,
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
                         p.key
                     );
