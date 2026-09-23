@@ -12,12 +12,12 @@
 //!
 //! | Site | Level | Target | Why |
 //! |---|---|---|---|
-//! | `management.rs:663` "auto-create object '{obj}' failed: {e}" | WARN | `restact.mgmt` | The deploy itself already succeeded (`Ok(info)` regardless) — only the best-effort auto-create side effect failed; `{e}` is `exec.object_put`'s own store-layer error, host text, never guest/caller. Same "already-succeeded, only durability/side-effect degraded" shape as cluster 1's `events.rs:388`, which the brief pins WARN despite also containing "failed". |
+//! | `management.rs:663` "auto-create object '{obj}' failed: {e}" | WARN | `restact.mgmt` | The deploy itself already succeeded (`Ok(info)` regardless) — only the best-effort auto-create side effect failed. `{obj}` is `registry::concrete_ancestor(route)` of the DEPLOYER's own `POST /v1/modules` route (`management.rs:240`,`:279`) — a caller-chosen concrete object path, not guest-authored code output (no guest code runs on this path, rule 8 holds — traced through `write_object_props_pre`), but exactly the kind of concrete decoded path D4's never-list excludes for ATTRIBUTES once this line is exportable in stage C, so `{obj}` must never become a structured field, only ride inside the message text as it does today (m-3, review B6-c34.md). `{e}` is `exec.object_put`'s own store-layer error, host text. Same "already-succeeded, only durability/side-effect degraded" shape as cluster 1's `events.rs:388`, which the brief pins WARN despite also containing "failed". |
 //! | `invoke.rs:590` "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)" | WARN | `restact.invoke` | A fail-safe: the header is omitted, the client's non-targeted fallback still applies (own doc comment) — degraded, not a failure of the request. Args are a fixed facade constant + a count, never guest/caller text. |
 //! | `invoke.rs:629` "{} no_common_ancestor paths={} (header omitted)" | WARN | `restact.invoke` | Same fail-safe/degraded shape and target as `:590` (both are `read_set_headers`'s own omitted-header branches); args are the same constant + a count. |
 //! | `egress.rs:1196` `eprintln!("{msg}")`, the `EgressBoot::Fatal` arm | ERROR | `restact.egress` | Causes `std::process::exit(1)` — the boot operation did not happen at all, the textbook "operation did not happen because something broke" (rule 2). `msg` is built entirely from `RESTACT_EGRESS_*` env values the OPERATOR configured at boot — host/operator text, never guest or caller. |
 //! | `egress.rs:1201` `eprintln!("{w}")`, the `EgressBoot::On{warnings,..}` arm | WARN | `restact.egress` | A degraded-but-accepted posture (loopback egress acknowledged) — the host still boots and serves; `w` is host-built from the SAME env-derived `loopbacks` list as `:1196`, no guest/caller text. |
-//! | `egress.rs:1523` `eprintln!("{}", audit_line(..))`, the `egress-audit:` line | INFO (rule 8) | `restact.guest.audit.egress` | Orchestrator ruling: the refusal arm's `connector`/`method`/`path_and_query` fields are CALLER-supplied bytes (`egress.rs`'s own R4 comment: "`connector` is `req.connector` VERBATIM ... exactly what `validate` was about to reject"). An audit record is neither a failure nor lost work (info). Content already pinned by `egress.rs`'s own `#[cfg(test)] mod tests` (`audit_line_for_prepared`/`a_newline_in_the_connector_cannot_forge_a_second_audit_line`) — this cluster does not duplicate that, only pins level+target (rule 9). |
+//! | `egress.rs:1523` `eprintln!("{}", audit_line(..))`, the `egress-audit:` line | INFO (rule 8) | `restact.guest.audit.egress` | Orchestrator ruling: `connector`, `method` and `path_and_query` are CALLER-supplied bytes on EVERY arm, not only a refusal one (`egress.rs`'s own R4 comment: "`connector` is `req.connector` VERBATIM ... exactly what `validate` was about to reject"; n-3, review B6-c34.md — the guarantee holds regardless, because the whole `restact.guest.` target is excluded). An audit record is neither a failure nor lost work (info). The RECORD's own per-field content is pinned by `egress.rs`'s own `#[cfg(test)] mod tests` (`audit_line_for_prepared`/`a_newline_in_the_connector_cannot_forge_a_second_audit_line`) — this cluster does not duplicate that, but DOES pin the enclosing call's level, target AND its exact message-literal-plus-args text (rule 9; `AuditSitePin::rest`, review B6-c34.md B-1(a)). |
 //! | `llm.rs:757` `eprintln!("{}", audit_line(..))`, the `llm-audit:` line | INFO (rule 8) | `restact.guest.audit.llm` | Orchestrator ruling: carries the verb-authored `requested_model` (D4 never-list: a guest-chosen model-name string). Same "audit record, not a failure" INFO reasoning as the egress-audit line. No process-level/unit content pin existed for this line before this task (only a credential-leak-freedom test, `the_credential_never_appears_in_the_audit_line`) — added one below in `src/llm.rs`'s own test module, mirroring `egress.rs`'s shape test, per the brief ("add one for llm if none exists"). |
 //!
 //! ## Drive-ability (brief: "Where a line cannot be driven without
@@ -49,33 +49,38 @@
 //! hidden) and `:1201` is WARN (hidden) — the same fixed env-derived
 //! messages, no extra fixture needed for the pair.
 //!
-//! ## Export-filter pin — a note on why it is GREEN today, not RED
+//! ## Export-filter pin — history: why it was GREEN before any conversion
 //!
 //! `export_filter()`'s admission rule is a generic `"restact."`-prefix
 //! check (with the `"restact.guest."` sub-prefix excluded) — no PER-TARGET
 //! code exists for it to gain here, so a behavioral pin exercising it
 //! against the FIVE NEW target STRINGS this cluster mints
 //! (`restact.mgmt`/`restact.invoke`/`restact.egress`/
-//! `restact.guest.audit.egress`/`restact.guest.audit.llm`) is true TODAY,
-//! before any conversion — exactly like cluster 1's own
+//! `restact.guest.audit.egress`/`restact.guest.audit.llm`) was true BEFORE
+//! this cluster's implementer ran — exactly like cluster 1's own
 //! `export_filter_admits_the_cluster_1_registrations_and_events_targets`
 //! ("with NO filter code change needed for this cluster"). That behavioral
 //! pin lives in `src/spans_tests.rs` (`export_filter()` is `pub(crate)`,
-//! unreachable from this external test binary) and — DELIBERATELY, unlike
-//! cluster 1/2's own export-filter pins — uses bare string literals rather
-//! than `crate::telemetry::facade::TARGET_*` constant references: those five
-//! constants don't exist yet, and `mod spans_tests` compiles under EVERY
+//! unreachable from this external test binary). At the time this
+//! test-engineer dispatch wrote it — BEFORE the implementer — it
+//! DELIBERATELY used bare string literals rather than
+//! `crate::telemetry::facade::TARGET_*` constant references: those five
+//! constants did not exist yet, and `mod spans_tests` compiles under EVERY
 //! `cargo test` invocation (`#[cfg(test)]`, not gated per-file), so a
-//! compile-time reference to a missing constant there would fail to build
-//! the WHOLE crate's test target — blocking every other test in the tree
-//! (including this file's own), not just this cluster's. The genuinely RED
-//! piece instead lives below, in
-//! `b6c34_facade_mints_the_five_new_target_constants` — a source-text check
-//! (no compile dependency) that `facade.rs` defines all five constants with
-//! the exact expected values; once the implementer adds them,
-//! `src/spans_tests.rs`'s literals should be swapped for the named constants
-//! (matching cluster 1/2's convention) in the same change, closing that
-//! compile-time coupling for real.
+//! compile-time reference to a missing constant there would have failed to
+//! build the WHOLE crate's test target — blocking every other test in the
+//! tree (including this file's own), not just this cluster's. The genuinely
+//! RED piece lived below, in `b6c34_facade_mints_the_five_new_target_constants`
+//! — a source-text check (no compile dependency) that `facade.rs` defines
+//! all five constants with the exact expected values.
+//!
+//! **Current state (3e7de5d, the implementation commit; m-3, review
+//! B6-c34.md):** the five constants now exist, and `src/spans_tests.rs`'s
+//! two tests (`export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets`,
+//! `export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling`)
+//! were swapped to reference the named `TARGET_*` constants directly,
+//! matching cluster 1/2's convention and closing the compile-time coupling
+//! this section describes — they are no longer on bare string literals.
 //!
 //! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c34_mgmt_invoke_egress_llm -- --test-threads=4`.
@@ -156,7 +161,12 @@ fn strip_telemetry_env(cmd: &mut Command) {
 
 struct HostProc {
     child: Child,
-    _base: String,
+    /// M-4 (review B6-c34.md): used by the `RESTACT_LOG=error` absence test
+    /// to fetch `/.well-known/restact` as a presence control — an absence
+    /// assertion alone would pass vacuously if the host never reached
+    /// `EgressBoot::On` at all (e.g. an env var typo landed it on `Absent`
+    /// instead).
+    base: String,
     log: Arc<Mutex<Vec<u8>>>,
     _data: tempfile::TempDir,
 }
@@ -205,10 +215,27 @@ impl HostProc {
         }
         Self {
             child,
-            _base: base,
+            base,
             log,
             _data: data,
         }
+    }
+
+    /// M-4: `GET /.well-known/restact` and assert `"mediated-egress"` is
+    /// advertised — proof the host actually reached `EgressBoot::On` under
+    /// whatever env this instance was started with, not merely that it
+    /// booted and answered `/healthz`.
+    fn assert_mediated_egress_advertised(&self) {
+        let disc = ureq::get(&format!("{}/.well-known/restact", self.base))
+            .call()
+            .unwrap_or_else(|e| panic!("GET /.well-known/restact: {e}"))
+            .into_string()
+            .expect("discovery body as utf8");
+        assert!(
+            disc.contains("mediated-egress"),
+            "expected discovery to advertise \"mediated-egress\" (proving EgressBoot::On was \
+             reached, not e.g. Absent from an env typo); got:\n{disc}"
+        );
     }
 
     fn stderr_text(&self) -> String {
@@ -248,7 +275,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match stderr_pipe.read(&mut buf) {
@@ -265,13 +292,19 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
         if Instant::now() > end {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
             panic!("restact-host did not exit within {deadline:?}; stderr so far:\n{so_far}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // Give the reader thread a brief moment to flush the last chunk after EOF.
-    std::thread::sleep(Duration::from_millis(50));
+    // M-5 (review B6-c34.md): join the reader thread rather than sleeping a
+    // fixed 50ms — the pipe hits EOF (so the thread's `read` loop returns and
+    // the thread ends) once the child has exited and nothing else holds the
+    // write end, which is true on this pre-bind path; under gate load a fixed
+    // sleep can race the reader and truncate the captured stderr, producing a
+    // false "expected the byte-identical line" failure.
+    reader.join().expect("reader thread panicked");
     let text = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
     (status.code(), text)
 }
@@ -366,7 +399,12 @@ fn b6c34_egress_loopback_warning_stderr_byte_identical() {
 /// Shared assertion, copied from cluster 1's own harness: under
 /// `RESTACT_LOG_FORMAT=json`, find the FIRST line whose parsed `message`
 /// equals `expected_message` and assert its `target`/`level`.
-fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
+fn assert_json_line(
+    stderr: &str,
+    expected_message: &str,
+    expected_target: &str,
+    expected_level: &str,
+) {
     let mut found = None;
     for line in stderr.lines() {
         if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
@@ -386,8 +424,14 @@ fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str,
              stderr:\n{stderr}"
         )
     });
-    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
-    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
+    assert_eq!(
+        v["target"], expected_target,
+        "wrong target for {expected_message:?}: {v}"
+    );
+    assert_eq!(
+        v["level"], expected_level,
+        "wrong level for {expected_message:?}: {v}"
+    );
 }
 
 const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — \
@@ -458,6 +502,12 @@ fn b6c34_restact_log_error_hides_the_warn_level_loopback_warning() {
         "RESTACT_LOG=error must hide the WARN-level loopback-warning line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
+    // M-4 (review B6-c34.md): a presence control on the SAME running
+    // instance/config, so this absence assertion cannot pass vacuously
+    // (e.g. if the env drifted and the host landed on `EgressBoot::Absent`,
+    // which would also print no loopback-warning line, for an unrelated
+    // reason).
+    host.assert_mediated_egress_advertised();
 }
 
 /// Positive control: `RESTACT_LOG=error` must NOT hide the ERROR-level fatal
@@ -544,26 +594,32 @@ fn b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code() {
 
 #[test]
 fn b6c34_not_independently_driven_sites_keep_their_message_text() {
-    let mgmt = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/management.rs"))
-        .expect("read management.rs");
+    let mgmt = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/management.rs"),
+    )
+    .expect("read management.rs");
+    // Review B6-c34.md B-1(b): the WHOLE literal, not a fragment shorter than
+    // it — a fragment missing the `warning: `/leading `{} ` opening would
+    // still `.contains()` after G3/G4's mutations moved exactly that part.
     assert!(
-        mgmt.contains("auto-create object '{obj}' failed: {e}"),
+        mgmt.contains("warning: auto-create object '{obj}' failed: {e}"),
         "management.rs:663's message text must survive the conversion verbatim (forcing \
          `object_put` to fail without also failing the preceding `deploy()` call on the same \
          store needs a fault-injection point this store's public surface doesn't expose; not \
          independently process-driven by this file)"
     );
 
-    let invoke = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/invoke.rs"))
-        .expect("read invoke.rs");
+    let invoke =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/invoke.rs"))
+            .expect("read invoke.rs");
     assert!(
-        invoke.contains("capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)"),
+        invoke.contains("{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)"),
         "invoke.rs:590's message text must survive the conversion verbatim (needs 4096+ \
          distinct tracked reads inside one invocation, MAX_TRACKED_READS is hardcoded with no \
          env override; not independently process-driven by this file)"
     );
     assert!(
-        invoke.contains("no_common_ancestor paths={} (header omitted)"),
+        invoke.contains("{} no_common_ancestor paths={} (header omitted)"),
         "invoke.rs:629's message text must survive the conversion verbatim (reachable only \
          through the crate-internal native-verb/`ctx.get_at` test seam this external \
          process-level file has no access to; not independently process-driven by this file)"
@@ -582,21 +638,31 @@ fn b6c34_not_independently_driven_sites_keep_their_message_text() {
 const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/management.rs",
-        fragment: "auto-create object '{obj}' failed: {e}",
+        // Review B6-c34.md B-1(b): the WHOLE message literal, including the
+        // `warning: ` opening — a fragment shorter than the literal (e.g.
+        // dropping that opening) would still locate this call and pass every
+        // other column, so `"warning: …"` -> `"notice: …"` (G3) would go
+        // undetected.
+        fragment: "warning: auto-create object '{obj}' failed: {e}",
         level: "warn",
         target: "TARGET_MGMT",
         args: "",
     },
     site_pin::SitePin {
         file: "src/invoke.rs",
-        fragment: "capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+        // Review B6-c34.md B-1(b): the WHOLE message literal, including the
+        // leading `{} ` — without it, inserting a byte right after `{}`
+        // (e.g. `"{} capped …"` -> `"{}: capped …"`, G4) leaves this
+        // fragment untouched and the mutation invisible.
+        fragment: "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
         level: "warn",
         target: "TARGET_INVOKE",
         args: "crate::telemetry::facade::LOG_READ_SET, raw_paths.len()",
     },
     site_pin::SitePin {
         file: "src/invoke.rs",
-        fragment: "no_common_ancestor paths={} (header omitted)",
+        // Same B-1(b) fix as the sibling site immediately above.
+        fragment: "{} no_common_ancestor paths={} (header omitted)",
         level: "warn",
         target: "TARGET_INVOKE",
         args: "crate::telemetry::facade::LOG_READ_SET, filtered.len()",
@@ -619,7 +685,11 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 
 #[test]
 fn b6c34_every_non_audit_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 5, "the brief names 5 non-audit sites for clusters 3-4");
+    assert_eq!(
+        SITE_TABLE.len(),
+        5,
+        "the brief names 5 non-audit sites for clusters 3-4"
+    );
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
@@ -634,31 +704,45 @@ fn b6c34_every_non_audit_site_has_pinned_level_target_and_args() {
 /// chosen `requested_model`) and so must live under the `restact.guest.`
 /// prefix `export_filter()` excludes wholesale. Level INFO per the
 /// orchestrator ruling ("an audit record is neither a failure nor lost
-/// work"). Message CONTENT is pinned elsewhere (see the module doc
-/// comment's table) — this checks only the enclosing call's level+target.
+/// work"). The audit RECORD's own per-field content (that `secrets=` names
+/// the reference path, that the credential never appears, …) is pinned
+/// elsewhere by a dedicated unit test — but review B6-c34.md B-1(a) found
+/// that level+target alone let FOUR mutations through the whole suite
+/// undetected (wrapping the line in `Debug` quotes; splicing in a
+/// structured field ahead of the message literal, which would carry raw
+/// caller bytes into a JSON `fields.*` attribute D4's never-list forbids),
+/// so `rest` below pins the enclosing call's message literal AND argument
+/// list exactly, the same way `SITE_TABLE`'s `args`/fields check does for a
+/// message-anchored site.
 const AUDIT_SITE_TABLE: &[site_pin::AuditSitePin] = &[
     site_pin::AuditSitePin {
         file: "src/egress.rs",
         anchor: "audit_line(connector, principal, req, secret_refs, destination, outcome)",
         level: "info",
         target: "restact.guest.audit.egress",
+        rest: "\"{}\", audit_line(connector, principal, req, secret_refs, destination, outcome)",
     },
     site_pin::AuditSitePin {
         file: "src/llm.rs",
         anchor: "audit_line(connector, principal, requested_model, outcome)",
         level: "info",
         target: "restact.guest.audit.llm",
+        rest: "\"{}\", audit_line(connector, principal, requested_model, outcome)",
     },
 ];
 
 #[test]
 fn b6c34_audit_sites_are_info_level_on_their_guest_audit_targets() {
-    assert_eq!(AUDIT_SITE_TABLE.len(), 2, "the brief names 2 audit sites for cluster 4");
+    assert_eq!(
+        AUDIT_SITE_TABLE.len(),
+        2,
+        "the brief names 2 audit sites for cluster 4"
+    );
     let failures = site_pin::check_audit_sites(AUDIT_SITE_TABLE);
     assert!(
         failures.is_empty(),
-        "ADR-0100 B.6 rule 8/9: both audit sites' level and target must match — \
-         mismatches:\n{failures:#?}"
+        "ADR-0100 B.6 rule 8/9: both audit sites' level, target, message literal and args must \
+         match — mismatches:\n{failures:#?}"
     );
 }
 

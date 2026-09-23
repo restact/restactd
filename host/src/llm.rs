@@ -763,8 +763,13 @@ fn audit(
 
 /// [`audit`]'s formatted line, split out (M-3, fix round 1) so a test can
 /// assert directly on the string a `#[cfg(test)]` can't otherwise observe
-/// (`audit` itself only ever writes to stderr) — the credential must never
-/// appear here, and now that claim is checked, not only read.
+/// (`audit` today hands this to a `tracing::info!` event, which — at the
+/// admitting `RESTACT_LOG` filter — writes to stderr and nowhere else;
+/// m-3, review B6-c34.md corrects the prior unconditional "only ever writes
+/// to stderr" claim, which predates ADR-0100 B.6 cluster 4's conversion and
+/// does not account for an explicit filter that disables `restact.guest.*`)
+/// — the credential must never appear here, and now that claim is checked,
+/// not only read.
 fn audit_line(
     connector: &str,
     principal: &Principal,
@@ -1731,6 +1736,92 @@ mod tests {
         assert!(line.contains("outcome=llm-upstream-error"), "{line}");
         assert!(line.contains("model=-"), "{line}");
         assert!(!line.contains("detail never logged"), "{line}");
+    }
+
+    /// B-2 (review B6-c34.md): an IN-CRATE runtime pin through the REAL
+    /// stderr path, chosen over a process-level test because `audit()` is
+    /// reachable directly (it needs no network round trip, unlike a full
+    /// mediated-llm call) — `EnvFilter::new(crate::telemetry::DEFAULT_LOG_FILTER)`
+    /// (the DEFAULT `RESTACT_LOG`, i.e. unset) layered over the REAL
+    /// `crate::telemetry::StderrFormat` (widened `private` -> `pub(crate)`
+    /// this round, same-crate visibility only, so this file can build one
+    /// directly instead of a hand-rolled stand-in that could drift from the
+    /// real formatter), the exact `registry().with(filter).with(layer)` +
+    /// `tracing::subscriber::with_default` pattern `telemetry.rs`'s own
+    /// `default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix`
+    /// uses. This pins THREE things `llm_audit_line_has_the_expected_prefix_and_fields`'s
+    /// return-value `contains`-per-field checks (property 3's "insufficient"
+    /// shape) cannot reach, in one assertion: (i) the DEFAULT filter admits
+    /// `restact.guest.audit.llm` at INFO — `restact.=info`'s trailing-dot
+    /// entry matches any `restact.`-prefixed custom target, including a
+    /// `restact.guest.`-prefixed one (admission is orthogonal to
+    /// `export_filter`'s SEPARATE guest exclusion, which governs OTLP export
+    /// only, never stderr); (ii) the formatter's `"{}"` passthrough survives
+    /// byte-for-byte (G5, review B6-c34.md: this goes RED if a byte is
+    /// inserted anywhere in the format string, e.g. doubling one space);
+    /// (iii) the captured bytes are EXACTLY one whole line, `ts` masked,
+    /// equal to the pinned grammar — full equality, not `contains`.
+    #[test]
+    fn llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte() {
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buf mutex").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::EnvFilter;
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = {
+            let buf = buf.clone();
+            move || CaptureWriter(buf.clone())
+        };
+        let filter = EnvFilter::try_new(crate::telemetry::DEFAULT_LOG_FILTER)
+            .expect("DEFAULT_LOG_FILTER must parse");
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(crate::telemetry::StderrFormat { json: false })
+            .with_writer(make_writer);
+        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+
+        let ok = Ok(MediatedResponse {
+            status: 200,
+            headers: vec![],
+            body: b"{}".to_vec(),
+            truncated: false,
+            metering: Default::default(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            audit(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
+        });
+
+        let text = String::from_utf8(buf.lock().expect("buf mutex").clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one captured line under the default filter; got:\n{text:?}"
+        );
+        let line = lines[0];
+        let masked = match line.rfind("ts=") {
+            Some(i) => format!("{}ts=<TS>", &line[..i]),
+            None => line.to_string(),
+        };
+        assert_eq!(
+            masked,
+            format!(
+                "llm-audit: connector={CONN} principal=alice provider=anthropic-messages/v1 \
+                 model=claude-3-5-sonnet outcome=ok status=200 ts=<TS>"
+            ),
+            "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
+             stderr formatter byte-for-byte (ts masked); got: {line:?}"
+        );
     }
 
     /// M-3, fix round 1: `audit`'s prior form had only a structural argument

@@ -872,8 +872,16 @@ pub(crate) const TARGET_STORE: &str = "restact.store";
 pub(crate) const TARGET_STORE_PG: &str = "restact.store.pg";
 /// ADR-0100 B.6 cluster 3: `management.rs`'s auto-create-object
 /// best-effort-side-effect-failure diagnostic (the deploy itself already
-/// succeeded; only the follow-on `object_put` failed) — host/store-layer
-/// text only, never guest/caller-authored.
+/// succeeded; only the follow-on `object_put` failed). `{e}` is
+/// `exec.object_put`'s own store-layer error, host text. `{obj}` is
+/// `registry::concrete_ancestor(route)` of the DEPLOYER's own
+/// `POST /v1/modules` route — a caller-chosen concrete object path, not
+/// guest-authored code output (no guest code runs on this path, rule 8
+/// holds), but the kind of concrete decoded path D4's never-list excludes
+/// for ATTRIBUTES once this line is exportable in stage C — it must never
+/// become a structured field, only ride inside the message text as it does
+/// today (m-3, review B6-c34.md; this doc previously overclaimed "never
+/// guest/caller-authored" for the whole line).
 pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// ADR-0100 B.6 cluster 3: `invoke.rs`'s `read_set_headers` fail-safe
 /// diagnostics (the `MAX_TRACKED_READS`-capped and no-common-ancestor
@@ -887,12 +895,13 @@ pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
 /// guest/caller text.
 pub(crate) const TARGET_EGRESS: &str = "restact.egress";
 /// ADR-0100 B.6 cluster 4, rule 8: `egress.rs`'s `egress-audit:` line rides
-/// this `restact.guest.`-prefixed target — the refusal arm's
-/// `connector`/`method`/`path_and_query` fields are CALLER-supplied bytes
-/// (see `egress.rs`'s own R4 comment), so `export_filter`'s wholesale
-/// `restact.guest.` exclusion (D4 never-list) must keep this off any
-/// exporter even though the record itself (an audit line, not a failure)
-/// is INFO level.
+/// this `restact.guest.`-prefixed target — `connector`, `method` and
+/// `path_and_query` are CALLER-supplied bytes on EVERY arm (not only a
+/// refusal one; see `egress.rs`'s own R4 comment and `egress.rs:1649-1660`
+/// — n-3, review B6-c34.md corrects the prior "the refusal arm's" wording,
+/// which understated this), so `export_filter`'s wholesale `restact.guest.`
+/// exclusion (D4 never-list) must keep this off any exporter even though
+/// the record itself (an audit line, not a failure) is INFO level.
 pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
 /// ADR-0100 B.6 cluster 4, rule 8: `llm.rs`'s `llm-audit:` line rides this
 /// `restact.guest.`-prefixed target for the same reason as

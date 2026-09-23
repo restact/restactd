@@ -54,6 +54,12 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL  $1"; }
 chk()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want '$3', got '$2')"; fi; }
 has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1 (no '$3' in: $(echo "$2" | head -c 200))";; esac; }
 hasnt(){ case "$2" in *"$3"*) bad "$1 (found '$3')";; *) ok "$1";; esac; }
+# B-2 (review-B6-c34.md): a LINE-ANCHORED regex match, for the exact
+# `egress-audit:` grammar ADR-0100 D3 pins — not the substring `has` above
+# uses, which stays green through a wrapped-in-Debug-quotes line, an extra
+# space, or a reordered field. Matched against the WHOLE multi-line log text;
+# grep's `^`/`$` anchor each line independently.
+reHas(){ if printf '%s\n' "$2" | grep -Eq "$3"; then ok "$1"; else bad "$1 (no line in the host log matched /$3/)"; fi; }
 
 # ---- JWT minting (the house idiom) -----------------------------------------
 b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -255,6 +261,20 @@ JSON
   hasnt "$LABEL: D7 — the host's own stdout+stderr never carry the value" "$hostlog" "$MARKER"
   has   "$LABEL: D9 — the call is audited" "$hostlog" "egress-audit:"
   has   "$LABEL: ... naming the reference PATH" "$hostlog" "secrets=ws/1/secrets/key"
+  # B-2 (review-B6-c34.md): the BYTE-LEVEL grammar, line-anchored, column 0,
+  # single spaces between fields, exact field order — masking only the
+  # runtime-dependent numeric fields (the origin's ephemeral port,
+  # bytes_in/bytes_out, wall_ms, ts). Every field this suite's own fixture
+  # fixes (connector, principal, method, secrets, outcome, status) is an
+  # EXACT literal. This is what a `"{}"` -> `"{:?}"` wrap, an added
+  # structured field, or a byte inserted/removed anywhere in the fixed text
+  # of `egress.rs`'s `audit_line` format string reddens, which the substring
+  # check immediately above does not (ADR-0100 D3's pinned `egress-audit:`
+  # grammar; ADR-0100 Testing property 3: process-level, not
+  # return-value-level).
+  reHas "$LABEL: D9 — the egress-audit: line matches the pinned grammar byte-for-byte" \
+    "$hostlog" \
+    '^egress-audit: connector=ws/1/connectors/api principal=alice method=GET target=localhost:[0-9]+/v1/things secrets=ws/1/secrets/key outcome=ok status=200 bytes_in=[0-9]+ bytes_out=[0-9]+ wall_ms=[0-9]+ ts=[0-9]+$'
   stored=$(grep -rl "$MARKER" "$DATA" 2>/dev/null | head -1)
   chk "$LABEL: D7 — no stored object contains the value" "${stored:-none}" "none"
 

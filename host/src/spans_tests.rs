@@ -3422,29 +3422,32 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
 // `llm.rs`): `export_filter()`'s admission rule is a generic
 // `"restact."`-prefix check (with the `"restact.guest."` sub-prefix
 // excluded) — there is no per-target code for this cluster to add, so both
-// pins below are GREEN TODAY, before any conversion, exactly like cluster
+// pins below were GREEN BEFORE any conversion too, exactly like cluster
 // 1's own `export_filter_admits_the_cluster_1_registrations_and_events_targets`
 // ("with NO filter code change needed for this cluster").
 //
-// DELIBERATE deviation from cluster 1/2's own export-filter tests: those
-// reference `crate::telemetry::facade::TARGET_*` constants directly, which
-// compiles fine because those constants already existed by the time that
-// test was written (cluster 1 was fully converted first). Clusters 3-4's
-// five target constants (`TARGET_MGMT`/`TARGET_INVOKE`/`TARGET_EGRESS`/
-// `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM`) do NOT exist yet —
-// this test-engineer dispatch runs BEFORE the implementer. `mod spans_tests`
-// compiles under EVERY `cargo test` invocation (`#[cfg(test)]` on the
-// declaration in `lib.rs`, not gated per test file), so a compile-time
-// reference to a missing `pub(crate) const` here would fail to build the
-// WHOLE crate's test target — blocking every other test in the tree, not
-// only this cluster's pins. Using bare string literals (the exact values the
-// brief's ruling names) keeps this file compiling regardless, at the cost of
-// not being a RED-until-implemented gate on ITS OWN — that gate is
+// HISTORY (m-3, review B6-c34.md — the two tests below now use the named
+// constants; this paragraph records why they did not start that way).
+// Cluster 1/2's own export-filter tests reference
+// `crate::telemetry::facade::TARGET_*` constants directly, which compiled
+// fine because those constants already existed by the time that test was
+// written (cluster 1 was fully converted first). Clusters 3-4's five target
+// constants (`TARGET_MGMT`/`TARGET_INVOKE`/`TARGET_EGRESS`/
+// `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM`) did NOT exist when
+// this test-engineer dispatch wrote the two tests below, BEFORE the
+// implementer ran. `mod spans_tests` compiles under EVERY `cargo test`
+// invocation (`#[cfg(test)]` on the declaration in `lib.rs`, not gated per
+// test file), so a compile-time reference to a missing `pub(crate) const`
+// here would have failed to build the WHOLE crate's test target — blocking
+// every other test in the tree, not only this cluster's pins. Bare string
+// literals (the exact values the brief's ruling names) kept this file
+// compiling regardless, at the cost of not being a RED-until-implemented
+// gate on their OWN — that gate was
 // `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s
 // `b6c34_facade_mints_the_five_new_target_constants` (source-text check, no
-// compile dependency). Once the implementer adds the five constants, THESE
-// two tests' string literals should be swapped for the named constants
-// (matching cluster 1/2's convention) in the same change, closing the
+// compile dependency). 3e7de5d (the implementation commit) added the five
+// constants and swapped these two tests' string literals for the named
+// constants below, matching cluster 1/2's convention and closing the
 // compile-time coupling for real.
 #[test]
 fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {

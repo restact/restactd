@@ -407,7 +407,18 @@ line is diagnostic-only and its disappearance is intended. This is the likeliest
 conversion lane breaks an operator expectation while every snapshot test still passes. (c)
 `EnvFilter` gives an operator a way to
 *silence* a pinned grammar (`RESTACT_LOG=error` hides the `access ` line); that is an operator
-choice, and the default filter keeps today's behaviour.
+choice, and the default filter keeps today's behaviour. This same mechanism reaches a `fatal:`
+boot refusal, not only an in-band record: an explicit `RESTACT_LOG` that disables a `restact.*`
+target the refusal is targeted under (e.g. `off`, or `info,restact.egress=off`) also silences that
+area's `fatal:` boot refusal, so the process exits 1 with no reason on stderr; the default filter
+never does this (B.6 cluster 4 fix round 1, m-1, review B6-c34.md — cluster 6 converts the
+`lib.rs` boot-refusal lines under the same rule). EnvFilter target directives are also **prefix**
+matches (tracing-subscriber's own `Directive` ordering, most-specific-first), so
+`RESTACT_LOG=info,restact.guest=off` silences every `restact.guest.audit.*` line
+(`egress-audit:`/`llm-audit:`) along with the `[guest …]` verb log it was aimed at — the spelling
+that keeps the audit lines while quieting the guest log is
+`…,restact.guest=off,restact.guest.audit=info` (m-2, review B6-c34.md; see D6's own guest-target
+paragraph below).
 
 ### D4 — The span tree, the facade, and the attribute allowlist
 
@@ -719,7 +730,16 @@ filter** excluding the guest-log target, unreachable from `RESTACT_LOG`: the exc
 structural, not a filter directive an operator can widen. That filter is `export_filter()` (D4
 "Never exported"), and the exclusion ships in stage B, ahead of the guest log itself moving off
 `eprintln!` onto `tracing` — `facade::TARGET_GUEST` (`"restact.guest"`) reserves the name today so
-the by-name exclusion is already in place before any event uses it.
+the by-name exclusion is already in place before any event uses it. This exclusion's
+`restact.guest.` prefix is also what `RESTACT_LOG` matches on for STDERR admission (D4/D3),
+`EnvFilter` prefix-matching being the SAME mechanism as the exclusion: quieting the guest log with
+`restact.guest=off` therefore also silences `restact.guest.audit.egress`/`restact.guest.audit.llm`
+(the `egress-audit:`/`llm-audit:` lines minted under this cluster) unless the operator's directive
+also names the audit sub-target explicitly (D3 residual (c), m-2, review B6-c34.md). Separately,
+`restact.invoke` (and `restact.worker`) name both an event TARGET (this facade's constant) and a
+SPAN NAME (`process_exec.rs`'s span macro) — `RESTACT_LOG` directives select event targets only, so
+`RESTACT_LOG=restact.invoke=debug` does not affect that span, whose own target is
+`restact_host::telemetry::facade` (n-2, review B6-c34.md).
 
 **No WIT edit and no spec-changes row.** `wit/world.wit:46-52` stays **byte-unchanged**, keeping
 [ADR-0087](0087-secrets-backend-and-mediated-mount.md) D8's phrasing, because `:50` already says
