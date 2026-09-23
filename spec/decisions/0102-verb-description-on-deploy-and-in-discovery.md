@@ -165,3 +165,19 @@ One new paragraph goes in `spec/draft-byrd-restact-protocol-00.md` §"Verb decla
 ## Provenance
 
 The registering consumer's plan for its builder agent (2026-09-22) found that its two model-facing surfaces share no content. The consumer approved proposing this host change on 2026-09-22, and kept `inputSchema` in discovery as a written proposal only. The gap was already recorded in `mcp/SPEC-GAPS.md` (a).
+
+## Amendment (2026-09-22) — correction: D1's UTF-8 claim was not, and still is not, true of every string parameter
+
+**Observation only — no normative change to this ADR's decision.** D1's second bullet claims "Query
+decoding already refuses non-UTF-8 input for every string parameter." That was false when written
+and remains false: `UploadParams`'s other string fields (`verb`, `produces`, `lang`, and the rest)
+are deserialized through axum's `Query<UploadParams>` extractor, which goes through
+`serde_urlencoded` → `form_urlencoded`'s LOSSY UTF-8 fallback (invalid bytes silently become
+U+FFFD, never refused). `description` is the ONE field this host actually decodes strictly — as
+implemented in the [ADR-0102 fix-forward](https://github.com/cognitivegears/restact/pull/133), it
+is read directly off the raw query string (`RawQuery`) and decoded with `percent-encoding`'s
+non-lossy `decode_utf8()`, specifically BECAUSE the other fields' shared lossy path was
+inadequate for a field this ADR requires to refuse invalid UTF-8 (D1's own refusal text, always
+normative). Recorded so a future reader does not cite D1's claim as true of the upload endpoint in
+general — it was true of `description`'s own decode path from the fix-forward onward, and of
+nothing else on that struct, before or since.

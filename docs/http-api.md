@@ -215,7 +215,9 @@ declaration of behavior; no effect on invocation, authorization, or any other pr
 → none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
 `/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
-preserve the currently-registered one.
+preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
+of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
+ignored as an unrelated query parameter; only the *value* is percent-decoded.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /

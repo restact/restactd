@@ -83,6 +83,13 @@ const MAX_DESCRIPTION_BYTES: usize = 1024;
 /// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
 /// for every OTHER param would need a second field on `UploadParams`, so
 /// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
+/// The KEY, `description`, is matched LITERALLY against each `pair`'s text
+/// before the `=` — never percent-decoded itself. A percent-encoded key
+/// spelling (e.g. `%64escription=…`, `d` percent-encoded) does not match, so
+/// it is silently treated as an unrelated, ignored query param — exactly as
+/// `Query<UploadParams>`'s own `serde_urlencoded` path already treats every
+/// OTHER param name (no host code anywhere in this file percent-decodes a
+/// query KEY, only values).
 fn strict_decode_description(raw_query: Option<&str>) -> Result<Option<String>, ()> {
     let Some(raw_query) = raw_query else {
         return Ok(None);
