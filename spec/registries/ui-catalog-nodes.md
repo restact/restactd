@@ -260,6 +260,16 @@ enter the edited value as plain text, never as markup, and the edited value MUST
 only as a control value or text node. The commit contract, triggers, one-in-flight queueing,
 pending/echo/revert, and repaint rules below are identical for every kind.
 
+**Markdown source editing (Since v0.18).** For a `text` node whose `markdown` is consumed and which
+carries an `edit` facet of kind `"multiline"`, `edit.value` is the markdown source. A client MAY
+present a source editor in place of the plain multi-line text area, and MAY render the in-progress
+source under the markdown rendering contract (live preview). This is an exception to "the edited
+value MUST reach the DOM only as a control value or text node". Capture stays plain text:
+- the committed value is exactly the source characters the author typed, or pasted as plain text;
+- a client MUST NOT build the value by serializing a document model, and MUST NOT normalize it;
+- every source character MUST remain reachable for editing: a rendered construct reveals its
+  source when the selection enters it, or a source mode is available.
+
 **`multiselect` editing rules (Since v0.17).** *Seed.* The seed (per `value`) is parsed with the client's JSON parser, never evaluated. A seed empty after trimming ASCII whitespace is the empty set; otherwise the facet is consumed **iff** the seed parses to an array every entry of which is a string, and any other seed — a non-array, an array holding a non-string, unparseable text — makes **the facet ignored** (read-only render): an editor that cannot show the stored tags would, on its first commit, overwrite them with whatever it did show. *Chips.* One removable chip per seed entry, in array order, duplicates included; chip text is the entry, as text (text rule). Removing a chip MUST be operable by pointer **and** by keyboard. *Entry and typeahead.* The entry field suggests the consumed `options` entries; which entries match the typed text is the client's choice (non-normative); suggestions never constrain the committed value (advisory-validation rule — the `select` posture). *Create-on-type.* Whenever the typed text, trimmed of ASCII whitespace, is non-empty, the client MUST offer to add it as a token whether or not it matches an `options` entry; choosing a suggestion, or confirming the typed text (Enter in the entry field), adds one chip and clears the entry field. Enter in the entry field adds a token and is never a commit trigger. A trimmed-empty text adds nothing; a token equal by code units, after trimming, to an existing chip is not added a second time; case is not folded. A token is added **only by an explicit act** — never on loss of focus (uncommitted typed text is discarded, since a blur is not a decision), and pasted text is never split on a separator (a pasted `a, b` is the single token `a, b`; tags may contain commas). *Commit.* `value` is the JSON-encoded array of the current chips' texts in chip order — `"[]"` when none remain, **never `""`**. Commit trigger: focus leaving the control (entry field and chips together — the `relation` posture); the client MAY additionally commit after each chip added or removed. The one-in-flight, echo, pending, revert and repaint rules below apply unchanged.
 
 **Commit contract.** A commit `POST`s to `verb` with input `{target, field, value}` — all three strings, `value` the control's current text (for `"check"`: `"true"` or `"false"`; for `"multiselect"`: the JSON-encoded tag array). Commit
@@ -473,6 +483,11 @@ This section is normative. It governs every field this registry declares as **ma
 — in this version, only `text.markdown` (see the `text` entry). A client consumes such a field only
 if it implements this contract, and renders it only under this contract, never as HTML.
 
+- **Grammar.** Markdown source is interpreted per
+  [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) with exactly these extensions: GFM
+  tables, GFM strikethrough with a double tilde only, GFM task-list item markers, and literal
+  autolinks for `http://`/`https://` only (no `www.`, no e-mail). Every other construct follows
+  the cut line (the **Renders** and **Renders as literal characters** items below).
 - **Renders.** Paragraphs; emphasis (`*em*`), strong (`**strong**`) and strikethrough
   (`~~strike~~`); inline code; fenced and indented code blocks; ATX and setext headings; bullet and
   ordered lists (with start number), including task-list markers; blockquotes; thematic breaks;
@@ -492,9 +507,18 @@ if it implements this contract, and renders it only under this contract, never a
 - **Limits.** A client MUST bound the work it does per field and MUST render the source verbatim
   as text (with `pre` whitespace semantics) rather than fail, hang or truncate when a field
   exceeds its limits. **Author floor:** a field of at most 16,384 characters nesting no deeper
-  than 8 is rendered formatted by every consuming client.
+  than 8 is rendered formatted by every consuming client. A client that renders a markdown field
+  while it is being edited MUST keep the editor responsive for any content, and MUST apply the
+  same limit decision to the whole field as it does for display. *Note (non-normative):* some
+  published markdown parsers are super-linear on runs of emphasis delimiters and on nested
+  brackets, and the [corpus](fixtures/markdown/) includes such inputs.
 - **Approvals.** A consuming client that offers an approve-this-text action SHOULD offer the exact
   source.
+- **Conformance means structure.** For any input within the author floor, conforming clients
+  produce the same structure: the same element kinds from the closed set, the same nesting, the
+  same text content and the same link classification. Class names, styling and the heading-level
+  offset are client choices. A shared fixture corpus — inputs and their expected structure,
+  including hostile inputs — is at [`fixtures/markdown/`](fixtures/markdown/) (non-normative).
 
 ## Registered node types
 

@@ -98,6 +98,17 @@ registry both speak, they agree.
   and edit capture stays plain text. `runs` is the registry's rich-text data model (a closed mark
   whitelist over text; run text is never interpreted as markup), and any shorthand-to-runs parsing
   is the **verb's** job, server-side.
+
+  For a `text` node whose `markdown` is consumed and which carries an `edit` facet of kind
+  `"multiline"`, `edit.value` is the markdown source. A client MAY present a source editor in
+  place of the plain multi-line text area, and MAY render the in-progress source under the
+  markdown rendering contract (live preview). This is an exception to "the edited value MUST
+  reach the DOM only as a control value or text node". Capture stays plain text:
+  - the committed value is exactly the source characters the author typed, or pasted as plain
+    text;
+  - a client MUST NOT build the value by serializing a document model, and MUST NOT normalize it;
+  - every source character MUST remain reachable for editing: a rendered construct reveals its
+    source when the selection enters it, or a source mode is available.
 - Facet commits follow the registry's notification-rule deviation: success is silent (no `ok`
   notification — the clearing of the pending affordance is the signal); failure surfaces `err`
   and reverts any optimistic echo. Servers SHOULD return problem-detail text on a failed facet

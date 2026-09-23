@@ -86,15 +86,68 @@ change, no OpenAPI change, no host code change, and **no discovery token**: a ma
 client capability, and the host neither produces nor interprets catalog documents beyond stamping
 the media type, so there is no server feature to gate on — ADR-0063 D4's reasoning.
 
+### D7 — Grammar reference (addition A)
+
+"Markdown source is interpreted per CommonMark 0.31.2 with exactly these extensions: GFM tables,
+GFM strikethrough with a double tilde only, GFM task-list item markers, and literal autolinks for
+`http://`/`https://` only (no `www.`, no e-mail). Every other construct follows the cut line."
+Parsers differ on exactly these extension edges, and the cut line already refuses some
+constructs; this makes the edges normative. The contract names a grammar and a structure, never a
+parser.
+
+### D8 — Conformance means structure (addition B)
+
+"For any input within the author floor, conforming clients produce the same structure: the same
+element kinds from the closed set, the same nesting, the same text content and the same link
+classification. Class names, styling and the heading-level offset are client choices." Without
+this, "conformant" cannot be tested across parsers.
+
+### D9 — A shared corpus, upstream (addition C)
+
+A fixture set in the spec repo, [`spec/registries/fixtures/markdown/`](../registries/fixtures/markdown/),
+holds inputs and the expected structure in a small JSON form (documented in its `README.md`). It
+covers the cut line, link classification and hostile inputs; each hostile input past the author
+floor carries the outcome "renders, or falls back to the verbatim source". No timing numbers belong
+in the spec. Any consuming client can run it; it is the parser-independence mechanism. The corpus
+is non-normative: where it and the contract disagree, the contract governs.
+
+### D10 — Bounded work covers editing (addition D)
+
+The limits item gains: "a client that renders a markdown field while it is being edited MUST keep
+the editor responsive for any content, and MUST apply the same limit decision to the whole field as
+it does for display." Non-normative note: some published markdown parsers are super-linear on runs
+of emphasis delimiters and on nested brackets, and the corpus includes such inputs.
+
+### D11 — The editing clause (addition E)
+
+The registry's `edit`-facet "Editing behavior" paragraph and `presentation-verbs.md` §4's
+inline-editing bullet gain:
+
+> For a `text` node whose `markdown` is consumed and which carries an `edit` facet of kind
+> `"multiline"`, `edit.value` is the markdown source. A client MAY present a source editor in place
+> of the plain multi-line text area, and MAY render the in-progress source under the markdown
+> rendering contract (live preview). This is an exception to "the edited value MUST reach the DOM
+> only as a control value or text node". Capture stays plain text:
+> - the committed value is exactly the source characters the author typed, or pasted as plain text;
+> - a client MUST NOT build the value by serializing a document model, and MUST NOT normalize it;
+> - every source character MUST remain reachable for editing: a rendered construct reveals its
+>   source when the selection enters it, or a source mode is available.
+
+Without this clause a live-preview editor breaks the "control value or text node" rule. The clause
+also rules out WYSIWYG serializers in every client; that consequence is deliberate.
+
 ## Registry text
 
 The exact text lands in the same change as this ADR:
 - [`spec/registries/ui-catalog-nodes.md`](../registries/ui-catalog-nodes.md) — the header's ADR
   list; the text, route and external-link rules; the new **Markdown rendering contract (Since
-  v0.18)** section after **Format hints**; the `text` entry's `markdown` row, `edit` row, authoring
-  guidance and `Since` line.
+  v0.18)** section after **Format hints** (D2, D7, D8, D10); the `edit` facet's **Markdown source
+  editing (Since v0.18)** paragraph after **Editing behavior** (D11); the `text` entry's `markdown`
+  row, `edit` row, authoring guidance and `Since` line.
+- [`spec/registries/fixtures/markdown/`](../registries/fixtures/markdown/) — the corpus and its
+  format (D9).
 - [`spec/presentation-verbs.md`](../presentation-verbs.md) §4 — the plain-text sentence, the
-  inline-editing bullet and the security model (D4).
+  inline-editing bullet (D4, D11) and the security model (D4).
 - [ADR-0063](0063-ui-catalog-v04-block-editing.md) — the amendment note (D5).
 
 ## Alternatives rejected
@@ -122,8 +175,13 @@ The exact text lands in the same change as this ADR:
   and serialization are unchanged.
 - **Clients take on a parser.** A consuming client carries a markdown parser and a closed output
   mapping, bounded per field, with a verbatim-text fallback.
+- **Parser-independent by structure.** Conformance is a structural comparison over the shared
+  corpus, never a named parser (D7–D9).
+- **No WYSIWYG serializer.** An editor for a markdown field may preview, but the committed value is
+  the author's source characters, never a serialized document model (D11).
 
 ## Provenance
 
 Chris's ruling of 2026-09-23 drives this ADR, and Chris approved the wording of every normative
-change listed above on the same date.
+change listed above on the same date: D1–D6 first, then the editor research's additions A–E
+(D7–D11), approved as worded later that day.
