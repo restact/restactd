@@ -54,7 +54,10 @@ the browser never renders the payload; the trusted client fetches and interprets
 
 A UI document is a tree of **nodes**. Every node is a JSON object with a `type` field naming a catalog
 component; the remaining fields are that component's properties. **All string fields are plain text**
-(the client escapes them at render). There is **no node that carries raw HTML or script.**
+(the client escapes them at render) — except a field the registry declares as **markdown source**,
+which a client renders only under the registry's
+[*markdown rendering contract*](registries/ui-catalog-nodes.md#markdown-rendering-contract-since-v018),
+never as HTML. There is **no node that carries raw HTML or script.**
 
 The node vocabulary is defined by the **REST/ACT UI Catalog Node Types registry**
 ([`registries/ui-catalog-nodes.md`](registries/ui-catalog-nodes.md)). The registry is
@@ -88,10 +91,24 @@ registry both speak, they agree.
 - Inline editing (the registry's v0.4 facet contracts) MUST capture edited content only as
   plain text: pasted or composed input enters the edited value as a plain string (or a checkbox
   boolean), never as markup, and an edited or optimistically echoed value MUST reach the DOM
-  only as a form-control value or a text node. A client MUST NOT parse or serialize any markup
-  shorthand — rich text reaches the client only as the registry's `runs` data model (a closed
-  mark whitelist over text; run text is never interpreted as markup), and any shorthand-to-runs
-  parsing is the **verb's** job, server-side.
+  only as a form-control value or a text node. A client MUST NOT **serialize** edited content
+  into any markup, and MUST NOT parse markup shorthand in any field **except a declared
+  markdown-source field, which it parses only to render it** under the markdown rendering
+  contract; rich text that is *edited* still reaches the client as `runs` or as plain source text,
+  and edit capture stays plain text. `runs` is the registry's rich-text data model (a closed mark
+  whitelist over text; run text is never interpreted as markup), and any shorthand-to-runs parsing
+  is the **verb's** job, server-side.
+
+  For a `text` node whose `markdown` is consumed and which carries an `edit` facet of kind
+  `"multiline"`, `edit.value` is the markdown source. A client MAY present a source editor in
+  place of the plain multi-line text area, and MAY render the in-progress source under the
+  markdown rendering contract (live preview). This is an exception to "the edited value MUST
+  reach the DOM only as a control value or text node". Capture stays plain text:
+  - the committed value is exactly the source characters the author typed, or pasted as plain
+    text;
+  - a client MUST NOT build the value by serializing a document model, and MUST NOT normalize it;
+  - every source character MUST remain reachable for editing: a rendered construct reveals its
+    source when the selection enters it, or a source mode is available.
 - Facet commits follow the registry's notification-rule deviation: success is silent (no `ok`
   notification — the clearing of the pending affordance is the signal); failure surfaces `err`
   and reverts any optimistic echo. Servers SHOULD return problem-detail text on a failed facet
@@ -127,6 +144,8 @@ The catalog is closed and the client is trusted; therefore:
 - The client **escapes every string** and **scheme-checks every URL** (any URL-valued field is
   restricted to safe schemes), exactly as [`render-html`](../examples/render-html) sanitizes its
   output.
+- Markdown source is parsed to a closed element set with no raw-HTML path; raw HTML inside it
+  renders as literal text.
 - Unknown node types are inert. A newer verb targeting a richer catalog degrades safely on an older
   client.
 - A view runs **run-as-caller**, so it can place in the document only data the caller may read; the

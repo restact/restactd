@@ -26,8 +26,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0090](../decisions/0090-ui-catalog-v013-chart-view.md),
 [ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md),
 [ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md),
-[ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md), and
-[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md).
+[ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md),
+[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md), and
+[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -83,8 +84,11 @@ These rules apply to every node type; per-node entries reference them rather tha
   *what* renders — only whether unchanged content is re-rendered. This field is unrelated to
   `treeItem.id` and `relationChoice.id`, which are required commit inputs on embedded shapes,
   not node fields, and are unchanged by this rule.
-- **Text rule (escaping).** Every string field is plain text and MUST reach the DOM only as text
-  content (text nodes) — there is no raw-HTML path for verb-supplied strings. Enumerated fields
+- **Text rule (escaping).** Every string field is plain text — **except `text.markdown`,
+  rendered only under the
+  [markdown rendering contract](#markdown-rendering-contract-since-v018)** — and MUST reach the
+  DOM only as text content (text nodes) — there is no raw-HTML path for verb-supplied strings.
+  Enumerated fields
   (`text.style`, `callout.style`) are strictly whitelisted: any value outside the whitelist falls
   back to the documented default, and the raw value MUST never reach a class name, attribute, or
   markup.
@@ -96,7 +100,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   at every nesting depth), the board move contract's `verb` (`board.move.verb`, the `cardMove`
   shape — see the `board` entry), `viewEmbed.view`, and each pager affordance's `view`
   (`pagerNav.view` on a `pager`, at every member position — `prev`/`next`/`first`/`last` and
-  each `jump[]` entry; see the `dataGrid` and `page` entries)) is a
+  each `jump[]` entry; see the `dataGrid` and `page` entries), and each link destination inside
+  `text.markdown` that is not an external href (validated before any navigation; unresolvable →
+  inert)) is a
   **string** whose **entire value** matches the route grammar
   `[A-Za-z0-9_.\-/{}]*:[A-Za-z][A-Za-z0-9]*` (anchored at both ends — a substring match does not
   satisfy this rule). The path portion MAY be **empty**: `:verbName` is the protocol's **unbound**
@@ -133,9 +139,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   path is missing or fails validation renders inert per its entry (for `image`: an inert
   placeholder carrying the `alt` text, with no fetch). External URLs and `data:` URIs are
   unrepresentable by design — this closes exfiltration and tracking-pixel vectors.
-- **External-link rule (Since v0.5; generalized v0.10).** The catalog has exactly **two**
+- **External-link rule (Since v0.5; generalized v0.10).** The catalog has exactly **three**
   sanctioned external-href surfaces: a `gridCell` in a `url`-typed `gridColumn` (see
-  `dataGrid`; Since v0.5), and the `externalLink` node (Since v0.10). Both consume one shared
+  `dataGrid`; Since v0.5), the `externalLink` node (Since v0.10), and a link inside
+  `text.markdown`. All three consume one shared
   **external-href gate**: the candidate is a string of at most 2048 characters; it parses as an
   **absolute** URL under the URL implementation the client's rendering environment itself
   navigates with (for web clients, the WHATWG URL parser), with **no base URL supplied** — a
@@ -252,6 +259,16 @@ be captured only as a plain-text string (or the checkbox boolean): pasted or com
 enter the edited value as plain text, never as markup, and the edited value MUST reach the DOM
 only as a control value or text node. The commit contract, triggers, one-in-flight queueing,
 pending/echo/revert, and repaint rules below are identical for every kind.
+
+**Markdown source editing (Since v0.18).** For a `text` node whose `markdown` is consumed and which
+carries an `edit` facet of kind `"multiline"`, `edit.value` is the markdown source. A client MAY
+present a source editor in place of the plain multi-line text area, and MAY render the in-progress
+source under the markdown rendering contract (live preview). This is an exception to "the edited
+value MUST reach the DOM only as a control value or text node". Capture stays plain text:
+- the committed value is exactly the source characters the author typed, or pasted as plain text;
+- a client MUST NOT build the value by serializing a document model, and MUST NOT normalize it;
+- every source character MUST remain reachable for editing: a rendered construct reveals its
+  source when the selection enters it, or a source mode is available.
 
 **`multiselect` editing rules (Since v0.17).** *Seed.* The seed (per `value`) is parsed with the client's JSON parser, never evaluated. A seed empty after trimming ASCII whitespace is the empty set; otherwise the facet is consumed **iff** the seed parses to an array every entry of which is a string, and any other seed — a non-array, an array holding a non-string, unparseable text — makes **the facet ignored** (read-only render): an editor that cannot show the stored tags would, on its first commit, overwrite them with whatever it did show. *Chips.* One removable chip per seed entry, in array order, duplicates included; chip text is the entry, as text (text rule). Removing a chip MUST be operable by pointer **and** by keyboard. *Entry and typeahead.* The entry field suggests the consumed `options` entries; which entries match the typed text is the client's choice (non-normative); suggestions never constrain the committed value (advisory-validation rule — the `select` posture). *Create-on-type.* Whenever the typed text, trimmed of ASCII whitespace, is non-empty, the client MUST offer to add it as a token whether or not it matches an `options` entry; choosing a suggestion, or confirming the typed text (Enter in the entry field), adds one chip and clears the entry field. Enter in the entry field adds a token and is never a commit trigger. A trimmed-empty text adds nothing; a token equal by code units, after trimming, to an existing chip is not added a second time; case is not folded. A token is added **only by an explicit act** — never on loss of focus (uncommitted typed text is discarded, since a blur is not a decision), and pasted text is never split on a separator (a pasted `a, b` is the single token `a, b`; tags may contain commas). *Commit.* `value` is the JSON-encoded array of the current chips' texts in chip order — `"[]"` when none remain, **never `""`**. Commit trigger: focus leaving the control (entry field and chips together — the `relation` posture); the client MAY additionally commit after each chip added or removed. The one-in-flight, echo, pending, revert and repaint rules below apply unchanged.
 
@@ -460,6 +477,51 @@ two conforming clients in different locales legitimately render different text. 
 no format hint in this version — a formatted display over an editable cell is a second contract this
 registry has not needed.
 
+## Markdown rendering contract (Since v0.18)
+
+This section is normative. It governs every field this registry declares as **markdown source**
+— in this version, only `text.markdown` (see the `text` entry). A client consumes such a field only
+if it implements this contract, and renders it only under this contract, never as HTML.
+
+- **Grammar reference.** Markdown source is interpreted per
+  [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) with exactly these extensions: GFM
+  tables, GFM strikethrough with a double tilde only, GFM task-list item markers, and literal
+  autolinks for `http://`/`https://` only (no `www.`, no e-mail). Every other construct follows
+  the cut line.
+- **The cut line.**
+  - **Renders.** Paragraphs; emphasis (`*em*`), strong (`**strong**`) and strikethrough
+    (`~~strike~~`); inline code; fenced and indented code blocks; ATX and setext headings; bullet
+    and ordered lists (with start number), including task-list markers; blockquotes; thematic
+    breaks; tables with alignment; links — inline `[t](dest)`, autolinks `<…>`, and bare
+    `http(s)://` text; backslash escapes; entity and numeric character references (decoded to
+    characters, as text).
+  - **Renders as literal characters.** Raw HTML (block and inline, including comments), images,
+    link reference definitions and reference-style links, footnotes render as their
+    literal characters, as do definition lists, attribute syntax, wiki-links, emoji shortcodes,
+    and any construct not listed under **Renders**. Front matter and math have no special
+    meaning: their characters are interpreted by the rules above, so a `---` line can render as a
+    thematic break and `$…$` text can contain emphasis.
+- **Line breaks.** Line breaks inside a paragraph render as line breaks.
+- **Closed element set.** The output is a closed element set, and **a client MUST NOT create any
+  element or attribute from markdown content except through that set**.
+- **Images.** An image's source is never fetched.
+- **Links.** Links follow the external-href gate or the route rule, else inert; titles are not
+  rendered.
+- **Limits.** A client MUST bound the work it does per field and MUST render the source verbatim
+  as text (with `pre` whitespace semantics) rather than fail, hang or truncate when a field
+  exceeds its limits. **Author floor:** a field of at most 16,384 characters nesting no deeper
+  than 8 is rendered formatted by every consuming client. A client that renders a markdown field
+  while it is being edited MUST keep the editor responsive for any content, and MUST apply the
+  same limit decision to the whole field as it does for display. Non-normative note: some
+  published markdown parsers are super-linear on runs of emphasis delimiters and on nested
+  brackets, and the [corpus](fixtures/markdown/) includes such inputs.
+- **Approvals.** A consuming client that offers an approve-this-text action SHOULD offer the exact
+  source.
+- **Conformance means structure.** For any input within the author floor, conforming clients
+  produce the same structure: the same element kinds from the closed set, the same nesting, the
+  same text content and the same link classification. Class names, styling and the heading-level
+  offset are client choices.
+
 ## Registered node types
 
 | Node | Since | Status |
@@ -651,14 +713,17 @@ A block of body text.
 | `value` | string | no | Rendered as text; nullish → empty text (malformed-input rule). |
 | `style` | `"body"` \| `"muted"` \| `"heading"` \| `"pre"` | no (default `body`) | Strict whitelist: any other value — absent, non-string, or unrecognized (including multi-token strings) — MUST fall back to `body`, and the raw value MUST never reach a class name or attribute (text rule). Unchanged in v0.4: `heading` remains a presentation style; document headings are the dedicated `heading` node. `pre` (Since v0.16) is pre-formatted **prose**: a client that consumes it MUST preserve every line break and every run of whitespace in the displayed text as rendered whitespace (whitespace-only lines are content and MUST NOT be collapsed), MUST wrap a line that overflows its container — never a horizontal scroll, never an overflow that widens the page — **including a single unbroken run of non-whitespace characters longer than the container, which MUST also wrap** (a client that preserves whitespace without also breaking long unbroken runs — a 400-character URL, a base64 blob — has not satisfied this obligation; T3-F6's 1,659 px line was exactly that), and renders in the body register, the same face and size as `body`, **not** monospace (a verbatim monospace block is `code`). The style applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in it is ever parsed as markup. A pre-v0.16 client falls back to `body` by this same row: the words render, the line structure collapses — lost layout, never lost content. |
 | `runs` | entry[] | no | Inline rich text. Each entry is `{text, marks?, view?}`. Present and non-empty **after per-entry validation** → `runs` supersedes `value` for display; otherwise the node renders `value` as above. Per entry: `text` — the run's content, as text (text rule; a nullish `text` drops the entry); `marks` — array of mark tokens from the closed set `"b"` \| `"i"` \| `"code"` \| `"link"`, each consumed iff exactly a member (strict whitelist; unknown or non-string tokens are ignored individually and MUST never reach a class name, attribute, or markup; non-array → no marks); `view` — consumed iff the entry's marks include `link` **and** it passes the route rule, making the run an activation target exactly like a `link` node (pointer + keyboard activation, validated before any fetch); a `link` mark without a valid `view` renders the run as plain text (inert). Marks compose (a run may be bold **and** code). **Nothing in a run is ever parsed as markup** — a run's `text` containing `**` or `<b>` renders those characters literally. Non-array `runs` → absent (malformed-input rule). |
-| `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
+| `markdown` | string | no | Since v0.18. It is consumed iff it is a non-empty string and the client implements the [contract](#markdown-rendering-contract-since-v018). When consumed it supersedes `runs` and `value` for display. `style` applies only as `body`/`muted` register (`heading` and `pre` fall back to `body`). Nullish or non-string → absent (malformed-input rule). With `edit`, `edit.value` is the markdown source, and edit capture stays plain text. |
+| `edit` | edit facet | no | Per the **`edit` facet contract**. Authors pair it with `runs` by supplying the stored rich-text source as `edit.value`; the client never parses or serializes any markup shorthand except display rendering of `markdown` per the [contract](#markdown-rendering-contract-since-v018) — parsing is server-side (see [`../presentation-verbs.md`](../presentation-verbs.md) §4). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
 
 Authoring guidance: a verb emitting `runs` SHOULD also emit `value` as the plain-text flattening —
 pre-v0.4 clients ignore `runs` and render `value`, so the words never disappear; a v0.4 client
-ignores `value` when `runs` is consumed.
+ignores `value` when `runs` is consumed. A verb emitting `markdown` (Since v0.18) SHOULD also emit
+`value`, preferably the raw source.
 
-Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4; `style: "pre"`: v0.16). Status: provisional.
+Since: v0 (`runs`, `edit`, `move`, `remove`: v0.4; `style: "pre"`: v0.16; `markdown`: v0.18).
+Status: provisional.
 
 ### `badge`
 

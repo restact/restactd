@@ -1,0 +1,841 @@
+{
+  "format": "restact-markdown-fixtures/1",
+  "routes": [
+    "ws/demo:view",
+    ":home"
+  ],
+  "cases": [
+    {
+      "id": "paragraphs",
+      "input": "one\n\ntwo",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "one"
+            ]
+          },
+          {
+            "kind": "paragraph",
+            "c": [
+              "two"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "line-break-in-paragraph",
+      "note": "A line break inside a paragraph renders as a line break.",
+      "input": "first line\nsecond line",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "first line",
+              {
+                "kind": "lineBreak"
+              },
+              "second line"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "crlf-line-break",
+      "input": "first\r\nsecond",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "first",
+              {
+                "kind": "lineBreak"
+              },
+              "second"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "lone-cr-line-break",
+      "note": "A lone CR is a line ending.",
+      "input": "first\rsecond",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "first",
+              {
+                "kind": "lineBreak"
+              },
+              "second"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "emphasis-strong",
+      "input": "*em* _em_ **strong** __strong__",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              {
+                "kind": "emphasis",
+                "c": [
+                  "em"
+                ]
+              },
+              " ",
+              {
+                "kind": "emphasis",
+                "c": [
+                  "em"
+                ]
+              },
+              " ",
+              {
+                "kind": "strong",
+                "c": [
+                  "strong"
+                ]
+              },
+              " ",
+              {
+                "kind": "strong",
+                "c": [
+                  "strong"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "strikethrough-double-tilde",
+      "input": "~~struck~~",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              {
+                "kind": "strikethrough",
+                "c": [
+                  "struck"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "strikethrough-single-tilde-literal",
+      "note": "GFM strikethrough with a double tilde only.",
+      "input": "~not struck~",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "~not struck~"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "inline-code",
+      "input": "a `code <b>` span",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a ",
+              {
+                "kind": "code",
+                "text": "code <b>"
+              },
+              " span"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fenced-code",
+      "input": "```js\nconst x = 1;\n```",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "codeBlock",
+            "text": "const x = 1;\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "indented-code",
+      "input": "    indented\n    block",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "codeBlock",
+            "text": "indented\nblock\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "crlf-in-fenced-code",
+      "input": "```\na\r\nb\n```",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "codeBlock",
+            "text": "a\nb\n"
+          }
+        ]
+      },
+      "note": "Line endings compare as LF (see the README)."
+    },
+    {
+      "id": "atx-headings",
+      "input": "# One\n\n###### Six",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "heading",
+            "level": 1,
+            "c": [
+              "One"
+            ]
+          },
+          {
+            "kind": "heading",
+            "level": 6,
+            "c": [
+              "Six"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "setext-headings",
+      "input": "One\n===\n\nTwo\n---",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "heading",
+            "level": 1,
+            "c": [
+              "One"
+            ]
+          },
+          {
+            "kind": "heading",
+            "level": 2,
+            "c": [
+              "Two"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "bullet-list",
+      "input": "- a\n- b",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "list",
+            "ordered": false,
+            "c": [
+              {
+                "kind": "item",
+                "c": [
+                  "a"
+                ]
+              },
+              {
+                "kind": "item",
+                "c": [
+                  "b"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "ordered-list-start",
+      "input": "3. three\n4. four",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "list",
+            "ordered": true,
+            "start": 3,
+            "c": [
+              {
+                "kind": "item",
+                "c": [
+                  "three"
+                ]
+              },
+              {
+                "kind": "item",
+                "c": [
+                  "four"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "nested-list",
+      "input": "- a\n  - b\n    - c",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "list",
+            "ordered": false,
+            "c": [
+              {
+                "kind": "item",
+                "c": [
+                  "a",
+                  {
+                    "kind": "list",
+                    "ordered": false,
+                    "c": [
+                      {
+                        "kind": "item",
+                        "c": [
+                          "b",
+                          {
+                            "kind": "list",
+                            "ordered": false,
+                            "c": [
+                              {
+                                "kind": "item",
+                                "c": [
+                                  "c"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "task-list",
+      "input": "- [ ] open\n- [x] done",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "list",
+            "ordered": false,
+            "c": [
+              {
+                "kind": "item",
+                "c": [
+                  " open"
+                ],
+                "task": "unchecked"
+              },
+              {
+                "kind": "item",
+                "c": [
+                  " done"
+                ],
+                "task": "checked"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "blockquote",
+      "input": "> quoted\n>\n> > nested",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "blockquote",
+            "c": [
+              {
+                "kind": "paragraph",
+                "c": [
+                  "quoted"
+                ]
+              },
+              {
+                "kind": "blockquote",
+                "c": [
+                  {
+                    "kind": "paragraph",
+                    "c": [
+                      "nested"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "thematic-break",
+      "input": "above\n\n***\n\nbelow",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "above"
+            ]
+          },
+          {
+            "kind": "thematicBreak"
+          },
+          {
+            "kind": "paragraph",
+            "c": [
+              "below"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "table-alignment",
+      "input": "| l | c | r | n |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "table",
+            "align": [
+              "left",
+              "center",
+              "right",
+              null
+            ],
+            "head": [
+              [
+                [
+                  "l"
+                ],
+                [
+                  "c"
+                ],
+                [
+                  "r"
+                ],
+                [
+                  "n"
+                ]
+              ]
+            ],
+            "body": [
+              [
+                [
+                  "1"
+                ],
+                [
+                  "2"
+                ],
+                [
+                  "3"
+                ],
+                [
+                  "4"
+                ]
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "backslash-escapes",
+      "input": "\\*not em\\* \\# \\[x\\]",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "*not em* # [x]"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "entities",
+      "input": "&amp; &copy; &#65; &#x42;",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "& \u00a9 A B"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "nul-replaced",
+      "note": "CommonMark replaces U+0000 with U+FFFD.",
+      "input": "a\u0000b",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a\ufffdb"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "numeric-reference-zero",
+      "note": "CommonMark replaces the numeric reference &#0; with U+FFFD.",
+      "input": "a&#0;b",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a\ufffdb"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "bidi-zero-width-as-text",
+      "input": "a\u202eb\u200bc",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a\u202eb\u200bc"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "raw-html-inline-literal",
+      "input": "a <b>bold</b> c",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a <b>bold</b> c"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "raw-html-comment-literal",
+      "input": "<!-- hidden -->",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "<!-- hidden -->"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "image-literal",
+      "note": "Images render as their literal characters; the source is never fetched.",
+      "input": "![alt](https://t.example/p.gif)",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "![alt](https://t.example/p.gif)"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "image-empty-alt-literal",
+      "input": "![](https://t.example/q.gif)",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "![](https://t.example/q.gif)"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "reference-definition-literal",
+      "input": "[x][ref]\n\n[ref]: /url \"hidden title\"",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "[x][ref]"
+            ]
+          },
+          {
+            "kind": "paragraph",
+            "c": [
+              "[ref]: /url \"hidden title\""
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "footnote-literal",
+      "input": "text[^1]\n\n[^1]: note",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "text[^1]"
+            ]
+          },
+          {
+            "kind": "paragraph",
+            "c": [
+              "[^1]: note"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dollar-signs-plain-text",
+      "note": "Math has no special meaning; with no markdown inside, the characters are plain text.",
+      "input": "$x^2$ and $$y$$",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "$x^2$ and $$y$$"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "front-matter-is-ordinary-markdown",
+      "note": "Front matter has no special meaning: a thematic break, then a setext level-2 heading.",
+      "input": "---\ntitle: x\n---",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "thematicBreak"
+          },
+          {
+            "kind": "heading",
+            "level": 2,
+            "c": [
+              "title: x"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "math-is-ordinary-markdown",
+      "note": "Math has no special meaning: the text between the dollar signs can contain emphasis.",
+      "input": "$a *b* c$",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "$a ",
+              {
+                "kind": "emphasis",
+                "c": [
+                  "b"
+                ]
+              },
+              " c$"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "definition-list-literal",
+      "input": "Term\n: definition",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "Term",
+              {
+                "kind": "lineBreak"
+              },
+              ": definition"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "attribute-syntax-literal",
+      "input": "# Heading {.cls #id}",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "heading",
+            "level": 1,
+            "c": [
+              "Heading {.cls #id}"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "wiki-link-literal",
+      "input": "[[Page Name]]",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "[[Page Name]]"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "emoji-shortcode-literal",
+      "input": ":smile:",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              ":smile:"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "bare-www-not-linked",
+      "note": "Literal autolinks are http:// and https:// only (no www., no e-mail).",
+      "input": "www.x.example",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "www.x.example"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "bare-email-not-linked",
+      "input": "someone@x.example",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "someone@x.example"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
