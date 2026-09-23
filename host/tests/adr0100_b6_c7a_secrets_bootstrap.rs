@@ -95,9 +95,15 @@
 //! No other secrets.rs `{e}`/`{path}` traces to anything beyond: the
 //! operator's own `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT`/
 //! `RESTACT_SECRETS_TOKEN_FILE` env values; `io::Error`s from
-//! `std::fs`/`serde_json` (host/library text -- confirmed live below,
-//! `serde_json`'s parse-failure Display never quotes the secret file's OWN
-//! decoded content, only a line/column position); and, for the D8 audit
+//! `std::fs`/`serde_json` -- host/library text, confirmed live below, but
+//! **NOT unconditionally true of `serde_json`'s own `Display` as first
+//! written here (S-1, review-B6-c7a.md, fixed in the same round this
+//! comment was corrected)**: `read_map`'s `Category::Data` errors
+//! (`invalid type`/`invalid value` -- a stored record of the wrong JSON
+//! shape) Display the offending content VERBATIM, so they quoted the
+//! secret file's own decoded value until this round's fix substituted a
+//! position-only message for that one class; `Category::Syntax`/`Eof`
+//! never quoted input and are unchanged; and, for the D8 audit
 //! line, the HTTP data-plane CALLER's own `object_path`/`principal` (traced
 //! next).
 //!
@@ -106,7 +112,7 @@
 //! | Site | Level | Target | Pre-init | Why |
 //! |---|---|---|---|---|
 //! | `secrets.rs:439` `"fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"` | ERROR | `TARGET_SECRETS` (new) | NO | `fatal:` + `exit(1)`; `{path}` is the operator's own env value (post `file:`-prefix-strip); `{e}` is `FileSecretsBackend::open`'s `io::Error` -- `write_atomic_secure`'s own `fs::OpenOptions`/`fs::rename` errors, or `check_secure_permissions`'s own message (embeds the SAME known path + a computed octal mode) -- host/library text throughout. |
-//! | `secrets.rs:443` `"fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s `io::Error` -- `check_secure_permissions` (host text) or `read_map`'s `serde_json::from_slice` parse error, whose `Display` is `"{msg} at line L column C"` -- a position, never a quoted excerpt of the secret file's own (base64) content (live-confirmed below: `"EOF while parsing a value at line 1 column 0"` for an empty file). |
+//! | `secrets.rs:443` `"fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s `io::Error` -- `check_secure_permissions` (host text) or `read_map`'s `serde_json::from_slice` error. `Category::Syntax`/`Category::Eof` keep `serde_json`'s own `Display`, `"{msg} at line L column C"` -- a position, never a quoted excerpt (live-confirmed below: `"EOF while parsing a value at line 1 column 0"` for an empty file). **A `Category::Data` error (a stored record of the wrong JSON type) DID quote the secret file's own decoded content verbatim** -- S-1, review-B6-c7a.md, fixed in this round: `read_map` now substitutes its own position-only message, `"invalid secrets-file record at line L column C"`, for that class only (live-confirmed below: the sentinel pin, `line 1 column 25`, plus its HTTP twin over `data.rs`'s `InvokeError::Unavailable` -> `http_util.rs`'s 503 `detail`). |
 //! | `secrets.rs:450-453` (flattened) `"fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static, no interpolation. |
 //! | `secrets.rs:458-466` (flattened) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend … {{\"value\":…}} …"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static host text (the embedded `{{\"value\":…}}` is the literal JSON shape a client would PUT, not an interpolated value). Reachable only in a build WITHOUT the `openbao` Cargo feature (`decide`'s `openbao_compiled: false` branch) -- the process-level byte pin below is `#[cfg(not(feature = "openbao"))]`-gated to match; the SITE_TABLE structural pin is textual (feature-independent), matching cluster 6's postgres precedent. |
 //! | `secrets.rs:471-473` (flattened) `"fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{u}` is the operator's own raw env value (Finding 2). |
@@ -307,6 +313,22 @@ impl HostProc {
             Ok(resp) => resp.status(),
             Err(ureq::Error::Status(code, _)) => code,
             Err(e) => panic!("DELETE request failed to even get a status: {e}"),
+        }
+    }
+
+    /// Like `put`, but also returns the response BODY -- needed for S-1's HTTP
+    /// twin, which reads a `problem+json` `detail` off a 503.
+    fn put_full(&self, path: &str, body: &str) -> (u16, String) {
+        match ureq::put(&format!("{}/v1/{path}", self.base))
+            .set("Content-Type", "application/json")
+            .send_string(body)
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                (status, resp.into_string().unwrap_or_default())
+            }
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
 }
@@ -533,6 +555,137 @@ fn b6c7a_json_format_secrets_file_fails_boot_check_is_an_error_event_on_restact_
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert_json_line(&stderr, secrets_boot_check_fail_line(), "restact.secrets", "ERROR");
+}
+
+// ── S-1 (review-B6-c7a.md, Blocking): a stored secret VALUE must never
+// reach stderr or an HTTP `detail` when a secrets-file record has the wrong
+// JSON type. `FileSecretsBackend::read_map` mapped every `serde_json` error
+// (`io::Error::other`) verbatim, and `serde_json`'s *data* errors
+// (`invalid type`/`invalid value`) Display the offending JSON content --
+// here, the stored secret's own bytes. `secrets.rs`'s `read_map` now
+// substitutes a position-only message for a `Category::Data` error;
+// `Category::Syntax`/`Category::Eof` (the existing empty-file pin above)
+// are untouched. The sentinel content and its expected line/column were
+// computed once against `StoredSecret`'s own shape
+// (`serde_json::from_str::<BTreeMap<String, StoredSecret>>`), not
+// hand-guessed.
+
+/// A secrets-file record of the wrong JSON type (a bare string instead of
+/// `{version,...,value_b64}`) -- the sentinel value must never appear on
+/// stderr, in either log format, and must never appear in the HTTP `detail`
+/// of a caller unrelated to it either.
+const C7A_S1_SENTINEL: &str = "C7A-VALUE-SENTINEL";
+
+fn secrets_type_error_boot_fail_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: invalid secrets-file record \
+     at line 1 column 25"
+}
+
+#[test]
+fn b6c7a_secrets_file_type_error_does_not_echo_the_stored_value_on_stderr_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, format!(r#"{{"k":"{C7A_S1_SENTINEL}"}}"#)).expect("seed a wrong-type record");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control: the fatal line still fires.
+    assert!(
+        stderr.lines().any(|l| l == secrets_type_error_boot_fail_line()),
+        "expected the byte-identical line {:?}; full stderr:\n{stderr}",
+        secrets_type_error_boot_fail_line()
+    );
+    // The sentinel VALUE must appear nowhere on stderr.
+    assert!(
+        !stderr.contains(C7A_S1_SENTINEL),
+        "the stored secret value {C7A_S1_SENTINEL:?} must never reach stderr; full \
+         stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_file_type_error_does_not_echo_the_stored_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, format!(r#"{{"k":"{C7A_S1_SENTINEL}"}}"#)).expect("seed a wrong-type record");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, secrets_type_error_boot_fail_line(), "restact.secrets", "ERROR");
+    assert!(
+        !stderr.contains(C7A_S1_SENTINEL),
+        "the stored secret value {C7A_S1_SENTINEL:?} must never reach any JSON line; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// The HTTP twin: a secrets file replaced MID-RUN with a wrong-type record
+/// holding a real-looking secret value must never return that value to an
+/// unrelated, anonymous caller's 503 `detail` (review-B6-c7a.md's live HTTP
+/// probe, `data.rs` -> `InvokeError::Unavailable` -> `http_util.rs`'s
+/// `detail`).
+#[test]
+fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_secret_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets_path = dir.path().join("secrets.json");
+    std::fs::write(&secrets_path, b"{}").expect("seed a valid empty map");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+    ]);
+
+    // The file is replaced (atomically, as an operator/other local process
+    // might) with a wrong-type record holding another principal's secret.
+    let tmp = secrets_path.with_extension("json.new");
+    std::fs::write(&tmp, format!(r#"{{"ws/alice/secrets/stripe":"{C7A_S1_SENTINEL}"}}"#))
+        .expect("write replacement file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    std::fs::rename(&tmp, &secrets_path).expect("atomic replace");
+
+    // An unrelated, anonymous caller PUTs a DIFFERENT key.
+    let (status, body) = host.put_full("ws/bob/secrets/k", r#"{"value":"bob-value"}"#);
+    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    assert!(
+        !body.contains(C7A_S1_SENTINEL),
+        "another principal's secret value {C7A_S1_SENTINEL:?} must never reach an HTTP \
+         `detail`; body:\n{body}"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains(C7A_S1_SENTINEL),
+        "the sentinel must never reach stderr either; full stderr:\n{stderr}"
+    );
 }
 
 fn secrets_partial_config_fatal_line() -> &'static str {

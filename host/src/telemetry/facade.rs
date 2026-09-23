@@ -1009,7 +1009,13 @@ pub(crate) const TARGET_AUTH: &str = "restact.auth";
 /// env (`RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT`/
 /// `RESTACT_SECRETS_TOKEN_FILE`, or their raw values echoed back verbatim
 /// on a scheme/config error) or host/library error text (`io::Error`,
-/// `serde_json`'s parse-position `Display`, or, `#[cfg(feature =
+/// `secrets.rs::read_map`'s `serde_json` error — a syntax/EOF error's own
+/// parse-position `Display`, or, for a data-shape error (a stored record of
+/// the wrong JSON type), `read_map`'s own position-only substitute, NEVER
+/// `serde_json`'s raw `Display`, which would otherwise quote the stored
+/// secret's decoded value verbatim (S-1, review-B6-c7a.md; this file
+/// previously described that substitution's target as unconditionally
+/// `serde_json`'s own text) — or, `#[cfg(feature =
 /// "openbao")]`, `secrets_openbao.rs`'s own error text, which can echo an
 /// OpenBao HTTP error body or a `ureq` `Transport` error's connection-target
 /// URL — pre-existing content this conversion changes nothing about, per

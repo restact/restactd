@@ -146,7 +146,29 @@ impl FileSecretsBackend {
 
     fn read_map(&self) -> io::Result<SecretsMap> {
         let bytes = fs::read(&self.path)?;
-        serde_json::from_slice(&bytes).map_err(io::Error::other)
+        serde_json::from_slice(&bytes).map_err(|e| {
+            // A `Category::Data` error (`invalid type`/`invalid value`/`missing
+            // field`) Displays the offending JSON content VERBATIM -- so a
+            // hand-seeded record of the wrong shape (a bare string instead of
+            // the `{version,...,value_b64}` struct, say) would otherwise quote
+            // the stored secret's own bytes into this fn's `io::Error`, which
+            // reaches both stderr (`fatal:`, TARGET_SECRETS) and, on a live
+            // backend error, an HTTP 503 `detail` (S-1, review-B6-c7a.md).
+            // Substitute a position-only message here; `Category::Syntax`/
+            // `Category::Eof` never quote input (`"EOF while parsing a value at
+            // line 1 column 0"`, `"expected value"`, ...), so those keep
+            // `serde_json`'s own `Display` unchanged -- every existing byte pin
+            // for an empty/malformed-syntax file stays byte-identical.
+            if e.classify() == serde_json::error::Category::Data {
+                io::Error::other(format!(
+                    "invalid secrets-file record at line {} column {}",
+                    e.line(),
+                    e.column()
+                ))
+            } else {
+                io::Error::other(e)
+            }
+        })
     }
 
     fn write_map(&self, map: &SecretsMap) -> io::Result<()> {
