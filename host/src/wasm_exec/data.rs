@@ -4882,10 +4882,16 @@ mod tests {
     #[test]
     fn b6_step0_span_volume_secret_mount_delete_by_owner() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
-            .expect("create");
+        exec.secret_mount_put(
+            MOUNT_PATH,
+            &alice(),
+            Zeroizing::new(b"v1".to_vec()),
+            BTreeMap::new(),
+        )
+        .expect("create");
         let policies = capture_policy_spans(|| {
-            exec.secret_mount_delete(MOUNT_PATH, &alice()).expect("owner delete should succeed");
+            exec.secret_mount_delete(MOUNT_PATH, &alice())
+                .expect("owner delete should succeed");
         });
         println!(
             "B.6 step 0 span-volume: {} restact.policy spans for one successful secrets-mount \
@@ -4898,9 +4904,9 @@ mod tests {
              captured: {policies:?}"
         );
         assert!(
-            policies
-                .iter()
-                .all(|p| p.fields.get("restact.policy.decision").map(String::as_str) == Some("allow")),
+            policies.iter().all(
+                |p| p.fields.get("restact.policy.decision").map(String::as_str) == Some("allow")
+            ),
             "every restact.policy span on a SUCCESSFUL delete must be an allow decision; \
              got {policies:?}"
         );
