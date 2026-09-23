@@ -1351,6 +1351,14 @@ fn dispatch(
     principal: &Principal,
     req: &MediatedRequest,
 ) -> Result<MediatedResponse, EgressError> {
+    // ADR-0100 D4: the `restact.egress.call` span, entered for the whole
+    // call so every return point below can record onto it. `connector`
+    // starts absent; the `validate` refusal arm records the fixed
+    // `__unvalidated__` sentinel (never `req.connector`, the caller's own
+    // unvalidated bytes), every other arm records the VALIDATED
+    // `prepared.connector`.
+    let span = crate::telemetry::facade::egress_call_span();
+    let _entered = span.enter();
     // D9 (I6, fix round 2): EVERY call — including a refusal from `validate`
     // itself, before a `Prepared` exists — is audited and metered. The three
     // gates below used to return before either ran at all; now every one of
@@ -1362,9 +1370,18 @@ fn dispatch(
             let outcome = Err(e);
             audit(&req.connector, principal, req, &[], None, &outcome);
             meter(state, principal, &outcome);
+            crate::telemetry::facade::record_egress_connector(
+                &span,
+                crate::telemetry::facade::UNVALIDATED_CONNECTOR,
+            );
+            crate::telemetry::facade::record_egress_outcome(
+                &span,
+                crate::telemetry::facade::egress_outcome(&outcome),
+            );
             return outcome;
         }
     };
+    crate::telemetry::facade::record_egress_connector(&span, &prepared.connector);
     // D6: the caller's own egress quota, checked BEFORE the call and counting
     // it (`+1` on `egress_calls`) — the `quota_storage_exceeded` precedent, so
     // an over-cap call is refused rather than performed and then billed.
@@ -1382,6 +1399,10 @@ fn dispatch(
             &outcome,
         );
         meter(state, principal, &outcome);
+        crate::telemetry::facade::record_egress_outcome(
+            &span,
+            crate::telemetry::facade::egress_outcome(&outcome),
+        );
         return outcome;
     }
     // D6: the process-wide in-flight bound, taken BEFORE the send and held for
@@ -1407,6 +1428,10 @@ fn dispatch(
                 &outcome,
             );
             meter(state, principal, &outcome);
+            crate::telemetry::facade::record_egress_outcome(
+                &span,
+                crate::telemetry::facade::egress_outcome(&outcome),
+            );
             return outcome;
         }
     };
@@ -1457,6 +1482,10 @@ fn dispatch(
         &outcome,
     );
     meter(state, principal, &outcome);
+    crate::telemetry::facade::record_egress_outcome(
+        &span,
+        crate::telemetry::facade::egress_outcome(&outcome),
+    );
     outcome
 }
 

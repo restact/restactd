@@ -115,6 +115,20 @@ mod wasm_exec;
 #[cfg(test)]
 mod http_tests;
 
+/// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
+/// A SIBLING of `http_tests`, not
+/// a submodule of it, so it reuses that module's `pub(crate)` state builders
+/// (`fresh_state`, `mk_state`, `with_egress`, `with_secrets`,
+/// `fresh_state_egress_configured`) the same way `mcp_facet`'s own tests do
+/// — see `http_tests.rs`'s doc comments on those functions. `allow(dead_code)`
+/// at the module boundary (not inside the pinned file itself, which this
+/// task's brief holds unedited): `get_as` is request-plumbing this RED-pinned
+/// harness ships ahead of every test that will need a bearer-authenticated
+/// GET, not dead scaffolding to trim.
+#[cfg(test)]
+#[allow(dead_code)]
+mod spans_tests;
+
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
@@ -1402,7 +1416,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     match tokio::task::spawn_blocking(move || store.ping()).await {
         Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
         Ok(Err(e)) => {
-            eprintln!("restact.readyz store_unreachable err={e}");
+            eprintln!("{} store_unreachable err={e}", telemetry::facade::LOG_READYZ);
             problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -1589,6 +1603,11 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         // the OpenAPI extension, ADRs, examples, conformance) so the static
         // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
         // Safelisted top-level dirs only, with canonicalized containment.
+        // Reverted from an earlier leftover
+        // `.fallback_service(axum::routing::any(repo_doc))` — moving
+        // `http.server` to the router-wide layer below removed the per-route
+        // `MethodRouter::layer` this used to pair with, so the two forms are
+        // equivalent now and the plain handler form is simpler.
         .fallback(repo_doc);
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
@@ -1605,6 +1624,20 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state);
     router
+        // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
+        // trace per inbound HTTP request" — applied here at the outermost
+        // router (replacing the former `MethodRouter::layer` +
+        // `fallback_service` pair scoped to `/v1/{*path}` + the doc-site
+        // fallback only), so every route this function registers (the static
+        // management plane, `/operations/*`, custom embedder routes, the MCP
+        // facet, the unmatched-path fallback, …) gets exactly one span, with
+        // `http.route` present only for a route axum actually matched (the
+        // `MatchedPath` request-extension is inserted by axum's routing
+        // BEFORE a router-level `.layer()` runs — see `MatchedPath`'s own
+        // "Accessing `MatchedPath` via extensions" doc example, which uses
+        // this exact `Router::layer` position — so it's visible here despite
+        // sitting outside any single `.route()` call).
+        .layer(axum::middleware::from_fn(http_server_span_middleware))
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
@@ -1612,6 +1645,50 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+/// The `http.server` middleware span (ADR-0100 D4): method + matched route
+/// template, `http.route` present only when [`axum::extract::MatchedPath`]
+/// resolved (absent on an unmatched/fallback path — the `MatchedPath` docs'
+/// own "Accessing `MatchedPath` via extensions" pattern, read BEFORE
+/// `next.run` consumes the request). Status is recorded on the way out.
+async fn http_server_span_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use tracing::Instrument as _;
+    let method = req.method().as_str().to_string();
+    let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+    // The raw `Host` header value is validated by
+    // `telemetry::facade::server_address` (host[:port] grammar, ≤ 253 bytes)
+    // BEFORE it ever reaches a span field — an unparsed/oversized/userinfo-
+    // carrying Host header leaves `server.address` absent, never truncated
+    // or recorded verbatim.
+    let raw_host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
+    let matched_route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    let span = telemetry::facade::http_server_span(&method, &scheme);
+    if let Some(route) = &matched_route {
+        telemetry::facade::record_http_route(&span, route);
+    }
+    if let Some(address) = &validated_address {
+        telemetry::facade::record_server_address(&span, address);
+    }
+    async move {
+        let resp = next.run(req).await;
+        telemetry::facade::record_http_status(&tracing::Span::current(), resp.status().as_u16());
+        resp
+    }
+    .instrument(span)
+    .await
 }
 
 /// Build an axum [`MethodRouter`] that adapts a [`RouteHandler`] (ADR-0052 Phase 2): it
@@ -1652,7 +1729,7 @@ fn custom_route_handler(
                 // wrong secret, ...) still reaches the handler exactly as
                 // before — it just carries the anonymous principal, which the
                 // mediated call refuses.
-                let principal = authenticate_request(&state, &parts.headers)
+                let principal = authenticate_in_span(&state, &parts.headers)
                     .await
                     .unwrap_or_else(|_| Principal::anonymous());
                 if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
@@ -1690,7 +1767,22 @@ fn custom_route_handler(
                 };
                 // The handler runs on the blocking pool (it may `block_on`). A panic →
                 // 500; a returned `Err(RouteError)` → an RFC 9457 problem.
-                let resp = match tokio::task::spawn_blocking(move || handler(rc)).await {
+                //
+                // ADR-0100 D4: carries the calling task's span AND dispatch across
+                // the `spawn_blocking` hop (see `invoke.rs::run_wasm_blocking`'s
+                // longer comment on why both are needed) — an embedder's route
+                // handler may reach `RouteContext::mediated_call`, which creates
+                // `restact.egress.call`.
+                let carry_span = tracing::Span::current();
+                let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+                let resp = match tokio::task::spawn_blocking(move || {
+                    tracing::dispatcher::with_default(&carry_dispatch, || {
+                        let _entered = carry_span.enter();
+                        handler(rc)
+                    })
+                })
+                .await
+                {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         let status = StatusCode::from_u16(e.status)
@@ -2061,6 +2153,17 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
         let events = bus.drain_captured();
+        // Classify NATIVELY, in-process, on the
+        // fully-typed `result` — BEFORE it is flattened to a `code` string a
+        // guest could otherwise steer — via the SAME `facade::invoke_outcome`
+        // the parent's in-process backend uses. Computed on `&result` so
+        // `result` is still available to move into the `match` below. This
+        // is `facade::wire_tag_for`, the ONE
+        // function both this call site and the oracle pin
+        // (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_
+        // class`, `telemetry/facade.rs`) call, so the oracle actually pins
+        // THIS call site rather than a copy of its logic.
+        let outcome = telemetry::facade::wire_tag_for(&result);
         Ok(match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -2070,6 +2173,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 detail: None,
                 consumed_fuel,
                 events,
+                outcome: None,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -2081,6 +2185,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     detail: Some(detail),
                     consumed_fuel,
                     events,
+                    outcome: Some(outcome),
                 }
             }
         })
@@ -2112,13 +2217,89 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 ///
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
+/// ADR-0100 D4: records onto whatever `restact.auth` span is already
+/// CURRENT, rather than minting its own — this function is shared by every
+/// authenticated call site. The span itself is
+/// NOT always minted by [`handle_v1`] specifically — most call sites mint
+/// theirs through [`authenticate_in_span`] below, and a handful that predate
+/// that helper (`handle_v1`, `list_objects_handler`, `upload_module`, and
+/// the async-operations listing/poll/cancel handlers) mint their own by
+/// hand around a direct call to this function instead; MCP's `call_tool`
+/// also calls this function directly, under `restact.mcp.call_tool` (never
+/// `restact.auth`). Either way, exactly one `restact.auth` span exists per
+/// request by the time this function records onto it — enforced by
+/// `spans_tests.rs`'s
+/// `no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_
+/// and_mcp` structural pin, not by this doc comment.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, Response> {
+    let result = authenticate_request_inner(state, headers).await;
+    let span = tracing::Span::current();
+    match &result {
+        Ok((principal, mechanism)) => {
+            telemetry::facade::record_auth_success(&span, principal, *mechanism);
+            // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
+            // `X-Restact-Turn-Id`, non-anonymous principals only.
+            let raw = headers
+                .get(telemetry::facade::TURN_ID_HEADER)
+                .and_then(|v| v.to_str().ok());
+            telemetry::facade::record_turn_id(&span, principal, raw);
+        }
+        // A REJECTED authentication still gets
+        // `restact.auth.outcome=rejected` — no longer an empty span.
+        Err(_) => telemetry::facade::record_auth_rejected(&span),
+    }
+    result.map(|(p, _)| p)
+}
+
+/// ADR-0100 D4: the ONE facade helper for a call site
+/// that authenticates with no dedicated `restact.auth` span already wrapping
+/// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
+/// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
+/// embedder-registered custom route route through this instead of calling
+/// `authenticate_request` directly. This is NOT
+/// the only path onto a `restact.auth` span, and getting one is not
+/// enforced "by construction" merely by this function existing — a call
+/// site may still mint its own span by hand and call `authenticate_request`
+/// directly instead. `handle_v1`, `list_objects_handler`, `upload_module`,
+/// and the async-operations listing/poll/cancel handlers do exactly that
+/// (they predate this helper); MCP's `call_tool` calls
+/// `authenticate_request` directly too, under
+/// `restact.mcp.call_tool` (it cannot use this helper — its call runs from
+/// inside the `rmcp` SDK's own tool-call dispatch, already current under
+/// that span, so D4 documents that span as MCP's auth span instead of
+/// minting a second one). What actually closes the gap is a structural pin,
+/// `spans_tests.rs`'s `no_authenticate_request_call_outside_the_helper_the_
+/// ad_hoc_wrappers_and_mcp`: any NEW direct call to `authenticate_request`
+/// outside its fixed allowlist fails that test, so a new authenticating
+/// call site belongs here instead.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn authenticate_in_span(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
+    use tracing::Instrument as _;
+    let auth_span = telemetry::facade::auth_span();
+    async { authenticate_request(state, headers).await }
+        .instrument(auth_span)
+        .await
+}
+
+/// [`authenticate_request`]'s body, additionally returning WHICH mechanism
+/// (if any) produced the principal — `None` for anonymous (D4: "there is no
+/// `anonymous` mechanism value") — so the wrapper above can record
+/// `restact.auth.mechanism` on the `restact.auth` span only when a
+/// credential was actually presented.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn authenticate_request_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(Principal, Option<&'static str>), Response> {
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
-        return Ok(p);
+        return Ok((p, Some("trusted-header")));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2127,7 +2308,7 @@ async fn authenticate_request(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return Ok(p),
+                Ok(Ok(p)) => return Ok((p, Some("oidc"))),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2167,8 +2348,9 @@ async fn authenticate_request(
             let (scheme, rest) = s.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then_some(rest)
         });
+    let mechanism = token.is_some().then_some("hs256");
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => Ok(p),
+        Ok(p) => Ok((p, mechanism)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2212,7 +2394,23 @@ fn deny_anonymous_mutation(
 /// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0029.
 /// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
+///
+/// ADR-0100 B3: a standalone route (not nested under
+/// `handle_v1`), so — now that `http.server` is router-wide — it mints its
+/// OWN `restact.auth` span here, matching `handle_v1`'s pattern.
 async fn list_objects_handler(
+    state: State<Arc<AppState>>,
+    params: Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = telemetry::facade::auth_span();
+    list_objects_handler_inner(state, params, headers)
+        .instrument(auth_span)
+        .await
+}
+
+async fn list_objects_handler_inner(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
@@ -2236,15 +2434,25 @@ async fn list_objects_handler(
         .cloned();
     let who = principal.label().to_string();
     let st = state.clone();
+    // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
+    // `run_wasm_blocking` doc comment): carry both the span and the dispatch
+    // across the thread hop, or `restact.store.op` (`op="list"`, minted inside
+    // `list_objects_op`'s `query_objects` call) is silently dropped by a
+    // thread-local-only subscriber.
+    let carry_span = tracing::Span::current();
+    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let resp = tokio::task::spawn_blocking(move || {
-        list_objects_op(
-            &st,
-            &principal,
-            page_size,
-            page_token.as_deref(),
-            filter.as_deref(),
-            read_mask.as_deref(),
-        )
+        tracing::dispatcher::with_default(&carry_dispatch, || {
+            let _entered = carry_span.enter();
+            list_objects_op(
+                &st,
+                &principal,
+                page_size,
+                page_token.as_deref(),
+                filter.as_deref(),
+                read_mask.as_deref(),
+            )
+        })
     })
     .await
     .unwrap_or_else(|j| {
@@ -2311,7 +2519,7 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
         // hand-written `FormatEvent` is what keeps stderr's TEXT-mode output
         // unchanged despite the mechanism switch.
         tracing::info!(
-            target: "restact.access",
+            target: telemetry::facade::TARGET_ACCESS,
             method,
             path = %path,
             subject = %subject,
@@ -2518,6 +2726,13 @@ fn sse_subscribe(
             topic,
         );
     }
+    // ADR-0100 D4: "SSE subscriptions get an event ... never a long-lived
+    // span" — a span open for the stream's whole lifetime would never export
+    // until it closes (lost outright on `SIGKILL`), so an authorized subscribe
+    // is recorded as ONE point-in-time event instead. Deliberately carries no
+    // field naming the concrete topic/object path (D4's never-list) — a bare,
+    // static message naming the event class only.
+    tracing::debug!(target: telemetry::facade::TARGET_SSE, "sse subscribe");
     // M5: bound concurrent subscriptions. The permit is held for the stream's
     // lifetime (captured in the stream below) and released when it ends; past the
     // cap a new subscribe is refused rather than accumulating long-lived streams.
@@ -2654,9 +2869,18 @@ async fn handle_v1(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    use tracing::Instrument as _;
     let is_head = method == Method::HEAD;
     let eff_method = if is_head { Method::GET } else { method };
-    let resp = handle_v1_inner(eff_method, state, path, params, headers, body).await;
+    // ADR-0100 D4: the ONE `restact.auth` span for this request, entered
+    // around the whole dispatch (not just the `authenticate_request` call)
+    // so it's the ambient parent for whatever `restact.invoke`/`restact.worker`
+    // spans a downstream branch goes on to create — see `authenticate_request`'s
+    // doc comment for why the span lives here and not in the shared function.
+    let auth_span = telemetry::facade::auth_span();
+    let resp = handle_v1_inner(eff_method, state, path, params, headers, body)
+        .instrument(auth_span)
+        .await;
     if is_head {
         let (parts, _) = resp.into_parts();
         Response::from_parts(parts, Body::empty())
@@ -2756,8 +2980,30 @@ async fn handle_v1_inner(
                         .get("raw")
                         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
                         .unwrap_or(false);
+                    // ADR-0100 D4 "the one non-obvious wiring step": `meta_op`
+                    // now enters a `restact.policy` span (the raw `$policy`
+                    // read's manage-authority gate), so this hop needs the
+                    // SAME span+dispatch carry-over `run_wasm_blocking`
+                    // (`invoke.rs`) already does for the data-plane's own
+                    // blocking hop — a bare `spawn_blocking` resolves the
+                    // AMBIENT dispatcher on the blocking-pool's OS thread,
+                    // which has never entered any span. Under a test's
+                    // thread-local-scoped subscriber (`install_capture()`)
+                    // that silently drops the span from the capture entirely;
+                    // under production's process-global subscriber the span
+                    // is still recorded, but as a SECOND, orphaned root
+                    // (`parent: None`) rather than nested anywhere under this
+                    // request's `http.server` — production is not spared,
+                    // only differently broken (see the sub-token mint's own
+                    // attenuation-read carry in `sub_tokens.rs` for the same
+                    // defect, confirmed under both subscriber shapes).
+                    let span = tracing::Span::current();
+                    let dispatch = tracing::dispatcher::get_default(Clone::clone);
                     let resp = tokio::task::spawn_blocking(move || {
-                        meta_op(&st, &p2, &facet2, &principal, raw)
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            let _entered = span.enter();
+                            meta_op(&st, &p2, &facet2, &principal, raw)
+                        })
                     })
                     .await
                     .unwrap_or_else(|j| {
@@ -2911,7 +3157,19 @@ async fn handle_v1_inner(
                 headers.clone(),
                 method.clone(),
             );
-            tokio::task::spawn_blocking(move || property_op(&st, &r2, &prop, &m2, &pr, &h2, body))
+            // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
+            // `run_wasm_blocking` doc comment): carry both the span and the dispatch
+            // across the thread hop, or `object_binding_gate`'s `restact.policy` span
+            // (and the `restact.verb.*` management spans) minted inside `property_op`
+            // are silently dropped by a thread-local-only subscriber.
+            let carry_span = tracing::Span::current();
+            let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+            tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&carry_dispatch, || {
+                    let _entered = carry_span.enter();
+                    property_op(&st, &r2, &prop, &m2, &pr, &h2, body)
+                })
+            })
                 .await
                 .unwrap_or_else(|j| {
                     problem(

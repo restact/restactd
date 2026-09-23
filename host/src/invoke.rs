@@ -42,9 +42,27 @@ where
 {
     // `acquire_owned` only errors if the semaphore is closed, which we never do.
     let permit = limiter.clone().acquire_owned().await.ok();
+    // ADR-0100 D4 "the one non-obvious wiring step": `spawn_blocking` does
+    // NOT propagate the current `tracing` span implicitly across the thread
+    // hop. Two things must cross, not one: the SPAN (so a new span/event
+    // created inside the closure gets the right parent) via
+    // `tracing::Span::current()`, entered inside the closure, AND the
+    // DISPATCH (subscriber) itself via `tracing::dispatcher::get_default`/
+    // `with_default` — a test-installed `tracing::subscriber::set_default`
+    // override is thread-local (`tracing-core`'s `CURRENT_STATE`), so
+    // without also carrying the dispatch, a new span/event minted inside
+    // the closure resolves the AMBIENT (global-or-none) dispatcher on the
+    // blocking-pool's OS thread instead, and is silently never recorded by
+    // a thread-local-only subscriber like the test capture layer. Its own
+    // pin, `spans_tests.rs::spawn_blocking_carries_the_calling_span_into_the_blocking_closure`.
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        let _permit = permit; // held until the wasm completes
-        f()
+        tracing::dispatcher::with_default(&dispatch, || {
+            let _entered = span.enter();
+            let _permit = permit; // held until the wasm completes
+            f()
+        })
     })
     .await
 }
@@ -285,32 +303,42 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
-    tokio::spawn(async move {
-        let st_inner = st.clone();
-        let r = route_s.clone();
-        let result = run_wasm_blocking(&st.wasm_limiter, move || {
-            st_inner
-                .exec
-                .invoke(&r, Some(VerbKind::Action), &principal, input)
-        })
-        .await;
-        let outcome = match result {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => {
-                let (s, c, d) = invoke_error_parts(e);
-                Err(problem_value(s, &c, d, &route_s))
-            }
-            Err(join) => Err(problem_value(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
-                format!("execution task failed: {join}"),
-                &route_s,
-            )),
-        };
-        // A no-op if the op was cancelled while running (the result is discarded) or
-        // already evicted — the `SharedState` impl enforces both.
-        st.shared.op_settle(&id2, outcome);
-    });
+    // ADR-0100 D4: the spawned continuation carries
+    // the KICKOFF request's span forward — without `.instrument()`, a tokio
+    // task starts with no ambient tracing context, so the continuation's own
+    // `restact.policy`/`restact.invoke` spans would start a disconnected
+    // SECOND trace instead of staying in the request that created them.
+    use tracing::Instrument as _;
+    let kickoff_span = tracing::Span::current();
+    tokio::spawn(
+        async move {
+            let st_inner = st.clone();
+            let r = route_s.clone();
+            let result = run_wasm_blocking(&st.wasm_limiter, move || {
+                st_inner
+                    .exec
+                    .invoke(&r, Some(VerbKind::Action), &principal, input)
+            })
+            .await;
+            let outcome = match result {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(e)) => {
+                    let (s, c, d) = invoke_error_parts(e);
+                    Err(problem_value(s, &c, d, &route_s))
+                }
+                Err(join) => Err(problem_value(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "host-error",
+                    format!("execution task failed: {join}"),
+                    &route_s,
+                )),
+            };
+            // A no-op if the op was cancelled while running (the result is discarded) or
+            // already evicted — the `SharedState` impl enforces both.
+            st.shared.op_settle(&id2, outcome);
+        }
+        .instrument(kickoff_span),
+    );
 
     let status_url = format!("/operations/{id}");
     let mut resp = json_response(
@@ -340,7 +368,13 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 /// bounded by `MAX_OPERATIONS` and owner-filtered, so a page token would
 /// paginate at most a few hundred rows (the ADR records why AIP-158 is
 /// deliberately omitted).
-pub(crate) async fn list_operations(
+pub(crate) async fn list_operations(state: State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    list_operations_inner(state, headers).instrument(auth_span).await
+}
+
+async fn list_operations_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -366,6 +400,16 @@ pub(crate) async fn list_operations(
 /// the operation's owner is told it does not exist (404), so the sequential `op-N`
 /// id is not a handle onto another tenant's work.
 pub(crate) async fn get_operation(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    get_operation_inner(state, headers, id).instrument(auth_span).await
+}
+
+async fn get_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -396,6 +440,16 @@ pub(crate) async fn get_operation(
 /// Request cancellation of an asynchronous operation (best-effort). Owner-scoped,
 /// like `get_operation`: only the operation's owner may cancel it.
 pub(crate) async fn cancel_operation(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+) -> Response {
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    cancel_operation_inner(state, headers, id).instrument(auth_span).await
+}
+
+async fn cancel_operation_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -534,7 +588,8 @@ fn read_set_headers(
         // header (the client's non-targeted fallback still applies), logged since
         // this indicates an unusually read-heavy invocation worth knowing about.
         eprintln!(
-            "restact.read_set capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+            "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
+            crate::telemetry::facade::LOG_READ_SET,
             raw_paths.len()
         );
         return ReadSetHeader::None;
@@ -572,7 +627,8 @@ fn read_set_headers(
         // rooted under its own bound object's tree), so logged if it happens.
         None => {
             eprintln!(
-                "restact.read_set no_common_ancestor paths={} (header omitted)",
+                "{} no_common_ancestor paths={} (header omitted)",
+                crate::telemetry::facade::LOG_READ_SET,
                 filtered.len()
             );
             ReadSetHeader::None

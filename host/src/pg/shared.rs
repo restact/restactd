@@ -96,7 +96,10 @@ impl SharedState for PgSharedState {
             // actions run. Return InProgress → the HTTP layer 409s and the client retries,
             // matching the fail-closed posture `claim_subscription_fire` takes for the same
             // duplicate-side-effect risk (a refusal beats a double-execute).
-            eprintln!("restact.pg.idempotency claim_failed fail_closed=true err={e}");
+            eprintln!(
+                "{} claim_failed fail_closed=true err={e}",
+                crate::telemetry::facade::LOG_PG_IDEMPOTENCY
+            );
             IdemOutcome::InProgress
         })
     }
@@ -116,7 +119,10 @@ impl SharedState for PgSharedState {
         });
         if let Err(e) = r {
             // Log the hash, not the raw ck (it embeds the principal + client key; SEC-L1).
-            eprintln!("restact.pg.idempotency commit_failed ck={ck_s} err={e}");
+            eprintln!(
+                "{} commit_failed ck={ck_s} err={e}",
+                crate::telemetry::facade::LOG_PG_IDEMPOTENCY
+            );
         }
     }
 
@@ -134,7 +140,10 @@ impl SharedState for PgSharedState {
             Ok(())
         });
         if let Err(e) = r {
-            eprintln!("restact.pg.idempotency release_failed ck={ck_s} err={e}");
+            eprintln!(
+                "{} release_failed ck={ck_s} err={e}",
+                crate::telemetry::facade::LOG_PG_IDEMPOTENCY
+            );
         }
     }
 
@@ -352,7 +361,10 @@ impl QuotaStore for PgQuotaStore {
             // Fail open: a DB blip opens the breaker rather than blocking everyone. A
             // structured, greppable marker so an operator can alert on degraded quota
             // enforcement (review 4B-M2): a sustained stream means the soft cap is off.
-            eprintln!("restact.pg.quota read_failed fail_open=true tenant={tenant} err={e}");
+            eprintln!(
+                "{} read_failed fail_open=true tenant={tenant} err={e}",
+                crate::telemetry::facade::LOG_PG_QUOTA
+            );
             (0, 0)
         })
     }

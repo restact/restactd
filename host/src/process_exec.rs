@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::policy::Policy;
+use crate::policy::{Action, Policy};
 use crate::registry::VerbInfo;
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
 
@@ -43,6 +43,65 @@ pub struct WireRequest {
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
+/// The wire twin of `restact.invoke.outcome`'s closed
+/// [`crate::telemetry::facade::InvokeOutcome`] enum, for
+/// `WireResponse.outcome`: the worker's own native classification of its
+/// failure, sent as a typed tag rather than a bare string. An unrecognized
+/// or foreign tag (worker and parent are the same binary, so this would mean
+/// a decode bug or a version skew, never trusted blindly either way)
+/// deserializes to `Unknown` instead of failing the whole `WireResponse`
+/// decode — `Unknown` carries no data and [`Self::to_invoke_outcome`] maps
+/// it to `None`, exactly like an absent tag, so the caller's existing
+/// fallback (always `WorkerFailed`) covers it without a separate branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireOutcomeTag {
+    Ok,
+    VerbError,
+    PolicyDenied,
+    FuelExhausted,
+    Timeout,
+    Memory,
+    WorkerFailed,
+    PreconditionFailed,
+    /// Anything the sender's `Serialize` impl would never produce today —
+    /// an old/foreign binary's tag, or plain corruption — is not a decode
+    /// error, it is this variant.
+    #[serde(other)]
+    Unknown,
+}
+
+impl WireOutcomeTag {
+    pub(crate) fn from_invoke_outcome(o: crate::telemetry::facade::InvokeOutcome) -> Self {
+        use crate::telemetry::facade::InvokeOutcome as IO;
+        match o {
+            IO::Ok => WireOutcomeTag::Ok,
+            IO::VerbError => WireOutcomeTag::VerbError,
+            IO::PolicyDenied => WireOutcomeTag::PolicyDenied,
+            IO::FuelExhausted => WireOutcomeTag::FuelExhausted,
+            IO::Timeout => WireOutcomeTag::Timeout,
+            IO::Memory => WireOutcomeTag::Memory,
+            IO::WorkerFailed => WireOutcomeTag::WorkerFailed,
+            IO::PreconditionFailed => WireOutcomeTag::PreconditionFailed,
+        }
+    }
+
+    pub(crate) fn to_invoke_outcome(self) -> Option<crate::telemetry::facade::InvokeOutcome> {
+        use crate::telemetry::facade::InvokeOutcome as IO;
+        match self {
+            WireOutcomeTag::Ok => Some(IO::Ok),
+            WireOutcomeTag::VerbError => Some(IO::VerbError),
+            WireOutcomeTag::PolicyDenied => Some(IO::PolicyDenied),
+            WireOutcomeTag::FuelExhausted => Some(IO::FuelExhausted),
+            WireOutcomeTag::Timeout => Some(IO::Timeout),
+            WireOutcomeTag::Memory => Some(IO::Memory),
+            WireOutcomeTag::WorkerFailed => Some(IO::WorkerFailed),
+            WireOutcomeTag::PreconditionFailed => Some(IO::PreconditionFailed),
+            WireOutcomeTag::Unknown => None,
+        }
+    }
+}
+
 /// The worker's reply over stdout: the output, or a pre-mapped error. Carries
 /// the fuel the whole composition tree consumed so the parent — which owns the
 /// quota ledger — can debit the tenant (the worker's own quota state is
@@ -62,6 +121,18 @@ pub struct WireResponse {
     /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
     #[serde(default)]
     pub events: Vec<(String, String, String)>,
+    /// The worker's OWN `restact.invoke.outcome` classification of
+    /// `code`/`detail` above — computed in-process, on the fully-typed
+    /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
+    /// before the failure is ever flattened to a string. Typed as
+    /// [`WireOutcomeTag`], never derived from the `code` a GUEST could
+    /// choose to steer — the parent records THIS value directly instead of
+    /// re-guessing one from `code`. `None` on success (there is nothing to
+    /// classify); an unrecognized tag decodes to `Some(WireOutcomeTag::
+    /// Unknown)` rather than failing decode, and the parent treats that the
+    /// same as absent.
+    #[serde(default)]
+    pub outcome: Option<WireOutcomeTag>,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -150,13 +221,48 @@ impl ProcessExecutor {
 
     /// Spawn a worker, run the verb tree in it, and return `(result, fuel
     /// consumed)`. The worker is killed if it outlives `worker_timeout_ms`.
+    /// ADR-0100 D4: wraps [`Self::run_in_worker_inner`] in the `restact.worker`
+    /// span, recording `restact.worker.exit` on the way out — the inner
+    /// method is the pre-B.5 body, unchanged, plus a third return value
+    /// classifying HOW it left.
     fn run_in_worker(
         &self,
         route: &str,
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-    ) -> (Result<Vec<u8>, InvokeError>, u64) {
+    ) -> (
+        Result<Vec<u8>, InvokeError>,
+        u64,
+        Option<crate::telemetry::facade::InvokeOutcome>,
+    ) {
+        let span = crate::telemetry::facade::worker_span();
+        let _entered = span.enter();
+        let (result, consumed, exit, wire_outcome) =
+            self.run_in_worker_inner(route, required, principal, input);
+        crate::telemetry::facade::record_worker_exit(&span, exit);
+        (result, consumed, wire_outcome)
+    }
+
+    fn run_in_worker_inner(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> (
+        Result<Vec<u8>, InvokeError>,
+        u64,
+        crate::telemetry::facade::WorkerExit,
+        // The worker's OWN native classification of
+        // its failure (`WireResponse.outcome`), `None` for every HOST-side
+        // failure this function classifies itself (serialize/spawn/stdin/
+        // stdout/wait/reader/timeout/decode) — those never reached a worker
+        // that could classify anything, so the caller falls back to its own
+        // classification for them, exactly as before this field existed.
+        Option<crate::telemetry::facade::InvokeOutcome>,
+    ) {
+        use crate::telemetry::facade::WorkerExit;
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -169,7 +275,9 @@ impl ProcessExecutor {
         };
         let req_json = match serde_json::to_vec(&req) {
             Ok(j) => j,
-            Err(e) => return (Err(host_err(e.to_string())), 0),
+            Err(e) => {
+                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+            }
         };
         let mut cmd = Command::new(&self.exe);
         cmd.env("RESTACT_WORKER", "1")
@@ -206,7 +314,14 @@ impl ProcessExecutor {
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return (Err(host_err(format!("spawn worker: {e}"))), 0),
+            Err(e) => {
+                return (
+                    Err(host_err(format!("spawn worker: {e}"))),
+                    0,
+                    WorkerExit::SpawnFailed,
+                    None,
+                )
+            }
         };
         // From here on a worker process EXISTS and may write the shared store, so
         // every exit from this function must retire the parent's cached parse of it
@@ -218,16 +333,39 @@ impl ProcessExecutor {
         match child.stdin.take() {
             Some(mut stdin) => {
                 if let Err(e) = stdin.write_all(&req_json) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (Err(host_err(format!("write worker stdin: {e}"))), 0);
+                    // `spawn()` already returned, so the child EXISTS — an
+                    // EPIPE (or any other write error) here means it exited
+                    // or closed its read end before reading, never that it
+                    // "never started". That is not a spawn failure: drop
+                    // `stdin` (closing the pipe, same as the success path)
+                    // and fall through to the wait/drain/decode logic below
+                    // unchanged, so the class comes from what the child
+                    // actually did (`killed`/`decode-failed`/`ok`), never
+                    // folded into `SpawnFailed`. Diagnostic only, and never
+                    // on stdout (worker stdout is sacred on the OTHER side of
+                    // this boundary too, but this is the PARENT's own
+                    // diagnostic channel) — a `tracing` event on target
+                    // `restact.worker` rather than a raw `eprintln!`, so it
+                    // is subject to the same export-filter admission rule
+                    // (D1) as every other diagnostic this crate emits.
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WORKER,
+                        "write worker stdin: {e} (worker spawned; classifying from its exit)"
+                    );
                 }
-                // `stdin` drops here, closing the pipe.
+                // `stdin` drops here on EITHER path (success or a write
+                // error), closing the pipe so the worker's `read_to_end`
+                // returns.
             }
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return (Err(host_err("worker stdin unavailable".into())), 0);
+                return (
+                    Err(host_err("worker stdin unavailable".into())),
+                    0,
+                    WorkerExit::SpawnFailed,
+                    None,
+                );
             }
         }
 
@@ -237,7 +375,12 @@ impl ProcessExecutor {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return (Err(host_err("worker stdout unavailable".into())), 0);
+                return (
+                    Err(host_err("worker stdout unavailable".into())),
+                    0,
+                    WorkerExit::SpawnFailed,
+                    None,
+                );
             }
         };
         let reader = std::thread::spawn(move || {
@@ -250,9 +393,25 @@ impl ProcessExecutor {
         // hang outside wasm can't pin this blocking thread indefinitely (PERF-C1).
         let deadline = Duration::from_millis(self.worker_timeout_ms);
         let start = Instant::now();
+        // ADR-0100 D4: captured so the decode-failure
+        // arm below can tell a SIGNAL-killed child (`WorkerExit::Killed`)
+        // apart from a clean exit with unparseable stdout
+        // (`WorkerExit::DecodeFailed`) — both leave `out` empty/garbage, so
+        // only the OS exit status distinguishes them. Every OTHER early
+        // return above this point (serialize/spawn/stdout-take/wait/reader)
+        // means the worker never PRODUCED ANY OUTPUT AT ALL — it never
+        // started, or the parent lost its own handle to it — and is
+        // classified `WorkerExit::SpawnFailed` instead. A stdin-write
+        // failure is deliberately NOT in that list: the child already
+        // spawned by the time a write to it can fail, so it falls through
+        // to this SAME wait/drain/decode path rather than returning early.
+        let mut exit_status: Option<std::process::ExitStatus> = None;
         let timed_out = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break false,
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break false;
+                }
                 Ok(None) => {
                     if start.elapsed() >= deadline {
                         let _ = child.kill();
@@ -265,7 +424,12 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
-                    return (Err(host_err(format!("worker wait: {e}"))), 0);
+                    return (
+                        Err(host_err(format!("worker wait: {e}"))),
+                        0,
+                        WorkerExit::SpawnFailed,
+                        None,
+                    );
                 }
             }
         };
@@ -277,18 +441,38 @@ impl ProcessExecutor {
 
         let out = match reader.join() {
             Ok(b) => b,
-            Err(_) => return (Err(host_err("worker stdout reader panicked".into())), 0),
+            Err(_) => {
+                return (
+                    Err(host_err("worker stdout reader panicked".into())),
+                    0,
+                    WorkerExit::SpawnFailed,
+                    None,
+                )
+            }
         };
         if timed_out {
-            return (Err(InvokeError::Timeout), 0);
+            return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
             Ok(r) => r,
             Err(e) => {
+                #[cfg(unix)]
+                let killed_by_signal = exit_status
+                    .map(|s| std::os::unix::process::ExitStatusExt::signal(&s).is_some())
+                    .unwrap_or(false);
+                #[cfg(not(unix))]
+                let killed_by_signal = false;
+                let exit = if killed_by_signal {
+                    WorkerExit::Killed
+                } else {
+                    WorkerExit::DecodeFailed
+                };
                 return (
                     Err(host_err(format!("decode worker response: {e}; stderr was inherited"))),
                     0,
-                )
+                    exit,
+                    None,
+                );
             }
         };
         let consumed = resp.consumed_fuel;
@@ -299,8 +483,35 @@ impl ProcessExecutor {
             bus.publish(topic, name, data);
         }
         if resp.ok {
-            (Ok(unb64(&resp.output_b64.unwrap_or_default())), consumed)
+            (
+                Ok(unb64(&resp.output_b64.unwrap_or_default())),
+                consumed,
+                WorkerExit::Ok,
+                None,
+            )
         } else {
+            // The worker's OWN native classification, decoded from its typed
+            // wire tag (`WireOutcomeTag`). A worker that produced a
+            // DECODABLE `WireResponse` (we are past the decode-failure arm
+            // above — the process spoke the protocol) but sent no
+            // recognized `outcome` tag is NOT given a second chance to steer
+            // the outcome via `code`/`detail` (those can carry a
+            // guest-chosen string, e.g. `Guest{code:"forbidden"}` flattened
+            // by `invoke_error_parts` — re-deriving from `code` here would
+            // reopen exactly the steering hole this classification closes).
+            // Ruling: a worker that answered `ok:false` without tagging its
+            // own failure is itself a worker failure — always
+            // `WorkerFailed`, regardless of `code`. This is `Some(..)`
+            // unconditionally, so the `invoke()` call site's
+            // `unwrap_or_else` fallback (which still classifies genuine
+            // HOST-side failures — spawn/decode/timeout, all of which pass
+            // `None` here explicitly, never reaching this arm — from
+            // `result` directly) is never reached for this arm.
+            let wire_outcome = Some(
+                resp.outcome
+                    .and_then(WireOutcomeTag::to_invoke_outcome)
+                    .unwrap_or(crate::telemetry::facade::InvokeOutcome::WorkerFailed),
+            );
             (
                 Err(InvokeError::Remote {
                     status: resp.status.unwrap_or(500),
@@ -308,6 +519,8 @@ impl ProcessExecutor {
                     detail: resp.detail.unwrap_or_default(),
                 }),
                 consumed,
+                WorkerExit::Ok,
+                wire_outcome,
             )
         }
     }
@@ -592,15 +805,94 @@ impl Executor for ProcessExecutor {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
         let label = principal.label().to_string();
+        // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
+        // seam — under process isolation THIS impl IS that seam (the
+        // wasmtime backend's own `invoke` never runs for a process-isolated
+        // request), so it gets its own span rather than sharing the
+        // in-process backend's. `None` (an undeployed route) leaves this
+        // call unspanned — `run_in_worker` still runs and reports its own
+        // `restact.worker` span; the eventual `NotFound`-equivalent
+        // `Remote{status:404,..}` needs no route/kind/tier fields to report.
+        // A code fix that short-circuits here
+        // (mirroring `WasmtimeExecutor::invoke`'s `resolve_def_route(...)
+        // .ok_or(..)?`) was considered and REJECTED — it would change this
+        // call's returned error from `Remote{status:404,..}` (today's real,
+        // load-bearing shape, pinned by `worker_invocation_round_trips_
+        // through_real_host_binary`'s "An unknown route → Remote 404"
+        // assertion below, which this task is not authorised to touch) to a
+        // bare `InvokeError::NotFound`. See the ADR's corrected sentence
+        // (D4, near "Executor::invoke seam") for the documented mechanism
+        // this leaves in place: the worker DOES still spawn for an
+        // undeployed route today, and its own `restact.worker{exit=ok}`
+        // span sits under `restact.auth` with no `restact.invoke` sibling.
+        let info = self.inner.verb_info(route);
+        // ADR-0100 D4: mirror
+        // `WasmtimeExecutor::invoke`'s verb-arm `restact.policy` pre-check
+        // under process isolation too — the SAME observability-only
+        // re-evaluation of the SAME route/principal (real enforcement still
+        // runs inside the worker; the eventual `Err` this function returns is
+        // unaffected). Entered only long enough for `invoke_span` below to
+        // pick it up as parent, exactly like the wasmtime backend.
+        let policy = self.inner.verb_policy(route);
+        let policy_span = policy
+            .as_ref()
+            .map(|_| crate::telemetry::facade::policy_span());
+        let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
+        if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
+            if policy.allows(Action::Execute, principal) {
+                crate::telemetry::facade::record_policy_allow(policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(
+                    policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
+            }
+        }
+        let span = info.as_ref().map(|i| {
+            crate::telemetry::facade::invoke_span(
+                &i.route,
+                i.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&i.source_media_type),
+                0,
+                crate::telemetry::facade::caller_kind(principal),
+            )
+        });
+        drop(_policy_entered);
+        let _entered = span.as_ref().map(tracing::Span::enter);
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(hit) = self.inner.quota_exceeded(&label) {
-            return Err(InvokeError::Quota(hit));
+            let result = Err(InvokeError::Quota(hit));
+            if let Some(span) = &span {
+                crate::telemetry::facade::record_invoke_outcome(
+                    span,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                );
+            }
+            return result;
         }
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
-        let (result, consumed_fuel) = self.run_in_worker(route, required, principal, input);
+        let (result, consumed_fuel, wire_outcome) =
+            self.run_in_worker(route, required, principal, input);
         self.inner.quota_debit(&label, consumed_fuel);
+        if let Some(span) = &span {
+            // Record the WORKER's own native
+            // classification when it sent one — computed in-process, on the
+            // fully-typed error, before it was ever flattened to the `code`
+            // string a guest could otherwise steer. Falls back to re-deriving
+            // one from `code` only for the host-side failure paths that never
+            // reached a worker to classify anything (spawn/decode/timeout/…)
+            // — `code` there is always a HOST-minted sentinel
+            // (`host_err`'s `"host-error"`, or none at all for `Timeout`),
+            // never one a guest chose: a guest-chosen `code` only ever
+            // reaches THIS fallback through a `wire_outcome` that is already
+            // `Some(..)`, which means it never reaches this fallback at all.
+            let outcome =
+                wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
+            crate::telemetry::facade::record_invoke_outcome(span, outcome);
+            crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
+        }
         result
     }
 }
@@ -641,6 +933,62 @@ mod tests {
             "scopes":[],"roles":[],"claims":{}}"#;
         let back: WireRequest = serde_json::from_str(legacy).unwrap();
         assert!(back.groups.is_empty());
+    }
+
+    /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
+    /// binary never sends (an old/foreign binary's, or plain corruption)
+    /// must decode successfully to `Unknown` rather than fail the whole
+    /// `WireResponse` decode, and `Unknown` must map onto the SAME
+    /// `WorkerFailed` fallback an absent tag gets.
+    #[test]
+    fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
+        let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"host-error",
+            "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
+        let resp: WireResponse = serde_json::from_str(json).expect(
+            "an unrecognized outcome tag must decode via #[serde(other)], never fail the whole \
+             WireResponse",
+        );
+        assert_eq!(resp.outcome, Some(WireOutcomeTag::Unknown));
+        assert_eq!(
+            resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+            None,
+            "Unknown must fall through exactly like an absent tag"
+        );
+
+        // Every KNOWN tag still round-trips through real JSON, not just the
+        // direct enum conversion — this is the actual wire mechanism `run_worker`
+        // and its parent-side reader depend on.
+        for (tag_str, expected) in [
+            ("ok", crate::telemetry::facade::InvokeOutcome::Ok),
+            ("verb-error", crate::telemetry::facade::InvokeOutcome::VerbError),
+            ("policy-denied", crate::telemetry::facade::InvokeOutcome::PolicyDenied),
+            ("fuel-exhausted", crate::telemetry::facade::InvokeOutcome::FuelExhausted),
+            ("timeout", crate::telemetry::facade::InvokeOutcome::Timeout),
+            ("memory", crate::telemetry::facade::InvokeOutcome::Memory),
+            ("worker-failed", crate::telemetry::facade::InvokeOutcome::WorkerFailed),
+            (
+                "precondition-failed",
+                crate::telemetry::facade::InvokeOutcome::PreconditionFailed,
+            ),
+        ] {
+            let json = format!(
+                r#"{{"ok":false,"output_b64":null,"status":500,"code":null,"detail":null,
+                "outcome":"{tag_str}"}}"#
+            );
+            let resp: WireResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+                Some(expected),
+                "wire tag {tag_str:?} must round-trip to {expected:?}"
+            );
+        }
+
+        // An absent `outcome` field (the success case) defaults to `None`,
+        // not an error and not `Unknown`.
+        let success_json = r#"{"ok":true,"output_b64":"aGk=","status":null,"code":null,
+            "detail":null}"#;
+        let resp: WireResponse = serde_json::from_str(success_json).unwrap();
+        assert_eq!(resp.outcome, None);
     }
 
     fn demo_bytes() -> Option<Vec<u8>> {
@@ -1241,5 +1589,864 @@ mod tests {
             .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
             .expect_err("deadline");
         assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // ADR-0100 B.5 — `restact.worker.exit` under `RESTACT_ISOLATION=process`
+    // (`ok`|`timeout`|`killed`|`decode-failed`, D4's closed enum). Every
+    // scenario here drives the REAL `ProcessExecutor::invoke` synchronously
+    // (no `.await` anywhere in this call chain), so a plain
+    // `tracing::subscriber::set_default` guard covering the whole call is
+    // sufficient — no spawn_blocking carry-over concern applies at this
+    // layer (that pin lives in `spans_tests.rs`, at the async HTTP seam).
+    // ═════════════════════════════════════════════════════════════════════
+
+    fn capture_worker_span(
+        f: impl FnOnce(),
+    ) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        layer.spans_named("restact.worker")
+    }
+
+    #[test]
+    fn worker_span_records_ok_exit_class() {
+        // This was a bare `eprintln!`/`return`, so a lane
+        // missing the js-runner artifact or built host binary passed
+        // vacuously with no `RESTACT_REQUIRE_JS=1` escape hatch, unlike
+        // every sibling "required artifact" convention in this repo.
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source("wrk:ok", b"function invoke(i){ return i; }", js_llm_opts())
+            .expect("deploy js verb");
+
+        let workers = capture_worker_span(|| {
+            let out = pe
+                .invoke("wrk:ok", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect("worker invoke");
+            assert_eq!(out, b"hi");
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("ok"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_timeout_exit_class() {
+        // Same fix as `worker_span_records_ok_exit_class`
+        // above.
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source("wrk:slow", b"function invoke(i){ return i; }", js_llm_opts())
+            .expect("deploy js verb");
+        pe.set_worker_timeout_ms(1); // the worker cannot finish in 1ms
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("wrk:slow", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect_err("deadline");
+            assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("timeout"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_decode_failed_exit_class() {
+        // No real host binary or deploy is needed: `set_exe` redirects the
+        // spawn at `/bin/echo`, which ignores stdin, prints one bare
+        // newline to stdout, and exits 0 near-instantly — valid process
+        // exit, invalid `WireResponse` JSON.
+        if !std::path::Path::new("/bin/echo").exists() {
+            eprintln!("  (skip) /bin/echo unavailable on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                .expect_err("garbage stdout must not decode as a WireResponse");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("decode-failed"),
+            "got {:?}",
+            workers[0].fields
+        );
+    }
+
+    /// `/bin/echo` ignores stdin and exits near-instantly, so a request
+    /// large enough to overflow the pipe's 64 KiB buffer makes the parent's
+    /// `stdin.write_all` fail with EPIPE DETERMINISTICALLY — no timing race,
+    /// unlike the small requests the sibling tests above/below send (whose
+    /// EPIPE depends on whether the child has already exited by the time
+    /// the parent writes, which is why those were found flaky under load).
+    /// A child that spawned successfully and then exited/closed its pipe
+    /// before or during the write is NOT a spawn failure; it must still be
+    /// classified from what it actually did — here, `decode-failed` (echo's
+    /// stdout is not a `WireResponse`).
+    #[test]
+    fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
+        if !std::path::Path::new("/bin/echo").exists() {
+            eprintln!("  (skip) /bin/echo unavailable on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+        // > the pipe's 64 KiB capacity — guarantees the write blocks (or is
+        // refused) rather than completing before echo has any chance to exit.
+        let big_input = vec![b'x'; 1024 * 1024];
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), big_input)
+                .expect_err("garbage stdout must not decode as a WireResponse");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("decode-failed"),
+            "an EPIPE on stdin after a successful spawn must classify from what the child \
+             actually did (decode-failed here, since the child ran and exited with garbage \
+             stdout), never spawn-failed (that means the worker never started, or the parent \
+             lost its own handle to it); got {:?}",
+            workers[0].fields
+        );
+    }
+
+    /// D4's `restact.worker.exit` closed enum gains `spawn-failed`, reserved
+    /// for `Command::spawn`/stdout-take/`wait`/reader-panic failures — a
+    /// process that never ran, or one whose plumbing broke before it could
+    /// produce ANY output — distinct from `decode-failed`, which means a
+    /// process exited cleanly but its stdout was not valid `WireResponse`
+    /// JSON (`worker_span_records_decode_failed_exit_class` above, via
+    /// `/bin/echo`). A stdin-write failure is NOT in `spawn-failed`'s list:
+    /// by the time a write to the child can fail, it has already spawned,
+    /// so it falls through to the wait/drain/decode path and is classified
+    /// from what it actually did instead. `set_exe` at a nonexistent path
+    /// makes `cmd.spawn()` itself fail (ENOENT) — today that arm (this file,
+    /// the `Err(e) => return (…, WorkerExit::DecodeFailed)` right after
+    /// `cmd.spawn()`) is misclassified as `decode-failed` too. RED until the
+    /// enum and that arm are split.
+    #[test]
+    fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let nonexistent = dir.path().join("no-such-restact-host-binary");
+        assert!(!nonexistent.exists(), "fixture bug: path must not exist");
+        pe.set_exe(nonexistent);
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                .expect_err("a nonexistent worker binary must not report success");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("spawn-failed"),
+            "a worker that never spawned must be classified `spawn-failed`, distinct from \
+             `decode-failed` (a clean exit with unparseable stdout); got {:?}",
+            workers[0].fields
+        );
+    }
+
+    #[test]
+    fn worker_span_records_killed_exit_class_when_the_child_dies_by_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+
+        // A minimal self-terminating "worker": the kernel execs it directly
+        // off its shebang line (`Command::new` passes no args), and it dies
+        // by SIGKILL of its OWN making before producing any stdout — a
+        // process death distinct from BOTH the parent's timeout-kill path
+        // AND a clean exit with unparseable stdout.
+        let killer = dir.path().join("self_kill.sh");
+        std::fs::write(&killer, "#!/bin/sh\nkill -9 $$\n").expect("write self-kill script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&killer).expect("stat script").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&killer, perms).expect("chmod +x");
+        }
+        pe.set_exe(killer);
+
+        let workers = capture_worker_span(|| {
+            let err = pe
+                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                .expect_err("a signal-killed worker must not report success");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(workers.len(), 1, "expected one restact.worker span");
+        assert_eq!(
+            workers[0].fields.get("restact.worker.exit").map(String::as_str),
+            Some("killed"),
+            "a child that dies by signal (not the parent's own timeout kill, not a clean exit \
+             with bad JSON) must be classified `killed`, distinct from `timeout`/`decode-failed`; \
+             got {:?}",
+            workers[0].fields
+        );
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // `ProcessExecutor::invoke`'s `restact.invoke` span (see the doc comment
+    // on `invoke` above) records `restact.invoke.outcome` via
+    // `facade::invoke_outcome(&result)`. An earlier design classified
+    // `Remote{code,..}` by re-deriving from `code` (`"forbidden"` →
+    // `policy-denied`, `"cpu-budget"`/`"quota"` → `fuel-exhausted`,
+    // anything else → `verb-error`) — retired, because `code` can be a
+    // guest's own chosen string (`Guest{code:"forbidden"}` flattened by
+    // `invoke_error_parts`), so classifying by it let a guest steer its own
+    // outcome tag. Current behavior: every `Remote{..}` classifies
+    // `worker-failed` unconditionally (`facade::invoke_outcome`'s `Remote`
+    // arm); the worker's OWN native classification (computed in-process, on
+    // the fully-typed error, before any guest-visible string exists) is
+    // what actually reaches the parent, via `WireResponse.outcome`/
+    // `wire_outcome` above — never a re-derivation from `code`.
+    // `capture_invoke_span` mirrors `capture_worker_span` above but selects
+    // `restact.invoke` instead of `restact.worker`.
+    // ═════════════════════════════════════════════════════════════════════
+
+    fn capture_invoke_span(
+        f: impl FnOnce(),
+    ) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        layer.spans_named("restact.invoke")
+    }
+
+    /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.
+    /// the `Executor::invoke` seam this whole module drives), so the
+    /// PROCESS-ISOLATION variant of D4's tree — pinning that
+    /// `restact.worker`/`restact.store.op`/`restact.egress.call` are
+    /// children of `restact.invoke` — had no coverage. This captures BOTH span names from one
+    /// window (unlike `capture_invoke_span`/`capture_worker_span` above,
+    /// which each select one name) so the parent-by-id comparison below can
+    /// be made.
+    fn capture_invoke_and_worker_spans(
+        f: impl FnOnce(),
+    ) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let subscriber = tracing_subscriber::registry().with(layer.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        f();
+        layer.spans()
+    }
+
+    /// I4: `restact.worker` (created inside `run_in_worker`, called from
+    /// `ProcessExecutor::invoke` while the `restact.invoke` span built above
+    /// it is entered) must be a CHILD of that `restact.invoke` span — a span
+    /// id comparison, not just a name match.
+    #[test]
+    fn i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:treecheck",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let spans = capture_invoke_and_worker_spans(|| {
+            let out = pe
+                .invoke("wrk:treecheck", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect("worker invoke");
+            assert_eq!(out, b"hi");
+        });
+        let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
+        let workers: Vec<_> = spans.iter().filter(|s| s.name == "restact.worker").collect();
+        assert_eq!(invokes.len(), 1, "captured: {spans:?}");
+        assert_eq!(workers.len(), 1, "captured: {spans:?}");
+        assert_eq!(
+            workers[0].parent,
+            Some(invokes[0].id),
+            "restact.worker must be a child of restact.invoke under process isolation; \
+             invoke.id={}, worker.parent={:?}",
+            invokes[0].id,
+            workers[0].parent
+        );
+    }
+
+    /// The verb-arm `restact.policy` pre-check (D4's documented parent of
+    /// the root `restact.invoke` — see `WasmtimeExecutor::invoke`,
+    /// `wasm_exec.rs:2742-2759`, the execute-policy re-evaluation entered
+    /// just long enough for `invoke_span` to pick it up as parent) must
+    /// exist under process isolation too, not only in the in-process
+    /// backend — `ProcessExecutor::invoke` (this file, just above) mints its
+    /// OWN `restact.policy` span for the same reason, so under
+    /// `RESTACT_ISOLATION=process` (the ADR's own tree diagram is explicitly
+    /// captioned "under process isolation") the documented parent is
+    /// present too.
+    #[test]
+    fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:policytree",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let spans = capture_invoke_and_worker_spans(|| {
+            let out = pe
+                .invoke("wrk:policytree", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                .expect("worker invoke");
+            assert_eq!(out, b"hi");
+        });
+        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+        let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
+        assert_eq!(invokes.len(), 1, "captured: {spans:?}");
+        assert_eq!(
+            policies.len(),
+            1,
+            "ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
+             policy pre-check) exactly like WasmtimeExecutor::invoke does, under process \
+             isolation too; captured: {spans:?}"
+        );
+        assert_eq!(
+            invokes[0].parent,
+            Some(policies[0].id),
+            "restact.invoke must be a CHILD of restact.policy (the tree diagram's documented \
+             parent), under process isolation too; policy.id={:?}, invoke.parent={:?}",
+            policies.first().map(|p| p.id),
+            invokes[0].parent
+        );
+    }
+
+    /// The pin above covers ALLOW only for the process-isolation verb-arm
+    /// `restact.policy` span — cheap to also pin DENY. An owner-only verb,
+    /// invoked by a non-owner, must still mint
+    /// exactly one `restact.policy{decision=deny}` span under process
+    /// isolation, mirroring the in-process backend's verb-arm gate.
+    #[test]
+    fn i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let owner_only = Policy {
+            owner: "alice".to_string(),
+            read: vec![crate::policy::Subject::Public],
+            execute: vec![crate::policy::Subject::Owner],
+            write: vec![crate::policy::Subject::Owner],
+        };
+        pe.deploy_source(
+            "wrk:policytreedeny",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(owner_only),
+        )
+        .expect("deploy js verb");
+
+        let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
+        let spans = capture_invoke_and_worker_spans(|| {
+            let err = pe
+                .invoke("wrk:policytreedeny", Some(VerbKind::Action), &mallory, Vec::new())
+                .expect_err("a non-owner must be refused execute");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                "got {err:?}"
+            );
+        });
+        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+        assert_eq!(
+            policies.len(),
+            1,
+            "Minor 12: a DENIED verb-arm execute check must mint exactly one restact.policy \
+             span under process isolation too; captured: {spans:?}"
+        );
+        assert_eq!(
+            policies[0].fields.get("restact.policy.decision").map(String::as_str),
+            Some("deny"),
+            "got {:?}",
+            policies[0].fields
+        );
+    }
+
+    /// A JS-source `DeployOptions` with a caller-supplied policy and every
+    /// grant off — none of the B1 scenarios need compose/data/event/llm.
+    fn js_opts_with_policy(policy: Policy) -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "text/javascript".to_string(),
+            policy,
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+            description: None,
+        }
+    }
+
+    /// B1: an uncaught script-level `throw` (no host-capability tag) reaches
+    /// the parent as `Remote{code:"script-error",..}` (the js-runner's own
+    /// `run()` — `examples/js-runner/src/lib.rs` — maps a bare guest throw to
+    /// `"script-error"`, distinct from a propagated host-capability code).
+    /// Expected: `restact.invoke.outcome == "verb-error"`, matching the
+    /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm. RED
+    /// today: `invoke_outcome` reports `"worker-failed"` for every `Remote`.
+    #[test]
+    fn b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:throws",
+            b"function invoke(i){ throw new Error('boom'); }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke("wrk:throws", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("an uncaught script throw must not report success");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "script-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("verb-error"),
+            "got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// B1: a verb whose `execute` policy admits only its owner, invoked by a
+    /// different named principal, produces `InvokeError::Forbidden` inside
+    /// the worker (`wasm_exec.rs`'s execute-policy gate runs in-process
+    /// inside the child under process isolation, same as any other
+    /// invocation), which `invoke_error_parts` maps to `code:"forbidden"`.
+    /// Expected: `restact.invoke.outcome == "policy-denied"`, matching the
+    /// in-process path's `InvokeError::Forbidden(_) => "policy-denied"` arm.
+    /// RED today for the same reason as the guest-exception pin above.
+    #[test]
+    fn b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        let owner_only = Policy {
+            owner: "alice".to_string(),
+            read: vec![crate::policy::Subject::Public],
+            execute: vec![crate::policy::Subject::Owner],
+            write: vec![crate::policy::Subject::Owner],
+        };
+        pe.deploy_source(
+            "wrk:ownersonly",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(owner_only),
+        )
+        .expect("deploy js verb");
+
+        let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke("wrk:ownersonly", Some(VerbKind::Action), &mallory, Vec::new())
+                .expect_err("a non-owner must be refused execute");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("policy-denied"),
+            "got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// B1: a busy loop (`while(true){}`) exhausts the worker's wasmtime fuel
+    /// (`wasmtime::Trap::OutOfFuel` → `InvokeError::OutOfFuel` →
+    /// `code:"cpu-budget"`, the same mapping `spans_tests.rs`'s in-process
+    /// `invoke_outcome_is_fuel_exhausted_on_a_busy_loop` pins). Expected:
+    /// `restact.invoke.outcome == "fuel-exhausted"`, matching the in-process
+    /// path's `OutOfFuel | BudgetExhausted | Quota(_) => "fuel-exhausted"`
+    /// arm. RED today for the same reason as the two pins above.
+    #[test]
+    fn b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:loop",
+            b"function invoke(i){ while(true){} }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke("wrk:loop", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("a busy loop must not report success");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "cpu-budget"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("fuel-exhausted"),
+            "got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// B1 (confirming pin, not a defect): a genuine HOST-ERROR class remote
+    /// failure (`code:"host-error"`, produced here by swapping the worker
+    /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
+    /// locally so the invoke stays spanned, but the spawned "worker" emits
+    /// unparseable stdout) is the one class `"worker-failed"` legitimately
+    /// covers, both before and after B1's fix. This stays green throughout —
+    /// it exists so a future change that widens `worker-failed` to swallow
+    /// another class again is caught here, not just by the three red pins
+    /// above going green.
+    #[test]
+    fn b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (mut pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:hosterr",
+            b"function invoke(i){ return i; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+        if !std::path::Path::new("/bin/echo").exists() {
+            eprintln!("  (skip) /bin/echo unavailable on this machine");
+            return;
+        }
+        // Swap the worker exe AFTER deploy: deploy metadata lives in the
+        // parent's own store, so `verb_info` still resolves and the invoke
+        // stays spanned, but the spawned process is now /bin/echo, which
+        // ignores stdin and prints an unparseable line — a genuine
+        // decode/host-error, not a verb-level failure.
+        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke("wrk:hosterr", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("garbage stdout must not decode as a WireResponse");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("worker-failed"),
+            "got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// The four `b1_invoke_outcome_*` pins above only
+    /// exercise a NATIVE class or a plain script-error; none of them can
+    /// distinguish "classify natively, on the fully-typed error, before it
+    /// is flattened to `code`" (B-1's real fix) from "re-derive from the
+    /// FLATTENED `code` string" (B-1's original hole) for a code REUSED by
+    /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
+    /// policy_denied_for_an_execute_refusal_under_process_isolation` above
+    /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
+    /// re-deriving from `code` gives the SAME (correct) answer for it too.
+    /// This drives a GUEST that throws the exact tagged shape a real
+    /// host-capability error carries (`\u{1}restact-host-error\u{1}<code>
+    /// \u{1}<message>`, see `examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`/
+    /// `host_error_from`) WITHOUT calling anything that could produce a real
+    /// one — a guest forgery of a RESERVED code — and asserts the recorded
+    /// outcome is `verb-error`, never `policy-denied`.
+    #[test]
+    fn b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation() {
+        let js_runner = match js_runner_bytes() {
+            Some(b) => b,
+            None => {
+                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                return;
+            }
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:forgedforbidden",
+            b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001x'); }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+
+        let invokes = capture_invoke_span(|| {
+            let err = pe
+                .invoke(
+                    "wrk:forgedforbidden",
+                    Some(VerbKind::Action),
+                    &Principal::anonymous(),
+                    Vec::new(),
+                )
+                .expect_err("a guest-forged host error must still surface as an error");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                "got {err:?}"
+            );
+        });
+        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+        assert_eq!(
+            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+            Some("verb-error"),
+            "I-A: a GUEST-forged \"forbidden\" code must classify as verb-error — the worker \
+             tags its OWN Guest{{..}} natively, before flattening to `code` — never policy-denied, \
+             which is what re-deriving from the flattened `code` string would give; got {:?}",
+            invokes[0].fields
+        );
+    }
+
+    /// A worker that produced a DECODABLE `WireResponse` — it spoke the wire
+    /// protocol, unlike the decode-failure/spawn-failure/timeout paths
+    /// above, all of which never reach a worker able to classify anything —
+    /// but sent no recognized `outcome` tag is NOT given a second chance to
+    /// steer the outcome via `code`. Ruling: such a response is itself a
+    /// worker failure, classified `worker-failed` REGARDLESS of `code` —
+    /// covering both a value the old per-code fallback would have mapped to
+    /// `policy-denied` (`"forbidden"`) and one it would have mapped to
+    /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
+    /// that design (a guest could choose either string for its OWN failure
+    /// and land on a more favorable classification). Mutation: revert
+    /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
+    /// (i.e. `None` instead of `Some(WorkerFailed)`) → RED (both codes land
+    /// back on the retired per-code bucket).
+    #[test]
+    fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        for code in ["forbidden", "quota"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(dir.path()).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                    .unwrap();
+            pe.deploy("wrk:notag", &demo, opts()).expect("deploy");
+
+            // A minimal "worker" that speaks the wire protocol (valid,
+            // decodable `WireResponse` JSON, `ok:false`) but never sets
+            // `outcome` (the field is `#[serde(default)]`, so an absent key
+            // decodes to `None` — exactly "the wire carries no outcome
+            // tag"). The kernel execs it directly off its shebang line
+            // (`Command::new` passes no args); it ignores stdin.
+            let responder = dir.path().join("no_tag_responder.sh");
+            let body = format!(
+                "#!/bin/sh\ncat <<'EOF'\n{{\"ok\":false,\"output_b64\":null,\"status\":500,\
+                 \"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}\nEOF\n"
+            );
+            std::fs::write(&responder, body).expect("write no-tag responder script");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms =
+                    std::fs::metadata(&responder).expect("stat script").permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&responder, perms).expect("chmod +x");
+            }
+            pe.set_exe(responder);
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:notag", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("an untagged failure response must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code: c, .. } if c == code),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span for code {code:?}");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("worker-failed"),
+                "B-1 Part A 1(b): a decodable WireResponse with code {code:?} and NO outcome tag \
+                 must classify worker-failed, never re-derived from `code` (which would leak \
+                 policy-denied/fuel-exhausted here); got {:?}",
+                invokes[0].fields
+            );
+        }
     }
 }

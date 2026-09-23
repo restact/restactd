@@ -122,7 +122,15 @@ pub(crate) fn enforce_object_scope(
     route_for_problem: &str,
 ) -> Option<Response> {
     let scope = principal.sub_scope.as_ref()?;
+    // ADR-0100 D4: `restact.policy` — the sub-token confinement gate is
+    // only APPLICABLE for a sub-scoped principal (the early `?` above), so
+    // the span is created only once we know a real decision is being made.
+    // Every deny branch below shares the one closed reason value
+    // `sub-token-scope` (D4's enum has no separate value per branch).
+    let span = crate::telemetry::facade::policy_span();
+    let _entered = span.enter();
     if !matches!(*method, Method::GET | Method::HEAD) {
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -131,6 +139,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_event_stream {
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -139,6 +148,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if is_meta_facet {
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -147,6 +157,7 @@ pub(crate) fn enforce_object_scope(
         ));
     }
     if !in_scope(object_path, &scope.prefix) {
+        crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::SubTokenScope);
         return Some(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -154,6 +165,7 @@ pub(crate) fn enforce_object_scope(
             route_for_problem,
         ));
     }
+    crate::telemetry::facade::record_policy_allow(&span);
     None
 }
 
@@ -210,7 +222,7 @@ pub(crate) async fn mint_sub_token(
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't
     // already do, and would collapse the per-principal rate limit into one
     // shared anonymous bucket).
-    let principal = match crate::authenticate_request(&state, &headers).await {
+    let principal = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -291,12 +303,24 @@ pub(crate) async fn mint_sub_token(
     // against LIVE policy (the same read gate the data plane uses:
     // `Executor::object_get`, which returns `None` for absent-OR-denied,
     // indistinguishable — the same fail-closed shape `GET /v1/<path>` itself
-    // exhibits). Synchronous FsStore I/O, so run it off the reactor.
+    // exhibits). Synchronous FsStore I/O, so run it off the reactor — carrying
+    // the span and dispatch across that hop (the same carry `list_objects_handler`
+    // and `meta_op`'s blocking hop use), or the `restact.policy` span
+    // `object_read_allowed` mints resolves the ambient dispatcher on the
+    // blocking pool's own thread and is silently dropped from this request's
+    // tree instead of nesting under `restact.auth`.
     let st = state.clone();
     let (p2, prefix2) = (principal.clone(), prefix.clone());
-    let readable = tokio::task::spawn_blocking(move || st.exec.object_get(&prefix2, &p2).is_some())
-        .await
-        .unwrap_or(false);
+    let carry_span = tracing::Span::current();
+    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let readable = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&carry_dispatch, || {
+            let _entered = carry_span.enter();
+            st.exec.object_get(&prefix2, &p2).is_some()
+        })
+    })
+    .await
+    .unwrap_or(false);
     if !readable {
         return problem(
             StatusCode::FORBIDDEN,

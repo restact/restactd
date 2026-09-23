@@ -187,6 +187,10 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`bootstrap_docs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
+        // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
+        // `write_object_props_pre` (below), not here — that core also backs the
+        // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
+        // both callers with one site instead of two.
         let pre = if_match.map(|w| WritePrecondition::IfMatch(w.to_string()));
         self.ctx
             .write_object_props_pre(object_path, principal, incoming, pre)
@@ -271,7 +275,23 @@ impl WasmtimeExecutor {
         // inheritance (ADR-0062) the effective policy may come from a governing
         // anchor, so a workspace owner can read the policy of a governed child.
         let eff = self.ctx.effective_object_policy(object_path, &attrs);
-        if !eff.allows_write(principal) {
+        // ADR-0100 D4: `restact.policy` — the raw
+        // `$policy` READ's manage-authority gate, mirroring
+        // `check_object_write`'s span for the SAME authority ("if you can
+        // change it, you can read it") — previously ungated by any span.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let _policy_entered = policy_span.enter();
+        let manage_allowed = eff.allows_write(principal);
+        if manage_allowed {
+            crate::telemetry::facade::record_policy_allow(&policy_span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(
+                &policy_span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
+        drop(_policy_entered);
+        if !manage_allowed {
             return None;
         }
         let record = if raw {
@@ -369,11 +389,23 @@ impl WasmtimeExecutor {
             // else a governing anchor's (ADR-0062 full governance — a workspace
             // owner's `delete=[owner]` reaches editor-created descendants), else the
             // owner-only default.
-            if !self
+            // ADR-0100 D4: `restact.policy` — the
+            // data-plane arm's object-level `$policy.delete` decision,
+            // mirroring `object_read_allowed`'s span (previously only a
+            // denied READ minted one; a denied DELETE minted none).
+            let policy_span = crate::telemetry::facade::policy_span();
+            let _policy_entered = policy_span.enter();
+            let delete_allowed = self
                 .ctx
                 .effective_object_policy(object_path, &attrs)
-                .allows_delete(principal)
-            {
+                .allows_delete(principal);
+            if delete_allowed {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(&policy_span, crate::telemetry::facade::PolicyDenyReason::Policy);
+            }
+            drop(_policy_entered);
+            if !delete_allowed {
                 return Err(InvokeError::Forbidden(format!(
                     "'{}' may not delete object '{object_path}'",
                     principal.label()
@@ -385,6 +417,17 @@ impl WasmtimeExecutor {
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
                 let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+                // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
+                // the deleted object actually binds a verb here (a coupled-mode
+                // cascade) — the same `routes` check that drives the cascade itself,
+                // so a plain object's delete (no bound verb) creates no such span
+                // (paired negative control, spans_tests.rs).
+                let _obj_delete_span = if !routes.is_empty() {
+                    Some(crate::telemetry::facade::object_delete_span())
+                } else {
+                    None
+                };
+                let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every bound verb must be the caller's to delete.
                 for route in &routes {
                     let (op, v) = split_route(route);
@@ -409,6 +452,11 @@ impl WasmtimeExecutor {
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
             }
+            // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
+            // actual store delete (which fires regardless of `cascade`).
+            let op_span =
+                crate::telemetry::facade::store_op_span(self.ctx.store.backend_tag(), "delete");
+            let _op_entered = op_span.enter();
             self.ctx
                 .store
                 .delete_attrs(object_path)
@@ -601,7 +649,23 @@ impl WasmtimeExecutor {
             return Err(InvokeError::NotFound);
         }
         let eff = self.ctx.effective_object_policy(object_path, &attrs);
-        if !eff.allows_delete(principal) {
+        // ADR-0100 D4: `restact.policy` — the mediated
+        // secrets mount's delete pre-check gate (the oracle-avoidance
+        // shaping below, ahead of `object_delete`'s own gate), previously
+        // ungated by any span.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let _policy_entered = policy_span.enter();
+        let delete_allowed = eff.allows_delete(principal);
+        if delete_allowed {
+            crate::telemetry::facade::record_policy_allow(&policy_span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(
+                &policy_span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
+        drop(_policy_entered);
+        if !delete_allowed {
             // Oracle-avoidance mirrors `object_delete`'s own gate: a denied
             // reader gets `NotFound` (indistinguishable from absent); a
             // denied-but-readable caller gets an honest `Forbidden`.
@@ -757,14 +821,27 @@ impl ExecCtx {
                 limit: batch,
                 cursor: cur.clone(),
             };
-            let (rows, next) = match self.store.query(&q) {
-                Ok(r) => r,
-                Err(e) => {
-                    // A transient store error yields a short page (fail-closed), but is
-                    // logged rather than silently swallowed (review M2). Stdout is sacred
-                    // on the worker path, so diagnostics go to stderr.
-                    eprintln!("restact.query store_error prefix={prefix:?} err={e}");
-                    break 'fetch;
+            // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
+            // raw store batch fetch — scoped tightly so it exits BEFORE the
+            // per-row ACL filtering below (`read_object_from_attrs` mints its
+            // own `restact.policy` span per row), keeping `restact.policy` a
+            // direct child of `restact.auth`, not nested under
+            // `restact.store.op`.
+            let (rows, next) = {
+                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+                let _entered = span.enter();
+                match self.store.query(&q) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // A transient store error yields a short page (fail-closed), but is
+                        // logged rather than silently swallowed (review M2). Stdout is sacred
+                        // on the worker path, so diagnostics go to stderr.
+                        eprintln!(
+                            "{} store_error prefix={prefix:?} err={e}",
+                            crate::telemetry::facade::LOG_QUERY
+                        );
+                        break 'fetch;
+                    }
                 }
             };
             if rows.is_empty() {
@@ -839,7 +916,8 @@ impl ExecCtx {
             // Logged (stderr — worker stdout is sacred) so a low-yield query that keeps
             // hitting the cap is observable rather than a silent latency floor.
             eprintln!(
-                "restact.query scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                crate::telemetry::facade::LOG_QUERY,
                 out.len()
             );
             let next_cur = last_seen.map(|(order_value, path)| crate::store::Cursor {
@@ -1123,6 +1201,15 @@ impl ExecCtx {
                 .entry("$owner".to_string())
                 .or_insert_with(|| caller.to_string());
             check_object_size(&fresh)?;
+            // ADR-0100 D4: `restact.store.op` wraps the actual store write —
+            // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
+            // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
+            // covers both. A precondition present (whole-object `If-Match` or a
+            // per-property CAS) records `op="cas"` (D4's closed enum distinguishes
+            // a compare-and-swap from a plain unconditional `put`).
+            let op = if precondition.is_some() { "cas" } else { "put" };
+            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), op);
+            let _entered = span.enter();
             self.store
                 .put_attrs(object_path, &fresh)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -1194,9 +1281,28 @@ impl ExecCtx {
             // Object-level write gate on the EFFECTIVE policy (own, inherited, or
             // default) for an already-owned object; an unowned object's first
             // writer owns it (the creation gate above governs the tree case).
-            if owner_existing.is_some()
-                && !self.effective_object_policy(path, &attrs).allows_write(principal)
-            {
+            // ADR-0100 D4: `restact.policy` — the BLOB
+            // PUT's object-level write decision, mirroring
+            // `check_object_write`'s span for the JSON path (previously only
+            // the JSON write gate and the delete gate minted one; the binary
+            // path minted none).
+            let blob_write_allowed = if owner_existing.is_some() {
+                let policy_span = crate::telemetry::facade::policy_span();
+                let _policy_entered = policy_span.enter();
+                let allowed = self.effective_object_policy(path, &attrs).allows_write(principal);
+                if allowed {
+                    crate::telemetry::facade::record_policy_allow(&policy_span);
+                } else {
+                    crate::telemetry::facade::record_policy_deny(
+                        &policy_span,
+                        crate::telemetry::facade::PolicyDenyReason::Policy,
+                    );
+                }
+                allowed
+            } else {
+                true
+            };
+            if !blob_write_allowed {
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
                 )));
@@ -1282,9 +1388,18 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return ObjectRepr::Absent;
         }
-        let attrs = match self.store.get_attrs(path) {
-            Ok(a) => a,
-            Err(_) => return ObjectRepr::Absent,
+        // ADR-0100 D4: `restact.store.op` (`op="get"`) wraps ONLY the raw
+        // store read — scoped tightly so it exits BEFORE `object_read_allowed`
+        // below mints its `restact.policy` span, keeping `restact.policy` a
+        // direct child of `restact.auth` (D4's tree), not nested under
+        // `restact.store.op`.
+        let attrs = {
+            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
+            let _entered = span.enter();
+            match self.store.get_attrs(path) {
+                Ok(a) => a,
+                Err(_) => return ObjectRepr::Absent,
+            }
         };
         if attrs.is_empty() {
             return ObjectRepr::Absent;
@@ -1597,11 +1712,29 @@ impl ExecCtx {
                 // allowed (first-writer-owns); the governed-tree first-write
                 // admission is enforced at commit (`check_creation_gate`), the same
                 // point the data plane stamps `$owner`.
-                if instance_attrs.contains_key("$owner")
-                    && !self
+                // ADR-0100 D4: `restact.policy` — the
+                // verb-bound `object.set` write gate on an undeclared
+                // property, mirroring `check_object_write`'s span for the
+                // data-plane's own version of the SAME decision.
+                let write_allowed = if instance_attrs.contains_key("$owner") {
+                    let policy_span = crate::telemetry::facade::policy_span();
+                    let _policy_entered = policy_span.enter();
+                    let allowed = self
                         .effective_object_policy(object_path, instance_attrs)
-                        .allows_write(principal)
-                {
+                        .allows_write(principal);
+                    if allowed {
+                        crate::telemetry::facade::record_policy_allow(&policy_span);
+                    } else {
+                        crate::telemetry::facade::record_policy_deny(
+                            &policy_span,
+                            crate::telemetry::facade::PolicyDenyReason::Policy,
+                        );
+                    }
+                    allowed
+                } else {
+                    true
+                };
+                if !write_allowed {
                     return Err(Deny::Forbidden(format!(
                         "'{}' may not write property '{name}'",
                         principal.label()
@@ -1842,8 +1975,19 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         principal: &Principal,
     ) -> bool {
-        self.effective_object_policy(object_path, attrs)
-            .allows_read(principal)
+        // ADR-0100 D4: `restact.policy` — the data-plane arm's object-
+        // level `$policy.read` decision.
+        let span = crate::telemetry::facade::policy_span();
+        let _entered = span.enter();
+        let allowed = self
+            .effective_object_policy(object_path, attrs)
+            .allows_read(principal);
+        if allowed {
+            crate::telemetry::facade::record_policy_allow(&span);
+        } else {
+            crate::telemetry::facade::record_policy_deny(&span, crate::telemetry::facade::PolicyDenyReason::Policy);
+        }
+        allowed
     }
 
     /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`
@@ -2102,6 +2246,11 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let caller = principal.label();
     let object_owner = current.get("$owner").cloned();
+    // `effective.allows_write(principal)` does
+    // NOT depend on `name` — cached after the FIRST property that needs it,
+    // so a PUT with N undeclared properties mints exactly ONE
+    // `restact.policy` span for the whole call, not one per property.
+    let mut object_write_allowed: Option<bool> = None;
     // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
     // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
     // reassign it (an unowned object's first writer may assign it). A mere
@@ -2158,15 +2307,38 @@ pub(crate) fn check_object_write(
                     // the object's own write-policy self-gate below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if object_owner.is_some() && !effective.allows_write(principal) {
+                    } else if object_owner.is_some() {
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`). Owner-only until owned —
                         // first-writer-owns; a governed-tree first write is
                         // admission-gated separately (`check_creation_gate`).
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{caller}' may not write property '{name}'"
-                        )));
+                        // ADR-0100 D4: `restact.policy`
+                        // — the data-plane arm's object-level `$policy.write`
+                        // decision, mirroring `object_read_allowed`'s span
+                        // (previously only a denied READ minted one, never a
+                        // denied WRITE). Computed
+                        // and spanned ONCE per call (cached above), not once
+                        // per property that reaches this branch.
+                        let write_allowed = *object_write_allowed.get_or_insert_with(|| {
+                            let policy_span = crate::telemetry::facade::policy_span();
+                            let _policy_entered = policy_span.enter();
+                            let allowed = effective.allows_write(principal);
+                            if allowed {
+                                crate::telemetry::facade::record_policy_allow(&policy_span);
+                            } else {
+                                crate::telemetry::facade::record_policy_deny(
+                                    &policy_span,
+                                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                                );
+                            }
+                            allowed
+                        });
+                        if !write_allowed {
+                            return Err(InvokeError::Forbidden(format!(
+                                "'{caller}' may not write property '{name}'"
+                            )));
+                        }
                     }
                 }
             }
@@ -4607,5 +4779,93 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
+    }
+
+    // ---- ADR-0100 D4: `restact.policy` at the two data-plane decisions the
+    // blob/meta/JSON pins in `spans_tests.rs` do not reach ----
+
+    fn capture_policy_spans(f: impl FnOnce()) -> Vec<crate::telemetry::test_capture::CapturedSpan> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        f();
+        layer.spans_named("restact.policy")
+    }
+
+    /// The mediated secrets mount's delete pre-check is an authorizing decision
+    /// of its own (it refuses before any backend I/O), so a refused stranger
+    /// records exactly one `restact.policy{decision=deny}`.
+    #[test]
+    fn secret_mount_delete_refusal_records_one_policy_deny_span() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(
+            MOUNT_PATH,
+            &alice(),
+            Zeroizing::new(b"v1".to_vec()),
+            BTreeMap::new(),
+        )
+        .expect("create");
+        let policies = capture_policy_spans(|| {
+            let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
+            assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
+        });
+        assert_eq!(
+            policies.len(),
+            1,
+            "one restact.policy span per refused delete; got {policies:?}"
+        );
+        assert_eq!(
+            policies[0]
+                .fields
+                .get("restact.policy.decision")
+                .map(String::as_str),
+            Some("deny")
+        );
+        assert_eq!(
+            policies[0]
+                .fields
+                .get("restact.policy.reason")
+                .map(String::as_str),
+            Some("policy")
+        );
+    }
+
+    /// The verb-bound `object.set` on an UNDECLARED property of an OWNED object
+    /// is gated by the object-level write policy: one `restact.policy` span per
+    /// decision, `deny` for a stranger and `allow` for the owner.
+    #[test]
+    fn buffered_undeclared_write_records_one_policy_span_per_decision() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(
+            &exec,
+            "vault/1",
+            "alice",
+            r#"{"write":["owner"]}"#,
+            &[("body", "v")],
+        );
+        let instance = exec.ctx.store.get_attrs("vault/1").expect("attrs");
+        let shared = BTreeMap::new();
+        for (who, want) in [(bob(), "deny"), (alice(), "allow")] {
+            let policies = capture_policy_spans(|| {
+                let r = exec
+                    .ctx
+                    .buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &who, "x");
+                assert_eq!(r.is_ok(), want == "allow", "{want}: unexpected gate result");
+            });
+            assert_eq!(
+                policies.len(),
+                1,
+                "{want}: one restact.policy span; got {policies:?}"
+            );
+            assert_eq!(
+                policies[0]
+                    .fields
+                    .get("restact.policy.decision")
+                    .map(String::as_str),
+                Some(want)
+            );
+        }
     }
 }

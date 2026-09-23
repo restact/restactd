@@ -200,6 +200,43 @@ pub(crate) fn object_binding_gate(
         // Unbound service-root verb: binds to root, no user object to own — exempt.
         return GateDecision::Proceed;
     }
+    // ADR-0100 D4: past this point the gate is actually GOVERNING this
+    // request (not one of the two exemptions above, which are a no-op, not a
+    // decision) — one `restact.policy` span for the whole gate, `reason:
+    // object-binding` for the two REJECT branches this gate itself names,
+    // `reason: policy` for the ancestor-ownership refusal (D4's closed enum
+    // has no separate "ownership" value; it is an authorization-by-identity
+    // denial like any other `policy` reason).
+    let span = crate::telemetry::facade::policy_span();
+    let _entered = span.enter();
+    let decision = object_binding_gate_decide(binding, exec, principal, route, enforce_ancestor_ownership);
+    match &decision {
+        GateDecision::Proceed | GateDecision::AutoCreate(_) => {
+            crate::telemetry::facade::record_policy_allow(&span);
+        }
+        GateDecision::Reject { code: "object-binding", .. } => {
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::ObjectBinding,
+            );
+        }
+        GateDecision::Reject { .. } => {
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
+    }
+    decision
+}
+
+fn object_binding_gate_decide(
+    binding: crate::policy::ObjectBinding,
+    exec: &dyn crate::executors::Executor,
+    principal: &Principal,
+    route: &str,
+    enforce_ancestor_ownership: bool,
+) -> GateDecision {
     let obj = match crate::registry::concrete_ancestor(route) {
         Some(o) => o,
         None => {
@@ -253,21 +290,56 @@ enum GateOrDeploy {
 }
 
 /// Management plane: upload + register a verb component.
+///
+/// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
+/// nested under `handle_v1`), so — now that `http.server` is router-wide — it
+/// mints its OWN `restact.auth` span here, entered around the whole handler,
+/// matching `handle_v1`'s pattern exactly (one span per authenticating
+/// request; D4).
 pub(crate) async fn upload_module(
-    State(state): State<Arc<AppState>>,
-    Query(p): Query<UploadParams>,
+    state: State<Arc<AppState>>,
+    p: Query<UploadParams>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
     // strictly (see `strict_decode_description`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
-    RawQuery(raw_query): RawQuery,
+    raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // The uploader becomes the verb's owner (anonymous if unauthenticated).
-    let principal = match authenticate_request(&state, &headers).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+    use tracing::Instrument as _;
+    let auth_span = crate::telemetry::facade::auth_span();
+    // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
+    // and is a CHILD of `restact.auth` — but `authenticate_request` (which
+    // records onto `Span::current()`, M9) must run BEFORE `restact.verb.deploy`
+    // is entered, not inside it: `.instrument()` makes the instrumented span
+    // current only for its own future, so nesting `authenticate_request` under
+    // `deploy_span` would make `restact.verb.deploy` — not `restact.auth` —
+    // current at the auth call, tripping M9's debug_assert (found live: a full
+    // `--lib` run panicked in `record_auth_success` reporting the WRONG span —
+    // deploy's, not auth's — as current). Authenticate here, still under
+    // `auth_span`, then enter `deploy_span` only for the post-auth work.
+    async move {
+        // The uploader becomes the verb's owner (anonymous if unauthenticated).
+        let principal = match authenticate_request(&state, &headers).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let deploy_span = crate::telemetry::facade::verb_deploy_span();
+        upload_module_inner(state, p, raw_query, body, principal)
+            .instrument(deploy_span)
+            .await
+    }
+    .instrument(auth_span)
+    .await
+}
+
+async fn upload_module_inner(
+    State(state): State<Arc<AppState>>,
+    Query(p): Query<UploadParams>,
+    RawQuery(raw_query): RawQuery,
+    body: Bytes,
+    principal: Principal,
+) -> Response {
     // ADR-0092 D4: verb deployment is never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &p.verb) {
         return resp;
@@ -460,7 +532,17 @@ pub(crate) async fn upload_module(
     // ADR-0060 D2: the `exec` upload param is a policy shorthand; a non-owner
     // replacement must refuse it rather than silently ignore it (fail loud).
     let exec_param_present = p.exec.is_some();
+    // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
+    // `run_wasm_blocking` doc comment): `spawn_blocking` carries neither the
+    // current span nor the dispatch across the thread hop, so
+    // `object_binding_gate`'s `restact.policy` span (minted inside this closure)
+    // would silently be dropped by a thread-local-only subscriber (the test
+    // capture layer) without carrying both explicitly.
+    let carry_span = tracing::Span::current();
+    let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&carry_dispatch, || {
+        let _entered = carry_span.enter();
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -582,6 +664,7 @@ pub(crate) async fn upload_module(
             }
         }
         Ok(info)
+        })
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
@@ -657,6 +740,29 @@ pub(crate) async fn upload_module(
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
 /// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
 pub(crate) fn property_op(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    // ADR-0100 D4 (facade.rs's doc comments on `verb_property_span`/
+    // `verb_rollback_span`): `restact.verb.property` wraps every non-rollback
+    // property access (reads and writes alike); the `("rollback", POST)` arm
+    // gets its own `restact.verb.rollback` span instead, matching the tree
+    // D4 diagrams.
+    let span = if prop == "rollback" && *method == Method::POST {
+        crate::telemetry::facade::verb_rollback_span()
+    } else {
+        crate::telemetry::facade::verb_property_span()
+    };
+    let _entered = span.enter();
+    property_op_inner(state, route, prop, method, principal, headers, body)
+}
+
+fn property_op_inner(
     state: &Arc<AppState>,
     route: &str,
     prop: &str,

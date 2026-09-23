@@ -237,6 +237,37 @@ impl Registry {
         None
     }
 
+    /// Like `resolve_def`, but ALSO returns the full deployed **route**
+    /// (`{def_path}:{verb}`) rendered by [`render_route`] from the registry
+    /// entry's OWN `verb` field, never re-spliced from the caller's verb
+    /// token. `resolve_def`'s `e.verb == verb` filter
+    /// guarantees the two strings are byte-identical today, but a
+    /// hand-spliced `format!("{def_path}:{verb}")` at the call site is sound
+    /// only BECAUSE of that filter — this method sources the verb component
+    /// from the entry itself, the same way `Registry::info` already does,
+    /// so a call site building `restact.verb.route` (ADR-0100 D4) never
+    /// depends on that coincidence. Every field this method returns comes
+    /// straight from the matched entry `e`.
+    pub fn resolve_def_route(
+        &self,
+        object_path: &str,
+        verb: &str,
+    ) -> Option<(Arc<DeployedVerb>, String, String)> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        for anc_len in (0..=concrete.len()).rev() {
+            let anc = &concrete[..anc_len];
+            if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
+                return Some((
+                    e.dv.clone(),
+                    render_path(&e.path),
+                    render_route(&e.path, &e.verb),
+                ));
+            }
+        }
+        None
+    }
+
     /// Find the declaration of data property `name` on the object at
     /// `object_path`, walking up the ancestry (a property is declared on a verb
     /// deployed on the object or an ancestor; ADR-0020). Returns the

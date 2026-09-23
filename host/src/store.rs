@@ -836,6 +836,15 @@ pub trait Store: Send + Sync {
     /// Human label for logs.
     fn label(&self) -> &'static str;
 
+    /// Short backend tag for observability (`restact.store.backend`, ADR-0100
+    /// D4) — `"fs"`/`"pg"` for the two durable backends the ADR's closed
+    /// enum names; `MemStore` (the ephemeral, non-durable fallback) reports
+    /// `"mem"`, a deliberate third value D4's `restact.store.backend` row
+    /// documents alongside the two durable backends. Distinct from
+    /// `label()` (a free-text human string for logs); this is a stable,
+    /// closed-vocabulary token for a span field.
+    fn backend_tag(&self) -> &'static str;
+
     /// Readiness probe for the store's connectivity (ADR-0050 / review 4B-H3): a cheap
     /// check that the backend is reachable, so a node whose DB link is down can be DRAINED
     /// by an orchestrator readiness probe rather than silently fail-opening idempotency /
@@ -1088,6 +1097,9 @@ impl Store for MemStore {
     }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
+    }
+    fn backend_tag(&self) -> &'static str {
+        "mem"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
         #[cfg(test)]
@@ -1520,6 +1532,9 @@ impl Store for FsStore {
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
+    }
+    fn backend_tag(&self) -> &'static str {
+        "fs"
     }
     fn get_attrs(&self, object_path: &str) -> io::Result<BTreeMap<String, String>> {
         #[cfg(test)]

@@ -707,6 +707,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     fresh.insert(name.clone(), v.clone());
                 }
             }
+            // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
+            // buffered `object.set`/foreign `set-at` best-effort commit (the
+            // non-atomic-invocation default path).
+            let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+            let _op_entered = op_span.enter();
             if let Err(e) = ctx.store.put_attrs(key, &fresh) {
                 eprintln!("warning: object-data persist failed for '{key}': {e}");
             }
@@ -786,6 +791,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
+                // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
+                // bound instance's buffered `object.set` best-effort commit — a
+                // CHILD of `restact.invoke` (this runs synchronously inside the
+                // verb's own invocation, after the guest returns but before
+                // `invoke_span` exits).
+                let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+                let _op_entered = op_span.enter();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
                     eprintln!("warning: object-data persist failed for '{}': {e}", d.object_path);
                 } else {
@@ -968,6 +980,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             .zip(&staged)
             .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
             .collect();
+        // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
+        // `object.set`/`set-at` commit — the atomic-invocation write path
+        // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
+        // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
+        // nothing was staged (`batch` empty): no span for a commit with no writes.
+        let _op_span_entered = if !batch.is_empty() {
+            let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
+            Some(span.entered())
+        } else {
+            None
+        };
         if let Err(e) = ctx.store.put_attrs_batch(&batch) {
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
@@ -1153,10 +1176,48 @@ impl HostState {
         }
         self.fan_out += 1;
 
+        // ADR-0100 D4: `restact.invoke` for this composed sub-invocation.
+        // NEVER created inside `invoke_core` itself (D4: under process
+        // isolation `invoke_core` runs in the worker child, which exports
+        // nothing) — this wraps the CALL to it instead, exactly like the
+        // request root does at the `Executor::invoke` seam. `depth` is how
+        // many frames are already on the shared call stack: the outer frame
+        // pushed itself before dispatching into wasm (which is what let this
+        // host function run at all), so that length IS the new frame's
+        // depth — 1 for a direct child of the root, etc. Resolution mirrors
+        // what `invoke_core` is about to do internally; a `None` here (an
+        // undeployed target) leaves this composed call unspanned — nothing
+        // downstream depends on this span existing, and `invoke_core` will
+        // itself return `NotFound`.
+        let (vobject_path, vverb) = split_route(&verb);
+        let depth = self.call_stack.lock_safe().len() as u32;
+        let span = self
+            .ctx
+            .registry
+            .resolve_def_route(vobject_path, vverb)
+            .map(|(dv, _def_path, route)| {
+                crate::telemetry::facade::invoke_span(
+                    // The registry's OWN rendering (`e.verb`),
+                    // never a re-splice of the caller's `vverb` token.
+                    &route,
+                    dv.kind.as_str(),
+                    // The SAME field
+                    // `process_exec.rs`'s isolation path uses, not the sha256-presence
+                    // proxy — `upload_module` always defaults `source_media_type`, so
+                    // the two fields agreed by construction, but this reads the field
+                    // the tier is actually ABOUT, on both backends. The predicate
+                    // itself now lives in `verb_tier` (the facade), not here.
+                    crate::telemetry::facade::verb_tier(&dv.source_media_type),
+                    depth,
+                    crate::telemetry::facade::caller_kind(&self.principal),
+                )
+            });
+        let _entered = span.as_ref().map(tracing::Span::enter);
+
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
         // kind is threaded so a `function` can never compose an `action` (C2).
-        match invoke_core(
+        let core_result = invoke_core(
             &self.ctx,
             &verb,
             input,
@@ -1169,7 +1230,14 @@ impl HostState {
                 caps: self.effective,
                 kind: Some(self.kind),
             },
-        ) {
+        );
+        if let Some(span) = &span {
+            crate::telemetry::facade::record_invoke_outcome(
+                span,
+                crate::telemetry::facade::invoke_outcome(&core_result),
+            );
+        }
+        match core_result {
             Ok(bytes) => Ok(bytes),
             Err(e) => Err(invoke_error_to_ie(e)),
         }
@@ -2119,11 +2187,13 @@ fn invoke_core(
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
-    // resolve_def also yields the DEFINITION path (the pattern, e.g. `counters/{id}`)
-    // — the object a `shared` data property's single value is stored against.
-    let (dv, def_path) = ctx
+    // resolve_def_route yields the DEFINITION path (the pattern, e.g.
+    // `counters/{id}` — the object a `shared` data property's single value
+    // is stored against) AND the full route, rendered from the registry
+    // entry's OWN verb field, never re-spliced from `verb` below.
+    let (dv, def_path, route_pattern) = ctx
         .registry
-        .resolve_def(object_path, verb)
+        .resolve_def_route(object_path, verb)
         .ok_or(InvokeError::NotFound)?;
 
     // Representation-negotiation context (ADR-0052 Phase 4): only the ROOT frame (the
@@ -2190,8 +2260,20 @@ fn invoke_core(
     // host code, bounded by wall-time + quota, not the fuel model; ADR-0052 sd-3).
     if let Some(native_fn) = dv.native.clone() {
         return invoke_native(
-            ctx, route, &dv, &def_path, input, pool, llm_calls, call_stack, principal, invoker,
-            effective, native_fn, request,
+            ctx,
+            route,
+            &dv,
+            &def_path,
+            &route_pattern,
+            input,
+            pool,
+            llm_calls,
+            call_stack,
+            principal,
+            invoker,
+            effective,
+            native_fn,
+            request,
         );
     }
 
@@ -2276,8 +2358,10 @@ fn invoke_core(
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
-                // pattern, never the caller's concrete route.
-                route_pattern: format!("{def_path}:{verb}"),
+                // pattern, never the caller's concrete route — from
+                // `resolve_def_route`'s own rendering, never re-spliced from
+                // `verb`.
+                route_pattern,
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
@@ -2374,6 +2458,10 @@ fn invoke_native(
     route: &str,
     dv: &DeployedVerb,
     def_path: &str,
+    // The caller's already-resolved `resolve_def_route`
+    // rendering, never re-spliced here from `split_route(route)`'s verb
+    // component.
+    route_pattern: &str,
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
@@ -2384,7 +2472,7 @@ fn invoke_native(
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
-    let (object_path, verb) = split_route(route);
+    let (object_path, _verb) = split_route(route);
     // Cycle + depth — identical to the wasm path.
     {
         let stack = call_stack.lock_safe();
@@ -2425,7 +2513,7 @@ fn invoke_native(
         // never the caller's concrete route. Native verbs never call
         // `host.log` themselves (no such export on `NativeCtx`), but the
         // field is populated uniformly for parity with the wasm path.
-        route_pattern: format!("{def_path}:{verb}"),
+        route_pattern: route_pattern.to_string(),
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
@@ -2630,19 +2718,67 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         let tenant = principal.label().to_string();
         let (object_path, verb) = split_route(route);
-        let dv = self
+        // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
+        // `restact.invoke` span below records as `restact.verb.route`
+        // (ADR-0100 D4) — the deployed PATTERN, never the caller's concrete
+        // `route`, rendered from the registry entry's own verb field, never
+        // re-spliced from the local `verb` token.
+        let (dv, _def_path, route_pattern) = self
             .ctx
             .registry
-            .resolve(object_path, verb)
+            .resolve_def_route(object_path, verb)
             .ok_or(InvokeError::NotFound)?;
+        // ADR-0100 D4: the "verb arm" `restact.policy` span — the
+        // request-root execute-policy decision, D4's tree parent of the root
+        // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
+        // real enforcement still runs inside `invoke_core`/`run_tree` at
+        // EVERY hop (composed sub-invocations included), so this duplicates
+        // that one check ONLY at the root — a pure, side-effect-free
+        // re-evaluation of the same `dv`/`principal`, never a second source
+        // of truth. Entered only long enough for `invoke_span` below to pick
+        // it up as parent; the actual `Err` (if denied) still comes from
+        // `invoke_core`, so `restact.invoke.outcome` is unaffected.
+        let policy_span = crate::telemetry::facade::policy_span();
+        let span = {
+            let _policy_entered = policy_span.enter();
+            if dv.policy.allows(Action::Execute, principal) {
+                crate::telemetry::facade::record_policy_allow(&policy_span);
+            } else {
+                crate::telemetry::facade::record_policy_deny(
+                    &policy_span,
+                    crate::telemetry::facade::PolicyDenyReason::Policy,
+                );
+            }
+            // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
+            // seam — the request root, depth 0. Every early return below
+            // records an outcome on it before leaving.
+            crate::telemetry::facade::invoke_span(
+                &route_pattern,
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
+                0,
+                crate::telemetry::facade::caller_kind(principal),
+            )
+        };
+        let _entered = span.enter();
+        let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
+            crate::telemetry::facade::record_invoke_outcome(
+                &span,
+                crate::telemetry::facade::invoke_outcome(result),
+            );
+        };
         if let Some(req) = required {
             if dv.kind != req {
-                return Err(InvokeError::MethodMismatch(dv.kind));
+                let result = Err(InvokeError::MethodMismatch(dv.kind));
+                record_outcome(&result);
+                return result;
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
         if let Some(hit) = self.ctx.quotas.exceeded(&tenant) {
-            return Err(InvokeError::Quota(hit));
+            let result = Err(InvokeError::Quota(hit));
+            record_outcome(&result);
+            return result;
         }
         // Authorization (execute) is enforced uniformly in invoke_core, so it
         // also covers every composed sub-invocation against this caller. The
@@ -2658,6 +2794,8 @@ impl WasmtimeExecutor {
         // Minor B9) — it is not scoped to this tree's own `tenant`, only
         // triggered by this request root having finished running.
         self.ctx.guest_log_limiter.flush_drops();
+        record_outcome(&result);
+        crate::telemetry::facade::record_invoke_fuel(&span, consumed);
         result
     }
 

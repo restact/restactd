@@ -930,3 +930,67 @@ fn visit_rs_files(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
 // does not exist yet, so there is nothing process-level for this
 // test-engineer pass to pin). Left as a documented no-op per the brief.
 // ═════════════════════════════════════════════════════════════════════════
+
+// ═════════════════════════════════════════════════════════════════════════
+// B.5b item 7 — RESTACT_LOG_FORMAT=json: the access line for `GET /v1` (the
+// object COLLECTION endpoint, `list_objects_handler`) carries a non-empty
+// `span_id` once its request is wrapped in a span.
+//
+// `GET /v1` is deliberately chosen over the `/v1/{*path}` wildcard: it was
+// originally picked because `http_server_span_middleware` was scoped to the
+// wildcard route only, making a wildcard GET vacuously green. B3
+// (review-B5a.md) later made `http.server` ROUTER-WIDE, so `GET /v1` now
+// gets exactly the same span coverage every other route does — the pin
+// below is a plain regression guard today, not a B.5b RED, but the request
+// choice is kept for continuity with the rest of this file's history.
+//
+// Minor 10 (review-B5-final.md): the hex check accepted UPPERCASE hex
+// (`is_ascii_hexdigit`, which is true for `A-F` too) even though
+// `telemetry.rs`'s own formatter (`format!("{:x}", …)`) can only ever
+// produce lowercase — a regression to `{:X}` would slip past this pin
+// undetected. It also never asserted `trace_id == ""` (stage B mints no
+// OTel trace id at all, D2/D9 — `telemetry.rs`'s own unit tests pin this at
+// `trace_id`'s point of definition, but nothing here did for a REAL access
+// line under a real span). Both strengthened below; still green today
+// (production is already correct on both counts) — the mutation this makes
+// catchable is a FUTURE regression, not a currently-live gap.
+// ═════════════════════════════════════════════════════════════════════════
+#[test]
+fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonempty_span_id() {
+    let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(host.get_url("/v1"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+
+    let mut access_span_id: Option<String> = None;
+    let mut access_trace_id: Option<String> = None;
+    for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo from ") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        if msg.starts_with("access method=GET path=/v1 subject=") {
+            access_span_id = v.get("span_id").and_then(|s| s.as_str()).map(str::to_string);
+            access_trace_id = v.get("trace_id").and_then(|s| s.as_str()).map(str::to_string);
+        }
+    }
+    let access_span_id = access_span_id
+        .unwrap_or_else(|| panic!("expected a JSON access line for GET /v1; full stderr:\n{stderr}"));
+    assert!(
+        !access_span_id.is_empty()
+            && access_span_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "GET /v1's access line must carry a non-empty LOWERCASE-hex span_id once the request is \
+         wrapped in a span (ADR-0100 B.5b — router-wide http.server, B3); got {access_span_id:?}; \
+         full stderr:\n{stderr}"
+    );
+    assert_eq!(
+        access_trace_id.as_deref(),
+        Some(""),
+        "stage B mints no OTel trace id (D2/D9) — the canonical trace_id must stay the empty \
+         string even on a line that DOES carry a real span_id; got {access_trace_id:?}; full \
+         stderr:\n{stderr}"
+    );
+}

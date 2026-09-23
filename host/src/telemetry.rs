@@ -14,6 +14,10 @@
 use std::sync::Mutex;
 
 use tracing::field::{Field, Visit};
+
+/// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
+/// or semconv attribute key is minted. See `facade.rs`'s own header comment.
+pub(crate) mod facade;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -204,6 +208,66 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
         .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))
 }
 
+/// ADR-0100 D4 — the EXPORT-time target allowlist (ADR-0100 D4
+/// ruling): admits ONLY this crate's own instrumentation, rejecting every
+/// third-party crate's spans/events regardless of level. Two shapes are
+/// admitted: (1) every span the facade (`telemetry::facade`) mints — none of
+/// its `info_span!` invocations overrides `target:`, so each one's target is
+/// simply the module path of its call site, `concat!(module_path!(),
+/// "::facade")` evaluated here in the PARENT module, `restact_host::telemetry`
+/// — and (2) any event explicitly targeted at `restact.<area>` (today
+/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`, and `restact.sse`,
+/// `lib.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
+/// EXCEPT the reserved guest-log target (`facade::TARGET_GUEST`), excluded
+/// BY NAME even though it is `restact.`-prefixed (D6: the guest-log target
+/// must be excluded structurally ahead of stage C ever minting it, never
+/// merely by relying on the generic prefix rule to happen not to admit it).
+/// Nothing else passes: `rmcp`
+/// (3.1.4, `service.rs:1535`)
+/// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
+/// carrying a tool call's raw arguments — under the OLD `install_capture()`
+/// `LevelFilter::INFO` floor (reverted by this same change) that line would
+/// have been silently absent from every capture at the default level, but a
+/// host run with `RESTACT_LOG=debug` would have hung it straight off stage
+/// C's future exporter. This filter closes that gap at the SOURCE (the
+/// target, not the level) rather than relying on an operator never raising
+/// `RESTACT_LOG`. Stage C's OTel layer will wrap this SAME filter
+/// (`.with_filter(export_filter())`) instead of inventing its own allowlist;
+/// today it is exercised only by `spans_tests.rs`'s `install_capture()`,
+/// which is why a third-party target unexpectedly showing up in a captured
+/// test would mean this allowlist — not a test assertion — is stale.
+/// `#[cfg_attr(not(test), allow(dead_code))]` (narrowed from a blanket
+/// `#[allow(dead_code)]`): not dead scaffolding
+/// to trim — a non-test build has no caller yet because stage C's exporter
+/// layer (the production wiring this doc comment describes) doesn't exist
+/// until stage C; the same reasoning as `lib.rs`'s `mod spans_tests` allow,
+/// immediately below this fn's only current caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
+    tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
+        let target = meta.target();
+        // D6: the reserved guest-log target is
+        // excluded BY NAME, checked FIRST, before the generic prefix rule
+        // below ever gets a chance to admit it — `facade::TARGET_GUEST`,
+        // never the literal spelled again here. Widened to also exclude any
+        // SUB-target under the guest-log
+        // namespace, under either separator form — `facade::TARGET_GUEST_
+        // DOT_PREFIX`/`_UNDERSCORE_PREFIX`, never the literals spelled
+        // again here either.
+        if target == facade::TARGET_GUEST
+            || target.starts_with(facade::TARGET_GUEST_DOT_PREFIX)
+            || target.starts_with(facade::TARGET_GUEST_UNDERSCORE_PREFIX)
+        {
+            return false;
+        }
+        // `facade::EXPORT_TARGET_PREFIX`, never the literal spelled again
+        // here — this file is not the facade's one exemption from the
+        // dotted-literal structural pin.
+        target == FACADE_TARGET || target.starts_with(facade::EXPORT_TARGET_PREFIX)
+    })
+}
+
 /// The claim-only-on-success, race-serialized core of [`init`] (R-B4-2).
 /// Holding `state`'s lock across the WHOLE `install` call is the mechanism:
 /// it is what makes "claim after success" atomic with "no other caller can
@@ -346,7 +410,7 @@ where
 {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        ctx: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
@@ -372,17 +436,22 @@ where
                 "target".to_string(),
                 serde_json::Value::String(event.metadata().target().to_string()),
             );
-            // Stage B mints no OTel trace/span id (D2/D9) — always present,
-            // always empty, so a consumer's schema never has to branch on
-            // whether the keys exist.
+            // Stage B mints no OTel trace id (D2/D9) — always present, always
+            // empty, so a consumer's schema never has to branch on whether
+            // the key exists. `span_id` (B.5) is filled from the CURRENT
+            // `tracing` span's own id whenever the event was emitted inside
+            // one — hex of `Id::into_u64()`, never an OTel-format id (there
+            // is no OTel context in this stage) — and stays empty outside
+            // any span, exactly like `trace_id` does throughout stage B.
             obj.insert(
                 "trace_id".to_string(),
                 serde_json::Value::String(String::new()),
             );
-            obj.insert(
-                "span_id".to_string(),
-                serde_json::Value::String(String::new()),
-            );
+            let span_id = ctx
+                .lookup_current()
+                .map(|span| format!("{:x}", span.id().into_u64()))
+                .unwrap_or_default();
+            obj.insert("span_id".to_string(), serde_json::Value::String(span_id));
             obj.insert(
                 "message".to_string(),
                 serde_json::Value::String(visitor.message),
@@ -453,6 +522,19 @@ fn now_rfc3339() -> String {
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
+
+/// ADR-0100 B.5 — the in-memory capture `Layer` router-level span-tree tests
+/// compose alongside a real subscriber (`tracing_subscriber::registry().with(...)`).
+/// `#[cfg(test)]`-gated at this declaration, exactly like `lib.rs`'s own
+/// `#[cfg(test)] mod http_tests;` — never compiled into a non-test build.
+/// `allow(dead_code)` at the module boundary (not inside the pinned file
+/// itself, which this task's brief holds unedited): `parent`/`parent_name`
+/// are read-back surface this RED-pinned harness ships ahead of every B.5
+/// test that will walk a parent chain (the span tree grows deeper), not
+/// dead scaffolding to trim.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_capture;
 
 #[cfg(test)]
 mod tests {
