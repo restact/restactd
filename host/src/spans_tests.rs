@@ -1302,6 +1302,43 @@ fn export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_le
     );
 }
 
+/// ADR-0100 B.6 cluster 1: `registrations.rs`/`events.rs`'s converted
+/// diagnostics are targeted `restact.registrations`/`restact.events` —
+/// confirms `export_filter()` admits both by the generic `"restact."`-prefix
+/// rule (D4), the same rule that already admits `restact.access`/
+/// `restact.sse`, with no filter code change needed for this cluster.
+#[test]
+fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+        probe = "registrations_probe",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_EVENTS,
+        probe = "events_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("registrations_probe")),
+        "an event targeted restact.registrations must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fields.get("probe").map(String::as_str) == Some("events_probe")),
+        "an event targeted restact.events must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
 /// D6 requires the (not-yet-shipped) guest-log
 /// target to be excluded from `export_filter` STRUCTURALLY, by name — never
 /// merely by the `"restact."`-prefix rule, which admits any future

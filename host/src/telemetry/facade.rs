@@ -824,6 +824,16 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// raw `eprintln!`, so it is subject to the SAME export-filter admission
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
+/// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
+/// diagnostics (a quota-exceeded skip, a firing/firing-task/claim-persist
+/// failure, a min-gap drop, a lagged subscription-delivery skip, and the
+/// `postgres`-feature reload failure) — a `tracing` event target rather
+/// than a raw `eprintln!`, so each is subject to the SAME export-filter
+/// admission rule as every other diagnostic this crate emits (D1).
+pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
+/// ADR-0100 B.6 cluster 1: `events.rs`'s durable event log persist-failure
+/// diagnostic — same reasoning as `TARGET_REGISTRATIONS` immediately above.
+pub(crate) const TARGET_EVENTS: &str = "restact.events";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s

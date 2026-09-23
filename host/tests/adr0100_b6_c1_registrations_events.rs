@@ -12,14 +12,17 @@
 //!
 //! Level policy this file pins for the cluster (stated once, applied
 //! consistently): a line whose text names an actual failure (contains
-//! "failed") is ERROR; the one line that already opens `warning:` is WARN;
-//! every other line (a deliberate skip/no-op, never a failure) is INFO. This
-//! is the per-cluster instance of the brief's general rule 2
-//! ("`warning:` lines are `warn`, `fatal:`/`error:` are `error`, everything
-//! else `info`") — this cluster has no literal `fatal:`/`error:` opening, so
-//! "error" here is assigned by the ONE line whose own text says a firing
-//! itself failed (`:608`; `:612`/`:673` mirror it structurally in the
-//! not-independently-driven section below), not by a literal text prefix.
+//! "failed") is ERROR; the one line that already opens `warning:` is WARN.
+//! **Refined 2026-09-22** ("level by MEANING", the brief's general rule 2):
+//! `:594` (quota-exceeded skip) and `:710` (min-gap drop) are LOST WORK, not
+//! a mere no-op, so they are WARN too, not INFO — the two JSON pins below
+//! were updated accordingly (this is the one authorized pin-file edit this
+//! task made; everything else in this file is unchanged from the
+//! test-engineer's original). This cluster has no literal `fatal:`/`error:`
+//! opening, so "error" here is assigned by the ONE line whose own text says
+//! a firing itself failed (`:608`; `:612`/`:673` mirror it structurally in
+//! the not-independently-driven section below), not by a literal text
+//! prefix.
 //! Target: `restact.registrations` for every `registrations.rs` site,
 //! `restact.events` for the one `events.rs` site (per this task's brief).
 //!
@@ -549,7 +552,7 @@ fn b6c1_json_format_quota_exceeded_is_an_info_event_on_restact_registrations() {
     let expected_msg = format!("[schedule {id}] not fired: registrant 'anonymous' over quota");
 
     let stderr = host.wait_for(Duration::from_secs(8), |t| t.contains(&expected_msg));
-    assert_json_line(&stderr, &expected_msg, "restact.registrations", "INFO");
+    assert_json_line(&stderr, &expected_msg, "restact.registrations", "WARN");
 }
 
 #[test]
@@ -624,7 +627,7 @@ fn b6c1_json_format_min_gap_drop_is_an_info_event_on_restact_registrations() {
     let expected_msg = format!("[subscription {id}] dropped a firing inside the 1000ms min gap");
 
     let stderr = host.wait_for(Duration::from_secs(5), |t| t.contains(&expected_msg));
-    assert_json_line(&stderr, &expected_msg, "restact.registrations", "INFO");
+    assert_json_line(&stderr, &expected_msg, "restact.registrations", "WARN");
 }
 
 #[test]
@@ -699,8 +702,9 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 // opposite of what this pin requires once converted).
 // ═════════════════════════════════════════════════════════════════════════
 
-/// The info-level half: `RESTACT_LOG=error` must hide the quota-exceeded
-/// line (INFO) once it is a real `tracing` event.
+/// The sub-error half: `RESTACT_LOG=error` must hide the quota-exceeded
+/// line (WARN, per the 2026-09-22 refinement above) once it is a real
+/// `tracing` event.
 #[test]
 fn b6c1_restact_log_error_hides_the_info_level_quota_line() {
     let runner = require_js_runner!();

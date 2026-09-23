@@ -385,7 +385,10 @@ impl DurableLog {
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json);
         if let Err(e) = self.store.put_attrs(DURABLE_KEY, &attrs) {
-            eprintln!("warning: durable event log persist failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: durable event log persist failed: {e}"
+            );
         }
     }
 }
