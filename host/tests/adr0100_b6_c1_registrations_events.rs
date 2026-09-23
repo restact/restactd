@@ -3,49 +3,80 @@
 //! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
 //! "Per-cluster pins" and "Conversion rules".
 //!
-//! Cluster sites (brief's own list): `registrations.rs:234` (the
+//! Cluster sites (brief's own list; source line numbers below are the
+//! CURRENT, post-conversion ones — they drift as spans/instrument blocks are
+//! added around a site, so `SITE_TABLE`'s `fragment`s, not these numbers, are
+//! what every test below actually keys on): `registrations.rs:234` (the
 //! `postgres`-feature `reload_from_store` line, `LOG_PG_REGISTRATIONS`
-//! target), `:594` (quota-exceeded skip), `:608` (firing failed), `:612`
-//! (firing task failed), `:673` (schedule claim/persist failed), `:710`
-//! (subscription min-gap drop), `:784` (subscription delivery lagged);
-//! `events.rs:388` (`warning: durable event log persist failed`).
+//! MESSAGE-TEXT PREFIX — its target is `TARGET_REGISTRATIONS`, minted in
+//! `facade.rs`, a different constant from the message prefix), `:598`
+//! (quota-exceeded skip), `:613` (firing failed), `:618` (firing task
+//! failed), `:683` (schedule claim/persist failed), `:724` (subscription
+//! min-gap drop), `:799` (subscription delivery lagged); `events.rs:388`
+//! (`warning: durable event log persist failed`).
 //!
 //! Level policy this file pins for the cluster (stated once, applied
-//! consistently): a line whose text names an actual failure (contains
-//! "failed") is ERROR; the one line that already opens `warning:` is WARN.
-//! **Refined 2026-09-22** ("level by MEANING", the brief's general rule 2):
-//! `:594` (quota-exceeded skip) and `:710` (min-gap drop) are LOST WORK, not
-//! a mere no-op, so they are WARN too, not INFO — the two JSON pins below
-//! were updated accordingly (this is the one authorized pin-file edit this
-//! task made; everything else in this file is unchanged from the
-//! test-engineer's original). This cluster has no literal `fatal:`/`error:`
-//! opening, so "error" here is assigned by the ONE line whose own text says
-//! a firing itself failed (`:608`; `:612`/`:673` mirror it structurally in
-//! the not-independently-driven section below), not by a literal text
-//! prefix.
-//! Target: `restact.registrations` for every `registrations.rs` site,
-//! `restact.events` for the one `events.rs` site (per this task's brief).
+//! consistently; **level is assigned by MEANING, the brief's general rule
+//! 2, never by whether the text happens to contain the word "failed"** —
+//! `events.rs:388` contains "failed" and is WARN, not ERROR, because the
+//! live publish already succeeded and only durability degraded): `:613`
+//! (firing failed), `:618` (firing task failed) and `:683` (claim/persist
+//! failed) are ERROR — the operation itself did not happen. `:598`
+//! (quota-exceeded skip), `:724` (min-gap drop), `:799` (lagged) and
+//! `events.rs:388` (durable persist failure) are WARN — each is LOST WORK or
+//! a degraded condition, not a hard failure of the request/response that
+//! triggered it. `:234` (postgres reload failure) is ERROR (an actual
+//! failure to reload). **Refined 2026-09-22**: `:598`/`:724` were originally
+//! judged INFO by a stale "contains 'failed'" heuristic; the two JSON pins
+//! below assert WARN.
+//! Target: `TARGET_REGISTRATIONS` (`restact.registrations`) for every
+//! `registrations.rs` site EXCEPT `:613`, and `TARGET_EVENTS`
+//! (`restact.events`) for the one `events.rs` site (per this task's brief).
+//! **Rule 8 (ruling 2026-09-23, ADR-0100 D4's never-list, ADR text: "guest-
+//! authored text never rides an exportable target"): `:613`'s `{e}` renders
+//! an `InvokeError`'s Display, which for the dominant real-world case
+//! (`InvokeError::Guest{code,message}`, a verb's own `throw`) is
+//! GUEST-authored text — so `:613` alone targets the literal
+//! `restact.guest.registrations` (no facade constant mints this yet; RED
+//! today, `SITE_TABLE` below). Every OTHER c1 site was checked for
+//! guest-derived args and found host-only: `:234`'s `{e}` is a local
+//! store-read/deserialize error, `:618`'s is a `JoinError` from the firing
+//! task's OWN panic (host text, not guest, per the 2026-09-23 ruling —
+//! stays `TARGET_REGISTRATIONS`), `:683`'s is a coordinator/store
+//! persistence error, `:598`/`:724`/`:799` carry only registration metadata
+//! (kind/id/owner/gap-ms/skip-count, never verb output), and `events.rs:388`
+//! is a local filesystem `io::Error`. None of those needs a `restact.guest.*`
+//! target.
 //!
 //! Four of the eight sites are driven end-to-end against the REAL binary
 //! (byte-identical / JSON / filter, below); the other four
-//! (`:234` postgres-only, `:612` a JoinError from a task panic, `:673` an
+//! (`:234` postgres-only, `:618` a JoinError from a task panic, `:683` an
 //! in-process coordinator claim that does not fail without a fault-injected
-//! backend, `:784` a broadcast-channel Lagged error that is a genuine timing
+//! backend, `:799` a broadcast-channel Lagged error that is a genuine timing
 //! race) are contorted to drive without a postgres backend or a fault-
-//! injection harness this task's scope does not include — each is instead
-//! pinned STRUCTURALLY (its literal message text unchanged in source), per
-//! the brief's "Where a line cannot be driven without contortion, say so and
-//! pin its format string structurally instead" allowance. See the
-//! `b6c1_not_independently_driven_sites_keep_their_message_text` test at the
-//! bottom of this file for exactly which text is pinned and why.
+//! injection harness this task's scope does not include — each of those
+//! four is pinned STRUCTURALLY for its message text (its literal format
+//! string unchanged in source), per the brief's "Where a line cannot be
+//! driven without contortion, say so and pin its format string structurally
+//! instead" allowance, in
+//! `b6c1_not_independently_driven_sites_keep_their_message_text` near the
+//! bottom of this file. **All eight** sites — driven and not — additionally
+//! get a LEVEL/TARGET/ARGS structural pin via the shared `site_pin` helper
+//! (rule 9, review-B6-c1.md I-1's fix) in `SITE_TABLE`/
+//! `b6c1_every_converted_site_has_pinned_level_target_and_args` below: the
+//! message-text-only checks (here and in the JSON pins) cannot see `:683`
+//! quietly dropped to `debug!`, `:618`'s args swapped, or `:799` retargeted
+//! — `SITE_TABLE` is what catches those.
 //!
-//! **Pins 1 (byte-identical) are GREEN TODAY BY CONSTRUCTION** — every site
-//! this file drives is, today, a plain unconditional `eprintln!`, so of
-//! course the process's stderr contains exactly that text; these tests are
-//! the RED-when-changed conversion gate (the brief's own framing), not a
-//! red-today pin. Pins 2 (JSON), 3 (filter) and 4 (structural, zero
-//! `eprintln!`) are RED today, and are the actual "this behavior does not
-//! exist yet" pins.
+//! **This cluster is ALREADY CONVERTED at this file's HEAD** (feature commit
+//! `188cb68`) — every pin below (byte-identical, JSON, filter, structural
+//! zero-`eprintln!`, and `SITE_TABLE`) is GREEN today; each remains the
+//! RED-WHEN-REGRESSED gate the brief's own framing describes (a level
+//! lowered, a target retargeted, an arg swapped, or a reverted `eprintln!`
+//! turns the matching pin red), not a "this behavior does not exist yet"
+//! pin — with the ONE exception this task's rule 8 adds: `SITE_TABLE`'s
+//! `:613` row is RED TODAY, because the target it now requires
+//! (`restact.guest.registrations`) does not exist in source yet.
 //!
 //! Harness: copied from `adr0100_span_stderr_unchanged.rs` (each
 //! `tests/*.rs` file compiles as its own binary crate, so this is the
@@ -57,12 +88,55 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/site_pin.rs"]
+mod site_pin;
+
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Root detection via `id -u` (review-B6-c1.md Minor m-3): `$USER` is unset
+/// in the Docker default environment even when running as uid 0, which would
+/// make the chmod-based fault-injection tests false-red there (and the
+/// quota-hide sibling's absence pin would then pass vacuously). `id -u`
+/// answers the REAL effective uid regardless of `$USER`.
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
+}
+
+/// Restores a chmod'd-read-only directory to `0700` on drop, so a failed
+/// `assert!`/`assert_eq!` between the chmod and the manual restore (m-3: "a
+/// failure there leaks an undeletable 0500 tempdir into `/tmp`") cannot leave
+/// a read-only directory behind for the enclosing `tempfile::TempDir` to fail
+/// to delete.
+struct ChmodRestoreGuard<'a> {
+    dir: &'a std::path::Path,
+}
+
+impl<'a> ChmodRestoreGuard<'a> {
+    fn lock_down(dir: &'a std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod dir to read-only");
+        Self { dir }
+    }
+}
+
+impl Drop for ChmodRestoreGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(self.dir, std::fs::Permissions::from_mode(0o700));
+    }
+}
 
 fn js_runner_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
@@ -241,6 +315,22 @@ impl HostProc {
         status_of(ureq::post(&url).send_string(body))
     }
 
+    /// `GET` an arbitrary `/v1/...` path and parse the body as JSON — used to
+    /// observe a registration record's own state (e.g. `lastFiredAt`) as
+    /// positive proof that a tick reached a code path, rather than inferring
+    /// it only from stderr's absence (m-4).
+    fn get_json(&self, path: &str) -> serde_json::Value {
+        let url = format!("{}{path}", self.base);
+        let resp = ureq::get(&url)
+            .call()
+            .unwrap_or_else(|e| panic!("GET {path} failed: {e}"));
+        let body = resp
+            .into_string()
+            .unwrap_or_else(|e| panic!("GET {path}: response body is not valid UTF-8: {e}"));
+        serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("GET {path}: response body is not valid JSON: {e}\n{body}"))
+    }
+
     /// `POST` a JSON body to an arbitrary `/v1/...` path (schedule/subscription
     /// registration; neither is a verb route). Returns `(status, location)`,
     /// where `location` is the `Location` response header's last path segment
@@ -328,7 +418,7 @@ fn b6c1_quota_exceeded_stderr_byte_identical() {
     );
 }
 
-/// `registrations.rs:608` — a schedule firing whose target invoke() returns
+/// `registrations.rs:613` — a schedule firing whose target invoke() returns
 /// an error. Driven by redeploying the SAME route as `kind=function` AFTER
 /// the schedule is created (creation itself validates the target exists and
 /// is an action, `validate_target`, `registrations.rs:181`) — the fire loop
@@ -370,16 +460,18 @@ fn b6c1_firing_failed_stderr_byte_identical() {
     );
 }
 
-/// `registrations.rs:710` — a subscription delivery dropped inside the
-/// node-local min-gap window. Driven with the DEFAULT `RESTACT_SUB_MIN_GAP_MS`
-/// (1000): publish twice in quick succession (a 150ms gap between the two
-/// `POST`s, well under 1000ms) — the second delivery finds `sub_last_fired`
-/// already set from the first and drops. Verified live: exactly one drop
-/// line for two publishes 150ms apart.
+/// `registrations.rs:724` — a subscription delivery dropped inside the
+/// node-local min-gap window. Driven with `RESTACT_SUB_MIN_GAP_MS=60000` (m-2:
+/// the DEFAULT 1000ms gap leaves only an ~850ms-1s margin for the two `POST`s'
+/// round trip before the drop mechanism itself stops applying under load — a
+/// 60s gap makes the 150ms publish spacing defeat-proof by construction, not
+/// by timing luck) — the second delivery finds `sub_last_fired` already set
+/// from the first and drops. Verified live: exactly one drop line for two
+/// publishes 150ms apart.
 #[test]
 fn b6c1_min_gap_drop_stderr_byte_identical() {
     let runner = require_js_runner!();
-    let host = HostProc::start(&runner, &[]);
+    let host = HostProc::start(&runner, &[("RESTACT_SUB_MIN_GAP_MS", "60000")]);
     assert_eq!(
         host.deploy_js(
             "b6c1g:tgt",
@@ -407,7 +499,7 @@ fn b6c1_min_gap_drop_stderr_byte_identical() {
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(host.post_route("b6c1g:pub", ""), 200);
 
-    let expected = format!("[subscription {id}] dropped a firing inside the 1000ms min gap");
+    let expected = format!("[subscription {id}] dropped a firing inside the 60000ms min gap");
     let stderr = host.wait_for(Duration::from_secs(5), |t| t.contains(&expected));
     assert!(
         stderr.lines().any(|l| l == expected),
@@ -428,7 +520,7 @@ fn b6c1_min_gap_drop_stderr_byte_identical() {
 /// meaningless there) rather than false-failing.
 #[test]
 fn b6c1_durable_persist_failure_stderr_byte_identical() {
-    if std::env::var("USER").as_deref() == Ok("root") {
+    if running_as_root() {
         eprintln!("SKIP: chmod-based fault injection is meaningless as root");
         return;
     }
@@ -457,11 +549,7 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
         "FsStore must have created state/ at {}",
         state_dir.display()
     );
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
-            .expect("chmod state/ to read-only");
-    }
+    let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     // The second publish's HTTP response is 200 regardless (fire-and-observe:
     // durability is best-effort and never blocks the live publish, events.rs's
     // own `append` doc comment) — the failure surfaces ONLY on stderr.
@@ -469,11 +557,7 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
 
     let expected_prefix = "warning: durable event log persist failed: ";
     let stderr = host.wait_for(Duration::from_secs(5), |t| t.contains(expected_prefix));
-    // Restore write permission before the temp dir is dropped (Drop deletes it).
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    drop(_guard); // restores state/ to 0700 before the tempdir itself is dropped
     assert!(
         stderr.lines().any(|l| l.starts_with(expected_prefix)),
         "expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}"
@@ -481,14 +565,16 @@ fn b6c1_durable_persist_failure_stderr_byte_identical() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Pin 2 — RESTACT_LOG_FORMAT=json: RED today (a plain `eprintln!` is not a
-// `tracing` event, so it neither parses as JSON nor carries `target`/`level`).
+// Pin 2 — RESTACT_LOG_FORMAT=json: RED-WHEN-REGRESSED (a plain `eprintln!`
+// is not a `tracing` event, so it would neither parse as JSON nor carry
+// `target`/`level` — this cluster is already converted at HEAD, so these are
+// green today and go red if the conversion is ever reverted or retargeted).
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Shared assertion: under `RESTACT_LOG_FORMAT=json`, find the FIRST line
 /// whose parsed `message` field equals `expected_message` and assert its
-/// `target`/`level`. RED today because the line is still plain text (fails
-/// to parse as JSON at all).
+/// `target`/`level`. Goes red if the site reverts to plain-text `eprintln!`
+/// (fails to parse as JSON at all) or if its target/level changes.
 fn assert_json_line(
     stderr: &str,
     expected_message: &str,
@@ -525,7 +611,7 @@ fn assert_json_line(
 }
 
 #[test]
-fn b6c1_json_format_quota_exceeded_is_an_info_event_on_restact_registrations() {
+fn b6c1_json_format_quota_exceeded_is_a_warn_event_on_restact_registrations() {
     let runner = require_js_runner!();
     let host = HostProc::start(
         &runner,
@@ -596,9 +682,15 @@ fn b6c1_json_format_firing_failed_is_an_error_event_on_restact_registrations() {
 }
 
 #[test]
-fn b6c1_json_format_min_gap_drop_is_an_info_event_on_restact_registrations() {
+fn b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations() {
     let runner = require_js_runner!();
-    let host = HostProc::start(&runner, &[("RESTACT_LOG_FORMAT", "json")]);
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_SUB_MIN_GAP_MS", "60000"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+    );
     assert_eq!(
         host.deploy_js(
             "b6c1gj:tgt",
@@ -624,7 +716,7 @@ fn b6c1_json_format_min_gap_drop_is_an_info_event_on_restact_registrations() {
     assert_eq!(host.post_route("b6c1gj:pub", ""), 200);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(host.post_route("b6c1gj:pub", ""), 200);
-    let expected_msg = format!("[subscription {id}] dropped a firing inside the 1000ms min gap");
+    let expected_msg = format!("[subscription {id}] dropped a firing inside the 60000ms min gap");
 
     let stderr = host.wait_for(Duration::from_secs(5), |t| t.contains(&expected_msg));
     assert_json_line(&stderr, &expected_msg, "restact.registrations", "WARN");
@@ -632,7 +724,7 @@ fn b6c1_json_format_min_gap_drop_is_an_info_event_on_restact_registrations() {
 
 #[test]
 fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() {
-    if std::env::var("USER").as_deref() == Ok("root") {
+    if running_as_root() {
         eprintln!("SKIP: chmod-based fault injection is meaningless as root");
         return;
     }
@@ -656,19 +748,12 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
     host.settle();
     let state_dir = host.data.path().join("state");
     assert!(state_dir.is_dir());
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
-            .expect("chmod state/ to read-only");
-    }
+    let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1dj:pub", ""), 200);
     let stderr = host.wait_for(Duration::from_secs(5), |t| {
         t.contains("durable event log persist failed")
     });
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    drop(_guard);
 
     // The persisted error text (`{e}`) is OS-error-text-dependent
     // ("Permission denied (os error 13)" on Linux); this pin only checks the
@@ -697,14 +782,24 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Pin 3 — RESTACT_LOG=error: RED today (a plain `eprintln!` ignores the
-// filter entirely, so an info-level cluster line is NOT hidden today — the
-// opposite of what this pin requires once converted).
+// Pin 3 — RESTACT_LOG=error: RED-WHEN-REGRESSED (a plain `eprintln!` ignores
+// the filter entirely, so a WARN-level cluster line would NOT be hidden if
+// the conversion were ever reverted — the opposite of what this pin requires
+// of a real `tracing` event).
 // ═════════════════════════════════════════════════════════════════════════
 
 /// The sub-error half: `RESTACT_LOG=error` must hide the quota-exceeded
 /// line (WARN, per the 2026-09-22 refinement above) once it is a real
 /// `tracing` event.
+///
+/// m-4 (review-B6-c1.md): the absence pin alone can pass VACUOUSLY under load
+/// if no tick ever actually reaches the quota check inside `fire` in the
+/// 2500ms window. `fire_due_schedules` advances and PERSISTS
+/// `last_fired_unix` to `now` (via `claim_schedule`) BEFORE calling `fire`,
+/// which is where the quota check runs — so a `GET` showing `lastFiredAt`
+/// advanced past its creation-time value is positive proof a tick reached
+/// (and, since the quota line stays absent, was swallowed by) that check,
+/// pairing the absence with a same-run presence observation.
 #[test]
 fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     let runner = require_js_runner!();
@@ -724,11 +819,14 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
         ),
         201
     );
-    let (status, _id) = host.post_json(
+    let (status, id) = host.post_json(
         "/v1/schedules",
         r#"{"target":"b6c1qe:t","intervalSeconds":1}"#,
     );
     assert_eq!(status, 201);
+    let id = id.expect("Location header must carry the schedule id");
+    let before = host.get_json(&format!("/v1/schedules/{id}"));
+    let before_last_fired = before["lastFiredAt"].as_u64();
 
     // Wait past two ~1s ticks (the window the byte-identical sibling test
     // proved is enough to observe the line under the default filter), then
@@ -739,6 +837,19 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
         !stderr.contains("not fired: registrant 'anonymous' over quota"),
         "RESTACT_LOG=error must hide the WARN-level quota-exceeded line via a live EnvFilter; \
          full stderr:\n{stderr}"
+    );
+
+    // Positive proof (m-4): a tick actually claimed and ran `fire` (reaching
+    // the quota check the absence above relies on), not merely that the
+    // schedule timer never ticked at all in this run.
+    let after = host.get_json(&format!("/v1/schedules/{id}"));
+    let after_last_fired = after["lastFiredAt"].as_u64();
+    assert!(
+        after_last_fired.is_some() && after_last_fired > before_last_fired,
+        "lastFiredAt must ADVANCE across the wait (before={before_last_fired:?}, \
+         after={after_last_fired:?}) — proof that a schedule tick claimed and called `fire`, \
+         which is where the quota check that must be skipping (and logging) actually runs; \
+         otherwise the absence assertion above could pass vacuously because no tick ran at all"
     );
 }
 
@@ -794,7 +905,7 @@ fn b6c1_restact_log_error_does_not_hide_the_error_level_firing_failed_line() {
 /// is a real level gate, not merely "some lines are exempt".
 #[test]
 fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
-    if std::env::var("USER").as_deref() == Ok("root") {
+    if running_as_root() {
         eprintln!("SKIP: chmod-based fault injection is meaningless as root");
         return;
     }
@@ -814,17 +925,10 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     host.settle();
     let state_dir = host.data.path().join("state");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
-            .expect("chmod state/ to read-only");
-    }
+    let _guard = ChmodRestoreGuard::lock_down(&state_dir);
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
     std::thread::sleep(Duration::from_millis(500));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    drop(_guard);
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("durable event log persist failed"),
@@ -834,7 +938,8 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 4 — structural: zero `eprintln!` left in this cluster's PRODUCTION
-// code. RED today (8 sites: 7 in registrations.rs, 1 in events.rs).
+// code (8 sites: 7 in registrations.rs, 1 in events.rs). Green today (the
+// cluster is already converted); red if any site reverts to `eprintln!`.
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Counts `eprintln!` occurrences in `rel`'s source, skipping the body of a
@@ -909,30 +1014,30 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
          independently process-driven by this file)"
     );
 
-    // :612 — a JoinError from the `run_wasm_blocking` spawned task itself
+    // :618 — a JoinError from the `run_wasm_blocking` spawned task itself
     // failing (panicking/being cancelled), not from the invocation's own
     // Result — forcing this without an artificial panic inside the
     // production code is exactly the "contortion" the brief allows pinning
     // around. Level: ERROR ("firing task failed").
     assert!(
         regs.contains("firing task failed: {e}"),
-        "registrations.rs:612's message text ('[{{}} {{}}] firing task failed: {{e}}') must \
+        "registrations.rs:618's message text ('[{{}} {{}}] firing task failed: {{e}}') must \
          survive the conversion verbatim (a forced JoinError needs an artificial task panic; \
          not independently process-driven by this file)"
     );
 
-    // :673 — `state.coordinator.claim_schedule` returning `Err`; the
+    // :683 — `state.coordinator.claim_schedule` returning `Err`; the
     // in-process coordinator (no postgres backend) does not fail this call
     // without a fault-injected store, so this is likewise not independently
     // driven here. Level: ERROR ("claim/persist failed").
     assert!(
         regs.contains("claim/persist failed: {e}"),
-        "registrations.rs:673's message text ('[schedule {{}}] claim/persist failed: {{e}}') \
+        "registrations.rs:683's message text ('[schedule {{}}] claim/persist failed: {{e}}') \
          must survive the conversion verbatim (needs a fault-injected coordinator/store; not \
          independently process-driven by this file)"
     );
 
-    // :784 — a `broadcast::error::RecvError::Lagged` on the subscription
+    // :799 — a `broadcast::error::RecvError::Lagged` on the subscription
     // delivery loop's tap receiver: genuinely timing-dependent (the loop's
     // OWN receiver must fall behind the tap's 256-slot ring, which requires
     // either a very fast publish burst or a slow delivery target racing
@@ -946,8 +1051,108 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
     let _ = events; // events.rs carries no remaining not-independently-driven site.
     assert!(
         regs.contains("subscription delivery lagged; {n} events skipped"),
-        "registrations.rs:784's message text ('subscription delivery lagged; {{n}} events \
+        "registrations.rs:799's message text ('subscription delivery lagged; {{n}} events \
          skipped') must survive the conversion verbatim (a genuine broadcast-channel timing \
          race, not independently process-driven by this file)"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Rule 9 (brief-B6-conversion.md) + review-B6-c1.md I-1: EVERY converted
+// site in this cluster — not only the four above that cannot be driven
+// end-to-end — gets its LEVEL, TARGET and exact trailing ARGS checked via
+// the shared `site_pin` helper, structurally, from source. The byte/JSON/
+// filter pins above prove message text and (for the four driven sites)
+// runtime level/target; NONE of them can see `:683` quietly lowered to
+// `debug!`, `:618`'s args swapped, or `:799` retargeted to the wrong
+// constant — I-1's own M2b mutation proved exactly that: all three changes
+// together left every pre-existing pin in this file green. `SITE_TABLE`
+// below is what turns each of those red.
+//
+// Rule 8 (ruling 2026-09-23): `:613` ("firing failed") interpolates an
+// `InvokeError`'s Display, which for a verb's own thrown error IS
+// guest-authored text — its target must be the literal
+// `restact.guest.registrations` (no facade constant mints this yet, so this
+// ONE row is RED TODAY; `export_filter` will need to exclude the whole
+// `restact.guest.` prefix, per rule 8's text, before this can go green).
+// `:618` ("firing task failed") is a `JoinError` from the firing task's OWN
+// panic — host text, not guest, by the same ruling — and keeps
+// `TARGET_REGISTRATIONS`. Every other site in this cluster carries no
+// guest-derived value in its args (see the module doc comment's per-site
+// breakdown above) and keeps its pre-rule-8 target.
+// ═════════════════════════════════════════════════════════════════════════
+
+const SITE_TABLE: &[site_pin::SitePin] = &[
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "reload_failed err={e}",
+        level: "error",
+        target: "TARGET_REGISTRATIONS",
+        args: "crate::telemetry::facade::LOG_PG_REGISTRATIONS",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "not fired: registrant '{}' over quota",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "rec.kind, rec.id, rec.owner",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "firing failed: {e}",
+        level: "error",
+        // Rule 8: guest-authored text (a verb's own thrown error, via
+        // `InvokeError`'s Display) — RED today, no facade constant mints
+        // this target yet.
+        target: "restact.guest.registrations",
+        args: "rec.kind, rec.id, rec.target",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "firing task failed: {e}",
+        level: "error",
+        // Rule 8 ruling: a JoinError from the task's OWN panic is HOST
+        // text, not guest — stays on the plain cluster target.
+        target: "TARGET_REGISTRATIONS",
+        args: "rec.kind, rec.id",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "claim/persist failed: {e}",
+        level: "error",
+        target: "TARGET_REGISTRATIONS",
+        args: "rec.id",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "dropped a firing inside the {}ms min gap",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "rec.id, state.regs.sub_min_gap_ms",
+    },
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "subscription delivery lagged; {n} events skipped",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/events.rs",
+        fragment: "durable event log persist failed: {e}",
+        level: "warn",
+        target: "TARGET_EVENTS",
+        args: "",
+    },
+];
+
+#[test]
+fn b6c1_every_converted_site_has_pinned_level_target_and_args() {
+    assert_eq!(SITE_TABLE.len(), 8, "the brief names 8 sites for cluster 1");
+    let failures = site_pin::check_sites(SITE_TABLE);
+    assert!(
+        failures.is_empty(),
+        "ADR-0100 B.6 rule 9 (review-B6-c1.md I-1): every converted site's level, target and \
+         args must match — mismatches:\n{failures:#?}"
     );
 }

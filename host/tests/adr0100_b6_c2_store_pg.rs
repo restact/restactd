@@ -63,6 +63,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/site_pin.rs"]
+mod site_pin;
+
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -800,4 +803,291 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
     assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 12);
     assert_eq!(counts.get("src/pg/mod.rs").copied().unwrap_or(0), 5);
     assert_eq!(PG_SITES.len(), 32);
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Rule 9 (brief-B6-conversion.md) + review-B6-c1.md I-1, applied to cluster 2
+// (the reviewer's own forward note: "Build the helper once and have both
+// clusters use it" — `b6c2_pg_message_text_survives_conversion` above pins
+// message TEXT only, and its own doc comment says outright "level is
+// documentation … not independently verified"). `SITE_TABLE` below covers
+// every one of this cluster's 35 sites (3 in `store.rs`, 32 in `pg/`) with
+// the shared `site_pin` helper's level/target/args check, structurally, from
+// source — the same mechanism cluster 1 uses, so a level dropped to
+// `debug!`, an arg swapped, or a target retargeted is caught here exactly as
+// it is there.
+//
+// Rule 8's guest-text-target question, applied to this cluster: every one of
+// these 35 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
+// a local `io::Error`/`serde_json::Error` — infrastructure-layer failures,
+// never a verb's own output — so NONE of them carries guest-derived text and
+// none needs a `restact.guest.*` target. All 35 keep their pre-existing
+// targets.
+// ═════════════════════════════════════════════════════════════════════════
+
+const SITE_TABLE: &[site_pin::SitePin] = &[
+    // ---- store.rs (3) ----
+    site_pin::SitePin {
+        file: "src/store.rs",
+        fragment: "is corrupt ({e}); object listing starts empty until objects are re-written",
+        level: "warn",
+        target: "TARGET_STORE",
+        args: "path.display()",
+    },
+    site_pin::SitePin {
+        file: "src/store.rs",
+        fragment: "could not read {} ({e}); object listing starts empty",
+        level: "warn",
+        target: "TARGET_STORE",
+        args: "path.display()",
+    },
+    site_pin::SitePin {
+        file: "src/store.rs",
+        fragment: "adopting pre-stamp state store at {} (writing format.json)",
+        level: "info",
+        target: "TARGET_STORE",
+        args: "root.display()",
+    },
+    // ---- pg/coordinator.rs (3) ----
+    site_pin::SitePin {
+        file: "src/pg/coordinator.rs",
+        fragment: "warning: subscription-fire claim failed for '{sub_id}': {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/coordinator.rs",
+        fragment: "warning: deployment NOTIFY for '{route}' failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/coordinator.rs",
+        fragment: "notify_failed err={e}",
+        level: "warn",
+        // m-6 target-coherence ruling: shares `LOG_PG_REGISTRATIONS`'s
+        // message prefix with registrations.rs's own postgres reload-failure
+        // site (cluster 1), so it targets the same constant.
+        target: "TARGET_REGISTRATIONS",
+        args: "crate::telemetry::facade::LOG_PG_REGISTRATIONS",
+    },
+    // ---- pg/events.rs (12) ----
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event listener connect failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event LISTEN failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event LISTEN dropped: {e}; reconnecting",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "deployment listener connect failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "deployment LISTEN failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "deployment LISTEN dropped: {e}; reconnecting",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "registration listener connect failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "registration LISTEN failed: {e}; retrying",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "registration LISTEN dropped: {e}; reconnecting",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event catch-up query failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event publish failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "event replay failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    // ---- pg/shared.rs (12) ----
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "claim_failed fail_closed=true err={e}",
+        level: "error",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "commit_failed ck={ck_s} err={e}",
+        level: "error",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "release_failed ck={ck_s} err={e}",
+        level: "error",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_IDEMPOTENCY",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: async-op create failed ({e})",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: async-op get failed for '{id}': {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: async-op settle failed for '{id}': {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: async-op cancel failed for '{id}': {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: async-op list failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: shared-state reset failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "read_failed fail_open=true tenant={tenant} err={e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_QUOTA",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: quota debit failed for '{tenant}': {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
+        fragment: "warning: quota reset failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    // ---- pg/mod.rs (5) ----
+    site_pin::SitePin {
+        file: "src/pg/mod.rs",
+        fragment: "acquire_failed err={e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_PRUNE",
+    },
+    site_pin::SitePin {
+        file: "src/pg/mod.rs",
+        fragment: "lock_failed err={e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_PRUNE",
+    },
+    site_pin::SitePin {
+        file: "src/pg/mod.rs",
+        fragment: "delete_failed sql={sql:?} err={e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_PRUNE",
+    },
+    site_pin::SitePin {
+        file: "src/pg/mod.rs",
+        fragment: "attempt {i}/{attempts} failed",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG",
+    },
+    site_pin::SitePin {
+        file: "src/pg/mod.rs",
+        fragment: "warning: postgresql sslmode=require encrypts but does NOT verify the server",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+];
+
+#[test]
+fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
+    assert_eq!(SITE_TABLE.len(), 35, "the brief names 35 sites for cluster 2 (3 + 32)");
+    let failures = site_pin::check_sites(SITE_TABLE);
+    assert!(
+        failures.is_empty(),
+        "ADR-0100 B.6 rule 9 (review-B6-c1.md I-1, applied to cluster 2 per its forward note): \
+         every converted site's level, target and args must match — mismatches:\n{failures:#?}"
+    );
 }
