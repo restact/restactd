@@ -16,6 +16,36 @@
 //! Cargo (only files directly under `tests/` are), so this is the standard
 //! shared-test-helper idiom for this tree, matching the brief's own
 //! suggestion ("a module under `host/tests/common/`").
+//!
+//! ADR-0100 B.6 clusters 3-4 additions:
+//! - [`strip_test_module`]: a message-literal fragment this module resolves
+//!   for [`check_sites`] must be unique in the SOURCE FILE TEXT
+//!   (`locate_and_extract`'s own `occurrences == 1` assertion) — but a bare,
+//!   short format string (e.g. `"{msg}"`) can ALSO occur, unrelated, inside
+//!   the file's own `#[cfg(test)] mod tests { … }` (an `assert!(cond,
+//!   "{msg}")` uses the exact same literal text as a diagnostic). Stripping
+//!   the test module before searching — the SAME recognition rule the
+//!   pin-file's own `count_production_eprintln` uses — removes that
+//!   accidental collision without weakening the pin (it polices PRODUCTION
+//!   code only, same as that structural check).
+//! - [`AuditSitePin`] / [`check_audit_sites`]: two cluster-4 sites
+//!   (`egress.rs`'s `egress-audit:`, `llm.rs`'s `llm-audit:`) build their
+//!   message as a bare `"{}"` passthrough around an `audit_line(...)` call —
+//!   there is no fixed message-literal SUBSTRING for [`SitePin`]'s
+//!   message-anchored search to key on (the audit RECORD's own field-by-field
+//!   CONTENT — e.g. that `secrets=` names the reference path, never a
+//!   resolved value — is pinned by a dedicated unit test elsewhere, per this
+//!   cluster's brief: "reuse, don't duplicate"). This sibling anchors on the
+//!   unique ARGUMENT-expression text instead, and checks level + target the
+//!   same way [`check_sites`] does, PLUS an exact `rest` comparison (review
+//!   B6-c34.md B-1(a)): the whitespace-collapsed text from immediately after
+//!   `target: <expr>,` through the call's own closing paren — the message
+//!   literal (so `"{}"` becoming `"{:?}"` is caught even though the
+//!   ARGUMENT-anchor text does not move) and the full argument list (so an
+//!   added field, e.g. `connector = %connector,`, spliced in before the
+//!   message literal is caught too) in one comparison, matching
+//!   [`check_sites`]'s existing fields-must-be-empty check but for a site
+//!   that has no message-literal substring to anchor on in the first place.
 
 #![allow(dead_code)]
 
@@ -144,16 +174,20 @@ const LEVEL_NAMES: &[&str] = &["error", "warn", "info", "debug", "trace"];
 /// `source`, and extract its level/target/args. Panics (with a message that
 /// names the mismatch) on any structural surprise — this function is a test
 /// helper, not production code, so a panic is the correct failure mode.
-fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, String>) -> LocatedCall {
+fn locate_and_extract(
+    source: &str,
+    fragment: &str,
+    facade: &HashMap<String, String>,
+) -> LocatedCall {
     let occurrences = source.matches(fragment).count();
     assert_eq!(
         occurrences, 1,
         "site_pin: fragment {fragment:?} must appear EXACTLY once in the source (found \
          {occurrences}) — an ambiguous fragment cannot be pinned to one call site"
     );
-    let fragment_pos = source.find(fragment).unwrap_or_else(|| {
-        panic!("site_pin: fragment {fragment:?} not found in source at all")
-    });
+    let fragment_pos = source
+        .find(fragment)
+        .unwrap_or_else(|| panic!("site_pin: fragment {fragment:?} not found in source at all"));
 
     // Find the nearest preceding `tracing::<ident>!(` — walking strictly
     // backwards so nothing else (`tracing::Instrument`, `tracing::field::Empty`,
@@ -183,7 +217,11 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
             && !ident.contains(char::is_whitespace);
         let after_bang = after_colons[bang_rel + 1..].trim_start();
         if is_level && after_bang.starts_with('(') {
-            break (rel, rel + "tracing::".len() + bang_rel + 1, ident.to_string());
+            break (
+                rel,
+                rel + "tracing::".len() + bang_rel + 1,
+                ident.to_string(),
+            );
         }
         search_end = rel;
     };
@@ -203,9 +241,10 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     // matching CLOSING paren (never confused by a literal `(`/`)` INSIDE the
     // message string, e.g. "async-op create failed ({e})"), and every
     // top-level string-literal span along the way.
-    let open_paren = bang_pos + source[bang_pos..].find('(').unwrap_or_else(|| {
-        panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
-    });
+    let open_paren = bang_pos
+        + source[bang_pos..].find('(').unwrap_or_else(|| {
+            panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
+        });
     let bytes = source.as_bytes();
     let mut depth = 0i32;
     let mut in_string = false;
@@ -287,6 +326,28 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
             )
         });
 
+    // R2-B1(a) (review B6-c34.md): `fragment` must FILL the literal, not
+    // merely sit inside it — otherwise a byte at either edge (a trailing
+    // `.` appended after the fragment, a leading `~` prepended before it)
+    // still finds the same literal, still contains the fragment, and passes
+    // silently (G7/G8: a whole-literal `fragment` is necessary but not
+    // sufficient without this check). `msg_span.0`/`msg_span.1` are the
+    // positions of the literal's own opening/closing quote BYTES (not the
+    // content), so the content spans `msg_span.0 + 1 .. msg_span.1`
+    // exclusive — `fragment` must span exactly that.
+    assert_eq!(
+        msg_span.0 + 1,
+        fragment_pos,
+        "site_pin: fragment {fragment:?} does not start at the literal's opening quote — there \
+         is at least one byte of the literal BEFORE it that no pin checks"
+    );
+    assert_eq!(
+        fragment_pos + fragment.len(),
+        msg_span.1,
+        "site_pin: fragment {fragment:?} does not reach the literal's closing quote — there is \
+         at least one byte of the literal AFTER it that no pin checks"
+    );
+
     // review-B6-c12.md I-1: the text between `target: <expr>,` and the
     // message literal's OPENING quote is where a structured field (e.g.
     // `sub_body = ?e,`) would sit — rule 4 (never-list fields) governs
@@ -317,6 +378,39 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     }
 }
 
+/// Strip a column-0 `#[cfg(test)]` + `mod … {` block's body from `source` —
+/// the SAME recognition rule the c1/c34 pin files' own
+/// `count_production_eprintln` uses (an inline `mod` on the line right after
+/// a bare `#[cfg(test)]`, ended by the first column-0 `}`, which — by the
+/// same rustfmt convention that check relies on — is that outer mod's own
+/// closing brace, never a nested item's). See this file's header comment for
+/// why: a message-literal fragment that also appears, unrelated, inside the
+/// file's own test module must not make [`locate_and_extract`]'s
+/// occurs-exactly-once check ambiguous for a production-only site.
+fn strip_test_module(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let lines: Vec<&str> = source.lines().collect();
+    let mut in_test_mod = false;
+    for (i, line) in lines.iter().enumerate() {
+        if in_test_mod {
+            if line.starts_with('}') {
+                in_test_mod = false;
+            }
+            continue;
+        }
+        let next_is_inline_mod = lines
+            .get(i + 1)
+            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        if *line == "#[cfg(test)]" && next_is_inline_mod {
+            in_test_mod = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Check every [`SitePin`] in `sites` and return a human-readable failure
 /// per mismatch (empty = every site's level, target and args match). Each
 /// `file` is read once per distinct path across the whole slice.
@@ -326,8 +420,10 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
     let mut failures = Vec::new();
     for pin in sites {
         let source = sources.entry(pin.file).or_insert_with(|| {
-            std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
-                .unwrap_or_else(|e| panic!("read {}: {e}", pin.file))
+            let raw =
+                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            strip_test_module(&raw)
         });
         let expected_target = resolve_target_spec(pin.target, &facade);
         let located = locate_and_extract(source, pin.fragment, &facade);
@@ -355,6 +451,216 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
             failures.push(format!(
                 "{}: fragment {:?}: args {:?}, expected {:?}",
                 pin.file, pin.fragment, located.args, expected_args
+            ));
+        }
+    }
+    failures
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 4: audit-line sites — see this file's header comment
+// for why these need a DIFFERENT anchor (an argument expression, not a
+// message-literal substring).
+// ═════════════════════════════════════════════════════════════════════════
+
+/// One audit-line site's expected shape: level, target AND (review
+/// B6-c34.md B-1(a)) the exact whole-literal-plus-args text after
+/// `target: <expr>,` — the audit RECORD's own per-field content (what
+/// `secrets=` names, that the credential never appears, …) is pinned by a
+/// dedicated unit test elsewhere, per this cluster's brief, but the
+/// ENCLOSING call's message literal and argument list are pinned HERE, the
+/// same way [`SitePin`]'s `args`/fields check pins them for a
+/// message-anchored site — so wrapping the line in `Debug` quotes
+/// (`"{}"` -> `"{:?}"`) or splicing in a structured field ahead of the
+/// message literal (e.g. `raw_connector = %connector,`, which would carry
+/// the caller's UNESCAPED bytes straight into a JSON `fields.raw_connector`)
+/// is caught even though neither mutation moves the `anchor` text below.
+pub struct AuditSitePin {
+    pub file: &'static str,
+    /// A source-text substring that must appear EXACTLY ONCE in `file`'s
+    /// production code, sitting inside the arguments of the
+    /// `tracing::<level>!( … )` call this pin locates — typically the
+    /// audit-record builder's own call expression (e.g. `audit_line(a, b,
+    /// c)`), which is far more distinctive than the bare `"{}"` message
+    /// literal wrapping it.
+    pub anchor: &'static str,
+    pub level: &'static str,
+    pub target: &'static str,
+    /// The whitespace-collapsed, exact text from immediately after
+    /// `target: <expr>,` through the call's own closing paren (the message
+    /// literal plus every trailing argument) — e.g. `"\"{}\",
+    /// audit_line(connector, principal, req, secret_refs, destination,
+    /// outcome)"`. There is no separate `fields`/`args` split here (unlike
+    /// [`SitePin`]) because every pinned audit site today has NO fields
+    /// between `target:` and the message literal — a real future field
+    /// site's `rest` value simply grows to include it, the same way
+    /// [`SitePin::args`] would.
+    pub rest: &'static str,
+}
+
+/// Locate the ENCLOSING `tracing::<level>!( … )` call for `anchor` (which
+/// sits in the CALL'S ARGUMENTS, not inside a message-literal string, unlike
+/// [`locate_and_extract`]'s fragment) and return its level, resolved target,
+/// and the whitespace-collapsed `rest` text (review B6-c34.md B-1(a); see
+/// [`AuditSitePin::rest`]'s doc comment). Shares the
+/// backward-scan-for-`tracing::<level>!(` and quote-aware paren-matching
+/// logic with [`locate_and_extract`] (duplicated rather than factored out,
+/// to keep each function's contract — "fragment lives in the message
+/// literal" vs. "anchor lives in the trailing args" — independently
+/// readable; this module is a test helper, not a library with a stability
+/// contract to protect via DRY).
+fn locate_call_by_anchor(
+    source: &str,
+    anchor: &str,
+    facade: &HashMap<String, String>,
+) -> (String, String, String) {
+    let occurrences = source.matches(anchor).count();
+    assert_eq!(
+        occurrences, 1,
+        "site_pin: anchor {anchor:?} must appear EXACTLY once in the source (found \
+         {occurrences}) — an ambiguous anchor cannot be pinned to one call site"
+    );
+    let anchor_pos = source
+        .find(anchor)
+        .unwrap_or_else(|| panic!("site_pin: anchor {anchor:?} not found in source at all"));
+
+    let mut search_end = anchor_pos;
+    let (call_start, bang_pos, level) = loop {
+        let Some(rel) = source[..search_end].rfind("tracing::") else {
+            panic!(
+                "site_pin: no `tracing::<level>!(` call precedes anchor {anchor:?} (byte \
+                 {anchor_pos}); nearby source:\n{:?}",
+                &source[anchor_pos.saturating_sub(80)..(anchor_pos + 20).min(source.len())]
+            );
+        };
+        let after_colons = &source[rel + "tracing::".len()..];
+        let Some(bang_rel) = after_colons.find('!') else {
+            search_end = rel;
+            continue;
+        };
+        let ident = &after_colons[..bang_rel];
+        let is_level = LEVEL_NAMES.contains(&ident)
+            && !ident.contains(':')
+            && !ident.contains(char::is_whitespace);
+        let after_bang = after_colons[bang_rel + 1..].trim_start();
+        if is_level && after_bang.starts_with('(') {
+            break (
+                rel,
+                rel + "tracing::".len() + bang_rel + 1,
+                ident.to_string(),
+            );
+        }
+        search_end = rel;
+    };
+
+    let between = &source[call_start..anchor_pos];
+    assert!(
+        !between.contains("eprintln!"),
+        "site_pin: an `eprintln!` call lies between the located tracing::{level}!( at byte \
+         {call_start} and anchor {anchor:?} — picked the wrong enclosing call"
+    );
+
+    let open_paren = bang_pos
+        + source[bang_pos..].find('(').unwrap_or_else(|| {
+            panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
+        });
+    let bytes = source.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = open_paren;
+    let close_paren = loop {
+        if i >= bytes.len() {
+            panic!("site_pin: unterminated tracing::{level}!( starting at byte {open_paren}");
+        }
+        let c = bytes[i] as char;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    };
+    assert!(
+        anchor_pos >= open_paren && anchor_pos <= close_paren,
+        "site_pin: the located tracing::{level}!( call (bytes {open_paren}..{close_paren}) does \
+         not enclose anchor {anchor:?} at byte {anchor_pos}"
+    );
+
+    let call_body = &source[open_paren + 1..close_paren];
+    let target_kw_rel = call_body.find("target:").unwrap_or_else(|| {
+        panic!("site_pin: no `target:` inside tracing::{level}!( for anchor {anchor:?}")
+    });
+    let after_target = &call_body[target_kw_rel + "target:".len()..];
+    let comma_rel = after_target.find(',').unwrap_or_else(|| {
+        panic!("site_pin: no comma after `target:` inside tracing::{level}!( for anchor {anchor:?}")
+    });
+    let target_expr = after_target[..comma_rel].trim();
+    let target_value = resolve_target_expr(target_expr, facade);
+
+    // Everything after the comma that ends `target: <expr>,`, through the
+    // call's own closing paren — the message literal plus every trailing
+    // argument, whitespace-collapsed the same way `collapse_ws` normalizes
+    // [`SitePin`]'s `args`/`fields`, so reformatting alone never flips this
+    // pin (review B6-c34.md B-1(a)).
+    let rest = collapse_ws(after_target[comma_rel + 1..].trim());
+
+    (level, target_value, rest)
+}
+
+/// Check every [`AuditSitePin`] in `sites` — mirrors [`check_sites`]'s
+/// level/target check, plus the `rest` (message-literal + args) exact-text
+/// check in place of [`check_sites`]'s separate fields/args checks (see
+/// [`AuditSitePin::rest`]'s own doc comment for why this site needs a single
+/// combined column instead of that split).
+pub fn check_audit_sites(sites: &[AuditSitePin]) -> Vec<String> {
+    let facade = facade_constants();
+    let mut sources: HashMap<&str, String> = HashMap::new();
+    let mut failures = Vec::new();
+    for pin in sites {
+        let source = sources.entry(pin.file).or_insert_with(|| {
+            let raw =
+                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            strip_test_module(&raw)
+        });
+        let expected_target = resolve_target_spec(pin.target, &facade);
+        let (level, target_value, rest) = locate_call_by_anchor(source, pin.anchor, &facade);
+        if level != pin.level {
+            failures.push(format!(
+                "{}: anchor {:?}: level {:?}, expected {:?}",
+                pin.file, pin.anchor, level, pin.level
+            ));
+        }
+        if target_value != expected_target {
+            failures.push(format!(
+                "{}: anchor {:?}: target {:?}, expected {:?} (spec {:?})",
+                pin.file, pin.anchor, target_value, expected_target, pin.target
+            ));
+        }
+        let expected_rest = collapse_ws(pin.rest);
+        if rest != expected_rest {
+            failures.push(format!(
+                "{}: anchor {:?}: rest (message literal + args) {:?}, expected {:?} — review \
+                 B6-c34.md B-1(a): the audit line's message literal and every trailing \
+                 argument must match exactly",
+                pin.file, pin.anchor, rest, expected_rest
             ));
         }
     }

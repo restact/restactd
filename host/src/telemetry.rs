@@ -455,8 +455,13 @@ fn field_value_as_text(v: &serde_json::Value) -> String {
 /// `ctx` (the span context) or delegates to an `N: FormatFields` at all — it
 /// visits only the event's own fields via [`FieldVisitor`] — so there is no
 /// prefix to suppress in the first place.
-struct StderrFormat {
-    json: bool,
+// B-2 (review B6-c34.md): `pub(crate)` (widened from private) so another
+// file's own `#[cfg(test)] mod tests` (e.g. `llm.rs`'s, for its in-crate
+// `llm-audit:` byte pin) can drive the REAL formatter this crate ships,
+// rather than a hand-rolled stand-in that could drift from it — same-crate
+// visibility only, never `pub`, so nothing outside this crate is exposed.
+pub(crate) struct StderrFormat {
+    pub(crate) json: bool,
 }
 
 impl<S, N> FormatEvent<S, N> for StderrFormat

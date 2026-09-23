@@ -587,7 +587,8 @@ fn read_set_headers(
         // which is exactly the failure ADR-0083 exists to avoid. Fail safe: no
         // header (the client's non-targeted fallback still applies), logged since
         // this indicates an unusually read-heavy invocation worth knowing about.
-        eprintln!(
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_INVOKE,
             "{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)",
             crate::telemetry::facade::LOG_READ_SET,
             raw_paths.len()
@@ -626,7 +627,8 @@ fn read_set_headers(
         // value. Not expected in practice (a verb's reads are almost always
         // rooted under its own bound object's tree), so logged if it happens.
         None => {
-            eprintln!(
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_INVOKE,
                 "{} no_common_ancestor paths={} (header omitted)",
                 crate::telemetry::facade::LOG_READ_SET,
                 filtered.len()

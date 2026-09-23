@@ -829,21 +829,21 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // ---- store.rs (3) ----
     site_pin::SitePin {
         file: "src/store.rs",
-        fragment: "is corrupt ({e}); object listing starts empty until objects are re-written",
+        fragment: "warning: {} is corrupt ({e}); object listing starts empty until objects are re-written",
         level: "warn",
         target: "TARGET_STORE",
         args: "path.display()",
     },
     site_pin::SitePin {
         file: "src/store.rs",
-        fragment: "could not read {} ({e}); object listing starts empty",
+        fragment: "warning: could not read {} ({e}); object listing starts empty",
         level: "warn",
         target: "TARGET_STORE",
         args: "path.display()",
     },
     site_pin::SitePin {
         file: "src/store.rs",
-        fragment: "adopting pre-stamp state store at {} (writing format.json)",
+        fragment: "restact: adopting pre-stamp state store at {} (writing format.json)",
         level: "info",
         target: "TARGET_STORE",
         args: "root.display()",

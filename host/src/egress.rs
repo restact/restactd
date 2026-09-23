@@ -873,8 +873,15 @@ pub(crate) enum EgressBoot {
     /// `RESTACT_EGRESS_ALLOW` unset → the feature does not exist, whatever else
     /// is configured. No token, no warning, `mediated_call` → `None`.
     Absent,
-    /// A misconfiguration that must not boot: the message is printed to stderr
-    /// as one `error:` line and the process exits.
+    /// A misconfiguration that must not boot: the message is printed to
+    /// stderr as one `error:` line and the process exits — **at the default
+    /// `RESTACT_LOG`.** Since ADR-0100 B.6 cluster 4's conversion to a
+    /// `tracing::error!(target: TARGET_EGRESS, …)` event (m-1, review
+    /// B6-c34.md — this doc previously stated the line unconditionally), an
+    /// explicit `RESTACT_LOG` that disables `restact.egress` (e.g. `off`, or
+    /// `info,restact.egress=off`) silences this line too, so the process
+    /// still exits 1 but with NO reason on stderr. See ADR-0100 D3 residual
+    /// (c) for the general operator-silencing posture this falls under.
     Fatal(String),
     /// The feature exists. `warnings` are printed to stderr as `warning:` lines
     /// (today: the D5.5 loopback acknowledgement).
@@ -1193,12 +1200,12 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             None
         }
         EgressBoot::Fatal(msg) => {
-            eprintln!("{msg}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
             std::process::exit(1);
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
-                eprintln!("{w}");
+                tracing::warn!(target: crate::telemetry::facade::TARGET_EGRESS, "{w}");
             }
             println!(
                 "mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)",
@@ -1520,7 +1527,8 @@ fn audit(
     // at all three.
     #[cfg(test)]
     tests::note_audit_call();
-    eprintln!(
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_EGRESS,
         "{}",
         audit_line(connector, principal, req, secret_refs, destination, outcome)
     );
@@ -5859,11 +5867,14 @@ mod tests {
         // The forged payload's own text legitimately contains the literal
         // substring "egress-audit:" a SECOND time — that is the point of the
         // attack attempt, not a flaw in the assertion. What must be exactly
-        // one is LINES: `eprintln!` terminates this string with one real
-        // newline, so a line-oriented reader (a `grep`, `scripts/egress-test.sh`'s
-        // `hostlog` checks, an operator's eyes) sees exactly one RECORD only
-        // if the string itself contains no real newline byte for the second
-        // "egress-audit:" occurrence to start a line at.
+        // one is LINES: the `tracing` formatter terminates the message with
+        // one real newline the same way `eprintln!` did before ADR-0100 B.6
+        // cluster 4's conversion (m-3, review B6-c34.md — this comment
+        // previously named `eprintln!` specifically), so a line-oriented
+        // reader (a `grep`, `scripts/egress-test.sh`'s `hostlog` checks, an
+        // operator's eyes) sees exactly one RECORD only if the string itself
+        // contains no real newline byte for the second "egress-audit:"
+        // occurrence to start a line at.
         assert_eq!(
             line.lines().count(),
             1,
@@ -5882,10 +5893,16 @@ mod tests {
         let r = MediatedRequest::new(forged, "GET", "/v1/things");
         let e = dispatch(&st, &cfg(), &Principal::anonymous(), &r).expect_err("refused");
         assert_eq!(e.code, EGRESS_DENIED, "{e}");
-        // `audit()` itself only ever `eprintln!`s — this asserts the LINE
-        // it would print is still exactly one record, via the same
-        // `audit_line` `audit()` calls (proven above); a stderr capture
-        // would duplicate that proof, not add to it.
+        // `audit()` builds this exact line and hands it to a `tracing::info!`
+        // event (ADR-0100 B.6 cluster 4) — this asserts the LINE it prints is
+        // still exactly one record, via the same `audit_line` `audit()`
+        // calls (proven above). Since the conversion, a `tracing` `EnvFilter`
+        // and formatter now sit between `audit_line` and stderr (m-3, review
+        // B6-c34.md — this comment previously said a stderr capture "would
+        // duplicate that proof, not add to it", which no longer holds: a
+        // stderr capture now ALSO proves filter admission and the `"{}"`
+        // passthrough survive; see B-2's in-crate runtime pin in
+        // `llm.rs`/the process-level regex in `scripts/egress-test.sh`).
     }
 
     // ---- D7: the adversarial fixture (ADR-0094's acceptance gate) ----------
