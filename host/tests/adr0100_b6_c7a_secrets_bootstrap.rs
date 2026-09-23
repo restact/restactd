@@ -113,7 +113,7 @@
 //! | `secrets.rs:493-497` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static. |
 //! | `secrets.rs:504-505` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{url}` operator env (Finding 2); `{token_file}` operator env (the FILE PATH only -- the token VALUE itself is held only as `Zeroizing<String>` and never reaches this or any other message); `{e}` is `OpenBaoSecretsBackend::open`'s error -- `parse_openbao_url` (host text, echoes `{url}` again) or `read_token_file` (host text: permission/UTF-8/empty-file messages naming the SAME known path, never the token bytes). |
 //! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error via `map_ureq_err` -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
-//! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | `TARGET_SECRETS_AUDIT` (new -- **not explicitly named by the brief; see "Ruling needed" below**) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next. |
+//! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | **`TARGET_GUEST_AUDIT_SECRETS`** = `"restact.guest.audit.secrets"` (new; rule 8 -- see "Ruling" below) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next; `path={object_path}` is the concrete object path the caller asked to mount, which is why this rides a `restact.guest.`-prefixed target rather than a plain host one. |
 //! | `bootstrap.rs:125-126` `"warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"` | WARN | `TARGET_BOOT` (reused) | NO | Degraded (refuses, tier stays off), not itself the failure report of an operation that was attempted; `{path}` operator env; `{actual}`/`{expected}` are host-computed sha256 hex digests. |
 //! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module"`, wasmtime's own fixed message). |
 //! | `bootstrap.rs:155-156` `"warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"` | WARN | `TARGET_BOOT` | NO | Same shape as `:125`. |
@@ -124,28 +124,37 @@
 //! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Not live-driven here**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to SUCCEED first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- `examples/render-html/target/.../render_html.wasm` is not built in this worktree, and building it is out of scope. Structurally pinned via `SITE_TABLE` only. |
 //! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error` -- here always a plain `std::fs::read` `io::Error` (host text), since `examples/demo/target/.../demo.wasm` is not built in ANY of this task's environments -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. |
 //!
-//! ## Ruling needed -- `TARGET_SECRETS_AUDIT`
+//! ## Ruling -- `TARGET_GUEST_AUDIT_SECRETS` (orchestrator, brief-B6-c7a-impl.md)
 //!
-//! The brief names exactly one target for the whole file, "`restact.secrets`
-//! for secrets-backend boot", and does not separately address the D8 audit
-//! line (`secrets::audit`). Unlike the boot-refusal sites, the audit line is
-//! NOT reachable from `serve()`'s own startup sequence -- it fires per HTTP
-//! request, from `wasm_exec::data::secret_mount_put`/`secret_mount_delete`,
-//! themselves called ONLY from `data_plane.rs`'s HTTP PUT/DELETE handlers
-//! (`data_plane.rs:329`/`:465` -- `rg` confirms no OTHER caller; in
-//! particular no `wasm_exec` verb-execution path calls either, so this line
-//! is never guest-reachable). Following the established codebase convention
-//! -- EVERY D8-style audit trail (cluster 4's `egress-audit:`/`llm-audit:`)
-//! gets its OWN target distinct from its file's boot/config-warning target,
-//! specifically so an operator can silence configuration noise while
-//! keeping the audit trail (or vice versa), the exact reasoning
-//! review-B6-c34.md's m-2 recorded for `egress-audit:`/`llm-audit:` -- this
-//! pin file assigns the D8 secrets audit line its own **`TARGET_SECRETS_AUDIT`
-//! = `"restact.secrets.audit"`**, a HOST target (not `restact.guest.*`,
-//! since nothing about this line is guest-reachable). This is a
-//! test-engineer judgment call, not an explicit brief instruction --
-//! flagged here for the orchestrator/reviewer to confirm or override before
-//! the implementer wires it up.
+//! This pin file's first draft flagged the D8 audit line's target as an
+//! open item and proposed a HOST target, `TARGET_SECRETS_AUDIT` =
+//! `"restact.secrets.audit"` (reasoning preserved in git history). The
+//! orchestrator overrode that proposal: the line's target is
+//! **`TARGET_GUEST_AUDIT_SECRETS` = `"restact.guest.audit.secrets"`**, at
+//! INFO -- REJECTED by `export_filter`'s wholesale `restact.guest.`
+//! exclusion, not admitted to any exporter.
+//!
+//! Why: its `path={object_path}` is the concrete object path the caller
+//! asked to mount -- exactly the kind of "concrete decoded path" D4's
+//! never-list names as excluded from attributes, and, per rule 8, from an
+//! exportable MESSAGE too once it can appear there. Cluster 4's own
+//! `egress-audit:`/`llm-audit:` precedent (`TARGET_GUEST_AUDIT_EGRESS`/
+//! `TARGET_GUEST_AUDIT_LLM`, review-B6-c34.md's m-2) already put every
+//! D8-style audit line that carries CALLER bytes on a
+//! `restact.guest.audit.*` target, distinct from its file's own
+//! boot/config-warning target so an operator can silence one independently
+//! of the other. `secrets-audit:`'s `path`/`object_path` is precisely that
+//! shape of caller-bytes-carrying content, so it follows the same rule as
+//! the cluster 4 lines rather than the test-engineer's original, narrower
+//! "audit trail, but nothing about it is guest-reachable" reading (which
+//! conflated guest-*reachability* with the D4 never-list's actual test,
+//! whether the MESSAGE can carry caller-chosen concrete bytes).
+//!
+//! An operator who silences guest output keeps it with
+//! `…,restact.guest.audit=info`, which is already documented (`export_filter`
+//! admits at or above INFO on any `restact.guest.audit` sub-target an
+//! operator explicitly re-enables via `RESTACT_LOG`, mirroring cluster 4's
+//! own documented residual for `restact.guest.audit.egress`/`.llm`).
 //!
 //! ## Drive-ability
 //!
@@ -819,10 +828,14 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 /// without a second identity: `create` (ok), `rotate` (ok), `delete` of a
 /// path that was never created (`not-found`), and `delete` of an existing
 /// one (ok). `object_path`/`principal` are the HTTP CALLER's own values
-/// (never guest/verb-chosen -- `secret_mount_put`/`secret_mount_delete` are
+/// (never guest-authored -- `secret_mount_put`/`secret_mount_delete` are
 /// reachable only from `data_plane.rs`'s HTTP handlers, confirmed above),
-/// so this stays a HOST-target line, matching cluster 3+4's `TARGET_MGMT`
-/// precedent for a caller-chosen concrete path.
+/// but `path={object_path}` is still the concrete object path the caller
+/// asked to mount -- per the orchestrator's ruling (brief-B6-c7a-impl.md)
+/// this rides `TARGET_GUEST_AUDIT_SECRETS` (`restact.guest.audit.secrets`),
+/// matching cluster 4's `egress-audit:`/`llm-audit:` precedent for a line
+/// carrying caller-chosen concrete bytes, not cluster 3+4's `TARGET_MGMT`
+/// (host text only).
 #[test]
 fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -858,7 +871,7 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
 }
 
 #[test]
-fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_secrets_audit() {
+fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
@@ -874,7 +887,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_secrets_au
         v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix))
     });
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
-    assert_eq!(v["target"], "restact.secrets.audit", "wrong target: {v}");
+    assert_eq!(v["target"], "restact.guest.audit.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "INFO", "wrong level: {v}");
 }
 
@@ -1294,7 +1307,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         file: "src/secrets.rs",
         fragment: "secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}",
         level: "info",
-        target: "TARGET_SECRETS_AUDIT",
+        target: "TARGET_GUEST_AUDIT_SECRETS",
         args: "crate::store::now_unix()",
     },
     // -- bootstrap.rs (9 sites) --
@@ -1390,7 +1403,7 @@ fn b6c7a_facade_mints_the_new_target_constants() {
             .expect("read src/telemetry/facade.rs");
     let expected = [
         ("TARGET_SECRETS", "restact.secrets"),
-        ("TARGET_SECRETS_AUDIT", "restact.secrets.audit"),
+        ("TARGET_GUEST_AUDIT_SECRETS", "restact.guest.audit.secrets"),
         ("TARGET_GUEST_BOOT", "restact.guest.boot"),
     ];
     let mut missing = Vec::new();
