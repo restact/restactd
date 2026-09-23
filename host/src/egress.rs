@@ -1193,12 +1193,12 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             None
         }
         EgressBoot::Fatal(msg) => {
-            eprintln!("{msg}");
+            tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
             std::process::exit(1);
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
-                eprintln!("{w}");
+                tracing::warn!(target: crate::telemetry::facade::TARGET_EGRESS, "{w}");
             }
             println!(
                 "mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)",
@@ -1520,7 +1520,8 @@ fn audit(
     // at all three.
     #[cfg(test)]
     tests::note_audit_call();
-    eprintln!(
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_EGRESS,
         "{}",
         audit_line(connector, principal, req, secret_refs, destination, outcome)
     );

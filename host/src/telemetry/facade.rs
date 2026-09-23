@@ -870,6 +870,36 @@ pub(crate) const TARGET_STORE: &str = "restact.store";
 /// the `LOG_PG_*` group just below).
 #[cfg(feature = "postgres")]
 pub(crate) const TARGET_STORE_PG: &str = "restact.store.pg";
+/// ADR-0100 B.6 cluster 3: `management.rs`'s auto-create-object
+/// best-effort-side-effect-failure diagnostic (the deploy itself already
+/// succeeded; only the follow-on `object_put` failed) — host/store-layer
+/// text only, never guest/caller-authored.
+pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
+/// ADR-0100 B.6 cluster 3: `invoke.rs`'s `read_set_headers` fail-safe
+/// diagnostics (the `MAX_TRACKED_READS`-capped and no-common-ancestor
+/// header-omitted branches) — a fixed facade constant (`LOG_READ_SET`) plus
+/// a count, never guest/caller text.
+pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
+/// ADR-0100 B.6 cluster 4: `egress.rs`'s boot-time diagnostics
+/// (`EgressBoot::Fatal`'s exit(1) line and `EgressBoot::On`'s loopback
+/// acknowledgement warning) — both built entirely from
+/// operator-configured `RESTACT_EGRESS_*` env values at boot, never
+/// guest/caller text.
+pub(crate) const TARGET_EGRESS: &str = "restact.egress";
+/// ADR-0100 B.6 cluster 4, rule 8: `egress.rs`'s `egress-audit:` line rides
+/// this `restact.guest.`-prefixed target — the refusal arm's
+/// `connector`/`method`/`path_and_query` fields are CALLER-supplied bytes
+/// (see `egress.rs`'s own R4 comment), so `export_filter`'s wholesale
+/// `restact.guest.` exclusion (D4 never-list) must keep this off any
+/// exporter even though the record itself (an audit line, not a failure)
+/// is INFO level.
+pub(crate) const TARGET_GUEST_AUDIT_EGRESS: &str = "restact.guest.audit.egress";
+/// ADR-0100 B.6 cluster 4, rule 8: `llm.rs`'s `llm-audit:` line rides this
+/// `restact.guest.`-prefixed target for the same reason as
+/// [`TARGET_GUEST_AUDIT_EGRESS`] immediately above — it carries the
+/// verb-authored `requested_model` (D4 never-list: a guest-chosen
+/// model-name string).
+pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s

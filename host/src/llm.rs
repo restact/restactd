@@ -754,7 +754,11 @@ fn audit(
     requested_model: Option<&str>,
     outcome: &Result<MediatedResponse, LlmError>,
 ) {
-    eprintln!("{}", audit_line(connector, principal, requested_model, outcome));
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM,
+        "{}",
+        audit_line(connector, principal, requested_model, outcome)
+    );
 }
 
 /// [`audit`]'s formatted line, split out (M-3, fix round 1) so a test can

@@ -660,7 +660,10 @@ async fn upload_module_inner(
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
             if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
-                eprintln!("warning: auto-create object '{obj}' failed: {e}");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_MGMT,
+                    "warning: auto-create object '{obj}' failed: {e}"
+                );
             }
         }
         Ok(info)

@@ -3450,9 +3450,9 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
 fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
     let (layer, _guard) = install_capture();
 
-    tracing::warn!(target: "restact.mgmt", probe = "mgmt_probe", "probe");
-    tracing::warn!(target: "restact.invoke", probe = "invoke_probe", "probe");
-    tracing::error!(target: "restact.egress", probe = "egress_probe", "probe");
+    tracing::warn!(target: crate::telemetry::facade::TARGET_MGMT, probe = "mgmt_probe", "probe");
+    tracing::warn!(target: crate::telemetry::facade::TARGET_INVOKE, probe = "invoke_probe", "probe");
+    tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, probe = "egress_probe", "probe");
 
     let events = layer.events();
     let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
@@ -3483,9 +3483,9 @@ fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
 fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling() {
     let (layer, _guard) = install_capture();
 
-    tracing::info!(target: "restact.guest.audit.egress", probe = "guest_audit_egress_probe", "probe");
-    tracing::info!(target: "restact.guest.audit.llm", probe = "guest_audit_llm_probe", "probe");
-    tracing::error!(target: "restact.egress", probe = "host_egress_probe", "probe");
+    tracing::info!(target: crate::telemetry::facade::TARGET_GUEST_AUDIT_EGRESS, probe = "guest_audit_egress_probe", "probe");
+    tracing::info!(target: crate::telemetry::facade::TARGET_GUEST_AUDIT_LLM, probe = "guest_audit_llm_probe", "probe");
+    tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, probe = "host_egress_probe", "probe");
 
     let events = layer.events();
     let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
