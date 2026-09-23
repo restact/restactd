@@ -146,7 +146,29 @@ impl FileSecretsBackend {
 
     fn read_map(&self) -> io::Result<SecretsMap> {
         let bytes = fs::read(&self.path)?;
-        serde_json::from_slice(&bytes).map_err(io::Error::other)
+        serde_json::from_slice(&bytes).map_err(|e| {
+            // A `Category::Data` error (`invalid type`/`invalid value`/`missing
+            // field`) Displays the offending JSON content VERBATIM -- so a
+            // hand-seeded record of the wrong shape (a bare string instead of
+            // the `{version,...,value_b64}` struct, say) would otherwise quote
+            // the stored secret's own bytes into this fn's `io::Error`, which
+            // reaches both stderr (`fatal:`, TARGET_SECRETS) and, on a live
+            // backend error, an HTTP 503 `detail` (S-1, review-B6-c7a.md).
+            // Substitute a position-only message here; `Category::Syntax`/
+            // `Category::Eof` never quote input (`"EOF while parsing a value at
+            // line 1 column 0"`, `"expected value"`, ...), so those keep
+            // `serde_json`'s own `Display` unchanged -- every existing byte pin
+            // for an empty/malformed-syntax file stays byte-identical.
+            if e.classify() == serde_json::error::Category::Data {
+                io::Error::other(format!(
+                    "invalid secrets-file record at line {} column {}",
+                    e.line(),
+                    e.column()
+                ))
+            } else {
+                io::Error::other(e)
+            }
+        })
     }
 
     fn write_map(&self, map: &SecretsMap) -> io::Result<()> {
@@ -424,11 +446,13 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
 /// Select + boot-verify the secrets backend from `RESTACT_SECRETS_URL` /
 /// `RESTACT_SECRETS_MOUNT` (ADR-0087 D3). `None` means the feature does not exist
 /// (both unset — byte-identical host). Every other outcome either returns a
-/// backend that has already passed its fail-fast `ping()`, or is FATAL: prints to
-/// **stderr** (this may run before the parent/worker split in a future tranche
-/// threads it through `ExecCtx`, but today it is called from `serve()` only — see
-/// `lib.rs`) and exits the process, matching the `open_backends` /
-/// governed-creation precedents' posture.
+/// backend that has already passed its fail-fast `ping()`, or is FATAL: emits a
+/// [`crate::telemetry::facade::TARGET_SECRETS`] `error` event (which reaches
+/// stderr, conditional on `RESTACT_LOG` — ADR-0100 B.6 cluster 7a; this may run
+/// before the parent/worker split in a future tranche threads it through
+/// `ExecCtx`, but today it is called from `serve()` only — see `lib.rs`) and
+/// exits the process, matching the `open_backends` / governed-creation
+/// precedents' posture.
 pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>> {
     let url = env_opt("RESTACT_SECRETS_URL");
     let mount = env_opt("RESTACT_SECRETS_MOUNT");
@@ -436,41 +460,41 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
         Selection::Off => None,
         Selection::File(path) => {
             let backend = FileSecretsBackend::open(&path).unwrap_or_else(|e| {
-                eprintln!("fatal: cannot open RESTACT_SECRETS_URL={path}: {e}");
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_SECRETS,
+                    "fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"
+                );
                 std::process::exit(1);
             });
             if let Err(e) = backend.ping() {
-                eprintln!("fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}");
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_SECRETS,
+                    "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"
+                );
                 std::process::exit(1);
             }
             println!("secrets: file backend at {path} (ADR-0087)");
             Some(Arc::new(backend))
         }
         Selection::FatalPartialConfig => {
-            eprintln!(
-                "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set \
-                 together (ADR-0087 D3) — set both, or neither"
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither"
             );
             std::process::exit(1);
         }
         Selection::OpenBao(url) => open_openbao_backend(url),
         Selection::FatalOpenBaoNotCompiled => {
-            eprintln!(
-                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// \
-                 scheme), but this binary was built without the `openbao` Cargo feature \
-                 (ADR-0087). Deliberately fatal rather than a warning-and-fallback \
-                 (the RESTACT_DATABASE_URL precedent): there is no functional fallback \
-                 here — continuing would leave the configured mount an ordinary object \
-                 prefix, where a client's {{\"value\":…}} PUT persists the secret in the \
-                 object store, exactly the class this feature exists to remove. Rebuild \
-                 with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\"value\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
             );
             std::process::exit(1);
         }
         Selection::FatalUnknownScheme(u) => {
-            eprintln!(
-                "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected \
-                 file: or http(s)://, ADR-0087)"
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"
             );
             std::process::exit(1);
         }
@@ -490,25 +514,27 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 #[cfg(feature = "openbao")]
 fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
-        eprintln!(
-            "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but \
-             RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend \
-             credential is a token FILE, never inline env"
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_SECRETS,
+            "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env"
         );
         std::process::exit(1);
     });
     let backend =
         crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
             |e| {
-                eprintln!(
-                    "fatal: cannot open the OpenBao secrets backend at \
-                     RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_SECRETS,
+                    "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
                 );
                 std::process::exit(1);
             },
         );
     if let Err(e) = backend.ping() {
-        eprintln!("fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}");
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_SECRETS,
+            "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"
+        );
         std::process::exit(1);
     }
     println!("secrets: openbao backend at {url} (ADR-0087)");
@@ -649,13 +675,31 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// ADR-0087 D8: a metadata-only audit record for a mediated-mount operation —
 /// who, which secret NAME, which operation, outcome, when. **Never a value,
-/// never a value length.** The host's standard logging surface (stderr; not an
-/// SSE topic — R6's lifecycle events are the data-plane channel for that), so
-/// this is safe on the parent's stdout-unconstrained path (the mediation only
-/// ever runs in the server process — never the `RESTACT_WORKER` re-exec path,
-/// which never serves the HTTP data plane).
+/// never a value length.** ADR-0100 B.6 cluster 7a (ruling 2026-09-23,
+/// `brief-B6-c7a-impl.md`): `path`/`object_path` is the concrete object path
+/// the caller asked to mount, so this event rides
+/// [`crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS`]
+/// (`restact.guest.audit.secrets`) — `export_filter`'s wholesale
+/// `restact.guest.` exclusion (D4/D6) keeps it off any exporter, but it still
+/// reaches stderr (conditional on `RESTACT_LOG`, like every other converted
+/// diagnostic) unless an operator explicitly silences that target; this is
+/// safe on the parent's stdout-unconstrained path regardless (the mediation
+/// only ever runs in the server process — never the `RESTACT_WORKER` re-exec
+/// path, which never serves the HTTP data plane).
 pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str) {
-    eprintln!(
+    // `object_path` is the HTTP caller's own once-decoded route parameter and
+    // `principal` is the caller's subject -- both influenced by the caller as
+    // far as the identity authority/router permit (review-B6-c7a.md m-4, the
+    // one D8 audit line ADR-0100 D10's `access_log` escaping did not yet
+    // reach). Unescaped, a `%0A` splits this line into a truncated real
+    // record plus a caller-authored second `secrets-audit` line, and a `%20`
+    // lets a naive reader see a forged field ahead of the real one.
+    // `crate::egress::escape_field` is the SAME treatment `access_log` already
+    // applies to its own caller-influenced `subject` (`lib.rs:2517-2528`).
+    let object_path = crate::egress::escape_field(object_path);
+    let principal = crate::egress::escape_field(principal);
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS,
         "secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}",
         crate::store::now_unix()
     );

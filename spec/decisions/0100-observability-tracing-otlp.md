@@ -55,7 +55,12 @@
   (`host/src/egress.rs:1566`, `host/src/llm.rs:778`). D10 escapes `subject` on the access log, which
   leaves the two planes asymmetric; the call is recorded there as a **residual, not a fix**, because
   changing an audit grammar's bytes is its own change with its own downstream greps, and a subject
-  is not caller-chosen on any authenticated path;
+  is not caller-chosen on any authenticated path. Since B.6 cluster 7a (2026-09-23), `secrets.rs`'s
+  third audit grammar, `secrets-audit:` (`host/src/secrets.rs:689-708`), escapes **both**
+  `path` **and** `principal` with `crate::egress::escape_field` (`\xNN` for ASCII controls, the
+  space and the backslash — the D10 access-log treatment, not `escape_for_audit`) — a deliberate,
+  ruled byte change over this cluster's own original conversion (review-B6-c7a.md m-4), which makes
+  the three audit grammars asymmetric with each other, not only with the access log;
 - **a worker re-exec path with no async runtime** (`host/src/lib.rs:888-889` returns
   `run_worker(&builder)` before the `tokio::runtime::Runtime::new()` at `:893`) whose spawn
   removes exactly four environment variables (`host/src/process_exec.rs:176-179`:
@@ -417,21 +422,25 @@ lock-establishment failure, and the `RESTACT_GOVERNED_CREATION` interlock) (B.6 
 disables the `restact.egress` target (e.g. `off`, or `info,restact.egress=off`) silences that
 refusal too, so the process exits 1 with no reason on stderr; the default filter never does this —
 the same holds for an explicit `RESTACT_LOG` that disables `restact.boot` (e.g. `off`, or
-`info,restact.boot=off`) against the three `lib.rs` refusals above.
+`info,restact.boot=off`) against the three `lib.rs` refusals above. Since B.6 cluster 7a (2026-09-23), also `secrets.rs`'s eight `fatal:` secrets-backend-boot refusals on target `restact.secrets` (bad/missing `RESTACT_SECRETS_URL`, a failed secrets-file boot check, partial `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` config, an unrecognized scheme, the OpenBao-selected-but-not-compiled refusal (fires WITHOUT the `openbao` Cargo feature), and, feature `openbao`, the OpenBao token-file-unset/open-failed/boot-check-failed refusals) — same residual: `off`, or `info,restact.secrets=off`, silences those refusals too, with no reason on stderr.
 EnvFilter target directives are also **prefix** matches — `tracing-subscriber`'s own matching
 (`filter/env/directive.rs:246`), independent of `export_filter`'s own prefix rule (D6) — and this
 prefix rule is why `restact.guest=off` reaches `restact.guest.audit.*` (and, since B.6 cluster 5,
-`restact.guest.wasm`) at all; `Directive` ordering
+`restact.guest.wasm`, and, since B.6 cluster 7a (2026-09-23), `restact.guest.boot`) at all; `Directive` ordering
 (most-specific-first) is a separate fact from prefix matching, and is why an explicit
 `restact.guest.audit=info` override still wins even though `restact.guest=off` also matches it (R2-m2,
 review B6-c34.md — fix round 1 conflated these two facts as one mechanism). So
 `RESTACT_LOG=info,restact.guest=off` silences every `restact.guest.audit.*` line
-(`egress-audit:`/`llm-audit:`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
+(`egress-audit:`/`llm-audit:` and, since B.6 cluster 7a, `secrets-audit:` on
+`restact.guest.audit.secrets`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
 diagnostics whose message can carry a guest-chosen path or property name, fix round 1, m-4, review
-B6-c5.md) along with the `[guest …]` verb log it was aimed at — the spelling
+B6-c5.md), every `restact.guest.boot` line (`bootstrap.rs`'s two example-verb bootstrap-failure
+warnings, since B.6 cluster 7a), along with the `[guest …]` verb log it was aimed at — the spelling
 that keeps the audit lines while quieting the guest log is
-`…,restact.guest=off,restact.guest.audit=info`, and `…,restact.guest=off,restact.guest.wasm=warn`
-keeps the `restact.guest.wasm` lines too (m-2, review B6-c34.md; m-4, review B6-c5.md; see D6's own
+`…,restact.guest=off,restact.guest.audit=info` (one directive for every `restact.guest.audit.*`
+sub-target), and `…,restact.guest=off,restact.guest.wasm=warn`
+keeps the `restact.guest.wasm` lines too, and `…,restact.guest=off,restact.guest.boot=warn` keeps the
+`restact.guest.boot` lines (m-2, review B6-c34.md; m-4, review B6-c5.md; see D6's own
 guest-target paragraph below).
 
 ### D4 — The span tree, the facade, and the attribute allowlist
@@ -759,15 +768,22 @@ with the literal characters `restact.guest`. These are two INDEPENDENT `starts_w
 different boundaries, not one mechanism reused (R2-m2, review B6-c34.md — fix round 1 called them
 "the same mechanism"): quieting the guest log with `restact.guest=off` still, as a consequence of
 EnvFilter's own (wider) rule, also silences `restact.guest.audit.egress`/`restact.guest.audit.llm`
-(the `egress-audit:`/`llm-audit:` lines minted under cluster 4) and, since B.6 cluster 5
+(the `egress-audit:`/`llm-audit:` lines minted under cluster 4) and, since B.6 cluster 7a
+(2026-09-23), `restact.guest.audit.secrets` too (`secrets.rs`'s `secrets-audit:` D8 line, whose
+`path`/`object_path` is the concrete object path the caller asked to mount) and, since B.6 cluster 5
 (2026-09-23), `restact.guest.wasm` too — `wasm_exec.rs`'s own hook-failure/racing-write/atomic-
 commit-discard diagnostics, whose message can carry a caller- or guest-chosen concrete object path
-or an undeclared property name (fix round 1, m-4, review B6-c5.md) — unless the operator's
-directive also names the relevant sub-target explicitly: the audit-preserving spelling is
-`…,restact.guest=off,restact.guest.audit=info` (D3 residual (c), m-2, review B6-c34.md); keeping
+or an undeclared property name (fix round 1, m-4, review B6-c5.md) — and, since B.6 cluster 7a
+(2026-09-23), `restact.guest.boot` too (`bootstrap.rs`'s two example-verb bootstrap-failure warnings,
+whose message can carry the JS/Python interpreter's own guest-authored parse-error text) — unless
+the operator's directive also names the relevant sub-target explicitly: the audit-preserving spelling
+is `…,restact.guest=off,restact.guest.audit=info` (D3 residual (c), m-2, review B6-c34.md — one
+directive admits every `restact.guest.audit.*` sub-target, egress/llm/secrets alike); keeping
 `restact.guest.wasm`'s own host-side diagnostics while still quieting the verb log needs
-`…,restact.guest=off,restact.guest.wasm=warn` (both can be combined:
-`…,restact.guest=off,restact.guest.audit=info,restact.guest.wasm=warn`). Separately,
+`…,restact.guest=off,restact.guest.wasm=warn`, and keeping `restact.guest.boot`'s needs
+`…,restact.guest=off,restact.guest.boot=warn` (all combinable:
+`…,restact.guest=off,restact.guest.audit=info,restact.guest.wasm=warn,restact.guest.boot=warn`).
+Separately,
 `restact.invoke` (and `restact.worker`) name both an event TARGET (this facade's constant) and a
 SPAN NAME (`process_exec.rs`'s span macro) — `RESTACT_LOG` directives select event targets only, so
 `RESTACT_LOG=restact.invoke=debug` does not affect that span, whose own target is

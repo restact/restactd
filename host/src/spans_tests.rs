@@ -3768,3 +3768,181 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
          export_filter: {events:?}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 7a (`secrets.rs` + `bootstrap.rs`,
+// `.superpowers/sdd/observability-2026-09/brief-B6-c7a-pins.md`, ruling
+// 2026-09-23 in `brief-B6-c7a-impl.md`): three NEW targets -- `TARGET_SECRETS`
+// ("restact.secrets", the secrets-backend boot interlocks -- and the D8
+// audit line's host-target SIBLING, used below as the paired admitted
+// control), `TARGET_GUEST_AUDIT_SECRETS` ("restact.guest.audit.secrets",
+// rule 8: the D8 audit line's `path` argument is the concrete object path
+// the caller asked to mount -- D4's never-list names concrete decoded
+// paths, and cluster 4's `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM`
+// precedent puts exactly this shape of caller-bytes-carrying audit line on
+// a `restact.guest.audit.*` target; this SUPERSEDES the pin file's own
+// original `TARGET_SECRETS_AUDIT` host-target judgment call), and
+// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: `bootstrap.rs`'s two
+// example-verb bootstrap-failure sites, whose `{e}` can carry
+// `InvokeError::Guest`'s own interpreter-produced text). `TARGET_BOOT` is
+// REUSED (cluster 6 already probes it above; this cluster adds no new
+// admit-only probe for it beyond the paired-control uses below).
+#[test]
+fn export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal() {
+    let (layer, _guard) = install_capture();
+
+    tracing::error!(target: "restact.secrets", probe = "secrets_probe_literal", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("secrets_probe_literal"),
+        "an event targeted restact.secrets must be admitted by export_filter's \"restact.\"- \
+         prefix rule (a WIRING catch, independent of whatever facade.rs's constant currently \
+         holds): {events:?}"
+    );
+}
+
+/// The constant-based sibling -- the VALUE-drift catch (review B6-c6.md's
+/// m-3a-corrected distinction: the bare-literal probe above is a WIRING
+/// catch against `export_filter()`'s own admission rule, independent of
+/// whatever `facade.rs`'s constant currently holds; THIS probe re-verifies
+/// `export_filter()` against WHATEVER value the constant currently holds,
+/// so a future drift of it INTO the `restact.guest.` exclusion turns THIS
+/// probe RED while the bare-literal probe stays green and misses it --
+/// cluster 6's own M6 mutation demonstrated this live). Needs `facade.rs`
+/// to mint the constant to compile at all.
+#[test]
+fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
+    let (layer, _guard) = install_capture();
+
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_SECRETS,
+        probe = "secrets_probe_const",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("secrets_probe_const"),
+        "restact.secrets (via the real facade::TARGET_SECRETS constant) must be admitted: \
+         {events:?}"
+    );
+}
+
+/// Ruling 2026-09-23 (`brief-B6-c7a-impl.md`): the D8 audit line's `path`
+/// argument is the concrete object path the caller asked to mount, so per
+/// rule 8/D4 it rides `restact.guest.audit.secrets`, REJECTED by
+/// `export_filter`'s wholesale `restact.guest.` exclusion, paired with the
+/// real `TARGET_SECRETS` host sibling as a live admitted control (same
+/// shape as cluster 4's own guest-audit-vs-host-sibling pair above).
+/// Bare-literal probe: a WIRING catch against `export_filter()`'s own
+/// admission rule, independent of whatever `facade.rs`'s constant holds.
+#[test]
+fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling(
+) {
+    let (layer, _guard) = install_capture();
+
+    tracing::info!(target: "restact.guest.audit.secrets", probe = "guest_audit_secrets_probe_literal", "probe");
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_SECRETS,
+        probe = "host_secrets_probe_literal_pair",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_audit_secrets_probe_literal"),
+        "restact.guest.audit.secrets rides the restact.guest. prefix D6/D4 exclude wholesale \
+         and must never pass export_filter: {events:?}"
+    );
+    assert!(
+        seen("host_secrets_probe_literal_pair"),
+        "paired control: restact.secrets (this cluster's real host target) must still pass \
+         export_filter: {events:?}"
+    );
+}
+
+/// The constant-based sibling -- the VALUE-drift catch: re-verifies
+/// `export_filter()` against WHATEVER value `facade::TARGET_GUEST_AUDIT_SECRETS`
+/// currently holds, so a future drift of that constant OUT of the
+/// `restact.guest.` prefix (accidentally admitting a caller-path-carrying
+/// line to an exporter) turns THIS probe RED, while the bare-literal probe
+/// above -- which never reads the constant at all -- stays green and
+/// misses it.
+#[test]
+fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant() {
+    let (layer, _guard) = install_capture();
+
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS,
+        probe = "guest_audit_secrets_probe_const",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_audit_secrets_probe_const"),
+        "restact.guest.audit.secrets (via the real facade::TARGET_GUEST_AUDIT_SECRETS constant) \
+         must never pass export_filter: {events:?}"
+    );
+}
+
+/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
+/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// header table traces and live-drives this for the JS example) and so
+/// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
+/// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as
+/// a paired control (matching clusters 5's and 6's own guest-vs-host-sibling
+/// precedent). Bare-literal probe: a WIRING catch.
+#[test]
+fn export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.guest.boot", probe = "guest_boot_probe", "probe");
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        probe = "host_boot_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_boot_probe"),
+        "restact.guest.boot rides the restact.guest. prefix D6/D4 exclude wholesale and must \
+         never pass export_filter: {events:?}"
+    );
+    assert!(
+        seen("host_boot_probe"),
+        "paired control: restact.boot (this cluster's reused host target) must still pass \
+         export_filter: {events:?}"
+    );
+}
+
+/// The constant-based sibling for [`TARGET_GUEST_BOOT`] -- the VALUE-drift
+/// catch: re-verifies `export_filter()` against whatever value the constant
+/// currently holds, so a future drift of it OUT of the `restact.guest.`
+/// prefix turns THIS probe RED while the bare-literal probe above -- which
+/// never reads the constant at all -- stays green and misses it.
+#[test]
+fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_BOOT,
+        probe = "guest_boot_probe_const",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_boot_probe_const"),
+        "restact.guest.boot (via the real facade::TARGET_GUEST_BOOT constant) must never pass \
+         export_filter: {events:?}"
+    );
+}

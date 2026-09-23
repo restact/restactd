@@ -1001,6 +1001,72 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
 pub(crate) const TARGET_AUTH: &str = "restact.auth";
+/// ADR-0100 B.6 cluster 7a: `secrets.rs`'s secrets-backend boot interlocks —
+/// the FILE-backend open/boot-check fatal refusals, the partial-config and
+/// unrecognized-scheme fatal refusals, and (feature `openbao`) the
+/// missing-token-file / cannot-open / boot-check-failed OpenBao fatal
+/// refusals. Every interpolated value on this target is OPERATOR-supplied
+/// env (`RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT`/
+/// `RESTACT_SECRETS_TOKEN_FILE`, or their raw values echoed back verbatim
+/// on a scheme/config error) or host/library error text (`io::Error`,
+/// `secrets.rs::read_map`'s `serde_json` error — a syntax/EOF error's own
+/// parse-position `Display`, or, for a data-shape error (a stored record of
+/// the wrong JSON type), `read_map`'s own position-only substitute, NEVER
+/// `serde_json`'s raw `Display`, which would otherwise quote the stored
+/// secret's decoded value verbatim (S-1, review-B6-c7a.md; this file
+/// previously described that substitution's target as unconditionally
+/// `serde_json`'s own text) — or, `#[cfg(feature =
+/// "openbao")]`, `secrets_openbao.rs`'s own error text, which can echo an
+/// OpenBao HTTP error body or a `ureq` `Transport` error's connection-target
+/// URL — pre-existing content this conversion changes nothing about, per
+/// rule 1; DEFERRED for stage C review, `adr0100_b6_c7a_secrets_bootstrap.rs`'s
+/// credential findings) — never guest-authored, so rule 8 never applies to
+/// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
+pub(crate) const TARGET_SECRETS: &str = "restact.secrets";
+/// ADR-0100 B.6 cluster 7a, rule 8 (ruling 2026-09-23, `brief-B6-c7a-impl.md`,
+/// superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
+/// proposal): `secrets.rs`'s D8 metadata-only audit line (`secrets-audit:`)
+/// rides this `restact.guest.`-prefixed target because its `path`
+/// (`object_path`) is the concrete object path the HTTP caller asked to
+/// mount — D4's never-list names concrete decoded paths, and cluster 4's
+/// `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM` precedent already
+/// puts exactly this shape of caller-bytes-carrying audit line on a
+/// `restact.guest.audit.*` target, so `export_filter`'s wholesale
+/// `restact.guest.` exclusion keeps it off any exporter even though the
+/// record itself (an audit line, not a failure) is INFO level and fires on
+/// every outcome. An operator who silences guest output keeps this line
+/// with `…,restact.guest=off,restact.guest.audit=info` (the documented
+/// residual cluster 4's own audit lines already use).
+pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets";
+/// ADR-0100 B.6 cluster 7a, rule 8: `bootstrap.rs`'s two example-verb
+/// bootstrap-failure warnings (the JS and Python example deploys) ride this
+/// `restact.guest.`-prefixed target — both call `deploy_source`, whose
+/// compile-time syntax-check arm can return `InvokeError::Guest`'s own
+/// interpreter-produced parse-error text, the SAME `Guest`-tagged variant a
+/// genuine untrusted verb-deploy failure produces, even though the ROUTE
+/// itself is one of this file's own hardcoded example routes, never
+/// guest-chosen. **This is more than a source-derived line/column**
+/// (review-B6-c7a.md m-5, live-confirmed): the interpreter echoes the
+/// example source's own guest-chosen identifiers and string literals
+/// VERBATIM, raw newlines included — a deliberately-broken fixture whose
+/// source contains a literal `\n` inside a string reproduces that `\n`
+/// unescaped in the warning text, which is what makes this guest-authored
+/// text in the rule-8 sense rather than a mere position marker.
+/// `bootstrap.rs`'s other seven `eprintln!`-derived sites (runtime
+/// registration, `docs:render*` deploys, docs seeding, the demo bootstrap
+/// warning) stay on the plain [`TARGET_BOOT`] above — four of those
+/// (JS/Python runtime registration, `docs:render*` deploys, AND the demo
+/// bootstrap warning — `bootstrap_demo` calls the same `state.exec.deploy`
+/// path, review-B6-c7a.md round-2 R2-m3(b)) call `compile_code`
+/// only, whose `DisallowedImport` variant can carry a WASM **component
+/// author's own import name** (review-B6-c7a.md m-6): still ruled a HOST
+/// target, because these are operator-configured artifacts and the
+/// mechanism is host validation, not guest output, and the name itself is
+/// confined to wasmparser's extern-name grammar — a name containing a
+/// newline is rejected outright with a fixed message, so no line can be
+/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
+/// table for the per-site trace and its live-driven `DisallowedImport` pins).
+pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s

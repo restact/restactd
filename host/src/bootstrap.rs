@@ -121,16 +121,19 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
     if let Ok(expected) = std::env::var("RESTACT_JS_RUNNER_SHA") {
         let expected = expected.trim();
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            eprintln!(
-                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA \
-                 pins {expected}; refusing to register (JavaScript tier disabled)"
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"
             );
             return;
         }
     }
     match state.exec.register_script_runtime(MEDIA_JS, &bytes) {
         Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => eprintln!("warning: could not register JS runtime from {path}: {e}"),
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: could not register JS runtime from {path}: {e}"
+        ),
     }
 }
 
@@ -151,16 +154,19 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
     if let Ok(expected) = std::env::var("RESTACT_PY_RUNNER_SHA") {
         let expected = expected.trim();
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            eprintln!(
-                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA \
-                 pins {expected}; refusing to register (Python tier disabled)"
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"
             );
             return;
         }
     }
     match state.exec.register_script_runtime(MEDIA_PY, &bytes) {
         Ok(sha) => println!("registered Python runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => eprintln!("warning: could not register Python runtime from {path}: {e}"),
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: could not register Python runtime from {path}: {e}"
+        ),
     }
 }
 
@@ -206,7 +212,10 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
             },
         ) {
             Ok(_) => done.push(*route),
-            Err(e) => eprintln!("warning: could not bootstrap JS example '{route}': {e}"),
+            Err(e) => tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_BOOT,
+                "warning: could not bootstrap JS example '{route}': {e}"
+            ),
         }
     }
     if !done.is_empty() {
@@ -257,7 +266,10 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
             },
         ) {
             Ok(_) => done.push(*route),
-            Err(e) => eprintln!("warning: could not bootstrap Python example '{route}': {e}"),
+            Err(e) => tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_BOOT,
+                "warning: could not bootstrap Python example '{route}': {e}"
+            ),
         }
     }
     if !done.is_empty() {
@@ -316,7 +328,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
         ) {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("warning: could not deploy {route}: {e}");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: could not deploy {route}: {e}"
+                );
                 false
             }
         }
@@ -348,7 +363,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
         attrs.insert("title".to_string(), title);
         match state.exec.object_put(&format!("docs/{stem}"), &anon, attrs, None) {
             Ok(_) => loaded.push(stem),
-            Err(e) => eprintln!("warning: could not seed docs/{stem}: {e:?}"),
+            Err(e) => tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: could not seed docs/{stem}: {e:?}"
+            ),
         }
     }
     if !loaded.is_empty() {
@@ -367,7 +385,10 @@ pub(crate) fn bootstrap_all(state: &AppState) {
     let demo_path = std::env::var("RESTACT_DEMO_WASM")
         .unwrap_or_else(|_| "examples/demo/target/wasm32-wasip1/release/demo.wasm".to_string());
     if let Err(e) = bootstrap_demo(state, &demo_path) {
-        eprintln!("warning: could not bootstrap demo from {demo_path}: {e}");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: could not bootstrap demo from {demo_path}: {e}"
+        );
     }
     // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
     // pre-deploy the JS example verbs (the same sources the playground offers).
