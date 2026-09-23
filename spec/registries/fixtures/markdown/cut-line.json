@@ -683,7 +683,8 @@
       }
     },
     {
-      "id": "math-literal",
+      "id": "dollar-signs-plain-text",
+      "note": "Math has no special meaning; with no markdown inside, the characters are plain text.",
       "input": "$x^2$ and $$y$$",
       "expect": {
         "outcome": "structure",
@@ -692,6 +693,49 @@
             "kind": "paragraph",
             "c": [
               "$x^2$ and $$y$$"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "front-matter-is-ordinary-markdown",
+      "note": "Front matter has no special meaning: a thematic break, then a setext level-2 heading.",
+      "input": "---\ntitle: x\n---",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "thematicBreak"
+          },
+          {
+            "kind": "heading",
+            "level": 2,
+            "c": [
+              "title: x"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "math-is-ordinary-markdown",
+      "note": "Math has no special meaning: the text between the dollar signs can contain emphasis.",
+      "input": "$a *b* c$",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "$a ",
+              {
+                "kind": "emphasis",
+                "c": [
+                  "b"
+                ]
+              },
+              " c$"
             ]
           }
         ]

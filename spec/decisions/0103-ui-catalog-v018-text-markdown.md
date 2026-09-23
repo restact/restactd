@@ -136,6 +136,20 @@ inline-editing bullet gain:
 Without this clause a live-preview editor breaks the "control value or text node" rule. The clause
 also rules out WYSIWYG serializers in every client; that consequence is deliberate.
 
+### D12 — Front matter and math are ordinary markdown (review ruling)
+
+The review of this ADR found a contradiction: D2's cut line listed front matter and math among the
+constructs that render as literal characters, but D7 admits exactly four extensions to CommonMark
+0.31.2, which has neither. A client could render them literally only by recognizing them — an
+extension D7 forbids. CommonMark parses `---\ntitle: x\n---` as a thematic break followed by a
+level-2 setext heading, and `$a *b* c$` as text, emphasis and text.
+
+Chris ruled on 2026-09-23 that front matter and math are ordinary markdown. The registry's
+"Renders as literal characters" item drops both from its list and gains: "Front matter and math
+have no special meaning: their characters are interpreted by the rules above, so a `---` line can
+render as a thematic break and `$…$` text can contain emphasis." This supersedes D2's mention of
+math. The corpus pins both cases as CommonMark parses them.
+
 ## Registry text
 
 The exact text lands in the same change as this ADR:

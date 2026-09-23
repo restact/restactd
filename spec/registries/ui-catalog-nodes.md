@@ -496,9 +496,11 @@ if it implements this contract, and renders it only under this contract, never a
     `http(s)://` text; backslash escapes; entity and numeric character references (decoded to
     characters, as text).
   - **Renders as literal characters.** Raw HTML (block and inline, including comments), images,
-    link reference definitions and reference-style links, footnotes and math render as their
+    link reference definitions and reference-style links, footnotes render as their
     literal characters, as do definition lists, attribute syntax, wiki-links, emoji shortcodes,
-    front matter, and any construct not listed under **Renders**.
+    and any construct not listed under **Renders**. Front matter and math have no special
+    meaning: their characters are interpreted by the rules above, so a `---` line can render as a
+    thematic break and `$…$` text can contain emphasis.
 - **Line breaks.** Line breaks inside a paragraph render as line breaks.
 - **Closed element set.** The output is a closed element set, and **a client MUST NOT create any
   element or attribute from markdown content except through that set**.
