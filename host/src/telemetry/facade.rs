@@ -494,7 +494,7 @@ pub(crate) fn record_auth_rejected(span: &tracing::Span) {
     span.record(AUTH_OUTCOME, "rejected");
 }
 
-/// D4/D8 (orchestrator ruling, B.5b): `restact.agent.turn_id` is accepted
+/// D4/D8 : `restact.agent.turn_id` is accepted
 /// from the `X-Restact-Turn-Id` request header ONLY for a non-anonymous
 /// principal, grammar `^[A-Za-z0-9_-]{1,64}$` — a non-matching or over-long
 /// value leaves the field ABSENT, never truncated or substituted.
@@ -697,9 +697,9 @@ pub(crate) fn egress_outcome(outcome: &Result<MediatedResponse, EgressError>) ->
     }
 }
 
-// ── B.5b: restact.policy, restact.store.op, management + schedule + mcp ────
+// ── restact.policy, restact.store.op, management + schedule + mcp ────
 
-/// `restact.policy` (D4, B.5b): ONE span per authorizing decision, at the
+/// `restact.policy` (D4): ONE span per authorizing decision, at the
 /// data-plane arm (the object-level `$policy.read` gate, the sub-token
 /// confinement gate) AND the verb arm (the execute-policy check, the
 /// object-binding gate). `restact.policy.decision` = `allow`/`deny`; on deny
@@ -717,7 +717,7 @@ pub(crate) fn record_policy_allow(span: &tracing::Span) {
     span.record(POLICY_DECISION, "allow");
 }
 
-/// `restact.policy.reason` (D4/B.5b ruling): a closed enum — M1's pattern
+/// `restact.policy.reason` (D4): a closed enum — pattern
 /// applied here too (`record_policy_deny`
 /// took a bare `&'static str` before this).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,7 +746,7 @@ pub(crate) fn record_policy_deny(span: &tracing::Span, reason: PolicyDenyReason)
 
 /// `restact.store.op` (D4): `restact.store.backend` (`fs`/`pg`),
 /// `restact.store.op` (`get`/`put`/`cas`/`delete`/`list`) — exactly those two
-/// keys, NEVER the concrete object id/path (B.5b pins).
+/// keys, NEVER the concrete object id/path.
 pub(crate) fn store_op_span(backend: &'static str, op: &'static str) -> tracing::Span {
     tracing::info_span!(SPAN_STORE_OP, { STORE_BACKEND } = backend, { STORE_OP } = op,)
 }
@@ -811,7 +811,7 @@ pub(crate) const LOG_READ_SET: &str = "restact.read_set";
 pub(crate) const LOG_PG_REGISTRATIONS: &str = "restact.pg.registrations";
 pub(crate) const LOG_READYZ: &str = "restact.readyz";
 pub(crate) const TARGET_ACCESS: &str = "restact.access";
-// B.5b additions, grouped here for the same reason as the constants above —
+// Additions, grouped here for the same reason as the constants above —
 // this file is the pin's ONE exemption, so every `restact.`-prefixed
 // literal a non-facade call site needs is minted here, once, and
 // interpolated everywhere else.

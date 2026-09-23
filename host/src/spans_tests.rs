@@ -236,7 +236,7 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 /// every test below binds it to a `_guard` local that lives to the end of
 /// the function.
 ///
-/// Filtered by `telemetry::export_filter()` (ADR-0100 B.5b review round 2
+/// Filtered by `telemetry::export_filter()` (ADR-0100 D4
 /// ruling), NOT a bare `LevelFilter::INFO` floor. An INFO floor would hide a
 /// REAL finding rather than pin it: `rmcp` (3.1.4, `service.rs:1535`) emits
 /// `tracing::debug!(%id, ?request, …)` carrying a tool call's raw
@@ -550,7 +550,7 @@ async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
         }
         assert_eq!(
             current.id, kickoff_id,
-            "I-5: restact.invoke (id {}) must carry the KICKOFF request's span — its root \
+            "restact.invoke (id {}) must carry the KICKOFF request's span — its root \
              (chain {chain:?}) must be the kickoff http.server span (id {kickoff_id}), never a \
              fresh disconnected root and never a poll's root; captured: {all_spans:?}",
             invoke.id
@@ -668,7 +668,7 @@ async fn http_request_method_falls_back_to_other_for_a_non_standard_method() {
         servers[0].fields.get("http.request.method").map(String::as_str),
         Some("_OTHER"),
         "a non-standard HTTP method must record semconv's `_OTHER`, never the caller's raw bytes \
-         verbatim (I-1); got {:?}",
+         verbatim; got {:?}",
         servers[0].fields.get("http.request.method")
     );
     assert!(
@@ -700,7 +700,7 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
     assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
     assert!(
         !servers[0].fields.contains_key("url.scheme"),
-        "a bogus scheme must leave url.scheme ABSENT, never recorded verbatim (I-1); got {:?}",
+        "a bogus scheme must leave url.scheme ABSENT, never recorded verbatim; got {:?}",
         servers[0].fields
     );
 }
@@ -722,7 +722,7 @@ fn assert_auth_span_is_a_child_of_http_server(layer: &CaptureLayer, what: &str) 
     assert_eq!(
         auths.len(),
         1,
-        "I-3: {what} must produce exactly one restact.auth span (the brief's B3 rule: created at \
+        "{what} must produce exactly one restact.auth span (the brief's B3 rule: created at \
          handler entry for every request that authenticates); captured: {:?}",
         layer.spans()
     );
@@ -1252,7 +1252,7 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// 5b. `export_filter()` (ADR-0100 D4, B.5b review round 2 ruling): the
+// 5b. `export_filter()` (ADR-0100 D4): the
 //     export-time target allowlist rejects third-party instrumentation
 //     regardless of level, and admits this crate's own facade spans. Paired:
 //     a facade span IS captured in the same request a third-party-targeted
@@ -1504,7 +1504,7 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 }
 
 /// A source-shape pin, alongside the literal scan
-/// above, for I-3's "by construction" claim — `authenticate_in_span`'s own
+/// above, for the "by construction" claim — `authenticate_in_span`'s own
 /// doc comment used to say a new call site gets a `restact.auth` span "by
 /// construction", which was false (`crate::authenticate_request` is still
 /// callable directly, and MCP does exactly that). This is what actually
@@ -1963,7 +1963,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// B.5b — tests for policy / store / management / schedule / mcp spans, the
+// Tests for policy / store / management / schedule / mcp spans, the
 // turn_id header, and SSE-subscribe-is-an-event.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -2316,7 +2316,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     let policies = layer.spans_named("restact.policy");
     assert!(
         !policies.is_empty(),
-        "I-4: a denied WRITE must record a restact.policy span too, not just a denied read; \
+        "a denied WRITE must record a restact.policy span too, not just a denied read; \
          captured: {:?}",
         layer.spans()
     );
@@ -2355,7 +2355,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
     let policies = layer.spans_named("restact.policy");
     assert!(
         !policies.is_empty(),
-        "I-4: a denied DELETE must record a restact.policy span too; captured: {:?}",
+        "a denied DELETE must record a restact.policy span too; captured: {:?}",
         layer.spans()
     );
     let last = policies.last().unwrap();
@@ -2926,7 +2926,7 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     assert_eq!(
         delivers.len(),
         1,
-        "I-5: a fired subscription must record a restact.subscription.deliver span (a ROOT span, \
+        "a fired subscription must record a restact.subscription.deliver span (a ROOT span, \
          like restact.schedule.fire — D4's \"Other roots\" list); captured: {:?}",
         layer.spans()
     );

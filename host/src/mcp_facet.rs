@@ -378,7 +378,7 @@ impl ServerHandler for RestactMcpServer {
         params: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // ADR-0100 D4/B.5b: `restact.mcp.call_tool` wraps the whole tool call —
+        // ADR-0100 D4: `restact.mcp.call_tool` wraps the whole tool call —
         // every `tools/call` (`invoke_verb`/`list_verbs`/`list_objects`/
         // `get_object`) funnels through here. The facade span carries NO
         // fields (no route, no args, no result), so there is nothing for a

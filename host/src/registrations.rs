@@ -653,7 +653,7 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                     "target": rec.target,
                     "firedAt": now,
                 });
-                // ADR-0100 D4/B.5b: `restact.schedule.fire` is a ROOT span
+                // ADR-0100 D4: `restact.schedule.fire` is a ROOT span
                 // (`parent: None`, facade.rs's own doc comment) per firing —
                 // this loop iterates ONE row per claimed due schedule, so one
                 // span wraps exactly one `fire` call. `.instrument()`, not

@@ -1761,7 +1761,7 @@ mod tests {
         assert_eq!(
             workers[0].fields.get("restact.worker.exit").map(String::as_str),
             Some("decode-failed"),
-            "BL-1: an EPIPE on stdin after a successful spawn must classify from what the child \
+            "an EPIPE on stdin after a successful spawn must classify from what the child \
              actually did (decode-failed here, since the child ran and exited with garbage \
              stdout), never spawn-failed (that means the worker never started, or the parent \
              lost its own handle to it); got {:?}",
@@ -1999,7 +1999,7 @@ mod tests {
         assert_eq!(
             policies.len(),
             1,
-            "I-4: ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
+            "ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
              policy pre-check) exactly like WasmtimeExecutor::invoke does, under process \
              isolation too; captured: {spans:?}"
         );

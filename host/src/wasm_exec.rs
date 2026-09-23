@@ -707,7 +707,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     fresh.insert(name.clone(), v.clone());
                 }
             }
-            // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the
+            // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
             // buffered `object.set`/foreign `set-at` best-effort commit (the
             // non-atomic-invocation default path).
             let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
@@ -791,7 +791,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
-                // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the
+                // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
                 // bound instance's buffered `object.set` best-effort commit — a
                 // CHILD of `restact.invoke` (this runs synchronously inside the
                 // verb's own invocation, after the guest returns but before
@@ -980,7 +980,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             .zip(&staged)
             .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
             .collect();
-        // ADR-0100 D4/B.5b: `restact.store.op` (`op="put"`) around the buffered
+        // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
@@ -2728,7 +2728,7 @@ impl WasmtimeExecutor {
             .registry
             .resolve_def_route(object_path, verb)
             .ok_or(InvokeError::NotFound)?;
-        // ADR-0100 D4/B.5b: the "verb arm" `restact.policy` span — the
+        // ADR-0100 D4: the "verb arm" `restact.policy` span — the
         // request-root execute-policy decision, D4's tree parent of the root
         // `restact.invoke` below. This is an OBSERVABILITY pre-check: the
         // real enforcement still runs inside `invoke_core`/`run_tree` at

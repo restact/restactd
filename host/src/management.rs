@@ -144,7 +144,7 @@ pub(crate) fn object_binding_gate(
         // Unbound service-root verb: binds to root, no user object to own — exempt.
         return GateDecision::Proceed;
     }
-    // ADR-0100 (B.5b): past this point the gate is actually GOVERNING this
+    // ADR-0100 D4: past this point the gate is actually GOVERNING this
     // request (not one of the two exemptions above, which are a no-op, not a
     // decision) — one `restact.policy` span for the whole gate, `reason:
     // object-binding` for the two REJECT branches this gate itself names,
@@ -248,7 +248,7 @@ pub(crate) async fn upload_module(
 ) -> Response {
     use tracing::Instrument as _;
     let auth_span = crate::telemetry::facade::auth_span();
-    // ADR-0100 D4 (B.5b): `restact.verb.deploy` wraps the rest of the handler
+    // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
     // and is a CHILD of `restact.auth` — but `authenticate_request` (which
     // records onto `Span::current()`, M9) must run BEFORE `restact.verb.deploy`
     // is entered, not inside it: `.instrument()` makes the instrumented span
@@ -655,7 +655,7 @@ pub(crate) fn property_op(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    // ADR-0100 D4 (B.5b, facade.rs's doc comments on `verb_property_span`/
+    // ADR-0100 D4 (facade.rs's doc comments on `verb_property_span`/
     // `verb_rollback_span`): `restact.verb.property` wraps every non-rollback
     // property access (reads and writes alike); the `("rollback", POST)` arm
     // gets its own `restact.verb.rollback` span instead, matching the tree

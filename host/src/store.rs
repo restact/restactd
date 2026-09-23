@@ -829,7 +829,7 @@ pub trait Store: Send + Sync {
     fn label(&self) -> &'static str;
 
     /// Short backend tag for observability (`restact.store.backend`, ADR-0100
-    /// D4/B.5b) — `"fs"`/`"pg"` for the two durable backends the ADR's closed
+    /// D4) — `"fs"`/`"pg"` for the two durable backends the ADR's closed
     /// enum names; `MemStore` (the ephemeral, non-durable fallback) reports
     /// `"mem"`, a deliberate third value D4's `restact.store.backend` row
     /// documents alongside the two durable backends. Distinct from

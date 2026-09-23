@@ -2255,7 +2255,7 @@ async fn authenticate_request(
     result.map(|(p, _)| p)
 }
 
-/// ADR-0100 I-3: the ONE facade helper for a call site
+/// ADR-0100 D4: the ONE facade helper for a call site
 /// that authenticates with no dedicated `restact.auth` span already wrapping
 /// it. `/admin/reset`, checkpoint restore, the sub-token mint, the three
 /// `/v1/schedules*`/`/v1/subscriptions*` handlers, and every
@@ -2726,7 +2726,7 @@ fn sse_subscribe(
             topic,
         );
     }
-    // ADR-0100 D4/B.5b: "SSE subscriptions get an event ... never a long-lived
+    // ADR-0100 D4: "SSE subscriptions get an event ... never a long-lived
     // span" — a span open for the stream's whole lifetime would never export
     // until it closes (lost outright on `SIGKILL`), so an authorized subscribe
     // is recorded as ONE point-in-time event instead. Deliberately carries no

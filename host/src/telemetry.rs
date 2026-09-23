@@ -208,7 +208,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<(), TelemetryError> {
         .map_err(|e| TelemetryError::SubscriberInit(e.to_string()))
 }
 
-/// ADR-0100 D4 — the EXPORT-time target allowlist (B.5b review round 2
+/// ADR-0100 D4 — the EXPORT-time target allowlist (ADR-0100 D4
 /// ruling): admits ONLY this crate's own instrumentation, rejecting every
 /// third-party crate's spans/events regardless of level. Two shapes are
 /// admitted: (1) every span the facade (`telemetry::facade`) mints — none of
@@ -530,7 +530,7 @@ fn now_rfc3339() -> String {
 /// `allow(dead_code)` at the module boundary (not inside the pinned file
 /// itself, which this task's brief holds unedited): `parent`/`parent_name`
 /// are read-back surface this RED-pinned harness ships ahead of every B.5
-/// test that will walk a parent chain (B.5b's span tree grows deeper), not
+/// test that will walk a parent chain (the span tree grows deeper), not
 /// dead scaffolding to trim.
 #[cfg(test)]
 #[allow(dead_code)]

@@ -187,7 +187,7 @@ impl WasmtimeExecutor {
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
         // (`bootstrap_docs`) calls this method directly and must not consume a
         // tenant's quota (review H-sec3 + the bootstrap-quota regression).
-        // ADR-0100 D4/B.5b: `restact.store.op` is minted inside the SHARED core
+        // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
         // `write_object_props_pre` (below), not here — that core also backs the
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
@@ -417,7 +417,7 @@ impl WasmtimeExecutor {
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
                 let routes = self.ctx.registry.verbs_on_exact_path(object_path);
-                // ADR-0100 D4 (B.5b): `restact.object.delete` is recorded ONLY when
+                // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
                 // the deleted object actually binds a verb here (a coupled-mode
                 // cascade) — the same `routes` check that drives the cascade itself,
                 // so a plain object's delete (no bound verb) creates no such span
@@ -452,7 +452,7 @@ impl WasmtimeExecutor {
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
             }
-            // ADR-0100 D4/B.5b: `restact.store.op` (`op="delete"`) around the
+            // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).
             let op_span =
                 crate::telemetry::facade::store_op_span(self.ctx.store.backend_tag(), "delete");
@@ -821,7 +821,7 @@ impl ExecCtx {
                 limit: batch,
                 cursor: cur.clone(),
             };
-            // ADR-0100 D4/B.5b: `restact.store.op` (`op="list"`) wraps ONLY the
+            // ADR-0100 D4: `restact.store.op` (`op="list"`) wraps ONLY the
             // raw store batch fetch — scoped tightly so it exits BEFORE the
             // per-row ACL filtering below (`read_object_from_attrs` mints its
             // own `restact.policy` span per row), keeping `restact.policy` a
@@ -1201,7 +1201,7 @@ impl ExecCtx {
                 .entry("$owner".to_string())
                 .or_insert_with(|| caller.to_string());
             check_object_size(&fresh)?;
-            // ADR-0100 D4/B.5b: `restact.store.op` wraps the actual store write —
+            // ADR-0100 D4: `restact.store.op` wraps the actual store write —
             // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
             // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
             // covers both. A precondition present (whole-object `If-Match` or a
@@ -1388,7 +1388,7 @@ impl ExecCtx {
         if !is_addressable_object_path(path) {
             return ObjectRepr::Absent;
         }
-        // ADR-0100 D4/B.5b: `restact.store.op` (`op="get"`) wraps ONLY the raw
+        // ADR-0100 D4: `restact.store.op` (`op="get"`) wraps ONLY the raw
         // store read — scoped tightly so it exits BEFORE `object_read_allowed`
         // below mints its `restact.policy` span, keeping `restact.policy` a
         // direct child of `restact.auth` (D4's tree), not nested under
@@ -1975,7 +1975,7 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         principal: &Principal,
     ) -> bool {
-        // ADR-0100 D4/B.5b: `restact.policy` — the data-plane arm's object-
+        // ADR-0100 D4: `restact.policy` — the data-plane arm's object-
         // level `$policy.read` decision.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();

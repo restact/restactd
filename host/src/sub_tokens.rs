@@ -122,7 +122,7 @@ pub(crate) fn enforce_object_scope(
     route_for_problem: &str,
 ) -> Option<Response> {
     let scope = principal.sub_scope.as_ref()?;
-    // ADR-0100 D4/B.5b: `restact.policy` — the sub-token confinement gate is
+    // ADR-0100 D4: `restact.policy` — the sub-token confinement gate is
     // only APPLICABLE for a sub-scoped principal (the early `?` above), so
     // the span is created only once we know a real decision is being made.
     // Every deny branch below shares the one closed reason value
