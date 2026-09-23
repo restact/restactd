@@ -55,7 +55,12 @@
   (`host/src/egress.rs:1566`, `host/src/llm.rs:778`). D10 escapes `subject` on the access log, which
   leaves the two planes asymmetric; the call is recorded there as a **residual, not a fix**, because
   changing an audit grammar's bytes is its own change with its own downstream greps, and a subject
-  is not caller-chosen on any authenticated path;
+  is not caller-chosen on any authenticated path. Since B.6 cluster 7a (2026-09-23), `secrets.rs`'s
+  third audit grammar, `secrets-audit:` (`host/src/secrets.rs:689-708`), escapes **both**
+  `path` **and** `principal` with `crate::egress::escape_field` (`\xNN` for ASCII controls, the
+  space and the backslash — the D10 access-log treatment, not `escape_for_audit`) — a deliberate,
+  ruled byte change over this cluster's own original conversion (review-B6-c7a.md m-4), which makes
+  the three audit grammars asymmetric with each other, not only with the access log;
 - **a worker re-exec path with no async runtime** (`host/src/lib.rs:888-889` returns
   `run_worker(&builder)` before the `tokio::runtime::Runtime::new()` at `:893`) whose spawn
   removes exactly four environment variables (`host/src/process_exec.rs:176-179`:

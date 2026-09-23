@@ -1055,7 +1055,9 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// `bootstrap.rs`'s other seven `eprintln!`-derived sites (runtime
 /// registration, `docs:render*` deploys, docs seeding, the demo bootstrap
 /// warning) stay on the plain [`TARGET_BOOT`] above — four of those
-/// (runtime registration, `docs:render*` deploys) call `compile_code`
+/// (JS/Python runtime registration, `docs:render*` deploys, AND the demo
+/// bootstrap warning — `bootstrap_demo` calls the same `state.exec.deploy`
+/// path, review-B6-c7a.md round-2 R2-m3(b)) call `compile_code`
 /// only, whose `DisallowedImport` variant can carry a WASM **component
 /// author's own import name** (review-B6-c7a.md m-6): still ruled a HOST
 /// target, because these are operator-configured artifacts and the
@@ -1063,7 +1065,7 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// confined to wasmparser's extern-name grammar — a name containing a
 /// newline is rejected outright with a fixed message, so no line can be
 /// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
-/// table for the per-site trace).
+/// table for the per-site trace and its live-driven `DisallowedImport` pins).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own

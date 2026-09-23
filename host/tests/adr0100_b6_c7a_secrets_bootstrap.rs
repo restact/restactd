@@ -126,7 +126,7 @@
 //! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message, verbatim identifiers/literals and all (the same m-5 correction). **Now driven live (m-1, review-B6-c7a.md)**: `register_script_runtime`/`deploy_source` never inspect the wasm's own declared language, only the caller-supplied media-type parameter, so `RESTACT_PY_RUNNER_WASM` accepts the already-mandated JS runner artifact -- a `hello.py` source then runs through the JS parser (confirmed live below: `"invalid source: Error: expecting ';'\n    at verb:1:1\n"`). |
 //! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`), but the SAME `DisallowedImport` correction as `:133` applies here too (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`, both for the docs renderer and, separately, `RESTACT_JS_RUNNER_WASM`/`RESTACT_PY_RUNNER_WASM`/`RESTACT_RENDER_WASM` itself). |
 //! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Now driven live (m-1, review-B6-c7a.md)**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to succeed first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- a hand-built EMPTY component (`wat::parse_str("(component)")`, no imports/exports) passes wasmtime's COMPONENT validation with nothing to reject, which is enough (confirmed live below: `"could not seed docs/@evil: Forbidden(\"object path is empty or uses the reserved '@' namespace\")"`). |
-//! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error` -- here always a plain `std::fs::read` `io::Error` (host text), since `examples/demo/target/.../demo.wasm` is not built in ANY of this task's environments -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. |
+//! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error`. **On the DEFAULT boot (no `demo.wasm` built in any of this task's environments) it is always a plain `std::fs::read` `io::Error`** (host text) -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. **But `bootstrap_demo` calls the SAME `state.exec.deploy(...)` path as `:319` (`compile_code`-only, never `run_runtime`)** -- the FOURTH `compile_code`-only call site m-6's correction named a count for but did not list (review-B6-c7a.md round 2, R2-m3(b)): with a genuine component present, `{e}` can equally carry `DisallowedImport` (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`). |
 //!
 //! ## Ruling -- `TARGET_GUEST_AUDIT_SECRETS` (orchestrator, brief-B6-c7a-impl.md)
 //!
@@ -345,6 +345,21 @@ impl HostProc {
                 (status, resp.into_string().unwrap_or_default())
             }
             Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => panic!("PUT request failed to even get a status: {e}"),
+        }
+    }
+
+    /// Like `put`, but with one extra request header -- needed for R2-m2's
+    /// trusted-identity-header principal, so `Principal::label()` returns a
+    /// caller-chosen, non-`anonymous` subject.
+    fn put_with_header(&self, path: &str, body: &str, header: &str, value: &str) -> u16 {
+        match ureq::put(&format!("{}/v1/{path}", self.base))
+            .set("Content-Type", "application/json")
+            .set(header, value)
+            .send_string(body)
+        {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
@@ -653,6 +668,89 @@ fn b6c7a_json_format_secrets_file_type_error_does_not_echo_the_stored_value() {
     assert!(
         !stderr.contains(C7A_S1_SENTINEL),
         "the stored secret value {C7A_S1_SENTINEL:?} must never reach any JSON line; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// R2-m1 (review-B6-c7a.md round 2): the string-fixture sentinel above is
+/// confidently false for exactly the refactor that would reintroduce the
+/// leak -- a fix narrowed to `Category::Data && e.to_string().starts_with(
+/// "invalid type: string")` still quotes a NON-string type error (a numeric
+/// `value_b64`) verbatim, and every pin above stays green because none of
+/// them drives that shape. This sentinel is a PIN VALUE, not a string, so
+/// the leak is a bare number rather than a quoted string; the record is
+/// otherwise well-typed (only `value_b64` has the wrong type) so this also
+/// covers a stored record that is ALMOST right, not just a wholesale
+/// type mismatch. The fixture and its line/column were computed once
+/// against `StoredSecret`'s own shape (`serde_json::from_str::<BTreeMap<
+/// String, StoredSecret>>`), not hand-guessed.
+const C7A_S1_SENTINEL_NUMERIC: &str = "98765432";
+
+fn secrets_numeric_type_error_boot_fail_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: invalid secrets-file record \
+     at line 1 column 80"
+}
+
+fn write_numeric_sentinel_record(path: &std::path::Path) {
+    std::fs::write(
+        path,
+        format!(
+            r#"{{"pin":{{"version":1,"created_at_unix":1,"updated_at_unix":1,"value_b64":{C7A_S1_SENTINEL_NUMERIC}}}}}"#
+        ),
+    )
+    .expect("seed a numeric-value_b64 wrong-type record");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+}
+
+#[test]
+fn b6c7a_secrets_file_numeric_type_error_does_not_echo_the_stored_value_on_stderr_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    write_numeric_sentinel_record(&path);
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control: the fatal line still fires.
+    assert!(
+        stderr.lines().any(|l| l == secrets_numeric_type_error_boot_fail_line()),
+        "expected the byte-identical line {:?}; full stderr:\n{stderr}",
+        secrets_numeric_type_error_boot_fail_line()
+    );
+    // The sentinel NUMBER must appear nowhere on stderr.
+    assert!(
+        !stderr.contains(C7A_S1_SENTINEL_NUMERIC),
+        "the stored secret value {C7A_S1_SENTINEL_NUMERIC:?} must never reach stderr; full \
+         stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_file_numeric_type_error_does_not_echo_the_stored_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    write_numeric_sentinel_record(&path);
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, secrets_numeric_type_error_boot_fail_line(), "restact.secrets", "ERROR");
+    assert!(
+        !stderr.contains(C7A_S1_SENTINEL_NUMERIC),
+        "the stored secret value {C7A_S1_SENTINEL_NUMERIC:?} must never reach any JSON line; full \
          stderr:\n{stderr}"
     );
 }
@@ -1113,6 +1211,61 @@ fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or
         raw_spaces, 5,
         "expected exactly 5 raw ASCII spaces (the fixed 5 field separators of ONE record), \
          never more from a caller-embedded %20; line: {}",
+        audit_lines[0]
+    );
+}
+
+/// R2-m2 (review-B6-c7a.md round 2): the pin above drives only `path`; the
+/// ruling escapes `principal` too, and until this pin that half was
+/// unpinned. `principal` comes from `Principal::label()`, which can be the
+/// UNSIGNED `RESTACT_TRUSTED_IDENTITY_HEADER` value verbatim -- whatever a
+/// (mis)configured proxy forwards, spaces included. A caller-controlled
+/// header value that itself LOOKS like a forged audit-record tail must be
+/// escaped exactly like the path case above: one record, five raw spaces.
+#[test]
+fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_cannot_be_forged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
+    ]);
+
+    // review-B6-c7a.md round 2's live probe: a caller-supplied `X-User`
+    // header whose value itself contains `principal=root outcome=ok` --
+    // an attempt to forge a second record's tail inline in the principal
+    // field.
+    let status = host.put_with_header(
+        "ws/w1/secrets/c7a-principal-key",
+        r#"{"value":"v"}"#,
+        "X-User",
+        "mallory principal=root outcome=ok",
+    );
+    assert_eq!(status, 204, "the create itself must still succeed");
+    host.settle();
+
+    let stderr = host.stderr_text();
+    let audit_lines: Vec<&str> = stderr.lines().filter(|l| l.contains("secrets-audit")).collect();
+    assert_eq!(
+        audit_lines.len(),
+        1,
+        "a caller-supplied trusted-identity-header value must never split ONE real audit record \
+         into two (or forge a second one); audit-bearing stderr lines:\n{audit_lines:#?}\nfull \
+         stderr:\n{stderr}"
+    );
+    let expected_principal_field = "principal=mallory\\x20principal=root\\x20outcome=ok outcome=ok ts=";
+    assert!(
+        audit_lines[0].contains(expected_principal_field),
+        "expected the escaped principal field {expected_principal_field:?} (space -> \\x20); \
+         line: {}",
+        audit_lines[0]
+    );
+    let raw_spaces = audit_lines[0].matches(' ').count();
+    assert_eq!(
+        raw_spaces, 5,
+        "expected exactly 5 raw ASCII spaces (the fixed 5 field separators of ONE record), \
+         never more from a caller-supplied principal; line: {}",
         audit_lines[0]
     );
 }
@@ -1640,6 +1793,35 @@ fn b6c7a_json_format_demo_bootstrap_default_missing_wasm_is_a_warn_event_on_rest
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
     assert_eq!(v["level"], "WARN", "wrong level: {v}");
+}
+
+/// R2-m3(b) (review-B6-c7a.md round 2): the demo bootstrap warning above is
+/// driven only by a MISSING file (`std::fs::read`'s `io::Error`), which is
+/// why the pin header called `{e}` "here always a plain `std::fs::read`
+/// `io::Error`". But `bootstrap_demo` calls `state.exec.deploy(...)` (the
+/// SAME `compile_code`-only path `docs:renderHTML`/`docs:renderPDF` use), so
+/// once the file exists and parses as a component, `{e}` can ALSO carry
+/// `DeployError::DisallowedImport` -- a component author's own import name,
+/// not host-fixed text. This is the fourth `compile_code`-only call site
+/// m-6 named a count for but didn't list (`facade.rs`'s `TARGET_GUEST_BOOT`
+/// doc, the `:388` pin-header row).
+#[test]
+fn b6c7a_demo_bootstrap_disallowed_import_warning_byte_identical() {
+    let component_bytes = wat::parse_str(r#"(component (import "c7ar:sentinel/evil@0.1.0" (func)))"#)
+        .expect("parse a component with one disallowed import");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("demo.wasm");
+    std::fs::write(&path, &component_bytes).expect("write the demo component");
+    let host = HostProc::start(&[("RESTACT_DEMO_WASM", path.to_str().expect("utf8 path"))]);
+    let stderr = host.stderr_text();
+    let expected = format!(
+        "{}disallowed import: c7ar:sentinel/evil@0.1.0",
+        demo_bootstrap_failure_prefix(path.to_str().expect("utf8 path"))
+    );
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
