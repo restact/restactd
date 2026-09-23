@@ -994,3 +994,103 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
          stderr:\n{stderr}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// B.6 step 0 — ADR-0100 D3 regression fix (orchestrator ruling, 2026-09-22):
+// since B.4 installed the process's one subscriber, a bare `RESTACT_LOG`
+// default of `"info"` admits EVERY target at INFO, so a THIRD-PARTY crate's
+// own `tracing` events reach stderr too — e.g. `rmcp` (3.1.4,
+// `service.rs:1342`) unconditionally logs
+// `tracing::info!(?peer_info, "Service initialized as server")` on target
+// `rmcp::service` whenever a Streamable HTTP session is created. Before B.4
+// that line went nowhere (no subscriber existed at all) — D3's
+// byte-identical rule is broken by the bare `"info"` default. The fix
+// narrows the DEFAULT ONLY (an explicit `RESTACT_LOG` is still taken
+// verbatim — T5 above already pins that) to admit this crate's own targets
+// at `info` and every other target at `warn`.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// One `POST /mcp` JSON-RPC `initialize` call over the real process's HTTP
+/// listener — the cheapest reliable trigger for a third-party info-level
+/// `tracing` event. Mirrors `mcp_facet.rs`'s own `initialize_body`/
+/// `mcp_call` test fixtures, copied (not imported) per this file's own
+/// stated convention (its header comment) of copying rather than sharing
+/// test plumbing across `tests/*.rs` binaries.
+fn mcp_initialize(host: &HostProc) -> u16 {
+    let url = format!("{}/mcp", host.base);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "adr0100-d3-test", "version": "0.0.0"}
+        }
+    });
+    let resp = ureq::post(&url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream")
+        .set("mcp-protocol-version", "2025-11-25")
+        .send_string(&body.to_string());
+    status_of(resp)
+}
+
+/// RED today: the current default (a bare `"info"` `EnvFilter` directive)
+/// admits every target at INFO, so rmcp's own session-start log reaches
+/// stderr exactly like `restact.access` does — this assertion (that it must
+/// NOT) fails until the default directive is narrowed to this crate's own
+/// targets.
+#[test]
+fn adr0100_d3_default_filter_hides_third_party_info_events() {
+    let host = HostProc::start(None, &[("RESTACT_MCP", "1")]);
+    assert_eq!(
+        mcp_initialize(&host),
+        200,
+        "the initialize call itself must succeed"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.contains("Service initialized as server"),
+        "a third-party crate's own INFO event (rmcp's session-start log) must not reach stderr \
+         under the DEFAULT RESTACT_LOG (unset) — ADR-0100 D3 is byte-identical to before B.4, \
+         when this event went nowhere; full stderr:\n{stderr}"
+    );
+}
+
+/// Positive control: an EXPLICIT `RESTACT_LOG=info` is taken verbatim (never
+/// narrowed by the default's own crate allowlist), so the same third-party
+/// event DOES reach stderr once an operator asks for `info` by name.
+#[test]
+fn adr0100_d3_explicit_restact_log_info_still_admits_third_party_events() {
+    let host = HostProc::start(None, &[("RESTACT_MCP", "1"), ("RESTACT_LOG", "info")]);
+    assert_eq!(
+        mcp_initialize(&host),
+        200,
+        "the initialize call itself must succeed"
+    );
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        stderr.contains("Service initialized as server"),
+        "an EXPLICIT RESTACT_LOG=info must be taken verbatim, not narrowed by the default's own \
+         allowlist — the third-party event must still reach stderr; full stderr:\n{stderr}"
+    );
+}
+
+/// Positive control: this crate's OWN `restact.access` target keeps reaching
+/// stderr at INFO under the (now-narrowed) default — the fix must admit
+/// `restact`-prefixed targets, not silence them along with everything else.
+#[test]
+fn adr0100_d3_default_filter_still_admits_restact_access() {
+    let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
+    assert_eq!(host.get_url("/v1"), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(
+        stderr.contains("access method=GET path=/v1 subject="),
+        "the default filter must still admit this crate's own `restact.access` target at info; \
+         full stderr:\n{stderr}"
+    );
+}

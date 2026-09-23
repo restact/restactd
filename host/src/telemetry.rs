@@ -50,7 +50,10 @@ pub enum LogFormat {
 /// struct and are untouched by it.
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
-    /// `RESTACT_LOG`, default `info` — an `EnvFilter` directive string.
+    /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
+    /// directive string. An explicit `RESTACT_LOG` is taken verbatim; only
+    /// the *unset* case falls back to the crate-scoped default (D3
+    /// amendment, B.6 step 0).
     pub log_filter: String,
     /// `RESTACT_LOG_FORMAT`, default [`LogFormat::Text`].
     pub format: LogFormat,
@@ -80,10 +83,63 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// ADR-0100 D3 (2026-09-22 amendment, B.6 step 0; corrected in the same
+/// step's fix round): the DEFAULT `RESTACT_LOG` directive, used ONLY when
+/// `RESTACT_LOG` is unset — an explicit value is always taken verbatim
+/// ([`TelemetryConfig::from_env`] below).
+///
+/// Since B.4 installed the process's one `tracing` subscriber, a bare
+/// `"info"` default admitted EVERY target at INFO, including third-party
+/// crates' own instrumentation — e.g. `rmcp` (3.1.4, `service.rs:1342`)
+/// unconditionally logs `tracing::info!(?peer_info, "Service initialized as
+/// server")` on target `rmcp::service` whenever a Streamable HTTP session is
+/// created. Before B.4, with no subscriber installed at all, that line went
+/// nowhere — so the bare `"info"` default was itself a D3 byte-identical
+/// regression the moment the subscriber existed. This default instead admits
+/// this crate's own targets at `info` and every other target at `warn` —
+/// **but stays byte-identical only for third-party INFO/DEBUG/TRACE events.
+/// Third-party `tracing` WARN and ERROR events are STILL VISIBLE on the
+/// default**, deliberately (`warn`, not `off`, so an operator keeps seeing a
+/// dependency's own warnings) — see the ADR-0100 D3 amendment for the
+/// residual this leaves. `log`-crate records never reach this subscriber at
+/// all: `tracing-subscriber` is built without `tracing-log` (the log-bridge
+/// credential-leak fix recorded in ADR-0100), so no `LogTracer` is installed.
+///
+/// `EnvFilter`'s directive matching is a plain `str::starts_with` on the
+/// event's `target` — no separator boundary check
+/// (`tracing_subscriber::filter::directive::StaticDirective::cares_about`,
+/// `Directive::cares_about_target`, both just `to_check.starts_with(target)`)
+/// — so this default mirrors [`export_filter`]'s own two admission shapes
+/// rather than a single bare `restact` prefix (which would ALSO admit any
+/// future `restact`-*named* third-party dependency, e.g. a hypothetical
+/// `restactor`/`restact_x` crate, with no boundary check at all):
+/// `restact_host=info` admits every `::`-separated module-path target this
+/// crate mints (`"restact_host::…".starts_with("restact_host")`), which is
+/// every facade span including the router-wide `http.server` span (its
+/// target is `restact_host::telemetry::facade` — the span's NAME is
+/// `http.server`, not its target; no facade `info_span!` overrides
+/// `target:`, so a separate `http.server=info` entry admitted nothing that
+/// `restact_host=info` did not already cover, and is dropped here);
+/// `restact.=info` (the trailing dot is significant — it IS the target,
+/// parsed as a plain `str::starts_with` match against the literal target
+/// `restact.`, exactly what `facade::EXPORT_TARGET_PREFIX` holds) admits
+/// this crate's `.`-separated custom
+/// targets (`restact.access`, `restact.sse`, `restact.worker`, …) while
+/// correctly rejecting a bare `restact`-prefixed-but-no-dot target that is
+/// NOT one of this crate's own module paths (e.g. `restact_other::x`).
+/// `adr0100_d3_default_filter_hides_third_party_info_events` /
+/// `adr0100_d3_explicit_restact_log_info_still_admits_third_party_events` /
+/// `adr0100_d3_default_filter_still_admits_restact_access`
+/// (`host/tests/adr0100_telemetry_boot.rs`) and
+/// `default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix`
+/// (this module's `tests`, below) pin this process-level and unit-level.
+pub const DEFAULT_LOG_FILTER: &str = "warn,restact_host=info,restact.=info";
+
 impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
     pub fn from_env() -> Self {
-        let log_filter = env_nonempty("RESTACT_LOG").unwrap_or_else(|| "info".to_string());
+        let log_filter =
+            env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
         // M8: trimmed like `RESTACT_LOG` and the endpoint vars (`env_nonempty`)
         // — `"json "` (a trailing-space typo) must still select JSON, not
         // silently fall back to text with no diagnostic.
@@ -839,6 +895,70 @@ mod tests {
             !saw_unclaimed_on_ok.load(std::sync::atomic::Ordering::SeqCst),
             "every thread that got Ok back must find the latch already claimed — a loser \
              returning Ok before the winner installed would fail this"
+        );
+    }
+
+    /// I-1 (B.6 step 0 fix round): `DEFAULT_LOG_FILTER`'s `restact.=info`
+    /// entry is a TARGET-PREFIX directive parsed by `EnvFilter` — the
+    /// trailing dot is part of the target string it matches with a plain
+    /// `str::starts_with`, so it admits every one of this crate's
+    /// `.`-separated custom targets (`restact.access`, `restact.sse`,
+    /// `restact.worker`, …, `facade::EXPORT_TARGET_PREFIX`) while correctly
+    /// REJECTING a target that merely starts with the five letters
+    /// `restact` but is not this crate's own module path and carries no dot
+    /// — e.g. a hypothetical `restact_other` dependency's own
+    /// `restact_other::x`. Direct `EnvFilter` unit pin, no host process:
+    /// scoped `tracing::subscriber::with_default`, never the process-global
+    /// subscriber `init` installs (same isolation as the tests above).
+    /// Mutation: drop `restact.=info` from `DEFAULT_LOG_FILTER` and this
+    /// goes RED, because `restact.access`/`restact.sse`/`restact.worker`
+    /// stop being admitted — `restact_host=info`'s module-path prefix does
+    /// not cover a `.`-separated custom target.
+    #[test]
+    fn default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let make_writer = {
+            let buf = buf.clone();
+            move || BufWriter(buf.clone())
+        };
+        let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).expect("DEFAULT_LOG_FILTER must parse");
+        let layer = tracing_subscriber::fmt::layer()
+            .event_format(StderrFormat { json: false })
+            .with_writer(make_writer);
+        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "restact.access", "dot-prefixed-access-admitted");
+            tracing::debug!(target: "restact.sse", "dot-prefixed-sse-NOT-admitted-at-debug");
+            tracing::warn!(target: "restact.worker", "dot-prefixed-worker-admitted");
+            tracing::info!(
+                target: "restact_other::x",
+                "bare-restact-prefix-no-dot-must-be-rejected"
+            );
+        });
+        let text = captured_text(&buf);
+        assert!(
+            text.contains("dot-prefixed-access-admitted"),
+            "restact.access at info must be admitted by restact.=info: {text:?}"
+        );
+        assert!(
+            text.contains("dot-prefixed-worker-admitted"),
+            "restact.worker at warn must be admitted (restact.=info admits every level AT and \
+             above info, and warn > info): {text:?}"
+        );
+        // restact.sse is emitted at DEBUG in production (`lib.rs`'s
+        // `TARGET_SSE` read), below the `restact.=info` floor — included
+        // here only to show the floor is real, not a rubber-stamp target
+        // match with no level component.
+        assert!(
+            !text.contains("dot-prefixed-sse-NOT-admitted-at-debug"),
+            "restact.sse at DEBUG must stay below the restact.=info floor: {text:?}"
+        );
+        assert!(
+            !text.contains("bare-restact-prefix-no-dot-must-be-rejected"),
+            "a target that merely starts with the letters \"restact\" but has no dot and is not \
+             this crate's own module path must NOT be admitted by restact.=info — only a literal \
+             \"restact.\" prefix match should pass, and restact_host=info does not cover it \
+             either (it starts with \"restact_host\", not \"restact_other\"): {text:?}"
         );
     }
 }
