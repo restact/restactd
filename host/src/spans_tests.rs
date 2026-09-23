@@ -3623,3 +3623,148 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
         "paired control: restact.wasm must still pass export_filter: {events:?}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 6 (`lib.rs`'s boot/auth/lifecycle diagnostics,
+// `.superpowers/sdd/observability-2026-09/brief-B6-c6-pins.md`): three NEW
+// host targets — `TARGET_BOOT` ("restact.boot", startup configuration
+// lines), `TARGET_LIFECYCLE` ("restact.lifecycle", shutdown/drain), and
+// `TARGET_AUTH` ("restact.auth", the per-request OIDC-token-rejection
+// diagnostic; DISTINCT from the pre-existing `restact.auth` SPAN name —
+// `TARGET_INVOKE`/the `restact.invoke` span already share a name the same
+// way, review B6-c34.md's n-2) — none of which carry guest-authored bytes
+// (traced in the pin file's header table: every interpolated value at
+// every cluster-6 site is operator env, host/library error text, or a
+// fixed literal), so none of them is a `restact.guest.*` target and rule 8
+// never applies to this cluster. `LOG_READYZ` ("restact.readyz") is REUSED,
+// not new — pre-dates B.6 (B.5-era), already admitted by the generic
+// `"restact."`-prefix rule, so it needs no new probe here.
+//
+// `facade.rs` mints `TARGET_BOOT`/`TARGET_LIFECYCLE`/`TARGET_AUTH`; without
+// them `crate::telemetry::facade::TARGET_BOOT` etc. fail to compile. Pin
+// brief item 5: "Keep both styles: bare literal plus constant" — the
+// admission probe below uses bare `"restact.boot"`/`"restact.lifecycle"`/
+// `"restact.auth"` literals — a WIRING catch: it verifies
+// `export_filter()`'s own `"restact."`-prefix admission rule against the
+// literal strings these targets are SUPPOSED to be, independent of
+// whatever `facade.rs`'s constants currently hold
+// (`b6c6_facade_mints_the_new_target_constants`, in the pin file, already
+// pins those separately). Its constant-based sibling just below is the
+// VALUE-drift catch instead — see that test's own doc comment
+// (review-B6-c6.md m-3a corrects this section's earlier, inverted
+// labeling of which probe catches which). The rejection probe further
+// below uses the real guest-prefixed constant styles to
+// re-confirm the general `restact.guest.` exclusion still holds for a
+// target this cluster's own auth site COULD have needed had rule 8 applied
+// (it does not — see the header table) — matching cluster 5's own
+// `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
+// host_sibling` precedent for "one representative guest target, not
+// something this cluster actually mints".
+#[test]
+fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_literals() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.boot", probe = "boot_probe_literal", "probe");
+    tracing::info!(target: "restact.lifecycle", probe = "lifecycle_probe_literal", "probe");
+    tracing::warn!(target: "restact.auth", probe = "auth_probe_literal", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("boot_probe_literal"),
+        "an event targeted restact.boot must be admitted by export_filter's \"restact.\"-prefix \
+         rule: {events:?}"
+    );
+    assert!(
+        seen("lifecycle_probe_literal"),
+        "an event targeted restact.lifecycle must be admitted by export_filter's \"restact.\"-\
+         prefix rule: {events:?}"
+    );
+    assert!(
+        seen("auth_probe_literal"),
+        "an event targeted restact.auth must be admitted by export_filter's \"restact.\"-prefix \
+         rule: {events:?}"
+    );
+}
+
+/// The constant-based sibling of the probe above — the VALUE-drift catch
+/// (review B6-c5.md's distinction: a value-drift catch vs. a wiring catch;
+/// review-B6-c6.md m-3a corrects this section's earlier, inverted labeling
+/// of which probe is which — see the header comment above). Needs
+/// `facade.rs` to mint the three constants to compile at all; once minted,
+/// this re-verifies `export_filter()` against WHATEVER value each constant
+/// currently holds, so a future drift of one of these constants INTO the
+/// `restact.guest.` exclusion (e.g. `TARGET_BOOT` becoming
+/// `"restact.guest.boot"`) turns THIS probe RED, while the bare-literal
+/// probe above — which never reads the constant at all — stays green and
+/// misses it (measured live by review-B6-c6.md's M6 mutation).
+#[test]
+fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        probe = "boot_probe_const",
+        "probe"
+    );
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_LIFECYCLE,
+        probe = "lifecycle_probe_const",
+        "probe"
+    );
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_AUTH,
+        probe = "auth_probe_const",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("boot_probe_const"),
+        "restact.boot (via the real facade::TARGET_BOOT constant) must be admitted: {events:?}"
+    );
+    assert!(
+        seen("lifecycle_probe_const"),
+        "restact.lifecycle (via the real facade::TARGET_LIFECYCLE constant) must be admitted: \
+         {events:?}"
+    );
+    assert!(
+        seen("auth_probe_const"),
+        "restact.auth (via the real facade::TARGET_AUTH constant) must be admitted: {events:?}"
+    );
+}
+
+/// Pin brief item 5's "any restact.guest.* rejected": re-confirms the
+/// general D6/D4 prefix exclusion for a `restact.guest.auth` target this
+/// cluster's own `auth: OIDC rejected token: {e}` site could have needed
+/// had rule 8 applied to it (the pin file's header table traces why it does
+/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid/token
+/// bytes), paired with the real `TARGET_AUTH` host sibling as a live
+/// control (same shape as cluster 5's own
+/// `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
+/// host_sibling`).
+#[test]
+fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.guest.auth", probe = "guest_auth_probe", "probe");
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_AUTH,
+        probe = "host_auth_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_auth_probe"),
+        "restact.guest.auth rides the restact.guest. prefix D6/D4 exclude wholesale and must \
+         never pass export_filter: {events:?}"
+    );
+    assert!(
+        seen("host_auth_probe"),
+        "paired control: restact.auth (this cluster's real host target) must still pass \
+         export_filter: {events:?}"
+    );
+}

@@ -408,13 +408,16 @@ conversion lane breaks an operator expectation while every snapshot test still p
 `EnvFilter` gives an operator a way to
 *silence* a pinned grammar (`RESTACT_LOG=error` hides the `access ` line); that is an operator
 choice, and the default filter keeps today's behaviour. This same mechanism also reaches a boot
-refusal that has been converted to an event, not only an in-band record — today that is only the
-egress interlock's `error:` refusal (`restact.egress`); the `fatal:` boot lines are still raw
-`eprintln!` and unaffected by any `RESTACT_LOG` value until clusters 6–7 convert them (B.6 cluster
+refusal that has been converted to an event, not only an in-band record — that now includes both the
+egress interlock's `error:` refusal (`restact.egress`) and, since B.6 cluster 6, the three `lib.rs`
+`fatal:` boot refusals on target `restact.boot` (a bad `RESTACT_DATABASE_URL`, the cross-process
+lock-establishment failure, and the `RESTACT_GOVERNED_CREATION` interlock) (B.6 cluster
 4 fix round 2, R2-m1, review B6-c34.md — correcting fix round 1's claim, which named the still-raw
-`fatal:` lines instead of the one refusal actually converted today). An explicit `RESTACT_LOG` that
+`fatal:` lines instead of the one refusal actually converted at that time). An explicit `RESTACT_LOG` that
 disables the `restact.egress` target (e.g. `off`, or `info,restact.egress=off`) silences that
-refusal too, so the process exits 1 with no reason on stderr; the default filter never does this.
+refusal too, so the process exits 1 with no reason on stderr; the default filter never does this —
+the same holds for an explicit `RESTACT_LOG` that disables `restact.boot` (e.g. `off`, or
+`info,restact.boot=off`) against the three `lib.rs` refusals above.
 EnvFilter target directives are also **prefix** matches — `tracing-subscriber`'s own matching
 (`filter/env/directive.rs:246`), independent of `export_filter`'s own prefix rule (D6) — and this
 prefix rule is why `restact.guest=off` reaches `restact.guest.audit.*` (and, since B.6 cluster 5,

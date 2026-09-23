@@ -254,16 +254,19 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 };
             }
             Err(e) => {
-                eprintln!("fatal: cannot connect to RESTACT_DATABASE_URL: {e}");
+                tracing::error!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "fatal: cannot connect to RESTACT_DATABASE_URL: {e}"
+                );
                 std::process::exit(1);
             }
         }
     }
     #[cfg(not(feature = "postgres"))]
     if pg_url.is_some() {
-        eprintln!(
-            "warning: RESTACT_DATABASE_URL is set but this binary was built without the \
-             `postgres` feature; falling back to the filesystem/in-memory store"
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store"
         );
     }
     // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
@@ -278,7 +281,10 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                eprintln!("warning: cannot open RESTACT_DATA_DIR={dir}: {e}; using in-memory");
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: cannot open RESTACT_DATA_DIR={dir}: {e}; using in-memory"
+                );
                 Arc::new(MemStore::new())
             }
         },
@@ -330,22 +336,20 @@ fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn
         (true, Some(dir)) => {
             match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
                 Ok(c) => {
-                    eprintln!(
-                        "coordinator: cross-process advisory locks at {dir}/locks \
-                         (process isolation over a filesystem store; ADR-0072)"
+                    tracing::info!(
+                        target: telemetry::facade::TARGET_BOOT,
+                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"
                     );
                     Arc::new(c)
                 }
                 Err(e) => {
-                    eprintln!("fatal: cannot establish cross-process object-write locks: {e}");
-                    eprintln!(
-                        "       RESTACT_ISOLATION=process runs each verb in a separate process, \
-                         so object-write atomicity — including the advertised \
-                         `atomic-conditional` / `object-cas` guarantees and the integrity of \
-                         `$policy`, which degrades OPEN when its state file is torn — depends \
-                         on these locks. Refusing to start rather than corrupt object state; \
-                         unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without \
-                         them."
+                    tracing::error!(
+                        target: telemetry::facade::TARGET_BOOT,
+                        "fatal: cannot establish cross-process object-write locks: {e}"
+                    );
+                    tracing::error!(
+                        target: telemetry::facade::TARGET_BOOT,
+                        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
                     );
                     std::process::exit(1);
                 }
@@ -609,6 +613,14 @@ impl HostBuilder {
         let parsed = match Method::from_bytes(method.to_ascii_uppercase().as_bytes()) {
             Ok(m) => m,
             Err(_) => {
+                // Stays `eprintln!` (ADR-0100 B.6 cluster 6 ruling P): this method
+                // executes IMMEDIATELY when an embedder chains `.register_route(...)`
+                // while building a `HostBuilder`, which happens BEFORE `run()` ever
+                // calls `telemetry::init` — this call site may run before any
+                // subscriber exists, where an event would be lost, not merely
+                // routed differently (`telemetry` is `pub`, and an embedder MAY
+                // install its own subscriber first, so "no subscriber exists" is
+                // not always true — review-B6-c6.md m-3b).
                 eprintln!("restact: register_route ignored — invalid HTTP method {method:?}");
                 return self;
             }
@@ -617,10 +629,9 @@ impl HostBuilder {
         // express HERE (at registration) rather than letting the adapter fall back to a
         // different method at dispatch — a silent-wrong-method trap.
         if axum::routing::MethodFilter::try_from(parsed.clone()).is_err() {
-            eprintln!(
-                "restact: register_route ignored — unsupported method {parsed} \
-                 (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)"
-            );
+            // Stays `eprintln!` for the same reason as the sibling arm above: reachable
+            // before `telemetry::init`, so a `tracing` event here could be lost.
+            eprintln!("restact: register_route ignored — unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)");
             return self;
         }
         self.routes.push(RouteSpec { method: parsed, path: path.into(), handler });
@@ -942,17 +953,18 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // outage, so it never boots rather than run silently in that shape. This
     // check runs ONLY here, in the parent's `serve()` — never on the
     // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
-    // `serve` is ever called), matching the existing fatal-exit precedents below
-    // (`open_backends`'s bad `RESTACT_DATABASE_URL`, `select_fs_coordinator`'s
-    // lock-establishment failure) which are also parent-only for the same reason.
+    // `serve` is ever called), matching `open_backends`'s bad
+    // `RESTACT_DATABASE_URL` fatal-exit precedent below, itself parent-only
+    // for the same reason. (`select_fs_coordinator`'s own lock-establishment
+    // failure is NOT parent-only the same way — it is ALSO reachable from
+    // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
+    // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
     if crate::wasm_exec::governed_creation_from_env()
         && !crate::wasm_exec::policy_inheritance_from_env()
     {
-        eprintln!(
-            "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 \
-             (ADR-0085) — without it every create would be judged \"ungoverned\" and, \
-             since verbs can never write $policy, every verb-driven create would \
-             refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#
         );
         std::process::exit(1);
     }
@@ -1051,9 +1063,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         Arc::new(process_exec::ProcessExecutor::new(wexec, data_dir.clone())?)
     } else {
         if isolate {
-            eprintln!(
-                "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or \
-                 RESTACT_DATABASE_URL; using in-process"
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"
             );
         }
         Arc::new(wexec)
@@ -1107,10 +1119,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // expects OIDC to be authoritative would be quietly overridden by the unsigned,
     // spoofable header unless the perimeter proxy is the sole ingress.
     if trusted_headers.subject_header.is_some() && oidc.is_some() {
-        eprintln!(
-            "auth: WARNING — RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; \
-             the unsigned trusted header overrides the verified OIDC token. Only safe if the host \
-             is reachable solely via the proxy that sets/strips that header."
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "auth: WARNING — RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."
         );
     }
     // The optional remote MCP facet (ADR-0093 D1): off by default, a single env
@@ -1132,9 +1143,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit
             && raw.trim() != "implicit"
         {
-            eprintln!(
-                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized \
-                 (expected implicit|auto-create|strict); using implicit"
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
             );
         }
     }
@@ -1416,7 +1427,11 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     match tokio::task::spawn_blocking(move || store.ping()).await {
         Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
         Ok(Err(e)) => {
-            eprintln!("{} store_unreachable err={e}", telemetry::facade::LOG_READYZ);
+            tracing::warn!(
+                target: telemetry::facade::LOG_READYZ,
+                "{} store_unreachable err={e}",
+                telemetry::facade::LOG_READYZ
+            );
             problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -1982,10 +1997,9 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
             // (an on-path attacker substitutes signing keys and forges any token).
             // Require HTTPS, except explicit loopback for the dev/test harness.
             if !jwks_url_is_secure(&jwks_url) {
-                eprintln!(
-                    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for \
-                     dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the \
-                     crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"
+                tracing::error!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"
                 );
                 return None;
             }
@@ -1994,9 +2008,9 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
             let header =
                 env_opt("RESTACT_OIDC_JWT_HEADER").unwrap_or_else(oidc::OidcConfig::default_header);
             if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
-                eprintln!(
-                    "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; \
-                     OIDC verification stays OFF"
+                tracing::error!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; OIDC verification stays OFF"
                 );
                 return None;
             }
@@ -2011,9 +2025,9 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
             })
         }
         _ => {
-            eprintln!(
-                "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + \
-                 RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"
             );
             None
         }
@@ -2069,7 +2083,10 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = term => {}
     }
-    eprintln!("shutdown signal received; draining in-flight requests");
+    tracing::info!(
+        target: telemetry::facade::TARGET_LIFECYCLE,
+        "shutdown signal received; draining in-flight requests"
+    );
 }
 
 /// Build the executor a worker subprocess runs the verb tree on, over the SAME durable
@@ -2319,7 +2336,10 @@ async fn authenticate_request_inner(
                     // falls through, so HS256 can still try it. (`OidcError` Display
                     // carries no token internals.)
                     if !e.is_benign_fallthrough() {
-                        eprintln!("auth: OIDC rejected token: {e}");
+                        tracing::warn!(
+                            target: telemetry::facade::TARGET_AUTH,
+                            "auth: OIDC rejected token: {e}"
+                        );
                         return Err(problem(
                             StatusCode::UNAUTHORIZED,
                             "unauthorized",
@@ -2508,16 +2528,26 @@ fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
         let subject = crate::egress::escape_field(subject);
         let status_code = status.as_u16();
         // ADR-0100 B.4 pilot conversion (orchestrator ruling 2026-09-22): the
-        // ONE `eprintln!` site converted to a `tracing` event this
-        // increment — `message` is byte-identical to the pre-conversion
-        // line (T3(i) pins this in `adr0100_telemetry_boot.rs`, and is the
-        // reason this must never drift from the literal grammar below), with
-        // the four values also carried as structured fields on target
+        // FIRST `eprintln!` site in this file converted to a `tracing` event
+        // — `message` is byte-identical to the pre-conversion line (T3(i)
+        // pins this in `adr0100_telemetry_boot.rs`, and is the reason this
+        // must never drift from the literal grammar below), with the four
+        // values also carried as structured fields on target
         // `restact.access` for `RESTACT_LOG_FORMAT=json` and (once stage C
-        // ships) the OTLP log plane. No other `eprintln!` site is converted
-        // in this increment (B.6's job) — `host/src/telemetry.rs`'s
-        // hand-written `FormatEvent` is what keeps stderr's TEXT-mode output
-        // unchanged despite the mechanism switch.
+        // ships) the OTLP log plane. Every other `eprintln!` site in this
+        // file has since been converted too (ADR-0100 B.6 cluster 6), except
+        // the three still-allowlisted pre-subscriber boot lines
+        // (`run`'s own `telemetry::init` failure, and `register_route`'s two
+        // pre-init-reachable arms) — `host/src/telemetry.rs`'s hand-written
+        // `FormatEvent` is what keeps stderr's TEXT-mode output unchanged
+        // despite the mechanism switch. This line's own appearance on stderr
+        // is, like every other converted line's, conditional on `RESTACT_LOG`
+        // not filtering `restact.access`'s level/target (D3(c)'s own example
+        // is `RESTACT_LOG=error` hiding this exact line) — it is NOT exempt
+        // from that; ON TOP OF that filter, this call only happens at all
+        // when `RESTACT_ACCESS_LOG` is itself on (`access_log_enabled()`
+        // above), which the other converted lines have no equivalent of
+        // (review-B6-c6.md m-3c).
         tracing::info!(
             target: telemetry::facade::TARGET_ACCESS,
             method,
