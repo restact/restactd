@@ -170,6 +170,34 @@ struct LocatedCall {
 
 const LEVEL_NAMES: &[&str] = &["error", "warn", "info", "debug", "trace"];
 
+/// If `bytes[i]` is `r` and it opens a raw string literal (`r`, then zero or
+/// more `#`, then `"`), returns the hash count; else `None`. Used by both
+/// [`locate_and_extract`]'s and [`locate_call_by_anchor`]'s quote-aware scans
+/// so a raw string (needed when a byte-identical message itself contains an
+/// unescaped `"`) is recognized rather than mis-parsed as a normal string
+/// whose first embedded `"` would end it early.
+fn raw_string_prefix_hashes(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    let mut n = 0usize;
+    while bytes.get(i + 1 + n) == Some(&b'#') {
+        n += 1;
+    }
+    if bytes.get(i + 1 + n) == Some(&b'"') {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Whether the raw string opened with `n` hashes closes at `bytes[i]` (a
+/// `"` already confirmed by the caller): true only when the `n` bytes
+/// immediately following are ALL `#` — Rust's own raw-string closing rule.
+fn raw_string_closes_here(bytes: &[u8], i: usize, n: usize) -> bool {
+    (1..=n).all(|k| bytes.get(i + k) == Some(&b'#'))
+}
+
 /// Locate the ENCLOSING `tracing::<level>!( … )` call for `fragment` inside
 /// `source`, and extract its level/target/args. Panics (with a message that
 /// names the mismatch) on any structural surprise — this function is a test
@@ -249,7 +277,24 @@ fn locate_and_extract(
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escaped = false;
-    let mut string_spans: Vec<(usize, usize)> = Vec::new();
+    // `Some(n)` while scanning the BODY of a raw string literal (`r##..#"…"#..##`)
+    // opened with `n` `#` characters — a byte-identical message that itself
+    // contains an unescaped `"` (e.g. ADR-0100 B.6 cluster 6's governed-creation
+    // fatal line, which quotes the word `"ungoverned"` verbatim) can only be
+    // written as a raw string, since a normal string's `\"` escape would put a
+    // literal BACKSLASH in the source text that a `fragment` built from the
+    // COMPILED (escape-resolved) constant can never byte-match. Inside a raw
+    // string, an embedded `"` is content, not a terminator — only a `"` followed
+    // immediately by exactly `n` `#` characters closes it — so it needs its own
+    // state, never merged into the normal-string `in_string`/`escaped` handling
+    // above (which would otherwise treat the first embedded `"` as the closer).
+    let mut raw_hashes: Option<usize> = None;
+    // `(quote_open, quote_close, raw_hash_count)` — `raw_hash_count` is `0`
+    // for a normal string (no `r`/`#` prefix to skip) and `n` for a raw
+    // string, so the fields/args slicing below can step OUTSIDE the quote
+    // bytes to the true start (`r`) / end (trailing `#`s) of the literal,
+    // not just its quoted content.
+    let mut string_spans: Vec<(usize, usize, usize)> = Vec::new();
     let mut string_open_at = 0usize;
     let mut i = open_paren;
     let close_paren = loop {
@@ -257,20 +302,40 @@ fn locate_and_extract(
             panic!("site_pin: unterminated tracing::{level}!( starting at byte {open_paren}");
         }
         let c = bytes[i] as char;
-        if in_string {
+        if let Some(n) = raw_hashes {
+            if c == '"' && raw_string_closes_here(bytes, i, n) {
+                string_spans.push((string_open_at, i, n));
+                raw_hashes = None;
+                i += n;
+            }
+        } else if in_string {
             if escaped {
                 escaped = false;
             } else if c == '\\' {
                 escaped = true;
             } else if c == '"' {
                 in_string = false;
-                string_spans.push((string_open_at, i));
+                string_spans.push((string_open_at, i, 0));
             }
         } else {
             match c {
                 '"' => {
                     in_string = true;
                     string_open_at = i;
+                }
+                'r' if raw_string_prefix_hashes(bytes, i).is_some() => {
+                    let n = raw_string_prefix_hashes(bytes, i).unwrap_or_else(|| {
+                        panic!("site_pin: raw string prefix vanished between checks at byte {i}")
+                    });
+                    // Position ourselves ON the opening quote (byte `i + 1 + n`)
+                    // so `string_open_at` matches a normal string's own
+                    // convention (the quote BYTE itself, not the `r`/`#`
+                    // prefix) — the trailing `i += 1` below then steps past it,
+                    // same as every other single-byte match in this loop.
+                    let quote_pos = i + 1 + n;
+                    raw_hashes = Some(n);
+                    string_open_at = quote_pos;
+                    i = quote_pos;
                 }
                 '(' => depth += 1,
                 ')' => {
@@ -316,9 +381,10 @@ fn locate_and_extract(
     // The message format-string literal: the first (and, in every site this
     // helper covers, only) string literal in the call whose bounds contain
     // `fragment_pos`.
-    let msg_span = string_spans
+    let (msg_span, raw_hash_count) = string_spans
         .into_iter()
-        .find(|&(s, e)| s <= fragment_pos && fragment_pos <= e)
+        .find(|&(s, e, _)| s <= fragment_pos && fragment_pos <= e)
+        .map(|(s, e, n)| ((s, e), n))
         .unwrap_or_else(|| {
             panic!(
                 "site_pin: no string literal inside tracing::{level}!( contains fragment \
@@ -356,11 +422,27 @@ fn locate_and_extract(
     // `target: <expr>, "<message>"` with nothing in between, so this must be
     // whitespace-only; a real future field site becomes a `SitePin.args`-style
     // exact-text column here, not a silent pass.
-    let fields = collapse_ws(source[target_comma_abs + 1..msg_span.0].trim());
+    //
+    // For a RAW string literal, `msg_span.0` is the position of its opening
+    // QUOTE byte — same convention as a normal string — but the literal's
+    // own `r`/`#`* prefix sits BEFORE that quote and is not itself content;
+    // subtracting `1 + raw_hash_count` (the `r` plus the hashes) moves the
+    // boundary back to the prefix's own start, so that prefix is correctly
+    // excluded from `fields` rather than misread as a structured-field
+    // expression.
+    let literal_start = msg_span.0
+        - if raw_hash_count > 0 {
+            1 + raw_hash_count
+        } else {
+            0
+        };
+    let fields = collapse_ws(source[target_comma_abs + 1..literal_start].trim());
 
-    // Trailing args: everything after the message literal's closing quote,
-    // up to (excluding) the call's own closing paren.
-    let args_raw = &source[msg_span.1 + 1..close_paren];
+    // Trailing args: everything after the message literal's closing quote —
+    // and, for a raw string, its trailing `#`* closing sequence too — up to
+    // (excluding) the call's own closing paren.
+    let literal_end = msg_span.1 + 1 + raw_hash_count;
+    let args_raw = &source[literal_end..close_paren];
     let mut args_trimmed = args_raw.trim();
     if let Some(rest) = args_trimmed.strip_prefix(',') {
         args_trimmed = rest.trim_start();

@@ -951,6 +951,37 @@ pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// `count`/`reason` are host-computed, and `window` is a compile-time
 /// constant, so nothing on this line is guest-authored text.
 pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
+/// ADR-0100 B.6 cluster 6: `lib.rs`'s boot-time configuration diagnostics —
+/// store/coordinator selection (`open_backends`, `select_fs_coordinator`),
+/// the governed-creation interlock, the isolation-fallback notice, the
+/// trusted-header-plus-OIDC warning, the `RESTACT_OBJECT_BINDING` warning,
+/// the OIDC configuration refusals/warning, and the readiness-probe
+/// unreachable warning (which reuses [`LOG_READYZ`] above, not this
+/// constant) — a `tracing` event target rather than a raw `eprintln!`, so
+/// each is subject to the SAME export-filter admission rule as every other
+/// diagnostic this crate emits (D1). Every interpolated value on this
+/// target is OPERATOR-supplied env (e.g. `RESTACT_DATA_DIR`,
+/// `RESTACT_OBJECT_BINDING`, `RESTACT_OIDC_JWKS_URL`) or host/library error
+/// text (`sqlx`'s connection error, `io::Error`, `FileLockCoordinator`'s own
+/// `Display`) — never guest- or caller-authored bytes, so rule 8 never
+/// applies to this target.
+pub(crate) const TARGET_BOOT: &str = "restact.boot";
+/// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
+/// only the shutdown-signal-received drain notice (`shutdown_signal`).
+/// Fully static text; never guest- or caller-authored.
+pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
+/// ADR-0100 B.6 cluster 6: `lib.rs`'s per-request auth diagnostic — today,
+/// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
+/// {e}`). `{e}` is `auth::OidcError`'s own `Display` (`oidc.rs`): every
+/// variant this call site can see either wraps `jsonwebtoken`'s own
+/// fixed-tag or claim-NAME (never claim VALUE) error text, or is a fixed
+/// host string — never the rejected token's raw claims/`iss`/`aud`/`kid`
+/// bytes — so this target carries no guest- or caller-authored bytes and
+/// does not need the `restact.guest.` prefix (rule 8 does not apply).
+/// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
+/// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
+/// the same way (review B6-c34.md n-2).
+pub(crate) const TARGET_AUTH: &str = "restact.auth";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
 /// are matched by name via the `SPAN_*` consts and `export_filter`'s own
 /// module-path check) is targeted under. `telemetry::export_filter()`'s
