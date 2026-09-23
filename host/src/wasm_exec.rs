@@ -422,9 +422,10 @@ impl Drop for HookDepthGuard {
 ///
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
 /// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
-/// the triggering write — conditional on `RESTACT_LOG`, which can silence this
-/// line via an explicit `error`, `restact.wasm=off` (the depth/quota skips) or
-/// `restact.guest=off` (the `:485` hook-`{e}` line, `TARGET_GUEST_WASM`).
+/// the triggering write — conditional on `RESTACT_LOG`, which can silence these
+/// lines via an explicit `error` or `restact.guest=off`: all three hook lines
+/// (the depth skip, the quota skip, the hook-`{e}` line) ride
+/// `TARGET_GUEST_WASM`, and `restact.guest.wasm=warn` keeps them.
 /// Bounded by [`MAX_HOOK_DEPTH`].
 fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
     if !ctx.hooks_enabled {

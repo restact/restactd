@@ -10,7 +10,7 @@
 //! concrete object path from a composed frame's own `compose()`/`setAt()`
 //! argument, or an undeclared property name a guest passed to `obj.set` —
 //! moved from `TARGET_WASM` to `TARGET_GUEST_WASM`, proven live by
-//! `probe-c5r-751.sh` (review B6-c5.md) and pinned below as
+//! the live probe from review B6-c5 and pinned below as
 //! `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`.
 //! The conversion itself (byte identity, levels, zero remaining
 //! `eprintln!`) is no longer RED — 0ca8676 already converted all
@@ -42,7 +42,7 @@
 //! | `wasm_exec.rs:485` `"[hook {route}] not fired: {e}"` | WARN | `TARGET_GUEST_WASM` | Same "hook not fired" shape, but `e` is `run_tree`'s own result — literally the brief's own worked example ("`e` may be an `InvokeError` carrying a guest message"): a hook trap/authorization failure can surface the HOOK VERB'S OWN thrown/trapped text (own doc comment: "a hook trap / quota / authorization failure is logged … and swallowed"). `route` is `{object_path}:{hook}`, not guest text on its own, but the whole message-literal's `TARGET_GUEST_WASM` is decided by whether ANY interpolated value can carry guest bytes (rule 8), and `{e}` can. |
 //! | `wasm_exec.rs:708-710` `"warning: object-data persist skipped for '{key}' (reload failed: {e})"` (the `merge` closure) | WARN | `TARGET_WASM` | Explicit "warning:" text; own doc comment: "logged (stderr; worker-stdout is sacred) rather than silently dropped" — a best-effort commit's reload step failed, lost work not request failure. `key` is a storage key built from an object/def path — the `@shared/<def_path>` form only, a DEPLOYER-authored def path, never a caller- or guest-chosen instance path (unlike `d.object_path`/`p.key` below); `e` is `ctx.store.get_attrs`'s own STORE-LAYER I/O error (host text, e.g. filesystem/Postgres), never guest-thrown. |
 //! | `wasm_exec.rs:726` `"warning: object-data persist failed for '{key}': {e}"` (same `merge` closure, the `put_attrs` arm) | WARN | `TARGET_WASM` | Same shape as `:708`, the write half instead of the reload half; `key` is the same `@shared/<def_path>` deployer-authored key; `e` is `ctx.store.put_attrs`'s own store-layer error, host text. |
-//! | `wasm_exec.rs:754-757` `"warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1), PROVEN LIVE (`probe-c5r-751.sh`, pinned below as the JSON governed-creation test): `d.object_path` is the bound instance's own object path — on a composed frame, guest-chosen via `compose()` — and `{e}` (`check_creation_gate`'s `InvokeError::Forbidden`) interpolates that SAME `object_path` a second time. "Drop the whole write if denied" (own doc comment) is still true — this is lost work, not a request failure — but the bytes it discards are guest-authored, not a host template's own text. |
+//! | `wasm_exec.rs:754-757` `"warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1), PROVEN LIVE (pinned below as the JSON governed-creation test): `d.object_path` is the bound instance's own object path — on a composed frame, guest-chosen via `compose()` — and `{e}` (`check_creation_gate`'s `InvokeError::Forbidden`) interpolates that SAME `object_path` a second time. "Drop the whole write if denied" (own doc comment) is still true — this is lost work, not a request failure — but the bytes it discards are guest-authored, not a host template's own text. |
 //! | `wasm_exec.rs:774-777` `"warning: dropped a racing write to final property '{name}' on '{}' (already set)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): a racing write to an already-set `final` property is silently dropped by design ("do NOT overwrite it", own doc comment) — lost work, not a failure. No `{e}`, but `name` is a DECLARED property (this branch only runs when `resolve_property` returns `Some` with `final_`), so it is deployer-authored; `d.object_path` is guest-chosen on a composed frame, same as `:754`. |
 //! | `wasm_exec.rs:800-803` `"warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)"` | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "racing write dropped by design" shape as `:774`, but `name` here is UNDECLARED — an ARBITRARY string a guest passed to `obj.set(name, …)` (`wasm_exec/props.rs`/`data.rs` refuse only `$`-prefixed names and secrets-mount members; no charset or length check), never a path segment; `d.object_path` is guest-chosen, same as `:754`. |
 //! | `wasm_exec.rs:818-822` `"warning: object-data persist failed for '{}': {e}"` (the bound-instance write path) | WARN | `TARGET_GUEST_WASM` | Fix round 1 (B-1): same "best-effort persist failed, logged not silently dropped" shape as `:726`, but `d.object_path` here is the bound INSTANCE path, guest-chosen on a composed frame (unlike `:726`'s deployer-authored `@shared/<def_path>` key); `e` is the same store-layer `put_attrs` error class, host text. |
@@ -75,7 +75,7 @@
 //! - `:754` — fix round 1 adds
 //!   `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`,
 //!   needing only `RESTACT_GOVERNED_CREATION=1` plus a composing relay verb
-//!   (`probe-c5r-751.sh`'s recipe, review B6-c5.md) — no fault injection.
+//!   (review B6-c5's live-probe recipe) — no fault injection.
 //!
 //! The other thirteen sites are pinned STRUCTURALLY (message text +
 //! level/target/args via `SITE_TABLE`) — driving every one of them
@@ -508,7 +508,7 @@ fn b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry() {
 }
 
 /// Fix round 1 (B-1), the process-level pin for `:754`, driven exactly the
-/// way review B6-c5.md's `probe-c5r-751.sh` does: a `things/{id}:touch`
+/// way the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin does: a `things/{id}:touch`
 /// action that writes an object, and a `relay:go` action (deployed with
 /// `&calls=*:touch`) that composes into `"things/" + i + ":touch"` — the
 /// GUEST'S OWN `compose()` argument names the concrete object path this
@@ -765,7 +765,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `object_path` is guest-chosen on a composed
-        // frame (proven live, `probe-c5r-751.sh`), not merely a caller path.
+        // frame (proven live, review B6-c5), not merely a caller path.
         fragment: "[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached",
         level: "warn",
         target: "TARGET_GUEST_WASM",
@@ -806,7 +806,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1), PROVEN LIVE: `d.object_path` is guest-chosen
-        // on a composed frame (`probe-c5r-751.sh`, review B6-c5.md).
+        // on a composed frame (review B6-c5).
         fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
@@ -1146,7 +1146,7 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
 /// `WireResponse` JSON — it structurally never touches the parent's own
 /// stdout fd, so that test's stdout assertion, while correct, has no
 /// reachable failure mode (review B6-c5.md's G4b: a parent-only stdout
-/// leak reached every one of that test's 12 assertions and none caught
+/// leak reached every one of that file's 12 tests and none caught
 /// it). This test drives the same guest-log call site with NO isolation
 /// env set at all, so `HostState::log` runs in the SAME process that owns
 /// the harness's own captured stdout — the one posture where a stray

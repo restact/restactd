@@ -942,7 +942,7 @@ pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// which can carry a guest's own foreign `setAt` property name via
 /// `check_object_write`). `d.object_path`/`p.key` are guest-chosen on a
 /// composed frame — the parent verb's own `compose()`/`setAt()` argument,
-/// proven live (review B6-c5.md's `probe-c5r-751.sh`) — not merely
+/// proven live (the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin) — not merely
 /// caller-chosen, so "paths are host text" does not cover them.
 pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// ADR-0100 B.6 cluster 5: `guest_log.rs`'s drop marker (`emit_marker`) —
