@@ -20,7 +20,9 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | data access, composition, **and** event publish (superseded as the host-bound superset by the row below; ADR-0095) |
 | `plugin-llm` | `host`, `llm` | `invoke` | a verb that performs bounded model completions only (`plugin` ⊕ gated `llm`; ADR-0095) |
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | `invoke` | data access **and** bounded model completions (`plugin-object` ⊕ gated `llm`; ADR-0095) |
-| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full superset the reference host binds (data access, composition, event publish, **and** bounded model completions) |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | data access, composition, event publish, **and** bounded model completions (superseded as the host-bound superset by the row below; ADR-0104) |
+| `plugin-object-outbound` | `host`, `object`, `identity`, `outbound` | `invoke` | data access **and** typed connector calls (`plugin-object` ⊕ gated `outbound`; ADR-0104) |
+| `plugin-object-compose-event-llm-outbound` | `host`, `compose`, `object`, `identity`, `event`, `llm`, `outbound` | `invoke` | the full superset the reference host binds (supersedes the `…-llm` row as the host-bound superset) |
 
 The `object` interface and the two `*-object*` worlds are defined additively in
 [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in

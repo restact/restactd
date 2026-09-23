@@ -1230,7 +1230,8 @@ MUST NOT assume any such route behind it performs a credentialed call.
 server-read members are: `destination` (JSON `{"host", "port", "tls": "required"}`, where `host` is a
 DNS name and MUST NOT be an address literal), optional `secretRefs` (JSON array of reference-object
 paths), `splice` (required exactly when `secretRefs` is non-empty: JSON `{"headers": {…}, "body":
-{…}}` whose values are owner-written templates), optional `pathPrefixes`, and optional `limits`. A
+{…}}` whose values are owner-written templates), optional `pathPrefixes`, optional `limits`, and
+optional `verbAccess` (below). A
 connector is a **capability**: holding `read` on one means the server will splice its owner's
 credential on the reader's behalf. A server MUST therefore refuse a call through a connector that
 does not carry its own `$policy` — an inherited one is never a use-grant — or whose `write` and
@@ -1263,8 +1264,9 @@ exactly one verified address without a second lookup. TLS MUST be used and verif
 declared name — except a destination an operator has explicitly acknowledged as a deterministic test
 harness, which a server MAY admit despite failing the range check above and MAY reach over plain
 `http` instead of TLS; absent that explicit acknowledgement, such a destination MUST be refused. A
-`3xx` response MUST be returned to the caller as a refusal and MUST NOT be followed: a redirect names
-a destination the owner never declared.
+`3xx` response other than `304 Not Modified` MUST be returned to the caller as a refusal and MUST NOT
+be followed: a redirect names a destination the owner never declared. A `304` names no destination and
+is returned as a response.
 
 **Bounds.** Request and response bytes, header count and header bytes, and wall-clock time MUST be
 bounded; a response cut at its bound MUST be reported as truncated rather than served as if complete;
@@ -1282,6 +1284,24 @@ enough that scrubbing it would also redact ordinary text of the same length cann
 scrub at all. A server SHOULD refuse to splice a value shorter than whatever floor its own scrub can
 protect, rather than send one it could not recover if echoed. Every call, including every refusal,
 SHOULD be audited by reference PATH — never by value, and never by value length.
+
+**From a verb (OPTIONAL, feature `outbound-connector`).** A server MAY let a verb make one request per
+call through a connector by the gated, typed `rest-act:plugin/outbound` interface, in the shape the
+connector's owner declared on the connector's `verbAccess` member: which methods may reach which
+paths, which body content types a `POST`, `PUT` or `PATCH` may carry, the deployed verbs that may call
+and whose deployed code they must be, the triggers they may call from (a registered schedule firing,
+or a direct request by an authenticated principal), the sinks their tree may write afterwards, a
+minimum interval between calling trees, and a per-tree call cap. The caller chooses no header name;
+its only header inputs are typed conditional-request and idempotency-key values. The result is typed,
+and the server never retries. A server MUST refuse the call from a `function`, from any frame that is
+not the root of its invocation tree, from a verb the connector does not list or whose deployed owner
+the connector does not name as an author, through a connector whose owner does not also own the scope
+the connector lives in, with a method, path, body or content type the connector does not declare, and
+from any tree started by a subscription, a lifecycle hook, or an embedder; MUST require the
+connector's own `read` to admit both the frame's principal and the tree's originating principal; MUST
+refuse, after a call has returned a response, any write or event publish in that tree outside the
+connector's sinks; and MUST enforce every bound of this section. Absent the feature token, a client
+MUST NOT assume a verb can reach any connector.
 
 **Discovery.** A server supporting this profile MUST advertise `mediated-egress`.
 

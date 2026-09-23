@@ -101,7 +101,8 @@
         "path-scoped-tokens",
         "mcp-facet",
         "mediated-egress",
-        "llm-connector"
+        "llm-connector",
+        "outbound-connector"
       ]
     },
     "world": {
@@ -176,7 +177,7 @@
           "uniqueItems": true
         },
         "networkAccess": {
-          "description": "Egress posture. `none` = no sockets (default); `outbound` = allow-listed outbound HTTP only; `full` = unrestricted (rarely granted to untrusted verbs).",
+          "description": "Egress posture. `none` = no sockets (default); `outbound` = mediated, typed, allow-listed outbound through connector objects only (the verb's `interfaces` name which typed interface); `full` = unrestricted (rarely granted to untrusted verbs).",
           "type": "string",
           "enum": ["none", "outbound", "full"],
           "default": "none"

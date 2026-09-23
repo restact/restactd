@@ -1,0 +1,132 @@
+package rest-act:plugin@0.1.0;
+
+// REST/ACT `outbound` typed-connector capability (ADR-0104): one bounded,
+// synchronous request per call, executed BY THE HOST through a governed `http`
+// connector object the caller names by path, in the shape the connector's
+// OWNER declared on its `verbAccess` member (a method-to-path table, body
+// content types, sinks, rate). The guest chooses no header name; its only
+// header inputs are typed conditional-request and idempotency-key values. This
+// amends ADR-0095 D1's contract: an operation's type may now be declared by
+// the connector's owner, as data on the connector, rather than only by a
+// standards change naming the operation. What is still forbidden: a request
+// whose method, path, headers and body are all guest-chosen (ADR-0094's
+// `/egress` surface stays closed to verbs).
+//
+// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+// package, exactly like `object` (ADR-0023), `event` (ADR-0039) and `llm`
+// (ADR-0095): the frozen `host`/`compose`/`types` interfaces and every
+// existing world in world.wit/llm.wit are byte-unchanged, so already-compiled
+// components keep linking. Deny-by-default falls out for free: only a verb
+// whose world IMPORTS `outbound`, AND whose deploy was granted the interface
+// (ADR-0104 D8; the opposite default from `llm`), can reach it.
+//
+// D2.2 (purity): `outbound.request` is EFFECTFUL BY CONSTRUCTION for EVERY
+// method, including GET/HEAD — it debits quota, is non-deterministic, and
+// leaves a request with a counterparty. A `function` frame that calls it
+// receives `forbidden-side-effect`; deploy REJECTS (400) a `function` whose
+// world imports `outbound` or that is granted the interface — the connector's
+// own `purity` member (ADR-0095 D4.2) can never make this operation safe.
+//
+// D7 (execution locus): a call has ONE execution locus, the server process
+// (mirroring ADR-0094 D2.2, ADR-0095 D7) — an isolation worker
+// (`RESTACT_ISOLATION=process`) never resolves a secret value or evaluates
+// admission, so `request` refuses `typed-call-unavailable-under-isolation`
+// under a worker rather than running there.
+interface outbound {
+    use types.{invocation-error};
+
+    /// The HTTP method of one call (ADR-0104 D1/D2). Must be a key of the
+    /// connector's `verbAccess.methods`.
+    enum method {
+        get,
+        head,
+        post,
+        put,
+        patch,
+        delete,
+    }
+
+    /// One bounded request through a connector (ADR-0104 D2). `connector` is
+    /// the object path of an `http` connector carrying `verbAccess` (D1); the
+    /// calling frame's route and deployed owner must be admitted by that
+    /// member's `verbs`/`authors` (D3). `target` is a path plus optional query,
+    /// beginning with `/`, under one of `method`'s declared prefixes. `body` is
+    /// UTF-8 text, admitted only with `post`/`put`/`patch`, with `content-type`
+    /// required alongside it and listed in the connector's `contentTypes`. The
+    /// five typed fields are the caller's ONLY header inputs — no caller-chosen
+    /// header name exists on this interface.
+    record call-request {
+        connector: string,
+        method: method,
+        target: string,
+        body: option<string>,
+        content-type: option<string>,
+        if-none-match: option<string>,
+        if-modified-since: option<string>,
+        if-match: option<string>,
+        if-unmodified-since: option<string>,
+        idempotency-key: option<string>,
+    }
+
+    /// Metering for one call (ADR-0104 D5/D9): never a body, its size only.
+    record call-metering {
+        wall-ms: u64,
+        request-bytes: u64,
+        response-bytes: u64,
+    }
+
+    /// The result of one call (ADR-0104 D2). `status` is the upstream's own
+    /// status line — 2xx/304/4xx/5xx all arrive here as a response, never as
+    /// an `invocation-error`; only a REST/ACT-side refusal (D3, D9) is an
+    /// error. `body` is bounded, scrubbed opaque UTF-8 text (empty for HEAD),
+    /// truncated at the connector's byte bound rather than silently
+    /// completed. The listed header fields are the ONLY ones returned;
+    /// `location` is populated only on a `201` and is data, never followed.
+    record call-response {
+        status: u16,
+        body: string,
+        truncated: bool,
+        content-type: option<string>,
+        cache-control: option<string>,
+        expires: option<string>,
+        last-modified: option<string>,
+        etag: option<string>,
+        date: option<string>,
+        age: option<string>,
+        retry-after: option<string>,
+        location: option<string>,
+        metering: call-metering,
+    }
+
+    /// Perform ONE bounded, synchronous request through a connector (ADR-0104
+    /// D2). GATED — linked and granted only for a verb whose world imports
+    /// `outbound` AND whose deploy was granted the interface (D8), attenuated
+    /// down a composition tree like `compose`/`object`/`event`/`llm` (D3 step
+    /// 3), and additionally refused for a `function` frame (D2.2), for any
+    /// frame that is not its invocation tree's root (D3 step 5), and under
+    /// process isolation (D7). The host never retries (D2.3). Every refusal
+    /// is a structured `invocation-error` carrying a stable code (D9) — NEVER
+    /// a trap — so a verb can degrade.
+    request: func(req: call-request) -> result<call-response, invocation-error>;
+}
+
+/// `plugin-object` plus the gated `outbound` typed-connector capability — a
+/// verb that reads/writes its object's data AND makes typed connector calls
+/// (e.g. fetching feed data into a sink it also writes), with no composition,
+/// event publish, or LLM completion (ADR-0104 D1 rule 1's world-table pattern,
+/// mirroring `plugin-object-llm`).
+world plugin-object-outbound {
+    include plugin-object;
+    import outbound;
+}
+
+/// The full superset the reference host binds: object data, gated `compose`,
+/// ambient `identity`, gated `event` publish, gated `llm` typed model
+/// completions, AND the gated `outbound` typed connector call. Wasmtime links
+/// only the imports a component actually declares, so a verb built against any
+/// narrower world (including `plugin-object-compose-event-llm` and every world
+/// above) still instantiates against this superset.
+world plugin-object-compose-event-llm-outbound {
+    include plugin-object-compose-event-llm;
+    import outbound;
+}
