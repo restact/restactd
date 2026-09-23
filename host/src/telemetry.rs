@@ -50,7 +50,10 @@ pub enum LogFormat {
 /// struct and are untouched by it.
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
-    /// `RESTACT_LOG`, default `info` — an `EnvFilter` directive string.
+    /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
+    /// directive string. An explicit `RESTACT_LOG` is taken verbatim; only
+    /// the *unset* case falls back to the crate-scoped default (D3
+    /// amendment, B.6 step 0).
     pub log_filter: String,
     /// `RESTACT_LOG_FORMAT`, default [`LogFormat::Text`].
     pub format: LogFormat,
@@ -80,10 +83,44 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// ADR-0100 D3 (2026-09-22 amendment, B.6 step 0): the DEFAULT `RESTACT_LOG`
+/// directive, used ONLY when `RESTACT_LOG` is unset — an explicit value is
+/// always taken verbatim ([`TelemetryConfig::from_env`] below).
+///
+/// Since B.4 installed the process's one `tracing` subscriber, a bare
+/// `"info"` default admitted EVERY target at INFO, including third-party
+/// crates' own instrumentation — e.g. `rmcp` (3.1.4, `service.rs:1339`)
+/// unconditionally logs `tracing::info!(?peer_info, "Service initialized as
+/// server")` on target `rmcp::service` whenever a Streamable HTTP session is
+/// created. Before B.4, with no subscriber installed at all, that line went
+/// nowhere — so the bare `"info"` default was itself a D3 byte-identical
+/// regression the moment the subscriber existed. This default instead admits
+/// this crate's own targets at `info` and every other target at `warn`.
+///
+/// `EnvFilter`'s directive matching is a plain `str::starts_with` on the
+/// event's `target` — no `::`/`.` separator boundary check
+/// (`tracing_subscriber::filter::directive::StaticDirective::cares_about`,
+/// `Directive::cares_about_target`, both just `to_check.starts_with(target)`)
+/// — so `restact=info` alone already admits both this crate's `::`-separated
+/// module-path targets (e.g. `restact_host::telemetry::facade`, because
+/// `"restact_host::…".starts_with("restact")`) AND its `.`-separated custom
+/// targets (`restact.access`, `restact.sse`, `restact.guest`, …).
+/// `restact_host=info` is therefore redundant with `restact=info` today
+/// (kept for robustness against that first entry ever narrowing); `http.
+/// server=info` is NOT redundant — it is the one facade span whose target
+/// does not start with `restact` — and admits the router-wide `http.server`
+/// span at the level the facade mints it (`tracing::info_span!`).
+/// `adr0100_d3_default_filter_hides_third_party_info_events` /
+/// `adr0100_d3_explicit_restact_log_info_still_admits_third_party_events` /
+/// `adr0100_d3_default_filter_still_admits_restact_access`
+/// (`host/tests/adr0100_telemetry_boot.rs`) pin this process-level.
+pub const DEFAULT_LOG_FILTER: &str = "warn,restact=info,restact_host=info,http.server=info";
+
 impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
     pub fn from_env() -> Self {
-        let log_filter = env_nonempty("RESTACT_LOG").unwrap_or_else(|| "info".to_string());
+        let log_filter =
+            env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
         // M8: trimmed like `RESTACT_LOG` and the endpoint vars (`env_nonempty`)
         // — `"json "` (a trailing-space typo) must still select JSON, not
         // silently fall back to text with no diagnostic.

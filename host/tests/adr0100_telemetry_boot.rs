@@ -1044,7 +1044,11 @@ fn mcp_initialize(host: &HostProc) -> u16 {
 #[test]
 fn adr0100_d3_default_filter_hides_third_party_info_events() {
     let host = HostProc::start(None, &[("RESTACT_MCP", "1")]);
-    assert_eq!(mcp_initialize(&host), 200, "the initialize call itself must succeed");
+    assert_eq!(
+        mcp_initialize(&host),
+        200,
+        "the initialize call itself must succeed"
+    );
     host.settle();
     let stderr = host.stderr_text();
     assert!(
@@ -1061,7 +1065,11 @@ fn adr0100_d3_default_filter_hides_third_party_info_events() {
 #[test]
 fn adr0100_d3_explicit_restact_log_info_still_admits_third_party_events() {
     let host = HostProc::start(None, &[("RESTACT_MCP", "1"), ("RESTACT_LOG", "info")]);
-    assert_eq!(mcp_initialize(&host), 200, "the initialize call itself must succeed");
+    assert_eq!(
+        mcp_initialize(&host),
+        200,
+        "the initialize call itself must succeed"
+    );
     host.settle();
     let stderr = host.stderr_text();
     assert!(
