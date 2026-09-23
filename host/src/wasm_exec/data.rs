@@ -4868,4 +4868,41 @@ mod tests {
             );
         }
     }
+
+    // ---- B.6 step 0 span-volume measurement (B.5 r4 Minor 4): "count them" ----
+    // for a SUCCESSFUL secrets-mount delete, not just the already-pinned refusal
+    // above. Printed with `--nocapture`; asserted only as a sanity floor (never
+    // an exact-count regression pin — that is a per-cluster test-engineer job,
+    // not step 0's).
+
+    /// A successful secrets-mount delete gates on TWO data-plane authorizing
+    /// decisions: `secret_mount_delete`'s own mediated pre-check (this file,
+    /// above) PLUS the ordinary object-delete permission gate `object_delete`
+    /// mints internally for the underlying reference removal.
+    #[test]
+    fn b6_step0_span_volume_secret_mount_delete_by_owner() {
+        let (exec, _backend) = exec_secrets();
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        let policies = capture_policy_spans(|| {
+            exec.secret_mount_delete(MOUNT_PATH, &alice()).expect("owner delete should succeed");
+        });
+        println!(
+            "B.6 step 0 span-volume: {} restact.policy spans for one successful secrets-mount \
+             delete",
+            policies.len()
+        );
+        assert!(
+            !policies.is_empty(),
+            "sanity floor: a successful delete must record at least one restact.policy span; \
+             captured: {policies:?}"
+        );
+        assert!(
+            policies
+                .iter()
+                .all(|p| p.fields.get("restact.policy.decision").map(String::as_str) == Some("allow")),
+            "every restact.policy span on a SUCCESSFUL delete must be an allow decision; \
+             got {policies:?}"
+        );
+    }
 }

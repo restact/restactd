@@ -3234,3 +3234,44 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
     );
     assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("anonymous"));
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// B.6 step 0 — span-VOLUME measurement the reviews asked for (B.5 review
+// Minor 12): `object_list.rs`'s `GET /v1` mints one `restact.policy` span per
+// scanned row (`data.rs`'s `query_objects_capped`, `read_object_from_attrs`),
+// up to `max_scan` — so a listing of 50 objects should record roughly 50 such
+// spans. Printed with `--nocapture`; asserted only as a sanity floor (never
+// an exact-count regression pin — that is a per-cluster test-engineer job,
+// not step 0's), feeding `docs/notes/observability-overhead-2026-09.md`'s
+// pre-conversion baseline row.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    for i in 0..50u32 {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/v1/spanvol/{i:02}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"v":"1"}"#.to_string()))
+            .unwrap();
+        let (status, body) = send(&st, req).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "seed PUT spanvol/{i:02} failed: {body}");
+    }
+    let (status, body) = get(&st, "/v1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let policies = layer.spans_named("restact.policy");
+    println!(
+        "B.6 step 0 span-volume: {} restact.policy spans for a GET /v1 listing of 50 objects",
+        policies.len()
+    );
+    assert!(
+        policies.len() >= 50,
+        "sanity floor: a 50-object listing must scan (and gate) at least 50 rows — got {}; \
+         captured: {:?}",
+        policies.len(),
+        layer.spans()
+    );
+}
