@@ -831,6 +831,11 @@ pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// than a raw `eprintln!`, so each is subject to the SAME export-filter
 /// admission rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
+/// A registration firing's failure line interpolates the invocation's error,
+/// which can carry guest-authored text (a verb's thrown message). It rides the
+/// `restact.guest.` prefix so stderr keeps it and `export_filter` — which
+/// excludes that whole prefix — never hands it to an exporter (D4 never-list).
+pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations";
 /// ADR-0100 B.6 cluster 1: `events.rs`'s durable event log persist-failure
 /// diagnostic — same reasoning as `TARGET_REGISTRATIONS` immediately above.
 pub(crate) const TARGET_EVENTS: &str = "restact.events";

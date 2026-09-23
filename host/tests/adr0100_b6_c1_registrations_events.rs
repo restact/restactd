@@ -642,7 +642,7 @@ fn b6c1_json_format_quota_exceeded_is_a_warn_event_on_restact_registrations() {
 }
 
 #[test]
-fn b6c1_json_format_firing_failed_is_an_error_event_on_restact_registrations() {
+fn b6c1_json_format_firing_failed_is_an_error_event_on_restact_guest_registrations() {
     let runner = require_js_runner!();
     let host = HostProc::start(
         &runner,
@@ -678,7 +678,8 @@ fn b6c1_json_format_firing_failed_is_an_error_event_on_restact_registrations() {
     );
 
     let stderr = host.wait_for(Duration::from_secs(8), |t| t.contains(&expected_msg));
-    assert_json_line(&stderr, &expected_msg, "restact.registrations", "ERROR");
+    // Rule 8: the message interpolates the invocation's error, which can carry guest text.
+    assert_json_line(&stderr, &expected_msg, "restact.guest.registrations", "ERROR");
 }
 
 #[test]

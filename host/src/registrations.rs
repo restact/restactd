@@ -611,7 +611,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     match res {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::error!(
-            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+            target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
             "[{} {} -> {}] firing failed: {e}",
             rec.kind, rec.id, rec.target
         ),

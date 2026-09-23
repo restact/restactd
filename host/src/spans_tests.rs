@@ -1348,6 +1348,34 @@ fn export_filter_admits_the_cluster_1_registrations_and_events_targets() {
 /// failure targeting `restact.registrations`, is already covered by the
 /// test above.)
 #[test]
+fn export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
+        probe = "guest_reg_probe",
+        "probe"
+    );
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+        probe = "host_reg_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_reg_probe"),
+        "restact.guest.registrations carries guest-authored text and must never pass \
+         export_filter: {events:?}"
+    );
+    assert!(
+        seen("host_reg_probe"),
+        "paired control: restact.registrations must still pass export_filter: {events:?}"
+    );
+}
+
+#[test]
 fn export_filter_admits_the_cluster_2_store_target() {
     let (layer, _guard) = install_capture();
 
