@@ -3416,3 +3416,91 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
         layer.spans()
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 clusters 3-4 (`management.rs`/`invoke.rs`/`egress.rs`/
+// `llm.rs`): `export_filter()`'s admission rule is a generic
+// `"restact."`-prefix check (with the `"restact.guest."` sub-prefix
+// excluded) — there is no per-target code for this cluster to add, so both
+// pins below are GREEN TODAY, before any conversion, exactly like cluster
+// 1's own `export_filter_admits_the_cluster_1_registrations_and_events_targets`
+// ("with NO filter code change needed for this cluster").
+//
+// DELIBERATE deviation from cluster 1/2's own export-filter tests: those
+// reference `crate::telemetry::facade::TARGET_*` constants directly, which
+// compiles fine because those constants already existed by the time that
+// test was written (cluster 1 was fully converted first). Clusters 3-4's
+// five target constants (`TARGET_MGMT`/`TARGET_INVOKE`/`TARGET_EGRESS`/
+// `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM`) do NOT exist yet —
+// this test-engineer dispatch runs BEFORE the implementer. `mod spans_tests`
+// compiles under EVERY `cargo test` invocation (`#[cfg(test)]` on the
+// declaration in `lib.rs`, not gated per test file), so a compile-time
+// reference to a missing `pub(crate) const` here would fail to build the
+// WHOLE crate's test target — blocking every other test in the tree, not
+// only this cluster's pins. Using bare string literals (the exact values the
+// brief's ruling names) keeps this file compiling regardless, at the cost of
+// not being a RED-until-implemented gate on ITS OWN — that gate is
+// `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s
+// `b6c34_facade_mints_the_five_new_target_constants` (source-text check, no
+// compile dependency). Once the implementer adds the five constants, THESE
+// two tests' string literals should be swapped for the named constants
+// (matching cluster 1/2's convention) in the same change, closing the
+// compile-time coupling for real.
+#[test]
+fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.mgmt", probe = "mgmt_probe", "probe");
+    tracing::warn!(target: "restact.invoke", probe = "invoke_probe", "probe");
+    tracing::error!(target: "restact.egress", probe = "egress_probe", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("mgmt_probe"),
+        "an event targeted restact.mgmt must be admitted by export_filter's \"restact.\"-prefix \
+         rule: {events:?}"
+    );
+    assert!(
+        seen("invoke_probe"),
+        "an event targeted restact.invoke must be admitted by export_filter's \"restact.\"-\
+         prefix rule: {events:?}"
+    );
+    assert!(
+        seen("egress_probe"),
+        "an event targeted restact.egress must be admitted by export_filter's \"restact.\"-\
+         prefix rule: {events:?}"
+    );
+}
+
+/// Rule 8 (ruling 2026-09-23): the two audit lines' guest-authored-text
+/// targets, `restact.guest.audit.egress`/`restact.guest.audit.llm`, must be
+/// REJECTED by `export_filter()` (both ride the `restact.guest.` prefix,
+/// which the D6/D4 never-list excludes wholesale — see `TARGET_GUEST_DOT_PREFIX`
+/// above), while their plain cluster-4 sibling target, `restact.egress`, is
+/// still admitted by the generic `"restact."`-prefix rule.
+#[test]
+fn export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::info!(target: "restact.guest.audit.egress", probe = "guest_audit_egress_probe", "probe");
+    tracing::info!(target: "restact.guest.audit.llm", probe = "guest_audit_llm_probe", "probe");
+    tracing::error!(target: "restact.egress", probe = "host_egress_probe", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_audit_egress_probe"),
+        "restact.guest.audit.egress carries caller-authored text and must never pass \
+         export_filter: {events:?}"
+    );
+    assert!(
+        !seen("guest_audit_llm_probe"),
+        "restact.guest.audit.llm carries guest-authored text and must never pass export_filter: \
+         {events:?}"
+    );
+    assert!(
+        seen("host_egress_probe"),
+        "paired control: restact.egress must still pass export_filter: {events:?}"
+    );
+}

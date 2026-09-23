@@ -1690,6 +1690,45 @@ mod tests {
         );
     }
 
+    /// ADR-0100 B.6 cluster 4: `egress.rs`'s own `#[cfg(test)] mod tests`
+    /// has a shape/field test for its `egress-audit:` line
+    /// (`audit_line_for_prepared`'s test); this file had none for
+    /// `llm-audit:` before this task (only the credential-leak-freedom test
+    /// right below) — added per the cluster's brief ("process-level byte
+    /// pins for `egress-audit` already exist ... add one for llm if none
+    /// exists"). Pins the CONTENT (prefix + every field); the cluster's
+    /// process-level pin file (`adr0100_b6_c34_mgmt_invoke_egress_llm.rs`)
+    /// pins the enclosing `tracing::info!` call's level/target instead, per
+    /// rule 9 — the two are deliberately non-overlapping.
+    #[test]
+    fn llm_audit_line_has_the_expected_prefix_and_fields() {
+        let ok = Ok(MediatedResponse {
+            status: 200,
+            headers: vec![],
+            body: b"{}".to_vec(),
+            truncated: false,
+            metering: Default::default(),
+        });
+        let line = audit_line(CONN, &alice(), Some("claude-3-5-sonnet"), &ok);
+        assert!(line.starts_with("llm-audit: "), "{line}");
+        assert!(line.contains(&format!("connector={CONN}")), "{line}");
+        assert!(line.contains("principal=alice"), "{line}");
+        assert!(line.contains("provider=anthropic-messages/v1"), "{line}");
+        assert!(line.contains("model=claude-3-5-sonnet"), "{line}");
+        assert!(line.contains("outcome=ok"), "{line}");
+        assert!(line.contains("status=200"), "{line}");
+        assert!(line.contains("ts="), "{line}");
+
+        // A refusal is audited too, by CODE, and `requested_model: None`
+        // renders as `-` (the same "nothing to name" spelling the egress
+        // audit line uses for its own absent fields).
+        let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, "detail never logged".to_string()));
+        let line = audit_line(CONN, &alice(), None, &err);
+        assert!(line.contains("outcome=llm-upstream-error"), "{line}");
+        assert!(line.contains("model=-"), "{line}");
+        assert!(!line.contains("detail never logged"), "{line}");
+    }
+
     /// M-3, fix round 1: `audit`'s prior form had only a structural argument
     /// (a doc comment) for "the credential never reaches the audit line" —
     /// now `audit_line` is a plain string-returning function, so this

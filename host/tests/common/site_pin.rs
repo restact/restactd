@@ -16,6 +16,26 @@
 //! Cargo (only files directly under `tests/` are), so this is the standard
 //! shared-test-helper idiom for this tree, matching the brief's own
 //! suggestion ("a module under `host/tests/common/`").
+//!
+//! ADR-0100 B.6 clusters 3-4 additions:
+//! - [`strip_test_module`]: a message-literal fragment this module resolves
+//!   for [`check_sites`] must be unique in the SOURCE FILE TEXT
+//!   (`locate_and_extract`'s own `occurrences == 1` assertion) — but a bare,
+//!   short format string (e.g. `"{msg}"`) can ALSO occur, unrelated, inside
+//!   the file's own `#[cfg(test)] mod tests { … }` (an `assert!(cond,
+//!   "{msg}")` uses the exact same literal text as a diagnostic). Stripping
+//!   the test module before searching — the SAME recognition rule the
+//!   pin-file's own `count_production_eprintln` uses — removes that
+//!   accidental collision without weakening the pin (it polices PRODUCTION
+//!   code only, same as that structural check).
+//! - [`AuditSitePin`] / [`check_audit_sites`]: two cluster-4 sites
+//!   (`egress.rs`'s `egress-audit:`, `llm.rs`'s `llm-audit:`) build their
+//!   message as a bare `"{}"` passthrough around an `audit_line(...)` call —
+//!   there is no fixed message-literal SUBSTRING for [`SitePin`]'s
+//!   message-anchored search to key on (the CONTENT is already pinned by a
+//!   dedicated unit test elsewhere, per this cluster's brief: "reuse, don't
+//!   duplicate"). This sibling anchors on the unique ARGUMENT-expression
+//!   text instead and checks only level + target, never message/fields/args.
 
 #![allow(dead_code)]
 
@@ -317,6 +337,39 @@ fn locate_and_extract(source: &str, fragment: &str, facade: &HashMap<String, Str
     }
 }
 
+/// Strip a column-0 `#[cfg(test)]` + `mod … {` block's body from `source` —
+/// the SAME recognition rule the c1/c34 pin files' own
+/// `count_production_eprintln` uses (an inline `mod` on the line right after
+/// a bare `#[cfg(test)]`, ended by the first column-0 `}`, which — by the
+/// same rustfmt convention that check relies on — is that outer mod's own
+/// closing brace, never a nested item's). See this file's header comment for
+/// why: a message-literal fragment that also appears, unrelated, inside the
+/// file's own test module must not make [`locate_and_extract`]'s
+/// occurs-exactly-once check ambiguous for a production-only site.
+fn strip_test_module(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let lines: Vec<&str> = source.lines().collect();
+    let mut in_test_mod = false;
+    for (i, line) in lines.iter().enumerate() {
+        if in_test_mod {
+            if line.starts_with('}') {
+                in_test_mod = false;
+            }
+            continue;
+        }
+        let next_is_inline_mod = lines
+            .get(i + 1)
+            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        if *line == "#[cfg(test)]" && next_is_inline_mod {
+            in_test_mod = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Check every [`SitePin`] in `sites` and return a human-readable failure
 /// per mismatch (empty = every site's level, target and args match). Each
 /// `file` is read once per distinct path across the whole slice.
@@ -326,8 +379,10 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
     let mut failures = Vec::new();
     for pin in sites {
         let source = sources.entry(pin.file).or_insert_with(|| {
-            std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
-                .unwrap_or_else(|e| panic!("read {}: {e}", pin.file))
+            let raw =
+                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            strip_test_module(&raw)
         });
         let expected_target = resolve_target_spec(pin.target, &facade);
         let located = locate_and_extract(source, pin.fragment, &facade);
@@ -355,6 +410,172 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
             failures.push(format!(
                 "{}: fragment {:?}: args {:?}, expected {:?}",
                 pin.file, pin.fragment, located.args, expected_args
+            ));
+        }
+    }
+    failures
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 4: audit-line sites — see this file's header comment
+// for why these need a DIFFERENT anchor (an argument expression, not a
+// message-literal substring).
+// ═════════════════════════════════════════════════════════════════════════
+
+/// One audit-line site's expected shape: only level + target are checked
+/// (the message CONTENT is pinned by a dedicated unit test elsewhere, per
+/// this cluster's brief).
+pub struct AuditSitePin {
+    pub file: &'static str,
+    /// A source-text substring that must appear EXACTLY ONCE in `file`'s
+    /// production code, sitting inside the arguments of the
+    /// `tracing::<level>!( … )` call this pin locates — typically the
+    /// audit-record builder's own call expression (e.g. `audit_line(a, b,
+    /// c)`), which is far more distinctive than the bare `"{}"` message
+    /// literal wrapping it.
+    pub anchor: &'static str,
+    pub level: &'static str,
+    pub target: &'static str,
+}
+
+/// Locate the ENCLOSING `tracing::<level>!( … )` call for `anchor` (which
+/// sits in the CALL'S ARGUMENTS, not inside a message-literal string, unlike
+/// [`locate_and_extract`]'s fragment) and return its level and resolved
+/// target. Shares the backward-scan-for-`tracing::<level>!(` and
+/// quote-aware paren-matching logic with [`locate_and_extract`] (duplicated
+/// rather than factored out, to keep each function's contract — "fragment
+/// lives in the message literal" vs. "anchor lives in the trailing args" —
+/// independently readable; this module is a test helper, not a library with
+/// a stability contract to protect via DRY).
+fn locate_call_by_anchor(
+    source: &str,
+    anchor: &str,
+    facade: &HashMap<String, String>,
+) -> (String, String) {
+    let occurrences = source.matches(anchor).count();
+    assert_eq!(
+        occurrences, 1,
+        "site_pin: anchor {anchor:?} must appear EXACTLY once in the source (found \
+         {occurrences}) — an ambiguous anchor cannot be pinned to one call site"
+    );
+    let anchor_pos = source.find(anchor).unwrap_or_else(|| {
+        panic!("site_pin: anchor {anchor:?} not found in source at all")
+    });
+
+    let mut search_end = anchor_pos;
+    let (call_start, bang_pos, level) = loop {
+        let Some(rel) = source[..search_end].rfind("tracing::") else {
+            panic!(
+                "site_pin: no `tracing::<level>!(` call precedes anchor {anchor:?} (byte \
+                 {anchor_pos}); nearby source:\n{:?}",
+                &source[anchor_pos.saturating_sub(80)..(anchor_pos + 20).min(source.len())]
+            );
+        };
+        let after_colons = &source[rel + "tracing::".len()..];
+        let Some(bang_rel) = after_colons.find('!') else {
+            search_end = rel;
+            continue;
+        };
+        let ident = &after_colons[..bang_rel];
+        let is_level = LEVEL_NAMES.contains(&ident)
+            && !ident.contains(':')
+            && !ident.contains(char::is_whitespace);
+        let after_bang = after_colons[bang_rel + 1..].trim_start();
+        if is_level && after_bang.starts_with('(') {
+            break (rel, rel + "tracing::".len() + bang_rel + 1, ident.to_string());
+        }
+        search_end = rel;
+    };
+
+    let between = &source[call_start..anchor_pos];
+    assert!(
+        !between.contains("eprintln!"),
+        "site_pin: an `eprintln!` call lies between the located tracing::{level}!( at byte \
+         {call_start} and anchor {anchor:?} — picked the wrong enclosing call"
+    );
+
+    let open_paren = bang_pos + source[bang_pos..].find('(').unwrap_or_else(|| {
+        panic!("site_pin: no `(` after tracing::{level}! at byte {bang_pos}")
+    });
+    let bytes = source.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = open_paren;
+    let close_paren = loop {
+        if i >= bytes.len() {
+            panic!("site_pin: unterminated tracing::{level}!( starting at byte {open_paren}");
+        }
+        let c = bytes[i] as char;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    };
+    assert!(
+        anchor_pos >= open_paren && anchor_pos <= close_paren,
+        "site_pin: the located tracing::{level}!( call (bytes {open_paren}..{close_paren}) does \
+         not enclose anchor {anchor:?} at byte {anchor_pos}"
+    );
+
+    let call_body = &source[open_paren + 1..close_paren];
+    let target_kw_rel = call_body.find("target:").unwrap_or_else(|| {
+        panic!("site_pin: no `target:` inside tracing::{level}!( for anchor {anchor:?}")
+    });
+    let after_target = &call_body[target_kw_rel + "target:".len()..];
+    let comma_rel = after_target.find(',').unwrap_or_else(|| {
+        panic!("site_pin: no comma after `target:` inside tracing::{level}!( for anchor {anchor:?}")
+    });
+    let target_expr = after_target[..comma_rel].trim();
+    let target_value = resolve_target_expr(target_expr, facade);
+
+    (level, target_value)
+}
+
+/// Check every [`AuditSitePin`] in `sites` — mirrors [`check_sites`], minus
+/// the message/fields/args checks (see [`AuditSitePin`]'s own doc comment
+/// for why those don't apply here).
+pub fn check_audit_sites(sites: &[AuditSitePin]) -> Vec<String> {
+    let facade = facade_constants();
+    let mut sources: HashMap<&str, String> = HashMap::new();
+    let mut failures = Vec::new();
+    for pin in sites {
+        let source = sources.entry(pin.file).or_insert_with(|| {
+            let raw =
+                std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pin.file))
+                    .unwrap_or_else(|e| panic!("read {}: {e}", pin.file));
+            strip_test_module(&raw)
+        });
+        let expected_target = resolve_target_spec(pin.target, &facade);
+        let (level, target_value) = locate_call_by_anchor(source, pin.anchor, &facade);
+        if level != pin.level {
+            failures.push(format!(
+                "{}: anchor {:?}: level {:?}, expected {:?}",
+                pin.file, pin.anchor, level, pin.level
+            ));
+        }
+        if target_value != expected_target {
+            failures.push(format!(
+                "{}: anchor {:?}: target {:?}, expected {:?} (spec {:?})",
+                pin.file, pin.anchor, target_value, expected_target, pin.target
             ));
         }
     }
