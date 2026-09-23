@@ -1,0 +1,1473 @@
+//! ADR-0100 B.6 cluster 7a (`host/src/secrets.rs` + `host/src/bootstrap.rs`)
+//! -- the `eprintln!` -> `tracing` conversion pins, per
+//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! "Conversion rules"/"Per-cluster pins" and
+//! `.superpowers/sdd/observability-2026-09/brief-B6-c7a-pins.md`'s
+//! orchestrator rulings. Tests only -- production (`secrets.rs`,
+//! `bootstrap.rs`, `facade.rs`) is UNCONVERTED as of this commit; every
+//! source-shape/JSON/filter pin below is RED today by design (proof pasted
+//! in the authoring report), and the process-level BYTE pins are already
+//! GREEN today (rule 1: the eprintln! text an implementer must reproduce
+//! byte-identically is exactly what these pins capture from the CURRENT,
+//! unconverted binary).
+//!
+//! ## Re-inventory (rg-confirmed, `#[cfg(test)]`/comments excluded): 18 sites
+//! -- 9 in `secrets.rs`, 9 in `bootstrap.rs`. `host/src/secrets_openbao.rs`
+//! has one more `eprintln!`, but it is inside `#[cfg(test)] mod tests` (a
+//! live-compose-harness skip message) and outside this cluster's two named
+//! files -- not in scope.
+//!
+//! ## Rule P -- pre-init reachability: **NO for all 18 sites.**
+//! `lib.rs::run`'s comment cites a "secrets.rs precedent" for `serve()`-only
+//! reachability; this holds:
+//! - `run()` calls `telemetry::init` FIRST (`lib.rs:927-930`, `fatal:` +
+//!   `exit(1)` on failure), then branches: `RESTACT_WORKER` set -> returns
+//!   via `run_worker` WITHOUT ever calling `serve` (`lib.rs:934-936`);
+//!   otherwise -> `rt.block_on(serve(builder))` (`lib.rs:940`).
+//! - `secrets::open_secrets_backend_from_env` is called exactly once, at
+//!   `lib.rs:979`, inside `serve` (`pub(crate)` -- no embedder-visible API
+//!   reaches it any other way).
+//! - `bootstrap::bootstrap_all` is called exactly once, at `lib.rs:1307`,
+//!   also inside `serve` (`pub(crate)`, same reasoning). `POST /admin/reset`
+//!   (ADR-0047) re-invokes it, which is reachable only AFTER the router is
+//!   built -- later still than `serve`'s own top.
+//! - So every site in both files is reachable ONLY after `serve` is entered,
+//!   which is ONLY reachable after `telemetry::init` has already succeeded,
+//!   and NEVER on the `RESTACT_WORKER` re-exec path. Unlike cluster 6's
+//!   `lib.rs::register_route` (embedder-callable on the `HostBuilder` chain
+//!   BEFORE `run()`), nothing in `secrets.rs`/`bootstrap.rs` has a
+//!   pre-`run()` call path. No site here needs ruling P's allowlist; the
+//!   structural `eprintln!`-count pins below expect **zero** survivors in
+//!   EITHER file, not "P plus something" the way cluster 6's did.
+//!
+//! ## Worker stdout (rule 6): N/A -- not worker-reachable.
+//! Neither `open_secrets_backend_from_env` nor `bootstrap_all` is called
+//! from `run_worker`/`build_worker_executor`, or from anything either of
+//! those calls (`rg -n 'open_secrets_backend_from_env|bootstrap_all|bootstrap::'
+//! host/src/lib.rs` -- the only two call sites are both inside `serve`,
+//! `:979`/`:1307`, confirmed above). No new worker-stdout pin is needed for
+//! this cluster (contrast cluster 6's `:333` coordinator line, which IS
+//! worker-reachable and so DID need one).
+//!
+//! ## CREDENTIAL FINDINGS (rule 8, secrets.rs; recorded FIRST per the brief)
+//!
+//! **Finding 1 -- `secrets_openbao.rs::map_ureq_err`'s `Status` arm echoes
+//! the OpenBao SERVER's own HTTP error response body (up to 500 chars)
+//! verbatim into the `io::Error` that becomes `{e}` at `secrets.rs:511`
+//! (`"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check:
+//! {e}"`).** `secrets_openbao.rs:305-314`:
+//! `io::Error::other(format!("openbao: HTTP {code}: {truncated}"))`. OpenBao
+//! is an OPERATOR-run, trusted secrets-manager backend (not a "guest" verb
+//! in the ADR-0100 D6 sense), so this stays on the host `restact.secrets`
+//! target per the brief's own instruction ("do not paper over it with a
+//! guest target, because guest targets still print to stderr") -- but the
+//! finding stands regardless of target: an OpenBao deployment that echoes a
+//! sensitive detail in an error body (a misconfigured OpenBao policy
+//! message, for example) would reach stderr, and, once this cluster lands,
+//! the exportable `restact.secrets` target. Pre-existing (this conversion
+//! changes nothing about WHAT text `{e}` carries, only how it is emitted --
+//! rule 1). Recommend a DEFERRED row for stage C review, matching cluster
+//! 5's P-1/P-2 and cluster 6's n-7 precedent for a similar IdP/JWKS-URL
+//! finding.
+//!
+//! **Finding 2 -- a `RESTACT_SECRETS_URL` an operator embeds with userinfo
+//! credentials (`https://user:pass@host/mount`, unusual but legal syntax)
+//! is echoed verbatim by THREE sites.** `open_secrets_backend_from_env`
+//! prints the RAW env value at `secrets.rs:472` (`FatalUnknownScheme`, `{u}`)
+//! and `open_openbao_backend` prints it at `:505` (`{url}`, the
+//! `open_secrets_backend_from_env`'s own un-parsed `Selection::OpenBao(url)`
+//! payload -- the raw env string, not `parse_openbao_url`'s split
+//! `base_url`). Additionally, `secrets_openbao.rs::map_ureq_err`'s
+//! `Transport` arm (`:312`, `io::Error::other(format!("openbao: {t}"))`)
+//! embeds ureq 2.12's `Transport` `Display`, which prints the full
+//! CONNECTION-TARGET URL including any userinfo (the same ureq behavior
+//! review-B6-c6.md's m-2/n-7 already recorded for the OIDC JWKS URL) -- this
+//! can surface through `:511`'s `{e}` too, on a connect failure. **This is
+//! the operator echoing back a value THEY typed into their own env var** --
+//! the same class as every other `{raw}`/`{jwks_url}`-style config-echo
+//! line already accepted elsewhere in this host (e.g. cluster 6's
+//! `RESTACT_OBJECT_BINDING='{raw}'` warning) -- not a THIRD PARTY's
+//! credential reaching stderr. Recorded as a finding per the brief's
+//! instruction ("if a value can carry a credential, flag it"), not treated
+//! as Blocking: rule 1 forbids changing what these lines print, and the
+//! risk is the operator's own typo, not an external leak.
+//!
+//! No other secrets.rs `{e}`/`{path}` traces to anything beyond: the
+//! operator's own `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT`/
+//! `RESTACT_SECRETS_TOKEN_FILE` env values; `io::Error`s from
+//! `std::fs`/`serde_json` (host/library text -- confirmed live below,
+//! `serde_json`'s parse-failure Display never quotes the secret file's OWN
+//! decoded content, only a line/column position); and, for the D8 audit
+//! line, the HTTP data-plane CALLER's own `object_path`/`principal` (traced
+//! next).
+//!
+//! ## Verdict table
+//!
+//! | Site | Level | Target | Pre-init | Why |
+//! |---|---|---|---|---|
+//! | `secrets.rs:439` `"fatal: cannot open RESTACT_SECRETS_URL={path}: {e}"` | ERROR | `TARGET_SECRETS` (new) | NO | `fatal:` + `exit(1)`; `{path}` is the operator's own env value (post `file:`-prefix-strip); `{e}` is `FileSecretsBackend::open`'s `io::Error` -- `write_atomic_secure`'s own `fs::OpenOptions`/`fs::rename` errors, or `check_secure_permissions`'s own message (embeds the SAME known path + a computed octal mode) -- host/library text throughout. |
+//! | `secrets.rs:443` `"fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s `io::Error` -- `check_secure_permissions` (host text) or `read_map`'s `serde_json::from_slice` parse error, whose `Display` is `"{msg} at line L column C"` -- a position, never a quoted excerpt of the secret file's own (base64) content (live-confirmed below: `"EOF while parsing a value at line 1 column 0"` for an empty file). |
+//! | `secrets.rs:450-453` (flattened) `"fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static, no interpolation. |
+//! | `secrets.rs:458-466` (flattened) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend … {{\"value\":…}} …"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static host text (the embedded `{{\"value\":…}}` is the literal JSON shape a client would PUT, not an interpolated value). Reachable only in a build WITHOUT the `openbao` Cargo feature (`decide`'s `openbao_compiled: false` branch) -- the process-level byte pin below is `#[cfg(not(feature = "openbao"))]`-gated to match; the SITE_TABLE structural pin is textual (feature-independent), matching cluster 6's postgres precedent. |
+//! | `secrets.rs:471-473` (flattened) `"fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{u}` is the operator's own raw env value (Finding 2). |
+//! | `secrets.rs:493-497` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; fully static. |
+//! | `secrets.rs:504-505` (flattened, `#[cfg(feature = "openbao")]`) `"fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{url}` operator env (Finding 2); `{token_file}` operator env (the FILE PATH only -- the token VALUE itself is held only as `Zeroizing<String>` and never reaches this or any other message); `{e}` is `OpenBaoSecretsBackend::open`'s error -- `parse_openbao_url` (host text, echoes `{url}` again) or `read_token_file` (host text: permission/UTF-8/empty-file messages naming the SAME known path, never the token bytes). |
+//! | `secrets.rs:511` `"fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}"` | ERROR | `TARGET_SECRETS` | NO | `fatal:` + `exit(1)`; `{e}` is `ping()`'s error via `map_ureq_err` -- Findings 1 and 2 above. `#[cfg(feature = "openbao")]`. |
+//! | `secrets.rs:658-660` `"secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}"` (arg: `crate::store::now_unix()`) | INFO | `TARGET_SECRETS_AUDIT` (new -- **not explicitly named by the brief; see "Ruling needed" below**) | NO | D8's metadata-only audit record -- "everything else" (rule 2: neither a `fatal:`/`error:` failure report nor a `warning:` degraded-condition line; it fires on EVERY outcome, `ok` included). `object_path`/`principal` are traced next. |
+//! | `bootstrap.rs:125-126` `"warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"` | WARN | `TARGET_BOOT` (reused) | NO | Degraded (refuses, tier stays off), not itself the failure report of an operation that was attempted; `{path}` operator env; `{actual}`/`{expected}` are host-computed sha256 hex digests. |
+//! | `bootstrap.rs:133` `"warning: could not register JS runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{path}` operator env; `{e}` is `register_script_runtime`'s `DeployError` -- traced to `compile_code`'s wasmtime COMPONENT-validation error only (`check_imports`/`put_blob` are the only other `?`-propagated calls in that function, both host text) -- `register_script_runtime` never calls `run_runtime`, so `InvokeError::Guest` can NEVER reach this site (confirmed live below: `"invalid component: failed to parse WebAssembly module"`, wasmtime's own fixed message). |
+//! | `bootstrap.rs:155-156` `"warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"` | WARN | `TARGET_BOOT` | NO | Same shape as `:125`. |
+//! | `bootstrap.rs:163` `"warning: could not register Python runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | Same trace as `:133` (identical call shape, same `register_script_runtime`). |
+//! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM (the JS interpreter's own parse-error text, which embeds a source-derived line/column, live-confirmed below: `"Error: expecting ';'\n    at verb:1:9\n"` for a deliberately-broken fixture) is identical to what a hostile verb upload would produce. Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
+//! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message. **Not live-driven here**: this worktree has no built `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm` (`RESTACT_REQUIRE_JS=1` only mandates the JS runner), and building one is out of this test-authoring task's scope. Structurally pinned via `SITE_TABLE` only, matching the class of "genuinely undriven here" sites every prior cluster's pin file has named (cluster 6's `LOG_READYZ`, cluster 5's `UnsupportedKey`/userinfo DEFERRED items). |
+//! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`). |
+//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Not live-driven here**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to SUCCEED first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- `examples/render-html/target/.../render_html.wasm` is not built in this worktree, and building it is out of scope. Structurally pinned via `SITE_TABLE` only. |
+//! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error` -- here always a plain `std::fs::read` `io::Error` (host text), since `examples/demo/target/.../demo.wasm` is not built in ANY of this task's environments -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. |
+//!
+//! ## Ruling needed -- `TARGET_SECRETS_AUDIT`
+//!
+//! The brief names exactly one target for the whole file, "`restact.secrets`
+//! for secrets-backend boot", and does not separately address the D8 audit
+//! line (`secrets::audit`). Unlike the boot-refusal sites, the audit line is
+//! NOT reachable from `serve()`'s own startup sequence -- it fires per HTTP
+//! request, from `wasm_exec::data::secret_mount_put`/`secret_mount_delete`,
+//! themselves called ONLY from `data_plane.rs`'s HTTP PUT/DELETE handlers
+//! (`data_plane.rs:329`/`:465` -- `rg` confirms no OTHER caller; in
+//! particular no `wasm_exec` verb-execution path calls either, so this line
+//! is never guest-reachable). Following the established codebase convention
+//! -- EVERY D8-style audit trail (cluster 4's `egress-audit:`/`llm-audit:`)
+//! gets its OWN target distinct from its file's boot/config-warning target,
+//! specifically so an operator can silence configuration noise while
+//! keeping the audit trail (or vice versa), the exact reasoning
+//! review-B6-c34.md's m-2 recorded for `egress-audit:`/`llm-audit:` -- this
+//! pin file assigns the D8 secrets audit line its own **`TARGET_SECRETS_AUDIT`
+//! = `"restact.secrets.audit"`**, a HOST target (not `restact.guest.*`,
+//! since nothing about this line is guest-reachable). This is a
+//! test-engineer judgment call, not an explicit brief instruction --
+//! flagged here for the orchestrator/reviewer to confirm or override before
+//! the implementer wires it up.
+//!
+//! ## Drive-ability
+//!
+//! **16 of 18 sites are driven live against the real binary below** (11
+//! against the default build, 3 against an `openbao`-featured build, plus
+//! the D8 audit line's 4 outcome variants against the default build). The
+//! two undriven sites (`bootstrap.rs:260`/`:351`) are named above; both need
+//! a build artifact this worktree does not have (`py_runner.wasm`/
+//! `render_html.wasm`) and are pinned structurally only via `SITE_TABLE`.
+//!
+//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4` (default features);
+//! the `openbao`-gated tests additionally need `cargo test --features
+//! openbao --test adr0100_b6_c7a_secrets_bootstrap`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+#[path = "common/site_pin.rs"]
+mod site_pin;
+
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// Every ADR-0100 knob this file exercises, explicitly unset on the
+/// baseline `Command` so one test's env never leaks into another's
+/// expectations by inheritance from the shell (matching every sibling
+/// suite's `strip_telemetry_env`).
+fn strip_telemetry_env(cmd: &mut Command) {
+    cmd.env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+        .env_remove("OTEL_EXPORTER_OTLP_HEADERS")
+        .env_remove("OTEL_SDK_DISABLED")
+        .env_remove("RESTACT_LOG")
+        .env_remove("RESTACT_LOG_FORMAT")
+        .env_remove("RESTACT_SECRETS_URL")
+        .env_remove("RESTACT_SECRETS_MOUNT")
+        .env_remove("RESTACT_SECRETS_TOKEN_FILE")
+        .env_remove("RESTACT_JS_RUNNER_WASM")
+        .env_remove("RESTACT_JS_RUNNER_SHA")
+        .env_remove("RESTACT_PY_RUNNER_WASM")
+        .env_remove("RESTACT_PY_RUNNER_SHA")
+        .env_remove("RESTACT_SITE_DIR")
+        .env_remove("RESTACT_DEMO_WASM")
+        .env_remove("RESTACT_RENDER_WASM")
+        .env_remove("RESTACT_RENDER_PDF_WASM")
+        .env_remove("RESTACT_DOCS_DIR");
+}
+
+// ── Harness: spawn the real restact-host binary, capture its stderr ───────
+
+struct HostProc {
+    child: Child,
+    base: String,
+    log: Arc<Mutex<Vec<u8>>>,
+    _data: tempfile::TempDir,
+}
+
+impl HostProc {
+    fn start(extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let port = free_port();
+        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let mut cmd = Command::new(bin);
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_DATA_DIR", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        strip_telemetry_env(&mut cmd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+                break;
+            }
+            if Instant::now() > deadline {
+                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self { child, base, log, _data: data }
+    }
+
+    fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
+    }
+
+    fn stderr_len(&self) -> usize {
+        self.log.lock().expect("log mutex").len()
+    }
+
+    fn settle(&self) {
+        let mut last = self.stderr_len();
+        let mut stable = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stable < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+            let now = self.stderr_len();
+            if now == last {
+                stable += 1;
+            } else {
+                stable = 0;
+                last = now;
+            }
+        }
+    }
+
+    fn put(&self, path: &str, body: &str) -> u16 {
+        match ureq::put(&format!("{}/v1/{path}", self.base))
+            .set("Content-Type", "application/json")
+            .send_string(body)
+        {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("PUT request failed to even get a status: {e}"),
+        }
+    }
+
+    fn delete(&self, path: &str) -> u16 {
+        match ureq::delete(&format!("{}/v1/{path}", self.base)).call() {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("DELETE request failed to even get a status: {e}"),
+        }
+    }
+}
+
+impl Drop for HostProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Spawn the real binary, wait for it to EXIT (never binds against a fatal
+/// boot refusal), and return `(exit_code, stderr)` -- mirrors cluster 6's
+/// own `run_to_exit`, including its M-5 fix (join the reader thread rather
+/// than sleeping a fixed duration, which can truncate captured stderr under
+/// gate load).
+fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
+    let data = tempfile::tempdir().expect("tempdir");
+    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let port = free_port();
+    let mut cmd = Command::new(bin);
+    cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    strip_telemetry_env(&mut cmd);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    let end = Instant::now() + deadline;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+            panic!("restact-host did not exit within {deadline:?}; stderr so far:\n{so_far}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    reader.join().expect("reader thread panicked");
+    let text = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+    (status.code(), text)
+}
+
+/// Mask ONLY the OS-dependent digit run inside `(os error N)` -- "mask
+/// digits only" (pin brief item 2), narrower than a blanket digit mask so
+/// a path containing digits (a tempdir suffix) is never disturbed.
+fn mask_os_error_code(s: &str) -> String {
+    const NEEDLE: &str = "(os error ";
+    if let Some(i) = s.find(NEEDLE) {
+        let after = &s[i + NEEDLE.len()..];
+        if let Some(j) = after.find(')') {
+            let mut out = String::new();
+            out.push_str(&s[..i + NEEDLE.len()]);
+            out.push('#');
+            out.push_str(&after[j..]);
+            return out;
+        }
+    }
+    s.to_string()
+}
+
+/// Mask ONLY the digits of the D8 audit line's trailing `ts=<unix-seconds>`
+/// -- everything else in `secrets-audit: op=… path=… principal=… outcome=…
+/// ts=…` is deterministic given a fixed request. review-B6-c34.md's R2-B1(b)
+/// named the failure mode a naive "mask everything after the last known
+/// prefix" invites (a byte appended past the mask point passes silently) --
+/// this instead requires the tail to be ALL DIGITS and nothing else, so a
+/// field appended after `ts=<digits>` is NOT swallowed by the mask.
+fn mask_audit_ts(line: &str) -> String {
+    match line.rsplit_once(" ts=") {
+        Some((head, ts)) if !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{head} ts=<TS>")
+        }
+        _ => line.to_string(),
+    }
+}
+
+fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
+    let mut found = None;
+    for line in stderr.lines() {
+        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("message").and_then(|m| m.as_str()) == Some(expected_message) {
+            found = Some(v);
+            break;
+        }
+    }
+    let v = found.unwrap_or_else(|| {
+        panic!("RESTACT_LOG_FORMAT=json: no JSON line had message == {expected_message:?}; full stderr:\n{stderr}")
+    });
+    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
+    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// secrets.rs -- process-level byte pins, default (non-openbao) build.
+// ═════════════════════════════════════════════════════════════════════════
+
+fn bad_path_fatal_prefix(path: &str) -> String {
+    format!("fatal: cannot open RESTACT_SECRETS_URL={path}: ")
+}
+
+/// Pin brief item 2, site 1: "a bad RESTACT_SECRETS_URL path (fatal: cannot
+/// open …)". A `file:` URL whose parent directory does not exist -- no
+/// concurrent holder or permissions trick needed.
+#[test]
+fn b6c7a_secrets_url_nonexistent_parent_dir_fatal_byte_pinned() {
+    let bogus_path = "/nonexistent-dir-xyz-c7a-pin/secrets.json";
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{bogus_path}")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "a bad RESTACT_SECRETS_URL must be a fatal boot refusal; stderr:\n{stderr}");
+    let expected = format!(
+        "{}No such file or directory (os error #)",
+        bad_path_fatal_prefix(bogus_path)
+    );
+    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
+    assert!(
+        masked.iter().any(|l| l == &expected),
+        "expected the byte-identical line {expected:?}; masked stderr:\n{masked:#?}\nraw \
+         stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_url_nonexistent_parent_dir_is_an_error_event_on_restact_secrets() {
+    let bogus_path = "/nonexistent-dir-xyz-c7a-pin/secrets.json";
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{bogus_path}")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let prefix = bad_path_fatal_prefix(bogus_path);
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
+    });
+    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
+    assert_eq!(v["level"], "ERROR", "wrong level: {v}");
+}
+
+/// Pin brief item 2, site 2: "a secrets file that fails its boot check" --
+/// a 0600 file that EXISTS (so `open()` succeeds -- it never parses JSON)
+/// but is empty, so `ping()`'s `read_map` -> `serde_json::from_slice` fails
+/// deterministically with `"EOF while parsing a value at line 1 column 0"`.
+fn secrets_boot_check_fail_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: EOF while parsing a value \
+     at line 1 column 0"
+}
+
+#[test]
+fn b6c7a_secrets_file_fails_boot_check_fatal_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, b"").expect("seed an empty (but 0600) secrets file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == secrets_boot_check_fail_line()),
+        "expected the byte-identical line {:?}; full stderr:\n{stderr}",
+        secrets_boot_check_fail_line()
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_file_fails_boot_check_is_an_error_event_on_restact_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, b"").expect("seed an empty (but 0600) secrets file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("file:{}", path.display())),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, secrets_boot_check_fail_line(), "restact.secrets", "ERROR");
+}
+
+fn secrets_partial_config_fatal_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) \
+     \u{2014} set both, or neither"
+}
+
+#[test]
+fn b6c7a_secrets_url_without_mount_fatal_byte_identical() {
+    let (code, stderr) =
+        run_to_exit(&[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused.json")], Duration::from_secs(30));
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == secrets_partial_config_fatal_line()),
+        "expected the byte-identical line; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_url_without_mount_is_an_error_event_on_restact_secrets() {
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused.json"), ("RESTACT_LOG_FORMAT", "json")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, secrets_partial_config_fatal_line(), "restact.secrets", "ERROR");
+}
+
+fn secrets_unknown_scheme_fatal_line(u: &str) -> String {
+    format!("fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)")
+}
+
+#[test]
+fn b6c7a_secrets_url_unknown_scheme_fatal_byte_identical() {
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_SECRETS_URL", "s3://bucket/key"), ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let expected = secrets_unknown_scheme_fatal_line("s3://bucket/key");
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_secrets_url_unknown_scheme_is_an_error_event_on_restact_secrets() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "s3://bucket/key"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let expected = secrets_unknown_scheme_fatal_line("s3://bucket/key");
+    assert_json_line(&stderr, &expected, "restact.secrets", "ERROR");
+}
+
+/// `#[cfg(not(feature = "openbao"))]`: this fatal refusal is reachable only
+/// in a build WITHOUT the `openbao` Cargo feature (`decide`'s
+/// `openbao_compiled: false` arm) -- with the feature compiled,
+/// `RESTACT_SECRETS_URL=https://…` selects `Selection::OpenBao` instead
+/// (see `b6c7a_openbao_*` below). Mirrors cluster 6's postgres-feature
+/// mutual-exclusion pattern.
+fn openbao_not_compiled_fatal_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this \
+     binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather \
+     than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional \
+     fallback here \u{2014} continuing would leave the configured mount an ordinary object \
+     prefix, where a client's {\"value\":\u{2026}} PUT persists the secret in the object store, \
+     exactly the class this feature exists to remove. Rebuild with `--features openbao`, or \
+     point RESTACT_SECRETS_URL at a `file:` path."
+}
+
+#[cfg(not(feature = "openbao"))]
+#[test]
+fn b6c7a_openbao_not_compiled_fatal_byte_identical() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "https://vault.internal/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == openbao_not_compiled_fatal_line()),
+        "expected the byte-identical line; full stderr:\n{stderr}"
+    );
+}
+
+#[cfg(not(feature = "openbao"))]
+#[test]
+fn b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "https://vault.internal/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, openbao_not_compiled_fatal_line(), "restact.secrets", "ERROR");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// secrets.rs -- `#[cfg(feature = "openbao")]` process-level byte pins.
+// Run via `cargo test --features openbao --test adr0100_b6_c7a_secrets_bootstrap`.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "openbao")]
+fn openbao_token_file_missing_fatal_line() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is \
+     not set (ADR-0087 D3) \u{2014} the backend credential is a token FILE, never inline env"
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_openbao_token_file_unset_fatal_byte_identical() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "https://vault.internal:8200/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == openbao_token_file_missing_fatal_line()),
+        "expected the byte-identical line; full stderr:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_json_format_openbao_token_file_unset_is_an_error_event_on_restact_secrets() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "https://vault.internal:8200/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, openbao_token_file_missing_fatal_line(), "restact.secrets", "ERROR");
+}
+
+/// A syntactically valid token FILE (0700 dir, 0600 file, non-empty), but a
+/// malformed `RESTACT_SECRETS_URL` (no KV v2 mount path after the host) --
+/// `OpenBaoSecretsBackend::open`'s own `parse_openbao_url` fails BEFORE any
+/// network I/O or even a token-file read, fully deterministic.
+#[cfg(feature = "openbao")]
+fn make_token_file() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+    let path = dir.path().join("token");
+    std::fs::write(&path, b"s.c7a-dummy-token\n").expect("write token file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+    let path_str = path.display().to_string();
+    (dir, path_str)
+}
+
+#[cfg(feature = "openbao")]
+fn openbao_cannot_open_fatal_prefix(url: &str, token_file: &str) -> String {
+    format!("fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): ")
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_openbao_url_missing_mount_path_fatal_byte_identical() {
+    let (_dir, token_file) = make_token_file();
+    let url = "https://vault.internal:8200";
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", url),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let expected = format!(
+        "{}RESTACT_SECRETS_URL='{url}' must include the KV v2 mount path after the host, e.g. \
+         https://vault.internal:8200/secret (ADR-0087 D2)",
+        openbao_cannot_open_fatal_prefix(url, &token_file)
+    );
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_json_format_openbao_url_missing_mount_path_is_an_error_event_on_restact_secrets() {
+    let (_dir, token_file) = make_token_file();
+    let url = "https://vault.internal:8200";
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", url),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let prefix = openbao_cannot_open_fatal_prefix(url, &token_file);
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
+    });
+    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
+    assert_eq!(v["level"], "ERROR", "wrong level: {v}");
+}
+
+/// A valid mount + token file, but `RESTACT_SECRETS_URL` points at loopback
+/// port 1 (nothing listens there) -- `open()` succeeds (no network I/O);
+/// `ping()`'s HTTP round trip refuses the connection deterministically.
+#[cfg(feature = "openbao")]
+fn openbao_ping_failed_prefix() -> &'static str {
+    "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: "
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_openbao_ping_unreachable_fatal_byte_pinned_os_error_masked() {
+    let (_dir, token_file) = make_token_file();
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "http://localhost:1/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let expected = format!(
+        "{}openbao: http://localhost:1/v1/auth/token/lookup-self: Connection Failed: Connect \
+         error: Connection refused (os error #)",
+        openbao_ping_failed_prefix()
+    );
+    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
+    assert!(
+        masked.iter().any(|l| l == &expected),
+        "expected the byte-identical line {expected:?}; masked stderr:\n{masked:#?}\nraw \
+         stderr:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secrets() {
+    let (_dir, token_file) = make_token_file();
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "http://localhost:1/secret"),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    let prefix = openbao_ping_failed_prefix();
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix))
+    });
+    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
+    assert_eq!(v["level"], "ERROR", "wrong level: {v}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// secrets.rs -- the D8 audit line (`secrets-audit:`), driven end-to-end
+// through the HTTP data-plane PUT/DELETE mediation, default build.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// Drives all four outcome shapes this cluster's own recipe can reach
+/// without a second identity: `create` (ok), `rotate` (ok), `delete` of a
+/// path that was never created (`not-found`), and `delete` of an existing
+/// one (ok). `object_path`/`principal` are the HTTP CALLER's own values
+/// (never guest/verb-chosen -- `secret_mount_put`/`secret_mount_delete` are
+/// reachable only from `data_plane.rs`'s HTTP handlers, confirmed above),
+/// so this stays a HOST-target line, matching cluster 3+4's `TARGET_MGMT`
+/// precedent for a caller-chosen concrete path.
+#[test]
+fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+    ]);
+
+    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-1"}"#), 204, "create");
+    assert_eq!(host.put("ws/w1/secrets/c7a-stripe-key", r#"{"value":"sekrit-2"}"#), 204, "rotate");
+    assert_eq!(host.delete("ws/w1/secrets/c7a-never-created"), 404, "delete of an absent key");
+    assert_eq!(host.delete("ws/w1/secrets/c7a-stripe-key"), 204, "delete of the existing key");
+    host.settle();
+
+    let stderr = host.stderr_text();
+    let masked: Vec<String> = stderr.lines().map(mask_audit_ts).collect();
+    let expect_line = |op: &str, path: &str, outcome: &str| {
+        format!("secrets-audit: op={op} path={path} principal=anonymous outcome={outcome} ts=<TS>")
+    };
+    for expected in [
+        expect_line("create", "ws/w1/secrets/c7a-stripe-key", "ok"),
+        expect_line("rotate", "ws/w1/secrets/c7a-stripe-key", "ok"),
+        expect_line("delete", "ws/w1/secrets/c7a-never-created", "not-found"),
+        expect_line("delete", "ws/w1/secrets/c7a-stripe-key", "ok"),
+    ] {
+        assert!(
+            masked.iter().any(|l| l == &expected),
+            "expected the byte-identical (ts-masked) line {expected:?}; masked \
+             stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_secrets_audit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets_path = dir.path().join("secrets.json");
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    assert_eq!(host.put("ws/w1/secrets/c7a-json-key", r#"{"value":"sekrit"}"#), 204);
+    host.settle();
+    let stderr = host.stderr_text();
+    let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix))
+    });
+    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.secrets.audit", "wrong target: {v}");
+    assert_eq!(v["level"], "INFO", "wrong level: {v}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// bootstrap.rs -- process-level byte pins (all default build; no `openbao`
+// feature interaction in this file).
+// ═════════════════════════════════════════════════════════════════════════
+
+fn write_fixed_bytes(path: &std::path::Path, content: &[u8]) {
+    std::fs::write(path, content).expect("write fixture bytes");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Pin brief item 2, site 3: "a JS/Python runtime path that cannot be
+/// registered" -- SHA-pin mismatch variant, JS side. Fixed content (a
+/// scratch file we write ourselves), so the "actual" sha256 is fully
+/// deterministic and computed the SAME way production does
+/// (`store::sha256_hex`, mirrored here via the `sha2` crate rather than
+/// depending on that `pub(crate)` function).
+#[test]
+fn b6c7a_js_runner_sha_mismatch_warning_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("js-runner-fixture.bin");
+    let content = b"c7a fixed content for the js sha mismatch pin";
+    write_fixed_bytes(&path, content);
+    let actual = sha256_hex(content);
+    let wrong_sha = "0".repeat(64);
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_JS_RUNNER_SHA", &wrong_sha),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = format!(
+        "warning: JS runner at {} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {wrong_sha}; \
+         refusing to register (JavaScript tier disabled)",
+        path.display()
+    );
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("js-runner-fixture.bin");
+    let content = b"c7a fixed content for the js sha mismatch json pin";
+    write_fixed_bytes(&path, content);
+    let actual = sha256_hex(content);
+    let wrong_sha = "1".repeat(64);
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_JS_RUNNER_SHA", &wrong_sha),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = format!(
+        "warning: JS runner at {} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {wrong_sha}; \
+         refusing to register (JavaScript tier disabled)",
+        path.display()
+    );
+    assert_json_line(&stderr, &expected, "restact.boot", "WARN");
+}
+
+/// Python sibling of the JS SHA-mismatch pin above.
+#[test]
+fn b6c7a_py_runner_sha_mismatch_warning_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("py-runner-fixture.bin");
+    let content = b"c7a fixed content for the py sha mismatch pin";
+    write_fixed_bytes(&path, content);
+    let actual = sha256_hex(content);
+    let wrong_sha = "2".repeat(64);
+    let host = HostProc::start(&[
+        ("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_PY_RUNNER_SHA", &wrong_sha),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = format!(
+        "warning: Python runner at {} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins \
+         {wrong_sha}; refusing to register (Python tier disabled)",
+        path.display()
+    );
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// Pin brief item 2, site 3 (registration-failure variant, JS side): the
+/// SHA check is skipped (`RESTACT_JS_RUNNER_SHA` unset), and
+/// `register_script_runtime` itself refuses non-wasm bytes deterministically
+/// via wasmtime's own component-validation error -- fully static text, no
+/// masking.
+fn registration_failure_line(kind: &str, path: &str) -> String {
+    format!("warning: could not register {kind} runtime from {path}: invalid component: failed to parse WebAssembly module")
+}
+
+#[test]
+fn b6c7a_js_runner_registration_failure_warning_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin");
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
+    let stderr = host.stderr_text();
+    let expected = registration_failure_line("JS", &path.display().to_string());
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-json");
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = registration_failure_line("JS", &path.display().to_string());
+    assert_json_line(&stderr, &expected, "restact.boot", "WARN");
+}
+
+#[test]
+fn b6c7a_py_runner_registration_failure_warning_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-py");
+    let host = HostProc::start(&[("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
+    let stderr = host.stderr_text();
+    let expected = registration_failure_line("Python", &path.display().to_string());
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// Pin brief item 2, site 4: "a demo or example bootstrap failure, if an env
+/// points at a missing file" -- the JS EXAMPLE variant, DRIVEN LIVE (rule 8):
+/// the REAL js-runner artifact (`RESTACT_REQUIRE_JS=1` mandates it present)
+/// registers successfully, then `deploy_source` rejects a deliberately
+/// invalid `hello.js`, producing `InvokeError::Guest`'s own interpreter
+/// error text (which embeds a source-derived line/column) -- the message is
+/// MULTI-LINE, so this pin checks the exact three-line block via a
+/// substring match on the joined text rather than a single `.lines()` hit.
+fn js_example_guest_fixture() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    default
+}
+
+#[test]
+fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text() {
+    let runner = js_example_guest_fixture();
+    if !runner.exists() {
+        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
+                    test.";
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+        }
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    let site_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
+    std::fs::write(
+        site_dir.path().join("examples/hello.js"),
+        b"function invoke(i) { this is not valid javascript syntax @@@ ",
+    )
+    .expect("write broken hello.js fixture");
+    let host = HostProc::start(&[
+        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+    ]);
+    let stderr = host.stderr_text();
+    let expected_block =
+        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
+    assert!(
+        stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// The docs:renderHTML sibling of the registration-failure pin above --
+/// `deploy()` (not `deploy_source`) validates via wasmtime COMPONENT
+/// parsing only, so a garbage-bytes file is enough (no `InvokeError::Guest`
+/// path exists here -- rule 8 does not apply, confirmed by the header
+/// table's trace).
+#[test]
+fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin");
+    let host = HostProc::start(&[("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path"))]);
+    let stderr = host.stderr_text();
+    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
+                     parse WebAssembly module";
+    assert!(
+        stderr.lines().any(|l| l == expected),
+        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("not-a-wasm-component.bin");
+    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin-json");
+    let host = HostProc::start(&[
+        ("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path")),
+        ("RESTACT_LOG_FORMAT", "json"),
+    ]);
+    let stderr = host.stderr_text();
+    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
+                     parse WebAssembly module";
+    assert_json_line(&stderr, expected, "restact.boot", "WARN");
+}
+
+/// Pin brief item 4: "a demo or example bootstrap failure, if an env points
+/// at a missing file" -- the DEMO variant, driven by DEFAULT ABSENCE
+/// (`examples/demo/target/.../demo.wasm` is not built in any of this task's
+/// environments; this is the exact line T4's now-removed exemption named).
+fn demo_bootstrap_failure_prefix(demo_path: &str) -> String {
+    format!("warning: could not bootstrap demo from {demo_path}: ")
+}
+
+#[test]
+fn b6c7a_demo_bootstrap_default_missing_wasm_warning_byte_pinned() {
+    let host = HostProc::start(&[]);
+    let stderr = host.stderr_text();
+    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
+    let expected = format!("{}No such file or directory (os error #)", demo_bootstrap_failure_prefix(default_path));
+    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
+    assert!(
+        masked.iter().any(|l| l == &expected),
+        "expected the byte-identical (os-error-masked) line {expected:?}; masked \
+         stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c7a_json_format_demo_bootstrap_default_missing_wasm_is_a_warn_event_on_restact_boot() {
+    let host = HostProc::start(&[("RESTACT_LOG_FORMAT", "json")]);
+    let stderr = host.stderr_text();
+    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
+    let prefix = demo_bootstrap_failure_prefix(default_path);
+    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
+        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
+    });
+    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
+    assert_eq!(v["level"], "WARN", "wrong level: {v}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Pin 3 -- filter (pin brief item 3): RESTACT_LOG=error hides a bootstrap
+// WARN but not a secrets `fatal:`; `restact.secrets=off` silences the fatal
+// line (the documented D3(c) residual -- asserted AS DOCUMENTED, not
+// treated as a defect). Every absence assertion carries a same-payload
+// presence control (review B6-c5.md's m-1 pattern).
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal() {
+    // Half 1: RESTACT_LOG=error hides the bootstrap WARN (the default
+    // demo-missing-wasm line).
+    let host = HostProc::start(&[("RESTACT_LOG", "error")]);
+    let stderr = host.stderr_text();
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("warning: could not bootstrap demo from ")),
+        "RESTACT_LOG=error must hide the WARN-level demo-bootstrap line via a live EnvFilter; \
+         full stderr:\n{stderr}"
+    );
+    // Presence control: a second host differing ONLY in RESTACT_LOG (unset)
+    // must print the byte-identical line.
+    let host2 = HostProc::start(&[]);
+    let stderr2 = host2.stderr_text();
+    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
+    let prefix = demo_bootstrap_failure_prefix(default_path);
+    assert!(
+        stderr2.lines().any(|l| l.starts_with(&prefix)),
+        "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
+         the demo-bootstrap warning MUST print; full stderr:\n{stderr2}"
+    );
+
+    // Half 2: RESTACT_LOG=error must NOT hide a secrets `fatal:` (ERROR)
+    // line -- a presence assertion, so no separate control is needed.
+    let (code, stderr3) = run_to_exit(
+        &[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-2.json"), ("RESTACT_LOG", "error")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr3}");
+    assert!(
+        stderr3.lines().any(|l| l == secrets_partial_config_fatal_line()),
+        "RESTACT_LOG=error must NOT hide an ERROR-level secrets fatal line; full \
+         stderr:\n{stderr3}"
+    );
+}
+
+/// The documented D3(c) residual: `restact.secrets=off` silences even the
+/// `fatal:` line (an explicit, narrower-than-`error` directive can quiet
+/// anything, matching cluster 3+4's egress precedent and cluster 6's
+/// `restact.boot=off` pin). Asserted as documented, not treated as a defect
+/// -- the brief's own instruction.
+#[test]
+fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"),
+            ("RESTACT_LOG", "restact.secrets=off"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "the boot refusal itself must still occur; stderr:\n{stderr}");
+    assert!(
+        !stderr.lines().any(|l| l == secrets_partial_config_fatal_line()),
+        "RESTACT_LOG=restact.secrets=off must silence the secrets fatal line (documented D3(c) \
+         residual); full stderr:\n{stderr}"
+    );
+    // Presence control: the SAME payload with RESTACT_LOG unset prints it.
+    let (code2, stderr2) =
+        run_to_exit(&[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json")], Duration::from_secs(30));
+    assert_eq!(code2, Some(1), "stderr:\n{stderr2}");
+    assert!(
+        stderr2.lines().any(|l| l == secrets_partial_config_fatal_line()),
+        "presence control: with RESTACT_LOG unset (the ONLY difference), the byte-identical \
+         fatal line MUST print; full stderr:\n{stderr2}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Rule 9: EVERY converted site's level, target and args, via the shared
+// `site_pin` helper. Before conversion lands, every fragment below lives
+// inside a plain `eprintln!(...)` call, so `locate_and_extract` cannot find
+// an enclosing `tracing::` call at all -- this test is RED for exactly that
+// reason (pasted in the authoring report).
+// ═════════════════════════════════════════════════════════════════════════
+
+const SITE_TABLE: &[site_pin::SitePin] = &[
+    // -- secrets.rs (9 sites) --
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: cannot open RESTACT_SECRETS_URL={path}: {e}",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL secrets file failed its boot check: {e}",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\\\"value\\\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path.",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: {e}",
+        level: "error",
+        target: "TARGET_SECRETS",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/secrets.rs",
+        fragment: "secrets-audit: op={op} path={object_path} principal={principal} outcome={outcome} ts={}",
+        level: "info",
+        target: "TARGET_SECRETS_AUDIT",
+        args: "crate::store::now_unix()",
+    },
+    // -- bootstrap.rs (9 sites) --
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not register JS runtime from {path}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not register Python runtime from {path}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not bootstrap JS example '{route}': {e}",
+        level: "warn",
+        target: "TARGET_GUEST_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not bootstrap Python example '{route}': {e}",
+        level: "warn",
+        target: "TARGET_GUEST_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not deploy {route}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not seed docs/{stem}: {e:?}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: could not bootstrap demo from {demo_path}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+];
+
+#[test]
+fn b6c7a_every_site_has_pinned_level_target_and_args() {
+    assert_eq!(
+        SITE_TABLE.len(),
+        18,
+        "cluster 7a's own re-inventory names 18 converted sites: 9 in secrets.rs, 9 in \
+         bootstrap.rs"
+    );
+    let failures = site_pin::check_sites(SITE_TABLE);
+    assert!(
+        failures.is_empty(),
+        "ADR-0100 B.6 rule 9: every converted site's level, target and args must match -- \
+         mismatches:\n{failures:#?}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Facade constants -- a source-text check, no compile dependency.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn b6c7a_facade_mints_the_new_target_constants() {
+    let facade =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+            .expect("read src/telemetry/facade.rs");
+    let expected = [
+        ("TARGET_SECRETS", "restact.secrets"),
+        ("TARGET_SECRETS_AUDIT", "restact.secrets.audit"),
+        ("TARGET_GUEST_BOOT", "restact.guest.boot"),
+    ];
+    let mut missing = Vec::new();
+    for (name, value) in expected {
+        let needle = format!("pub(crate) const {name}: &str = \"{value}\";");
+        if !facade.contains(&needle) {
+            missing.push(needle);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "ADR-0100 B.6 cluster 7a: src/telemetry/facade.rs must mint every one of these \
+         `pub(crate) const` target definitions (SITE_TABLE above resolves target names against \
+         exactly this file; TARGET_BOOT is REUSED from cluster 6 and asserted separately \
+         nowhere -- SITE_TABLE's own resolution already requires it to exist); missing:\n{missing:#?}"
+    );
+    assert!(
+        facade.contains("pub(crate) const TARGET_BOOT: &str = \"restact.boot\";"),
+        "TARGET_BOOT must still exist (reused from cluster 6, per the brief's own instruction)"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Structural: zero `eprintln!` in EITHER file's production code (rule 7) --
+// unlike cluster 6's `lib.rs`, neither file has a pre-init P-style
+// allowlist line (see the header's Rule P section), so BOTH counts must be
+// exactly zero once this cluster's implementer converts.
+// ═════════════════════════════════════════════════════════════════════════
+
+fn count_production_eprintln(rel: &str) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut in_test_mod = false;
+    let mut offenders = Vec::new();
+    for (lineno, line) in lines.iter().enumerate() {
+        if in_test_mod {
+            if line.starts_with('}') {
+                in_test_mod = false;
+            }
+            continue;
+        }
+        let next_is_inline_mod = lines
+            .get(lineno + 1)
+            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        if *line == "#[cfg(test)]" && next_is_inline_mod {
+            in_test_mod = true;
+            continue;
+        }
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        if line.contains("eprintln!") {
+            offenders.push(format!("{rel}:{}: {}", lineno + 1, line.trim()));
+        }
+    }
+    offenders
+}
+
+#[test]
+fn b6c7a_zero_eprintln_survives_in_secrets_rs_production_code() {
+    let offenders = count_production_eprintln("src/secrets.rs");
+    assert!(
+        offenders.is_empty(),
+        "ADR-0100 B.6 cluster 7a: every `eprintln!` in src/secrets.rs production code must \
+         convert to a `tracing` event (conversion rule 7; no P-style allowlist applies here -- \
+         see this file's header 'Rule P' section); remaining:\n{offenders:#?}"
+    );
+}
+
+#[test]
+fn b6c7a_zero_eprintln_survives_in_bootstrap_rs_production_code() {
+    let offenders = count_production_eprintln("src/bootstrap.rs");
+    assert!(
+        offenders.is_empty(),
+        "ADR-0100 B.6 cluster 7a: every `eprintln!` in src/bootstrap.rs production code must \
+         convert to a `tracing` event (conversion rule 7; no P-style allowlist applies here); \
+         remaining:\n{offenders:#?}"
+    );
+}

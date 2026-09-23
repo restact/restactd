@@ -634,9 +634,20 @@ fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
 // access event's `message` matches the text-format grammar.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// RED today: with no JSON layer, every line is plain text and none of them
-/// parse as JSON at all (`serde_json::from_str` errors on every line), so the
-/// "every line after the boot line parses" assertion fails outright.
+/// RED today (ADR-0100 B.6 cluster 7a, `.superpowers/sdd/observability-2026-09/
+/// brief-B6-c7a-pins.md`): this test's ONE exemption — "the demo-bootstrap
+/// warning is a pre-conversion `eprintln!` … removed when B.6 converts
+/// `bootstrap.rs`" — is REMOVED in this commit, ahead of the cluster 7a
+/// implementer converting `bootstrap.rs`. Before that conversion lands,
+/// `bootstrap_all`'s "warning: could not bootstrap demo from …" line (still a
+/// raw `eprintln!`, fired by every one of this job's runs because
+/// `examples/demo`'s wasm is not built here) is plain text under
+/// `RESTACT_LOG_FORMAT=json`, so the "every line after the boot line parses"
+/// loop below hits it and panics — the intended RED. Once cluster 7a lands
+/// (`bootstrap.rs`'s nine `eprintln!` sites become `tracing` events), this
+/// line becomes one more parseable JSON object like every other converted
+/// line, with no exemption needed, and the test goes green again with NO
+/// special-casing left in it.
 #[test]
 fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text() {
     let host = HostProc::start(None, &[("RESTACT_LOG_FORMAT", "json"), ("RESTACT_ACCESS_LOG", "1")]);
@@ -655,15 +666,11 @@ fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matche
         if line.starts_with("telemetry:") {
             continue;
         }
-        // ONE named exemption, removed when B.6 converts `bootstrap.rs`: the
-        // demo-bootstrap warning is a pre-conversion `eprintln!` that fires
-        // whenever `examples/demo`'s wasm is not built (it is not, in this
-        // test job), so it is still plain text in JSON mode. No other
-        // unconverted line is tolerated here — a new plain-text line is a
-        // regression this test must catch.
-        if line.starts_with("warning: could not bootstrap demo from ") {
-            continue;
-        }
+        // The demo-bootstrap exemption that used to sit here is GONE
+        // (ADR-0100 B.6 cluster 7a): once `bootstrap.rs` converts, this line
+        // is an ordinary JSON event like every other converted line, and
+        // tolerating it here would hide a real regression if it (or any
+        // other line) ever reverted to plain `eprintln!` text.
         let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
             panic!("RESTACT_LOG_FORMAT=json: line did not parse as JSON ({e}): {line:?}")
         });

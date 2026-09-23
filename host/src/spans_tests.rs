@@ -3768,3 +3768,106 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
          export_filter: {events:?}"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0100 B.6 cluster 7a (`secrets.rs` + `bootstrap.rs`,
+// `.superpowers/sdd/observability-2026-09/brief-B6-c7a-pins.md`): three NEW
+// targets -- `TARGET_SECRETS` ("restact.secrets", the secrets-backend boot
+// interlocks), `TARGET_SECRETS_AUDIT` ("restact.secrets.audit", the D8
+// metadata-only audit trail -- a test-engineer judgment call the pin
+// file's header flags for the orchestrator/reviewer, not an explicit brief
+// instruction), and `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8:
+// `bootstrap.rs`'s two example-verb bootstrap-failure sites, whose `{e}`
+// can carry `InvokeError::Guest`'s own interpreter-produced text).
+// `TARGET_BOOT` is REUSED (cluster 6 already probes it above; this cluster
+// adds no new probe for it).
+#[test]
+fn export_filter_admits_the_cluster_7a_secrets_and_audit_targets_via_bare_literals() {
+    let (layer, _guard) = install_capture();
+
+    tracing::error!(target: "restact.secrets", probe = "secrets_probe_literal", "probe");
+    tracing::info!(target: "restact.secrets.audit", probe = "secrets_audit_probe_literal", "probe");
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("secrets_probe_literal"),
+        "an event targeted restact.secrets must be admitted by export_filter's \"restact.\"- \
+         prefix rule: {events:?}"
+    );
+    assert!(
+        seen("secrets_audit_probe_literal"),
+        "an event targeted restact.secrets.audit must be admitted by export_filter's \
+         \"restact.\"-prefix rule: {events:?}"
+    );
+}
+
+/// The constant-based sibling -- the VALUE-drift catch (review B6-c6.md's
+/// m-3a-corrected distinction: the bare-literal probe above is a WIRING
+/// catch against `export_filter()`'s own admission rule, independent of
+/// whatever `facade.rs`'s constants currently hold; THIS probe re-verifies
+/// `export_filter()` against WHATEVER value each constant currently holds,
+/// so a future drift of one of these constants INTO the `restact.guest.`
+/// exclusion turns THIS probe RED while the bare-literal probe stays
+/// green and misses it -- cluster 6's own M6 mutation demonstrated this
+/// live). Needs `facade.rs` to mint both constants to compile at all.
+#[test]
+fn export_filter_admits_the_cluster_7a_secrets_and_audit_targets_via_constants() {
+    let (layer, _guard) = install_capture();
+
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_SECRETS,
+        probe = "secrets_probe_const",
+        "probe"
+    );
+    tracing::info!(
+        target: crate::telemetry::facade::TARGET_SECRETS_AUDIT,
+        probe = "secrets_audit_probe_const",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        seen("secrets_probe_const"),
+        "restact.secrets (via the real facade::TARGET_SECRETS constant) must be admitted: \
+         {events:?}"
+    );
+    assert!(
+        seen("secrets_audit_probe_const"),
+        "restact.secrets.audit (via the real facade::TARGET_SECRETS_AUDIT constant) must be \
+         admitted: {events:?}"
+    );
+}
+
+/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
+/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// header table traces and live-drives this for the JS example) and so
+/// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
+/// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as
+/// a paired control (matching clusters 5's and 6's own guest-vs-host-sibling
+/// precedent).
+#[test]
+fn export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling() {
+    let (layer, _guard) = install_capture();
+
+    tracing::warn!(target: "restact.guest.boot", probe = "guest_boot_probe", "probe");
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_BOOT,
+        probe = "host_boot_probe",
+        "probe"
+    );
+
+    let events = layer.events();
+    let seen = |p: &str| events.iter().any(|e| e.fields.get("probe").map(String::as_str) == Some(p));
+    assert!(
+        !seen("guest_boot_probe"),
+        "restact.guest.boot rides the restact.guest. prefix D6/D4 exclude wholesale and must \
+         never pass export_filter: {events:?}"
+    );
+    assert!(
+        seen("host_boot_probe"),
+        "paired control: restact.boot (this cluster's reused host target) must still pass \
+         export_filter: {events:?}"
+    );
+}
