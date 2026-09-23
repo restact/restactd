@@ -1089,21 +1089,21 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
 const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "reload_failed err={e}",
+        fragment: "{} reload_failed err={e}",
         level: "error",
         target: "TARGET_REGISTRATIONS",
         args: "crate::telemetry::facade::LOG_PG_REGISTRATIONS",
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "not fired: registrant '{}' over quota",
+        fragment: "[{} {}] not fired: registrant '{}' over quota",
         level: "warn",
         target: "TARGET_REGISTRATIONS",
         args: "rec.kind, rec.id, rec.owner",
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "firing failed: {e}",
+        fragment: "[{} {} -> {}] firing failed: {e}",
         level: "error",
         // Rule 8: guest-authored text (a verb's own thrown error, via
         // `InvokeError`'s Display) — targets the guest-text literal,
@@ -1113,7 +1113,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "firing task failed: {e}",
+        fragment: "[{} {}] firing task failed: {e}",
         level: "error",
         // Rule 8 ruling: a JoinError from the task's OWN panic is HOST
         // text, not guest — stays on the plain cluster target.
@@ -1122,14 +1122,14 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "claim/persist failed: {e}",
+        fragment: "[schedule {}] claim/persist failed: {e}",
         level: "error",
         target: "TARGET_REGISTRATIONS",
         args: "rec.id",
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "dropped a firing inside the {}ms min gap",
+        fragment: "[subscription {}] dropped a firing inside the {}ms min gap",
         level: "warn",
         target: "TARGET_REGISTRATIONS",
         args: "rec.id, state.regs.sub_min_gap_ms",
@@ -1143,7 +1143,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/events.rs",
-        fragment: "durable event log persist failed: {e}",
+        fragment: "warning: durable event log persist failed: {e}",
         level: "warn",
         target: "TARGET_EVENTS",
         args: "",

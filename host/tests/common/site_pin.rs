@@ -326,6 +326,28 @@ fn locate_and_extract(
             )
         });
 
+    // R2-B1(a) (review B6-c34.md): `fragment` must FILL the literal, not
+    // merely sit inside it — otherwise a byte at either edge (a trailing
+    // `.` appended after the fragment, a leading `~` prepended before it)
+    // still finds the same literal, still contains the fragment, and passes
+    // silently (G7/G8: a whole-literal `fragment` is necessary but not
+    // sufficient without this check). `msg_span.0`/`msg_span.1` are the
+    // positions of the literal's own opening/closing quote BYTES (not the
+    // content), so the content spans `msg_span.0 + 1 .. msg_span.1`
+    // exclusive — `fragment` must span exactly that.
+    assert_eq!(
+        msg_span.0 + 1,
+        fragment_pos,
+        "site_pin: fragment {fragment:?} does not start at the literal's opening quote — there \
+         is at least one byte of the literal BEFORE it that no pin checks"
+    );
+    assert_eq!(
+        fragment_pos + fragment.len(),
+        msg_span.1,
+        "site_pin: fragment {fragment:?} does not reach the literal's closing quote — there is \
+         at least one byte of the literal AFTER it that no pin checks"
+    );
+
     // review-B6-c12.md I-1: the text between `target: <expr>,` and the
     // message literal's OPENING quote is where a structured field (e.g.
     // `sub_body = ?e,`) would sit — rule 4 (never-list fields) governs

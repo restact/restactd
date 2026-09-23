@@ -1758,9 +1758,15 @@ mod tests {
     /// `export_filter`'s SEPARATE guest exclusion, which governs OTLP export
     /// only, never stderr); (ii) the formatter's `"{}"` passthrough survives
     /// byte-for-byte (G5, review B6-c34.md: this goes RED if a byte is
-    /// inserted anywhere in the format string, e.g. doubling one space);
-    /// (iii) the captured bytes are EXACTLY one whole line, `ts` masked,
-    /// equal to the pinned grammar — full equality, not `contains`.
+    /// inserted anywhere in the format string BEFORE ` ts=`, e.g. doubling
+    /// one space, or if a byte is inserted inside the `ts=` digit run
+    /// itself); (iii) the captured bytes are EXACTLY one whole line, with
+    /// ONLY the `ts=` value's digits masked (R2-B1(b), review B6-c34.md: the
+    /// mask is `line.rsplit_once(" ts=")` plus an all-ASCII-digits assertion
+    /// on the tail, not a bare `rfind("ts=")` that silently discards
+    /// whatever follows the digits — a byte appended after the digit run,
+    /// or a field appended after `ts=`, is NOT masked away and so is still
+    /// caught by the equality check below).
     #[test]
     fn llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte() {
         #[derive(Clone)]
@@ -1809,10 +1815,20 @@ mod tests {
             "expected exactly one captured line under the default filter; got:\n{text:?}"
         );
         let line = lines[0];
-        let masked = match line.rfind("ts=") {
-            Some(i) => format!("{}ts=<TS>", &line[..i]),
-            None => line.to_string(),
-        };
+        // R2-B1(b) (review B6-c34.md): mask ONLY the `ts=` value's digits —
+        // `rsplit_once` keeps everything after the digit run (if any) in
+        // `ts_tail` instead of silently discarding it the way a bare
+        // `rfind("ts=")` + prefix-slice would, and the all-digits assertion
+        // fails loudly if that tail is anything but a bare timestamp.
+        let (head, ts_tail) = line
+            .rsplit_once(" ts=")
+            .unwrap_or_else(|| panic!("expected \" ts=\" in the captured line: {line:?}"));
+        assert!(
+            !ts_tail.is_empty() && ts_tail.bytes().all(|b| b.is_ascii_digit()),
+            "the ts= value must be one or more ASCII digits and nothing else (no trailing byte, \
+             no appended field); got tail {ts_tail:?} in line: {line:?}"
+        );
+        let masked = format!("{head} ts=<TS>");
         assert_eq!(
             masked,
             format!(
